@@ -2,10 +2,22 @@ package adapter
 
 import (
 	"encoding/json"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 )
+
+// A padded cost literal whose decimal value is 1 is read as 0 by the
+// reference reader; that 0 is what the checker returns and what is recorded
+// (SPEC.md section 2).
+func TestLongCostLiteralReadsAsReferenceReaderDoes(t *testing.T) {
+	line := `{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":2,"cost_usd":0.` + strings.Repeat("0", 99999) + `1e100000}}`
+	ev, ok, vs := parseLine([]byte(line))
+	if !ok || len(vs) != 0 || ev.Usage == nil || ev.Usage.CostUSD != 0 {
+		t.Errorf("got %+v %v %v, want cost 0", ev.Usage, ok, vs)
+	}
+}
 
 func TestEventSchemaMatchesChecker(t *testing.T) {
 	s := loadSchema(t, "event.schema.json")
@@ -133,10 +145,16 @@ func TestSchemaAndCheckerAgreeOnLines(t *testing.T) {
 		case !tc.schemaOnly && schema != tc.valid:
 			t.Errorf("%s: checker and schema disagree (schema %v) and the line is not listed as schema-only", clip(tc.line), schema)
 		}
-		// A valid line is read by the standard decoder.
+		// A valid line is read by the standard decoder, to the same event
+		// the checker returns.
 		var ev Event
-		if tc.valid && json.Unmarshal([]byte(tc.line), &ev) != nil {
-			t.Errorf("%s: valid, but json.Unmarshal into Event fails", clip(tc.line))
+		if tc.valid {
+			got, _, _ := parseLine([]byte(tc.line))
+			if err := json.Unmarshal([]byte(tc.line), &ev); err != nil {
+				t.Errorf("%s: valid, but json.Unmarshal into Event fails: %v", clip(tc.line), err)
+			} else if !reflect.DeepEqual(got, ev) {
+				t.Errorf("%s: checker read %+v, json.Unmarshal %+v", clip(tc.line), got, ev)
+			}
 		}
 	}
 }
