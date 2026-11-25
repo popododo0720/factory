@@ -84,9 +84,11 @@ Numbers:
   that Go's `encoding/json` reads into a `float64` without error; that is the
   reference reader of `adapter-test` and the server. Write it the way a JSON
   encoder writes a double (shortest round-trip form, like `0.0123`) and every
-  reader agrees; padded literals such as `1` followed by thousands of zeros
-  and a matching negative exponent can be rejected even when their value is
-  small.
+  reader agrees. **The value recorded is the one that reader returns.**
+  Padded literals with thousands of digits can be rejected or lose precision
+  even when their decimal value is small: `1` followed by 100001 zeros and
+  `e-100001` is rejected, and `0.` followed by 99999 zeros, `1` and `e100000`
+  is read as 0.
 
 [`schema/event.schema.json`](schema/event.schema.json) states the shape of
 every line: fields, JSON types, enums, required fields. It cannot state the
@@ -95,6 +97,12 @@ goes, a `cost_usd` beyond a double). **Where the schema and this document
 differ, this document wins**, and `adapter-test` checks this document. With
 these rules a standard decoder (in Go, `json.Unmarshal` into `Event`) reads
 every valid line.
+
+The adapter does **not** timestamp lines. The runner stamps each line when it
+reads it, and that time is stored with the record.
+
+Commands from the runner may gain fields in later versions; the adapter
+ignores fields it does not know. Events may not carry unknown fields.
 
 ## 3. Commands (runner → adapter)
 
