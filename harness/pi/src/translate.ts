@@ -56,22 +56,22 @@ export function messageText(msg: any): { text: string; reasoning: string } {
 	return { text, reasoning };
 }
 
-// Classify a failed request. pi has no typed errors for limits or auth (rationale §8.6),
-// but its providers write HTTP errors as "<status> <body>" or "<status>: <body>", for
-// example `401 {"type":"error","error":{"type":"authentication_error",...}}` (Anthropic)
-// or `400: {"type":"invalid_request_error",...}` (OpenAI-compatible). Only that leading
-// status, the provider's error type in the body, and pi's own missing-key error count;
-// a number elsewhere in the text (a request id, a byte count) does not. Anything that
-// cannot be pinned down is "failed", since the server treats the other two as signals
-// to switch logins.
+// Classify a failed request. pi has no typed errors for limits or auth (rationale §8.6).
+// Its providers write a failed HTTP call as "<status> <body>", "<status>: <body>" or
+// "<Name> API error (<status>): <body>" (the same prefixes pi itself parses in
+// pi-ai utils/overflow.js), and an error event inside a 200 stream as the bare JSON of
+// that event, for example {"type":"error","error":{"type":"rate_limit_error",...}}.
+// Only that status, the provider's error type in the JSON, and pi's own missing-key
+// error count; a number elsewhere in the text (a request id, a byte count) does not.
+// Anything that cannot be pinned down is "failed", since the server treats the other
+// two as signals to switch logins.
 export function classifyError(message: string): { outcome: Outcome } {
 	if (message.startsWith("No API key found for ")) return { outcome: "auth_required" };
-	const m = /^(\d{3}):? ([\s\S]*)$/.exec(message);
-	if (!m) return { outcome: "failed" };
-	const status = Number(m[1]);
+	const m = /^(?:[\w .-]+ API error \((\d{3})\):|(\d{3})(?=\s|:|$)):?\s*([\s\S]*)$/.exec(message);
+	const status = m ? Number(m[1] ?? m[2]) : 0;
 	let type = "";
 	try {
-		const body = JSON.parse(m[2]!);
+		const body = JSON.parse(m ? m[3]! : message);
 		const e = body?.error ?? body;
 		const t = typeof e === "object" ? (e?.type ?? e?.code ?? e?.status) : undefined;
 		if (typeof t === "string") type = t.toLowerCase();
@@ -98,28 +98,28 @@ export function writeBlob(dir: string, data: Buffer, mediaType: string): { blob_
 	return { blob_file: name, media_type: mediaType };
 }
 
-function isBlobShape(v: any): boolean {
-	if (!v || typeof v !== "object" || Array.isArray(v)) return false;
-	const keys = Object.keys(v);
+function isBlobShape(o: Record<string, unknown>): boolean {
+	const keys = Object.keys(o);
 	return keys.length === 2 && keys.includes("blob_file") && keys.includes("media_type");
 }
 
+// Fields JSON.stringify keeps.
+const kept = (x: unknown) => x !== undefined && typeof x !== "function" && typeof x !== "symbol";
+
 // Rewrite tool data for an event (SPEC §5): base64 images go to FACTORY_BLOB_DIR and are
 // replaced by blob references; an object that only looks like a reference is rewritten so
-// it passes through as data. undefined becomes absent, as JSON.stringify would do.
+// it passes through as data. Fields JSON drops are dropped first, so the check sees the
+// keys that are really sent.
 export function toWire(v: any, blobDir: string): any {
-	if (Array.isArray(v)) return v.map((x) => (x === undefined ? null : toWire(x, blobDir)));
+	if (Array.isArray(v)) return v.map((x) => (kept(x) ? toWire(x, blobDir) : null));
 	if (!v || typeof v !== "object") return v;
-	// Tool data shaped like a blob reference would be read as one, at any depth. Send its
-	// entries as [key, value] pairs, which no reader takes for a reference.
-	if (isBlobShape(v)) return { entries: Object.entries(v).map(([k, x]) => [k, toWire(x, blobDir)]) };
 	if (v.type === "image" && typeof v.data === "string" && typeof v.mimeType === "string" && v.mimeType !== "") {
 		const ref = writeBlob(blobDir, Buffer.from(v.data, "base64"), v.mimeType);
-		const rest: Record<string, any> = {};
-		for (const [k, x] of Object.entries(v)) if (k !== "data" && x !== undefined) rest[k] = toWire(x, blobDir);
-		return { ...rest, data: ref };
+		return { ...toWire({ ...v, data: undefined }, blobDir), data: ref };
 	}
 	const out: Record<string, any> = {};
-	for (const [k, x] of Object.entries(v)) if (x !== undefined) out[k] = toWire(x, blobDir);
-	return out;
+	for (const [k, x] of Object.entries(v)) if (kept(x)) out[k] = toWire(x, blobDir);
+	// Tool data shaped like a blob reference would be read as one, at any depth. Send its
+	// entries as [key, value] pairs, which no reader takes for a reference.
+	return isBlobShape(out) ? { entries: Object.entries(out) } : out;
 }

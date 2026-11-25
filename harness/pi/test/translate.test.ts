@@ -38,6 +38,11 @@ test("classifyError trusts the leading status and the provider error type only",
 	assert.equal(classifyError('400 {"error":{"message":"request 403 failed, retry 429 times"}}').outcome, "failed");
 	assert.equal(classifyError('401: {"type":"authentication_error"}').outcome, "auth_required");
 	assert.equal(classifyError('400: {"type":"invalid_request_error","message":"request 403 has a bad field"}').outcome, "failed");
+	assert.equal(classifyError('openai API error (401): {"error":{"message":"bad key"}}').outcome, "auth_required");
+	assert.equal(classifyError("github-copilot API error (429): slow down").outcome, "limited");
+	assert.equal(classifyError('{"type":"error","error":{"type":"rate_limit_error","message":"x"}}').outcome, "limited");
+	assert.equal(classifyError('{"type":"error","error":{"type":"overloaded_error","message":"x"}}').outcome, "failed");
+	assert.equal(classifyError("4011 things").outcome, "failed");
 	assert.equal(classifyError("socket hang up after 401 bytes").outcome, "failed");
 	assert.equal(classifyError("You have reached your usage limit").outcome, "failed");
 });
@@ -56,4 +61,7 @@ test("toWire moves images to blobs and wraps look-alike references", () => {
 		x: [{ entries: [["media_type", 1], ["blob_file", { entries: [["blob_file", "a"], ["media_type", "b"]] }]] }],
 	});
 	assert.deepEqual(toWire([1, undefined, "s"], dir), [1, null, "s"]);
+	assert.deepEqual(toWire({ blob_file: "a", media_type: "b", size: undefined, f: () => 1 }, dir), {
+		entries: [["blob_file", "a"], ["media_type", "b"]],
+	});
 });
