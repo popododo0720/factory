@@ -14,13 +14,17 @@ info:
     form (//, ./, ../, a trailing slash) too: it is not_found, never a
     redirect.
 
-    Reading failures. Only factoryd's own answers are ErrorResponses: a proxy
-    or ingress in front of it may answer 502, 503, 504 or 429 in HTML. A
-    failure whose body does not read as an ErrorResponse is unavailable. A
-    client branches on code, never on the status. The list of codes may grow
-    (a client and the server are released apart): a code the client does not
-    know is judged by its status, 4xx meaning the same request will not
-    succeed if sent again, 5xx meaning try again later.
+    Reading failures, in this order:
+      1. The body does not decode as an ErrorResponse: treat it as
+         unavailable. Only factoryd's own answers are ErrorResponses; a
+         proxy or ingress in front of it may answer 502, 503, 504 or 429
+         in HTML.
+      2. error.code is one the client knows (ErrorCode): branch on the
+         code, never on the status.
+      3. error.code is a string the client does not know (codes are only
+         ever added, and a client and the server are released apart):
+         judge it by the status. 4xx: the same request will not succeed if
+         sent again. 5xx: try again later.
 
     Any origin may call the API: answers carry
     "Access-Control-Allow-Origin: *" (no credentials) and a preflight
@@ -156,7 +160,10 @@ components:
           description: |
             "<public url>/#pair=K7QD-2M9X", for a QR code. Absent when the
             server has no public URL (factoryd --public-url: an absolute http
-            or https address, no user, query or fragment).
+            or https address; a port, if any, in 1-65535; a path, if any, in
+            canonical form, without "//", "." or ".." segments or escapes;
+            no user, query or fragment). With a path, the proxy in front of
+            factoryd removes it: factoryd serves /api/v1 at its root.
 
             Reading it: the server address is the part before "#" with any
             trailing "/" removed; calls go to that address + "/api/v1/...".
@@ -204,7 +211,12 @@ components:
       type: object
       required: [code, message]
       properties:
-        code: { $ref: "#/components/schemas/ErrorCode" }
+        code:
+          type: string
+          description: |
+            One of ErrorCode today. Not an enum here on purpose: a later
+            server may send a code this client does not know, and the
+            response must still decode (see "Reading failures").
         message: { type: string, description: English, for logs. }
         reason: { type: string, description: With refused. }
         retry_after_s:
@@ -213,7 +225,7 @@ components:
           description: With pairing_locked, always; the time left rounded up to whole seconds.
     ErrorCode:
       type: string
-      description: Closed list.
+      description: The codes this version sends. Only ever added to; Error.code is a plain string so that a new one still decodes.
       enum:
         - unauthenticated
         - forbidden

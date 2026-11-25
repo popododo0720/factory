@@ -61,11 +61,11 @@ func TestUsage(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "factory.db")
 	for _, cmd := range []string{"pair", "serve"} {
 		var errb bytes.Buffer
-		args := []string{cmd, "--db", db, "--api-addr", "127.0.0.1:0", "--public-url", "https://f.example/?x=1"}
+		args := []string{cmd, "--db", db, "--api-addr", "127.0.0.1:0", "--public-url", "https://u:hunter2@f.example/"}
 		if cmd == "pair" {
 			args = append(args[:3], args[5:]...)
 		}
-		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") {
+		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") || strings.Contains(errb.String(), "hunter2") {
 			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
 		}
 	}

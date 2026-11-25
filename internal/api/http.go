@@ -124,9 +124,12 @@ func PairingLink(publicURL, code string) string {
 }
 
 // CheckPublicURL says whether s can start a pairing link: "" (no link), or an
-// absolute http or https address with a host and no user, query or fragment,
-// in printable ASCII without spaces. Anything else would make a link a client
-// cannot read, so factoryd refuses to start with it.
+// absolute http or https address with a host, a port (if any) in 1-65535, a
+// path (if any) in canonical form (no "//", "." or ".." segments, so a URL
+// parser leaves it as written), and no user, query or fragment, in printable
+// ASCII without spaces. Anything else would make a link a client cannot read,
+// or reads differently, so factoryd refuses to start with it. The error never
+// repeats s: a user part may hold a password.
 func CheckPublicURL(s string) error {
 	if s == "" {
 		return nil
@@ -149,6 +152,14 @@ func CheckPublicURL(s string) error {
 		return errors.New("no host")
 	case u.User != nil:
 		return errors.New("no user")
+	}
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return errors.New("port out of 1-65535")
+		}
+	}
+	if p, c := u.Path, path.Clean(u.Path); u.RawPath != "" || p != "" && p != c && (c == "/" || p != c+"/") {
+		return errors.New(`path not in canonical form ("//", "." or "..", or escapes)`)
 	}
 	return nil
 }

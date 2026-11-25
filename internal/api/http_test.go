@@ -262,7 +262,8 @@ func TestPairingLink(t *testing.T) {
 }
 
 func TestCheckPublicURL(t *testing.T) {
-	for _, ok := range []string{"", "https://f.example", "https://f.example/", "http://10.0.0.5:8080", "https://f.example/sub/", "HTTPS://f.example"} {
+	for _, ok := range []string{"", "https://f.example", "https://f.example/", "http://10.0.0.5:8080", "https://f.example/sub/", "HTTPS://f.example",
+		"http://[::1]:8080", "https://f.example:1", "https://f.example:65535/a/b", "https://f.example/a%20b/"} {
 		if err := CheckPublicURL(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
@@ -271,6 +272,8 @@ func TestCheckPublicURL(t *testing.T) {
 		"f.example", "//f.example", "ftp://f.example", "https:f.example", "https://", "https://:443", "/sub",
 		"https://f.example/?a=b", "https://f.example?", "https://f.example/#x", "https://f.example#",
 		"https://u:p@f.example", "https://u@f.example", "https://f.example/a b", "https://f.example/\x00", "https://f.éxample",
+		"https://f.example:65536", "https://f.example:0", "https://f.example:99999999999999999999", "http://[::1]:70000",
+		"https://f.example/sub//nested/", "https://f.example/a/../b/", "https://f.example/./a", "https://f.example//", "https://f.example/a%2Fb",
 	} {
 		if err := CheckPublicURL(bad); err == nil {
 			t.Errorf("%q: accepted", bad)
