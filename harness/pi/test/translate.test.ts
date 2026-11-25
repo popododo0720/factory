@@ -27,12 +27,19 @@ test("messageText joins text and thinking", () => {
 	assert.deepEqual(messageText(m), { text: "ab", reasoning: "hm" });
 });
 
-test("classifyError", () => {
-	assert.deepEqual(classifyError('401 {"type":"authentication_error"}'), { outcome: "auth_required" });
-	assert.deepEqual(classifyError("No API key found for Anthropic."), { outcome: "auth_required" });
-	assert.deepEqual(classifyError("429 rate_limit_error, retry-after: 30"), { outcome: "limited", retryAfterS: 30 });
-	assert.deepEqual(classifyError("You have reached your usage limit"), { outcome: "limited" });
-	assert.deepEqual(classifyError("socket hang up"), { outcome: "failed" });
+test("classifyError trusts the leading status and the provider error type only", () => {
+	const auth = '401 {"type":"error","error":{"type":"authentication_error","message":"OAuth access token is invalid."}}';
+	assert.equal(classifyError(auth).outcome, "auth_required");
+	assert.equal(classifyError("No API key found for Anthropic.\n\nUse /login").outcome, "auth_required");
+	assert.equal(classifyError('403 {"error":{"type":"authentication_error"}}').outcome, "auth_required");
+	assert.equal(classifyError('403 {"error":{"type":"permission_error","message":"model not allowed"}}').outcome, "failed");
+	assert.equal(classifyError('429 {"error":{"type":"rate_limit_error"}}').outcome, "limited");
+	assert.equal(classifyError('400 {"error":{"code":"insufficient_quota"}}').outcome, "limited");
+	assert.equal(classifyError('400 {"error":{"message":"request 403 failed, retry 429 times"}}').outcome, "failed");
+	assert.equal(classifyError('401: {"type":"authentication_error"}').outcome, "auth_required");
+	assert.equal(classifyError('400: {"type":"invalid_request_error","message":"request 403 has a bad field"}').outcome, "failed");
+	assert.equal(classifyError("socket hang up after 401 bytes").outcome, "failed");
+	assert.equal(classifyError("You have reached your usage limit").outcome, "failed");
 });
 
 test("toWire moves images to blobs and wraps look-alike references", () => {
@@ -44,6 +51,9 @@ test("toWire moves images to blobs and wraps look-alike references", () => {
 	assert.equal(ref.media_type, "image/png");
 	assert.deepEqual(readFileSync(join(dir, ref.blob_file)), png);
 	assert.equal("x" in w, false);
-	assert.deepEqual(toWire({ blob_file: "a", media_type: "b" }, dir), { data: { blob_file: "a", media_type: "b" } });
+	assert.deepEqual(toWire({ blob_file: "a", media_type: "b" }, dir), { entries: [["blob_file", "a"], ["media_type", "b"]] });
+	assert.deepEqual(toWire({ x: [{ media_type: 1, blob_file: { blob_file: "a", media_type: "b" } }] }, dir), {
+		x: [{ entries: [["media_type", 1], ["blob_file", { entries: [["blob_file", "a"], ["media_type", "b"]] }]] }],
+	});
 	assert.deepEqual(toWire([1, undefined, "s"], dir), [1, null, "s"]);
 });
