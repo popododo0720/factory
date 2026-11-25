@@ -109,21 +109,35 @@ func TestBadBatchesStoreNothing(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "f.db"))
 	noType := recs(1, 1)
 	noType[0].Type = ""
-	for name, evs := range map[string][]domain.Event{
-		"seq 0":          recs(0, 1),
-		"not contiguous": {recs(1, 1)[0], recs(3, 3)[0]},
-		"no type":        noType,
-		"gap from start": recs(2, 3),
+	tooLate := recs(1, 1)
+	tooLate[0].At = time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC) // beyond int64 nanoseconds
+	for _, tc := range []struct {
+		name string
+		evs  []domain.Event
+		gap  bool
+	}{
+		{"seq 0", recs(0, 1), false},
+		{"not contiguous", []domain.Event{recs(1, 1)[0], recs(3, 3)[0]}, true},
+		{"repeated in batch", []domain.Event{recs(1, 1)[0], recs(1, 1)[0]}, true},
+		{"no type", noType, false},
+		{"time out of range", tooLate, false},
+		{"gap from start", recs(2, 3), true},
 	} {
-		if _, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_1", evs); err == nil {
-			t.Errorf("%s: no error", name)
+		_, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_1", tc.evs)
+		if err == nil || errors.Is(err, ErrSeqGap) != tc.gap {
+			t.Errorf("%s: err %v, want ErrSeqGap %v", tc.name, err, tc.gap)
 		}
+	}
+	// After an ack, a gap inside a batch is the same error as at its start.
+	appendOK(t, s, "ag_1", "run_9", recs(1, 1), 1)
+	if _, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_9", []domain.Event{recs(2, 2)[0], recs(4, 4)[0]}); !errors.Is(err, ErrSeqGap) {
+		t.Errorf("gap 2,4 after ack 1: err %v, want ErrSeqGap", err)
 	}
 	if _, err := s.AppendAdapterEvents(context.Background(), "", "run_1", recs(1, 1)); err == nil {
 		t.Error("no agent: no error")
 	}
-	if n := len(all(t, s)); n != 0 {
-		t.Errorf("stored %d records", n)
+	if n := len(all(t, s)); n != 1 {
+		t.Errorf("stored %d records, want only run_9 seq 1", n)
 	}
 }
 
@@ -132,17 +146,53 @@ func TestEventsAreAppendOnly(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "f.db"))
 	appendOK(t, s, "ag_1", "run_1", recs(1, 1), 1)
 	for _, q := range []string{
-		`UPDATE events SET payload = '{}'`,
+		`UPDATE events SET payload = x'00'`,
 		`DELETE FROM events`,
-		`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('ag_1', '', 'adapter', 0, 'x', '{}')`, // adapter without replay key
-		`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES ('ag_1', '', 'adapter', 'run_1', 1, 0, 'x', '{}')`,
+		// REPLACE on the replay key and on the primary key removes a row
+		`INSERT OR REPLACE INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES ('ag_1', 'tu_1', 'adapter', 'run_1', 1, 0, 'x', x'00')`,
+		`INSERT OR REPLACE INTO events (id, agent, turn, source, at, type, payload) VALUES (1, 'ag_1', '', 'server', 0, 'x', x'00')`,
+		`REPLACE INTO events (id, agent, turn, source, at, type, payload) VALUES (1, 'ag_1', '', 'server', 0, 'x', x'00')`,
+		`INSERT INTO events (id, agent, turn, source, at, type, payload) VALUES (1, 'ag_1', '', 'server', 0, 'x', x'00') ON CONFLICT (id) DO UPDATE SET type = 'x'`,
+		`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES ('ag_1', '', 'adapter', 'run_1', 1, 0, 'x', x'00')`, // duplicate key
+		// the replay key belongs to adapter records, with the right types
+		`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('ag_1', '', 'adapter', 0, 'x', x'00')`,
+		`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES ('ag_1', '', 'adapter', '', 2, 0, 'x', x'00')`,
+		`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES ('ag_1', '', 'adapter', 'run_1', 'bad', 0, 'x', x'00')`,
+		`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES ('ag_1', '', 'adapter', 'run_1', 2.5, 0, 'x', x'00')`,
+		`INSERT INTO events (agent, turn, source, pod_run, at, type, payload) VALUES ('ag_1', '', 'server', 'run_1', 0, 'x', x'00')`,
+		`INSERT INTO events (agent, turn, source, seq, at, type, payload) VALUES ('ag_1', '', 'derived', 3, 0, 'x', x'00')`,
+		`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('ag_1', '', 'server', 'soon', 'x', x'00')`,
 	} {
 		if _, err := s.db.Exec(q); err == nil {
 			t.Errorf("%s: allowed", q)
 		}
 	}
-	if evs := all(t, s); len(evs) != 1 || string(evs[0].Payload) != `{"step":1}` {
+	if evs := all(t, s); len(evs) != 1 || evs[0].ID != 1 || evs[0].Source != domain.SourceAdapter || string(evs[0].Payload) != `{"step":1}` {
 		t.Errorf("records changed: %+v", evs)
+	}
+	appendOK(t, s, "ag_1", "run_1", recs(2, 2), 2) // the store still works
+}
+
+// A path with URI characters names exactly that file, and the connection
+// options still apply.
+func TestOpenPathWithURICharacters(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events#backup?x=1&y=%41.db")
+	s := open(t, path)
+	appendOK(t, s, "ag_1", "run_1", recs(1, 1), 1)
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("database not at %s: %v", path, err)
+	}
+	for _, neighbour := range []string{"events", "events#backup"} {
+		if _, err := os.Stat(filepath.Join(dir, neighbour)); err == nil {
+			t.Errorf("wrote %s", neighbour)
+		}
+	}
+	for pragma, want := range map[string]string{"journal_mode": "wal", "synchronous": "2", "recursive_triggers": "1"} {
+		var got string
+		if err := s.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
+			t.Errorf("PRAGMA %s = %q, %v; want %q", pragma, got, err, want)
+		}
 	}
 }
 
@@ -158,6 +208,15 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		w := bufio.NewWriter(os.Stdout)
+		// Past seq 1000, stop for good inside the write transaction, after
+		// the batch's first insert and before its commit, and say so.
+		testHookAfterInsert = func(seq int64) {
+			if seq > 1000 && seq%5 == 1 {
+				fmt.Fprintln(w, "mid")
+				w.Flush()
+				time.Sleep(time.Hour)
+			}
+		}
 		for next := int64(1); ; next += 5 {
 			acked, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_1", recs(next, next+4))
 			if err != nil {
@@ -186,37 +245,28 @@ func TestKilledServerLosesNoAckedRecord(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	// Keep reading while the writer runs, so it is killed mid-transaction and
-	// not while blocked on a full pipe. Every seq it printed before it died
-	// was acknowledged.
-	ackedc := make(chan int64, 1<<16)
-	go func() {
-		defer close(ackedc)
-		sc := bufio.NewScanner(out)
-		for sc.Scan() {
-			n, err := strconv.ParseInt(sc.Text(), 10, 64)
-			if err != nil {
-				return
-			}
-			ackedc <- n
-		}
-	}()
+	// Every seq the writer printed was acknowledged. "mid" means it is
+	// stopped inside a write transaction with an insert not yet committed.
 	var acked int64
-	for n := range ackedc {
-		if acked = n; acked >= 1000 {
+	mid := false
+	sc := bufio.NewScanner(out)
+	deadline := time.AfterFunc(30*time.Second, func() { cmd.Process.Kill() })
+	for !mid && sc.Scan() {
+		if sc.Text() == "mid" {
+			mid = true
 			break
 		}
+		if acked, err = strconv.ParseInt(sc.Text(), 10, 64); err != nil {
+			t.Fatal(err)
+		}
 	}
-	time.Sleep(time.Duration(acked%7) * time.Millisecond)
+	deadline.Stop()
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	for n := range ackedc {
-		acked = n
-	}
 	cmd.Wait()
-	if acked < 1000 {
-		t.Fatalf("writer stopped at acked %d", acked)
+	if !mid || acked != 1000 {
+		t.Fatalf("writer did not stop mid-transaction after ack 1000: mid %v, acked %d", mid, acked)
 	}
 
 	s := open(t, path)
@@ -224,8 +274,9 @@ func TestKilledServerLosesNoAckedRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored < acked {
-		t.Fatalf("after the kill the store has seq up to %d, but %d was acknowledged", stored, acked)
+	// Exactly the acked records: none lost, nothing of the open batch kept.
+	if n := len(all(t, s)); stored != acked || int64(n) != acked {
+		t.Fatalf("after the kill: acked %d, stored seq up to %d in %d records", acked, stored, n)
 	}
 	// The runner resends its whole spool, plus records the server never saw.
 	appendOK(t, s, "ag_1", "run_1", recs(1, stored+10), stored+10)
@@ -238,5 +289,5 @@ func TestKilledServerLosesNoAckedRecord(t *testing.T) {
 			t.Fatalf("record %d has seq %d", i, e.Seq)
 		}
 	}
-	t.Logf("killed after acked seq %d; %d on disk after restart", acked, stored)
+	t.Logf("killed mid-transaction after ack %d; %d on disk after restart", acked, stored)
 }

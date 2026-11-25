@@ -13,6 +13,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -36,8 +39,10 @@ CREATE TABLE IF NOT EXISTS events (
 	at      INTEGER NOT NULL, -- unix nanoseconds, UTC
 	type    TEXT    NOT NULL,
 	payload BLOB    NOT NULL,
-	CHECK ((source = 'adapter') = (pod_run IS NOT NULL AND seq IS NOT NULL AND seq >= 1))
-);
+	-- adapter records carry their replay key; no other record has one
+	CHECK (CASE WHEN source = 'adapter' THEN pod_run IS NOT NULL AND pod_run <> '' AND seq IS NOT NULL AND seq >= 1
+	            ELSE pod_run IS NULL AND seq IS NULL END)
+) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS events_replay ON events (agent, pod_run, seq) WHERE source = 'adapter';
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
 	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
@@ -45,12 +50,35 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 `
 
+// pragmas apply to every connection. recursive_triggers makes the rows a
+// REPLACE conflict removes fire the delete trigger, so INSERT OR REPLACE
+// cannot swap a stored record either.
+const pragmas = "_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)" +
+	"&_pragma=recursive_triggers(1)&_txlock=immediate"
+
+// fileURI makes path an SQLite file URI, with '#', '?' and '%' escaped so they
+// stay part of the file name.
+func fileURI(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(abs)
+	if !strings.HasPrefix(p, "/") { // C:/x on Windows
+		p = "/" + p
+	}
+	return (&url.URL{Scheme: "file", Path: p}).String(), nil
+}
+
 // Open opens or creates the database at path. A commit is on disk when it
 // returns (WAL, synchronous=FULL), so a record the server acknowledged
 // survives a crash of the server or the machine.
 func Open(ctx context.Context, path string) (*Store, error) {
-	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate"
-	db, err := sql.Open("sqlite", dsn)
+	uri, err := fileURI(path)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", uri+"?"+pragmas)
 	if err != nil {
 		return nil, err
 	}
@@ -64,19 +92,25 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// testHookAfterInsert, set only by tests, runs inside the write transaction
+// after each insert.
+var testHookAfterInsert func(seq int64)
+
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// ErrSeqGap means a batch does not continue the records already stored for
-// its pod run. The runner must resend from ackedSeq+1.
+// ErrSeqGap means a batch is not one run of consecutive seqs, or does not
+// continue the records already stored for its pod run. Nothing was stored and
+// no ack was given: the runner resends from its last ack + 1.
 var ErrSeqGap = errors.New("store: adapter records do not continue the stored sequence")
 
 // AppendAdapterEvents stores records of one pod run of an agent. Each record
 // carries Seq, Turn, At, Type and Payload; Agent, PodRun and Source are set
 // here. Seqs within the batch count up by one. Records at or below the stored
-// ackedSeq are replays and are skipped; the rest must start at ackedSeq+1,
-// else nothing is stored and the error is ErrSeqGap. It returns the highest
-// seq stored for the pod run, which the runner may drop from its spool.
+// ackedSeq are replays and are skipped; the rest must start at ackedSeq+1.
+// On any error nothing of the batch is stored and there is no ack. Otherwise
+// it returns the highest seq stored for the pod run, which the runner may
+// drop from its spool.
 //
 // The derived records that follow from adapter records (context_change) are
 // not written yet; that comes with the gateway.
@@ -89,10 +123,13 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			return 0, fmt.Errorf("store: adapter record seq %d, want >= 1", e.Seq)
 		}
 		if i > 0 && e.Seq != events[i-1].Seq+1 {
-			return 0, fmt.Errorf("store: adapter record seq %d after %d, want %d", e.Seq, events[i-1].Seq, events[i-1].Seq+1)
+			return 0, fmt.Errorf("%w: seq %d after %d in one batch", ErrSeqGap, e.Seq, events[i-1].Seq)
 		}
 		if e.Type == "" || e.At.IsZero() || len(e.Payload) == 0 {
 			return 0, fmt.Errorf("store: adapter record seq %d needs a type, a time and a payload", e.Seq)
+		}
+		if !time.Unix(0, e.At.UnixNano()).Equal(e.At) {
+			return 0, fmt.Errorf("store: adapter record seq %d: time %s is outside 1678-2262 and cannot be stored", e.Seq, e.At)
 		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -116,6 +153,9 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES (?, ?, 'adapter', ?, ?, ?, ?, ?)`,
 			string(agent), string(e.Turn), string(run), e.Seq, e.At.UTC().UnixNano(), e.Type, []byte(e.Payload)); err != nil {
 			return 0, err
+		}
+		if testHookAfterInsert != nil {
+			testHookAfterInsert(e.Seq)
 		}
 		ackedSeq = e.Seq
 	}
