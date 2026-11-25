@@ -144,8 +144,8 @@ type Usage struct {
 }
 
 // BlobFile is what an adapter puts inside "args" or "result" instead of large
-// content. Only an object with exactly these two string keys is a blob
-// reference; any other object is ordinary data. The file lives in FACTORY_BLOB_DIR; the runner uploads it and
+// content. Only an object with exactly these two keys is a blob reference;
+// any other object is ordinary data. The file lives in FACTORY_BLOB_DIR; the runner uploads it and
 // rewrites the object into a server reference before the event is stored.
 type BlobFile struct {
 	BlobFile  string `json:"blob_file"`
