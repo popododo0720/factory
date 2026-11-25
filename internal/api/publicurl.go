@@ -20,7 +20,8 @@ import (
 //	        not starting or ending with '-', no "--" as 3rd and 4th character
 //	        (so no "xn--": internationalized names are not supported), 253
 //	        at most in all, the last label starting with a letter
-//	port    none, or 1-65535
+//	port    none, or 1-65535 but not the scheme's default (80 for http, 443
+//	        for https): a parser drops that one
 //	path    none, or '/'-separated segments of letters, digits and "-._~",
 //	        in canonical form: no "//", "." or ".." segment
 //	        (one trailing '/' is fine)
@@ -48,6 +49,9 @@ func CheckPublicURL(s string) error {
 	if _, port, hasPort := strings.Cut(strings.TrimPrefix(hostport, "["+u.Hostname()+"]"), ":"); hasPort {
 		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
 			return errors.New("port: want 1-65535")
+		}
+		if scheme == "http" && port == "80" || scheme == "https" && port == "443" {
+			return errors.New("port: leave out the scheme's default port")
 		}
 	}
 	return checkPath(p)

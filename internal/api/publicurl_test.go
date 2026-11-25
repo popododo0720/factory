@@ -29,6 +29,8 @@ func TestCheckPublicURL(t *testing.T) {
 		{"http://[::1]:8080", true, "IPv6"},
 		{"http://[2001:db8::1]/", true, "IPv6"},
 		{"https://f.example:1", true, "lowest port"},
+		{"http://f.example:443/", true, "https's port with http"},
+		{"https://f.example:80", true, "http's port with https"},
 		{"https://f.example/sub/", true, "path"},
 		{"https://f.example/a/B_c-d.e~f", true, "path characters"},
 
@@ -70,6 +72,9 @@ func TestCheckPublicURL(t *testing.T) {
 		{"http://[::g]", false, "not IPv6"},
 		{"https://f.example:", false, "empty port"},
 		{"https://f.example:0", false, "port 0"},
+		{"http://factory.example:80/sub/", false, "default port"},
+		{"https://factory.example:443", false, "default port"},
+		{"https://[::1]:443/", false, "default port"},
 		{"https://f.example:65536", false, "port above 65535"},
 		{"https://f.example:080", false, "port with a leading 0"},
 		{"https://f.example:99999999999999999999", false, "port"},

@@ -166,7 +166,8 @@ components:
             host that is an IPv4 address, an IPv6 literal in canonical form,
             or a lower-case name of letters, digits and "-" whose last label
             starts with a letter; internationalized names are not supported;
-            a port, if any, 1-65535; a path, if any, of letters, digits,
+            a port, if any, 1-65535 and not the scheme's default (80 for
+            http, 443 for https); a path, if any, of letters, digits,
             "-._~" and "/" without "//", "." or ".." segments; nothing else.
             With a path, the proxy in front of factoryd removes it: factoryd
             serves /api/v1 at its root.
