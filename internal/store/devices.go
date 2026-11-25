@@ -126,7 +126,7 @@ func (s *Store) PairDevice(ctx context.Context, codeHash []byte, now time.Time, 
 		string(dev.ID), dev.Name, tokenHash, nanos(dev.CreatedAt), nanos(dev.CreatedAt)); err != nil {
 		return err
 	}
-	if err := insertServerRecord(ctx, tx, domain.ServerDevicePaired, now, p); err != nil {
+	if err := insertServerRecord(ctx, tx, "", domain.ServerDevicePaired, now, p); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -191,23 +191,23 @@ func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.T
 	if _, err := tx.ExecContext(ctx, `UPDATE devices SET revoked_at = ? WHERE id = ?`, nanos(now), string(id)); err != nil {
 		return err
 	}
-	if err := insertServerRecord(ctx, tx, domain.ServerDeviceRevoked, now, payload); err != nil {
+	if err := insertServerRecord(ctx, tx, "", domain.ServerDeviceRevoked, now, payload); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// insertServerRecord writes one server-level record (SourceServer, no agent,
-// no turn) of type typ at at, inside tx. Server records are never
-// deduplicated. The payload must be a JSON object; its fields are
-// internal/api's to check.
-func insertServerRecord(ctx context.Context, tx *sql.Tx, typ string, at time.Time, payload json.RawMessage) error {
+// insertServerRecord writes one server record (SourceServer, no turn) of
+// type typ at at, inside tx; agent is "" for a record of no agent. Server
+// records are never deduplicated. The payload must be a JSON object; its
+// fields are internal/api's to check.
+func insertServerRecord(ctx context.Context, tx *sql.Tx, agent domain.AgentID, typ string, at time.Time, payload json.RawMessage) error {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &obj); err != nil || obj == nil {
 		return fmt.Errorf("store: %s payload is not a JSON object", typ)
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', ?, ?, ?)`,
-		nanos(at), typ, []byte(payload))
+	_, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, '', 'server', ?, ?, ?)`,
+		string(agent), nanos(at), typ, []byte(payload))
 	return err
 }
 

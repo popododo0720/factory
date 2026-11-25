@@ -51,6 +51,10 @@ type Store interface {
 	TouchDevice(ctx context.Context, id domain.DeviceID, now time.Time) error
 	ListDevices(ctx context.Context) ([]domain.Device, error)
 	RevokeDevice(ctx context.Context, id domain.DeviceID, now time.Time, payload json.RawMessage) error
+
+	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
+	StartPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage) error
+	PodRunByTokenHash(ctx context.Context, tokenHash []byte) (domain.AgentID, domain.PodRunID, error)
 }
 
 var _ Store = (*store.Store)(nil)
@@ -101,14 +105,25 @@ type Pairing struct {
 }
 
 // Authenticate is the one place a bearer token becomes a Principal: a device
-// token -> domain.UserPrincipal(device). An empty, unknown or revoked token is
-// ErrUnauthenticated. bearer is the token alone, without "Bearer ".
-//
-// Pod tokens (-> domain.AgentPrincipal) come with the agents table.
+// token -> domain.UserPrincipal(device), the token of an agent's live pod run
+// -> domain.AgentPrincipal(agent) (pods.go). The token says its kind (a pod
+// token starts with podTokenPrefix) and only that kind's table is asked. An
+// empty, unknown, revoked or ended token is ErrUnauthenticated. bearer is the
+// token alone, without "Bearer ".
 func (s *Service) Authenticate(ctx context.Context, bearer string) (domain.Principal, error) {
-	unauth := refuse(wire.ErrUnauthenticated, "no valid device token")
+	unauth := refuse(wire.ErrUnauthenticated, "no valid token")
 	if bearer == "" {
 		return domain.Principal{}, unauth
+	}
+	if isPodToken(bearer) {
+		agent, _, err := s.st.PodRunByTokenHash(ctx, hashOf(bearer))
+		if errors.Is(err, store.ErrNotFound) {
+			return domain.Principal{}, unauth
+		}
+		if err != nil {
+			return domain.Principal{}, err
+		}
+		return domain.AgentPrincipal(agent), nil
 	}
 	d, err := s.st.DeviceByTokenHash(ctx, hashOf(bearer))
 	if errors.Is(err, store.ErrNotFound) {

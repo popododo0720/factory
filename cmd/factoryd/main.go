@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/gateway"
 	"github.com/popododo0720/factory/internal/store"
 )
 
@@ -132,4 +133,14 @@ func serve(ctx context.Context, svc *api.Service, addr, publicURL string, stderr
 		return err
 	}
 	return nil
+}
+
+// podAuth is how the runner port reads a pod token: api.Service.PodOf, in the
+// gateway's type, so that internal/api and internal/gateway do not import
+// each other. The runner port is opened with the runner (plan C).
+func podAuth(svc *api.Service) gateway.PodAuth {
+	return func(ctx context.Context, bearer string) (gateway.Pod, error) {
+		agent, run, err := svc.PodOf(ctx, bearer)
+		return gateway.Pod{Agent: agent, Run: run}, err
+	}
 }

@@ -61,7 +61,7 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 `
 
 // pragmas apply to every connection.
-const pragmas = "_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_txlock=immediate"
+const pragmas = "_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
 
 // fileURI makes path an SQLite file URI, with '#', '?' and '%' escaped so they
 // stay part of the file name. The directory is resolved the way the OS
@@ -102,7 +102,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// One connection: SQLite has one writer anyway, and this keeps every
 	// read-then-write in AppendAdapterEvents free of races.
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, schema+devicesSchema); err != nil {
+	if _, err := db.ExecContext(ctx, schema+devicesSchema+agentsSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: create schema: %w", err)
 	}
