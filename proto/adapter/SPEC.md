@@ -189,13 +189,13 @@ inside `args` or `result`:
 {"blob_file": "shot-0012.png", "media_type": "image/png"}
 ```
 
-**Only an object with exactly these two keys, both strings, is a blob
-reference.** Any other object, also one with a `blob_file` key next to other
+**Only an object with exactly these two keys is a blob reference**, and in
+one both values must be strings. Any other object, also one with a `blob_file` key next to other
 keys, is ordinary data and passes through unchanged; a tool whose own data
 has exactly this shape must wrap it (for example in another object) to keep
 it from being read as a reference. In a reference, `blob_file` is a plain file
 name (no directories) of a regular file, not a symlink, that exists in
-`FACTORY_BLOB_DIR` when the line is printed, and `media_type` is not empty. The
+`FACTORY_BLOB_DIR` when the line is printed, and `media_type` is a non-empty string. The
 runner uploads the file and rewrites the object into a server reference before
 the event is stored.
 
