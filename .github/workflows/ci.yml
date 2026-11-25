@@ -14,3 +14,21 @@ jobs:
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go test -count=1 ./...
+  harness-pi:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: harness/pi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: go build -o "$RUNNER_TEMP/factory" ../../cmd/factory
+      - run: test/offline.sh "$RUNNER_TEMP/factory"
