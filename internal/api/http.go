@@ -272,6 +272,9 @@ func writeErrorStatus(w http.ResponseWriter, r *http.Request, status int, err er
 	if status == 0 {
 		status = statusOf[e.Code]
 	}
+	if status == http.StatusUnauthorized { // RFC 9110 §11.6.1
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
 	writeJSON(w, status, wire.ErrorResponse{Error: out})
 }
 

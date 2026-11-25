@@ -9,9 +9,22 @@ info:
 
     Every call but POST /api/v1/pair sends the device token in the
     Authorization header, "Bearer <token>". The token is never read from a
-    URL or a cookie. Every failure answers with an ErrorResponse, a path
-    that is not in canonical form (//, ./, ../, a trailing slash) too: it is
-    not_found, never a redirect.
+    URL or a cookie. A 401 carries "WWW-Authenticate: Bearer". Every failure
+    factoryd answers is an ErrorResponse, a path that is not in canonical
+    form (//, ./, ../, a trailing slash) too: it is not_found, never a
+    redirect.
+
+    Reading failures, in this order:
+      1. The body does not decode as an ErrorResponse: treat it as
+         unavailable. Only factoryd's own answers are ErrorResponses; a
+         proxy or ingress in front of it may answer 502, 503, 504 or 429
+         in HTML.
+      2. error.code is one the client knows (ErrorCode): branch on the
+         code, never on the status.
+      3. error.code is a string the client does not know (codes are only
+         ever added, and a client and the server are released apart):
+         judge it by the status. 4xx: the same request will not succeed if
+         sent again. 5xx: try again later.
 
     Any origin may call the API: answers carry
     "Access-Control-Allow-Origin: *" (no credentials) and a preflight
@@ -47,7 +60,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Pairing" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
   /api/v1/pair:
@@ -95,7 +108,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DeviceList" }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
   /api/v1/devices/{id}:
@@ -110,7 +123,7 @@ paths:
           schema: { type: string }
       responses:
         "204": { description: Revoked. }
-        "401": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
@@ -125,6 +138,14 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
+    Unauthenticated:
+      description: unauthenticated. No token, or not a valid one.
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, const: Bearer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
   schemas:
     Pairing:
       type: object
@@ -136,7 +157,19 @@ components:
         expires_at: { type: string, format: date-time }
         link:
           type: string
-          description: '"<public url>/#pair=K7QD-2M9X", for a QR code. Absent when the server has no public URL.'
+          description: |
+            "<public url>/#pair=K7QD-2M9X", for a QR code. Absent when the
+            server has no public URL.
+
+            Reading it: the server address is the part before "#" with any
+            trailing "/" removed; calls go to that address + "/api/v1/...".
+            The part after "#" is key=value pairs joined by "&". A client reads
+            pair, the code, and ignores keys it does not know: keys may be
+            added. The code is in the fragment so that a browser never sends
+            it to a server.
+
+            Without link, a paired client may build the same shape from the
+            address it uses itself and draw the QR code from that.
     PairRequest:
       type: object
       required: [code, name]
@@ -174,7 +207,12 @@ components:
       type: object
       required: [code, message]
       properties:
-        code: { $ref: "#/components/schemas/ErrorCode" }
+        code:
+          type: string
+          description: |
+            One of ErrorCode today. Not an enum here on purpose: a later
+            server may send a code this client does not know, and the
+            response must still decode (see "Reading failures").
         message: { type: string, description: English, for logs. }
         reason: { type: string, description: With refused. }
         retry_after_s:
@@ -183,7 +221,7 @@ components:
           description: With pairing_locked, always; the time left rounded up to whole seconds.
     ErrorCode:
       type: string
-      description: Closed list.
+      description: The codes this version sends. Only ever added to; Error.code is a plain string so that a new one still decodes.
       enum:
         - unauthenticated
         - forbidden

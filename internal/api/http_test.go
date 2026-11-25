@@ -261,6 +261,24 @@ func TestPairingLink(t *testing.T) {
 	}
 }
 
+// Every 401 names the scheme to use (RFC 9110 §11.6.1); no other answer does.
+func TestUnauthorizedSaysBearer(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	for _, req := range [][]string{nil, {"Authorization", "Bearer nope"}, {"Authorization", "Basic x"}} {
+		resp := c.do("GET", "/api/v1/devices", "", req...)
+		failure(t, resp, http.StatusUnauthorized, wire.ErrUnauthenticated)
+		if got := resp.Header.Get("WWW-Authenticate"); got != "Bearer" {
+			t.Errorf("%q: WWW-Authenticate %q", req, got)
+		}
+	}
+	resp := c.do("POST", "/api/v1/pair", `{"code":"ZZZZ-ZZZZ","name":"x"}`)
+	failure(t, resp, http.StatusBadRequest, wire.ErrPairingCode)
+	if got := resp.Header.Get("WWW-Authenticate"); got != "" {
+		t.Errorf("400: WWW-Authenticate %q", got)
+	}
+}
+
 // Every route the handler serves is a path of openapi.yaml.
 func TestRoutesAreInOpenAPI(t *testing.T) {
 	b, err := os.ReadFile("../../proto/api/openapi.yaml")
