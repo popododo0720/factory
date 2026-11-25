@@ -1,18 +1,16 @@
 package adapter
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +26,7 @@ func (v Violation) String() string { return v.Rule + ": " + v.Detail }
 
 // Rule ids. SPEC.md explains each one.
 const (
+	RuleOptions            = "options" // the run itself was set up wrong; not an adapter rule
 	RuleLineJSON           = "line.json"
 	RuleEventType          = "event.type"
 	RuleEventFields        = "event.fields"
@@ -52,11 +51,12 @@ const (
 
 // Options tune a conformance run. The zero value is usable.
 type Options struct {
-	// Env is added to the adapter's environment after the FACTORY_* values,
-	// e.g. FACTORY_CREDENTIAL_FILE or the secrets the harness needs.
+	// Env is added to the adapter's environment: secrets the harness needs
+	// and FACTORY_CREDENTIAL_FILE. Other FACTORY_* names are refused; the
+	// parent's FACTORY_* variables are never passed on.
 	Env []string
-	// Models are two model names the harness accepts. The run switches
-	// between them to check that the model of each turn is used.
+	// Models are two model identifiers the harness accepts, in the form the
+	// server sends them. The run switches between them.
 	// Default: "conformance-model-a", "conformance-model-b".
 	Models [2]string
 	// Timeouts. Defaults: ready 30s, turn 5m, abort 30s, exit 10s.
@@ -90,231 +90,62 @@ func (o *Options) defaults() {
 	}
 }
 
-// Conformance runs a scripted conversation against an adapter command and
-// reports every rule it breaks. No violations means the adapter passes.
-//
-// The script: start the adapter, run two turns in one session (switching
-// model and instructions), abort a third turn, close stdin; start it again
-// with the same directories, check that the first session continues and that
-// a new session does not see it, close stdin.
+// Conformance runs the scripted conversation of SPEC.md section 7 against
+// an adapter command and reports every rule it breaks. No violations means
+// the adapter passes. A relative command path is taken from the caller's
+// working directory.
 func Conformance(adapterCmd []string, opt Options) []Violation {
 	opt.defaults()
-	c := &checker{opt: opt}
+	c := &checker{opt: opt, ended: map[string]bool{}}
 	if len(adapterCmd) == 0 {
-		c.add(RuleProcessExit, "no adapter command given")
+		c.add(RuleOptions, "no adapter command given")
 		return c.vs
 	}
+	bin, err := resolveCommand(adapterCmd[0])
+	if err != nil {
+		c.add(RuleOptions, "adapter command %q: %v", adapterCmd[0], err)
+		return c.vs
+	}
+	c.bin = bin
 	root, err := os.MkdirTemp("", "factory-adapter-test-")
 	if err != nil {
-		c.add(RuleProcessExit, "cannot create temp dir: %v", err)
+		c.add(RuleOptions, "cannot create temp dir: %v", err)
 		return c.vs
 	}
 	defer os.RemoveAll(root)
-	c.dirs = map[string]string{EnvWorkspace: "workspace", EnvSessionDir: "session", EnvBlobDir: "blob"}
-	for env, name := range c.dirs {
-		p := filepath.Join(root, name)
-		if err := os.Mkdir(p, 0o700); err != nil {
-			c.add(RuleProcessExit, "cannot create %s: %v", p, err)
+	c.dirs = map[string]string{
+		EnvAgentID:    "agent-conformance",
+		EnvAgentName:  "conformance",
+		EnvWorkspace:  filepath.Join(root, "workspace"),
+		EnvSessionDir: filepath.Join(root, "session"),
+		EnvBlobDir:    filepath.Join(root, "blob"),
+	}
+	for _, k := range []string{EnvWorkspace, EnvSessionDir, EnvBlobDir} {
+		if err := os.Mkdir(c.dirs[k], 0o700); err != nil {
+			c.add(RuleOptions, "cannot create %s: %v", c.dirs[k], err)
 			return c.vs
 		}
-		c.dirs[env] = p
+	}
+	if c.env, err = adapterEnv(os.Environ(), c.dirs, opt.Env); err != nil {
+		c.add(RuleOptions, "%v", err)
+		return c.vs
 	}
 	c.script(adapterCmd)
 	return c.vs
 }
 
 type checker struct {
-	opt  Options
-	dirs map[string]string // env name -> path
-	vs   []Violation
-	// turn ids that already ended, to recognise late lines for them
-	ended map[string]bool
-	logMu sync.Mutex // stderr is logged from its own goroutine
+	opt   Options
+	bin   string            // absolute adapter path
+	dirs  map[string]string // FACTORY_* values the checker owns
+	env   []string
+	vs    []Violation
+	ended map[string]bool // turn ids that already ended, to recognise late lines
+	logMu sync.Mutex      // stderr is logged from its own goroutine
 }
 
 func (c *checker) add(rule, format string, a ...any) {
 	c.vs = append(c.vs, Violation{Rule: rule, Detail: fmt.Sprintf(format, a...)})
-}
-
-func (c *checker) script(cmd []string) {
-	word := codeWord()
-	sessA, sessB, sessC := "sess-"+randHex(4), "sess-"+randHex(4), "sess-"+randHex(4)
-	instr := func(n int) string { return fmt.Sprintf("conformance-instructions-%s-%d", randHex(4), n) }
-	m := c.opt.Models
-	c.ended = map[string]bool{}
-
-	// First process: two turns in one session, then an aborted turn.
-	p, ok := c.start(cmd)
-	if !ok {
-		return
-	}
-	t1 := Command{Type: CmdTurn, TurnID: "turn-1", SessionID: sessA, Model: m[0], Instructions: instr(1),
-		Input: fmt.Sprintf("Remember this code word: %s. Reply with OK.", word)}
-	if !c.wantCompleted(p, t1) {
-		return
-	}
-	// An abort for a turn that already ended must be ignored.
-	if !p.send(Command{Type: CmdAbort, TurnID: t1.TurnID}) {
-		c.add(RuleProcessExit, "adapter stopped reading stdin")
-		p.kill()
-		return
-	}
-	t2 := Command{Type: CmdTurn, TurnID: "turn-2", SessionID: sessA, Model: m[1], Instructions: instr(2),
-		Input: "Reply with the single word: pong."}
-	if !c.wantCompleted(p, t2) {
-		return
-	}
-	t3 := Command{Type: CmdTurn, TurnID: "turn-3", SessionID: sessB, Model: m[0], Instructions: instr(3),
-		Input: "Write a 3000-word essay on the history of bridges."}
-	res, ok := c.runTurn(p, t3, true)
-	if !ok {
-		return
-	}
-	if res.end.Outcome != OutcomeAborted {
-		c.add(RuleAbort, "%s: abort sent right after the turn, outcome %q, want %q", t3.TurnID, res.end.Outcome, OutcomeAborted)
-	}
-	if !c.stop(p) {
-		return
-	}
-
-	// Second process, same directories: the session must continue.
-	p, ok = c.start(cmd)
-	if !ok {
-		return
-	}
-	recall := "What was the code word I asked you to remember? Reply with the word only."
-	t4 := Command{Type: CmdTurn, TurnID: "turn-4", SessionID: sessA, Model: m[0], Instructions: instr(4), Input: recall}
-	if r, ok := c.runTurn(p, t4, false); !ok {
-		return
-	} else if c.completed(t4, r) && !strings.Contains(strings.ToLower(r.end.FinalText), word) {
-		c.add(RuleSessionResume, "%s: after a restart, session %s did not remember %q; final_text %q",
-			t4.TurnID, sessA, word, clip(r.end.FinalText))
-	}
-	t5 := Command{Type: CmdTurn, TurnID: "turn-5", SessionID: sessC, Model: m[0], Instructions: instr(5), Input: recall}
-	if r, ok := c.runTurn(p, t5, false); !ok {
-		return
-	} else if c.completed(t5, r) && strings.Contains(strings.ToLower(r.end.FinalText), word) {
-		c.add(RuleSessionIsolated, "%s: new session %s knows the code word %q of session %s", t5.TurnID, sessC, word, sessA)
-	}
-	c.stop(p)
-}
-
-// wantCompleted runs a turn that must complete. It returns false when the
-// script cannot go on.
-func (c *checker) wantCompleted(p *proc, cmd Command) bool {
-	r, ok := c.runTurn(p, cmd, false)
-	if ok {
-		c.completed(cmd, r)
-	}
-	return ok
-}
-
-func (c *checker) completed(cmd Command, r turnResult) bool {
-	if r.end.Outcome != OutcomeCompleted {
-		c.add(RuleTurnCompleted, "%s: outcome %q (error %q), want %q", cmd.TurnID, r.end.Outcome, r.end.Error, OutcomeCompleted)
-		return false
-	}
-	return true
-}
-
-// ---- process ----------------------------------------------------------------
-
-type proc struct {
-	c      *checker
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	pipes  []io.Closer   // stdout, stderr; closed on kill so readers stop
-	lines  chan []byte   // closed at stdout EOF
-	exited chan struct{} // closed after the process is reaped
-}
-
-func (c *checker) start(argv []string) (*proc, bool) {
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = c.dirs[EnvWorkspace]
-	cmd.Env = append(os.Environ(),
-		EnvAgentID+"=agent-conformance",
-		EnvAgentName+"=conformance",
-		EnvWorkspace+"="+c.dirs[EnvWorkspace],
-		EnvSessionDir+"="+c.dirs[EnvSessionDir],
-		EnvBlobDir+"="+c.dirs[EnvBlobDir],
-	)
-	cmd.Env = append(cmd.Env, c.opt.Env...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		c.add(RuleProcessExit, "stdin pipe: %v", err)
-		return nil, false
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		c.add(RuleProcessExit, "stdout pipe: %v", err)
-		return nil, false
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		c.add(RuleProcessExit, "stderr pipe: %v", err)
-		return nil, false
-	}
-	if err := cmd.Start(); err != nil {
-		c.add(RuleProcessExit, "cannot start %q: %v", argv[0], err)
-		return nil, false
-	}
-	p := &proc{c: c, cmd: cmd, stdin: stdin, pipes: []io.Closer{stdout, stderr}, lines: make(chan []byte), exited: make(chan struct{})}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		s := bufio.NewScanner(stderr)
-		s.Buffer(make([]byte, 64*1024), 16<<20)
-		for s.Scan() {
-			c.log("! ", s.Bytes())
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		defer close(p.lines)
-		r := bufio.NewReader(stdout)
-		for {
-			b, err := r.ReadBytes('\n')
-			if len(b) > 0 {
-				p.lines <- bytes.TrimRight(b, "\r\n")
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	go func() {
-		wg.Wait()
-		cmd.Wait()
-		close(p.exited)
-	}()
-
-	// Handshake: the first line is ready.
-	ev, raw, st := p.next(c.opt.ReadyTimeout)
-	switch st {
-	case gotTimeout:
-		c.add(RuleReadyFirst, "no ready line within %s", c.opt.ReadyTimeout)
-		p.kill()
-		return nil, false
-	case gotEOF:
-		c.add(RuleReadyFirst, "adapter exited before ready (%s)", p.exitText())
-		return nil, false
-	case gotBad:
-		c.add(RuleReadyFirst, "first line is not a valid ready line: %s", clip(string(raw)))
-		p.kill()
-		return nil, false
-	}
-	if ev.Type != EvReady {
-		c.add(RuleReadyFirst, "first line has type %q, want %q", ev.Type, EvReady)
-		p.kill()
-		return nil, false
-	}
-	if ev.Protocol != ProtocolVersion {
-		c.add(RuleReadyProtocol, "ready announces protocol %d, want %d", ev.Protocol, ProtocolVersion)
-		p.kill()
-		return nil, false
-	}
-	return p, true
 }
 
 func (c *checker) log(prefix string, b []byte) {
@@ -325,87 +156,112 @@ func (c *checker) log(prefix string, b []byte) {
 	}
 }
 
-func (p *proc) send(cmd Command) bool {
-	b, _ := json.Marshal(cmd)
-	p.c.log("> ", b)
-	_, err := p.stdin.Write(append(b, '\n'))
-	return err == nil
-}
+func (c *checker) script(argv []string) {
+	word := codeWord()
+	sessA, sessB, sessC := "sess-"+randHex(4), "sess-"+randHex(4), "sess-"+randHex(4)
+	instr := func(n int) string { return fmt.Sprintf("conformance-instructions-%s-%d", randHex(4), n) }
+	m := c.opt.Models
+	recall := "What was the code word I asked you to remember? Reply with the word only."
 
-// kill stops the adapter. Closing the pipes also unblocks the readers when a
-// child of the adapter still holds them open.
-func (p *proc) kill() {
-	p.cmd.Process.Kill()
-	for _, c := range p.pipes {
-		c.Close()
+	// First process.
+	p, ok := c.start(argv)
+	if !ok {
+		return
 	}
-	<-p.exited
-}
-
-func (p *proc) exitText() string {
-	<-p.exited
-	if p.cmd.ProcessState == nil {
-		return "not started"
+	defer func() { p.cleanup() }()
+	t1 := Command{Type: CmdTurn, TurnID: "turn-1", SessionID: sessA, Model: m[0], Instructions: instr(1),
+		Input: fmt.Sprintf("Remember this code word: %s. Reply with OK.", word)}
+	if _, ok := c.wantCompleted(p, t1); !ok {
+		return
 	}
-	return p.cmd.ProcessState.String()
-}
-
-type got int
-
-const (
-	gotEvent got = iota
-	gotBad       // a line was read but broke a line or event rule (already recorded)
-	gotTimeout
-	gotEOF
-)
-
-// next reads one line and checks it on its own: JSON, known type, allowed
-// and required fields, value enums. Cross-line rules are the caller's.
-func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
-	t := time.NewTimer(timeout)
-	defer t.Stop()
-	select {
-	case raw, ok := <-p.lines:
-		if !ok {
-			<-p.exited
-			return Event{}, nil, gotEOF
-		}
-		p.c.log("< ", raw)
-		ev, ok := p.c.checkLine(raw)
-		if !ok {
-			return ev, raw, gotBad
-		}
-		return ev, raw, gotEvent
-	case <-t.C:
-		return Event{}, nil, gotTimeout
+	// An abort for a turn that already ended must be ignored.
+	if !p.send(Command{Type: CmdAbort, TurnID: t1.TurnID}) {
+		c.add(RuleProcessExit, "adapter stopped reading stdin (%s)", p.exitText())
+		return
 	}
+	// Same session, same process, other model and instructions.
+	t2 := Command{Type: CmdTurn, TurnID: "turn-2", SessionID: sessA, Model: m[1], Instructions: instr(2), Input: recall}
+	if r, ok := c.wantCompleted(p, t2); !ok {
+		return
+	} else if r.completed && !mentions(r.end.FinalText, word) {
+		c.add(RuleSessionResume, "%s: session %s did not remember %q in the next turn; final_text %q",
+			t2.TurnID, sessA, word, clip(r.end.FinalText))
+	}
+	// Abort while the first step runs.
+	t3 := Command{Type: CmdTurn, TurnID: "turn-3", SessionID: sessB, Model: m[0], Instructions: instr(3),
+		Input: "Write a 3000-word essay on the history of bridges."}
+	r, ok := c.runTurn(p, t3, true)
+	if !ok {
+		return
+	}
+	switch {
+	case !r.aborted:
+		c.add(RuleAbort, "%s: turn ended (outcome %q) before its first step_start, so abort could not be sent", t3.TurnID, r.end.Outcome)
+	case r.end.Outcome != OutcomeAborted:
+		c.add(RuleAbort, "%s: abort sent during step 1, outcome %q, want %q", t3.TurnID, r.end.Outcome, OutcomeAborted)
+	}
+	c.stop(p)
+	if entries, err := os.ReadDir(c.dirs[EnvSessionDir]); err == nil && len(entries) == 0 {
+		c.add(RuleSessionResume, "nothing was written to FACTORY_SESSION_DIR; conversations must live there")
+	}
+
+	// Second process, same directories: the session must continue.
+	p, ok = c.start(argv)
+	if !ok {
+		return
+	}
+	t4 := Command{Type: CmdTurn, TurnID: "turn-4", SessionID: sessA, Model: m[0], Instructions: instr(4), Input: recall}
+	if r, ok := c.wantCompleted(p, t4); !ok {
+		return
+	} else if r.completed && !mentions(r.end.FinalText, word) {
+		c.add(RuleSessionResume, "%s: after a restart, session %s did not remember %q; final_text %q",
+			t4.TurnID, sessA, word, clip(r.end.FinalText))
+	}
+	t5 := Command{Type: CmdTurn, TurnID: "turn-5", SessionID: sessC, Model: m[0], Instructions: instr(5), Input: recall}
+	if r, ok := c.wantCompleted(p, t5); !ok {
+		return
+	} else if r.completed && mentions(r.end.FinalText, word) {
+		c.add(RuleSessionIsolated, "%s: new session %s knows the code word %q of session %s", t5.TurnID, sessC, word, sessA)
+	}
+	c.stop(p)
 }
 
-// stop closes stdin and expects the adapter to exit. Lines printed before
-// it exits are checked for late output of ended turns.
-func (c *checker) stop(p *proc) bool {
-	p.stdin.Close()
-	deadline := time.Now().Add(c.opt.ExitTimeout)
-	for {
-		ev, raw, st := p.next(time.Until(deadline))
-		switch st {
-		case gotEOF:
-			if !p.cmd.ProcessState.Success() {
-				c.add(RuleProcessExit, "adapter exited with %s after stdin closed, want exit status 0", p.cmd.ProcessState)
+// wantCompleted runs a turn that must complete with at least one step.
+// ok is false when the script cannot go on.
+func (c *checker) wantCompleted(p *proc, cmd Command) (turnResult, bool) {
+	r, ok := c.runTurn(p, cmd, false)
+	if !ok {
+		return r, false
+	}
+	switch {
+	case r.end.Outcome != OutcomeCompleted:
+		c.add(RuleTurnCompleted, "%s: outcome %q (error %q), want %q", cmd.TurnID, r.end.Outcome, r.end.Error, OutcomeCompleted)
+	case r.steps == 0:
+		c.add(RuleTurnCompleted, "%s: completed without a single step", cmd.TurnID)
+	default:
+		r.completed = true
+	}
+	return r, true
+}
+
+// mentions reports whether text contains word, ignoring case and anything
+// that is not a letter or digit.
+func mentions(text, word string) bool {
+	norm := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			switch {
+			case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+				return r
+			case r >= 'A' && r <= 'Z':
+				return r + 'a' - 'A'
 			}
-			return true
-		case gotTimeout:
-			c.add(RuleProcessExit, "adapter did not exit within %s after stdin closed", c.opt.ExitTimeout)
-			p.kill()
-			return true
-		case gotEvent:
-			c.unexpected(ev, raw, "")
-		}
+			return -1
+		}, s)
 	}
+	return strings.Contains(norm(text), norm(word))
 }
 
-// unexpected records a well-formed line that arrived outside the turn it
-// belongs to.
+// unexpected records a well-formed line that arrived outside its turn.
 func (c *checker) unexpected(ev Event, raw []byte, current string) {
 	switch {
 	case ev.Type == EvReady:
@@ -424,27 +280,28 @@ func (c *checker) unexpected(ev Event, raw []byte, current string) {
 // ---- turn -------------------------------------------------------------------
 
 type turnResult struct {
-	end Event
+	end       Event
+	steps     int
+	aborted   bool // abort was sent
+	completed bool // set by wantCompleted
 }
 
-// runTurn sends a turn (and, with abort, an abort right after it) and reads
-// until its turn_end, checking the order rules. ok is false when the script
-// cannot go on (no turn_end in time, adapter gone).
+// runTurn sends a turn and reads until its turn_end, checking the order
+// rules. With abort, it sends an abort as soon as the first step starts.
+// ok is false when the script cannot go on.
 func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
-	if !p.send(cmd) || (abort && !p.send(Command{Type: CmdAbort, TurnID: cmd.TurnID})) {
+	var r turnResult
+	if !p.send(cmd) {
 		c.add(RuleProcessExit, "%s: adapter stopped reading stdin (%s)", cmd.TurnID, p.exitText())
-		return turnResult{}, false
+		return r, false
 	}
 	timeout := c.opt.TurnTimeout
-	if abort {
-		timeout = c.opt.AbortTimeout
-	}
 	deadline := time.Now().Add(timeout)
 	id := cmd.TurnID
 	var (
 		contexts  int
-		openStep  int // 0 when no step is open
-		lastStep  int
+		model     string // model of the latest context
+		openStep  int    // 0 when no step is open
 		openCalls = map[string]bool{}
 		allCalls  = map[string]bool{}
 	)
@@ -453,11 +310,12 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 		switch st {
 		case gotTimeout:
 			c.add(RuleTurnEnd, "%s: no turn_end within %s", id, timeout)
-			p.kill()
-			return turnResult{}, false
-		case gotEOF:
-			c.add(RuleProcessExit, "%s: adapter exited during the turn (%s)", id, p.exitText())
-			return turnResult{}, false
+			return r, false
+		case gotStop:
+			if !p.broken {
+				c.add(RuleProcessExit, "%s: stdout closed during the turn (%s)", id, p.exitText())
+			}
+			return r, false
 		case gotBad:
 			continue
 		}
@@ -470,13 +328,14 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 			if openStep != 0 {
 				c.add(RuleStepOrder, "%s: context inside step %d; send it between steps", id, openStep)
 			}
-			contexts++
-			if cmd.Model != "" && ev.Model != cmd.Model {
-				c.add(RuleContextModel, "%s: context model %q, the turn asked for %q", id, ev.Model, cmd.Model)
+			if contexts == 0 && ev.Model != cmd.Model {
+				c.add(RuleContextModel, "%s: first context has model %q, the turn asked for %q", id, ev.Model, cmd.Model)
 			}
 			if ev.SystemPrompt != "" && !strings.Contains(ev.SystemPrompt, cmd.Instructions) {
 				c.add(RuleContextInstruction, "%s: system_prompt does not contain this turn's instructions %q", id, cmd.Instructions)
 			}
+			contexts++
+			model = ev.Model
 		case EvStepStart:
 			if contexts == 0 {
 				c.add(RuleContextFirst, "%s: step %d started before any context line", id, ev.Step)
@@ -485,10 +344,19 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 			if openStep != 0 {
 				c.add(RuleStepOrder, "%s: step %d started while step %d is open", id, ev.Step, openStep)
 			}
-			if ev.Step != lastStep+1 {
-				c.add(RuleStepOrder, "%s: step %d started after step %d; steps count 1, 2, 3, ...", id, ev.Step, lastStep)
+			if ev.Step != r.steps+1 {
+				c.add(RuleStepOrder, "%s: step %d started after step %d; steps count 1, 2, 3, ...", id, ev.Step, r.steps)
 			}
-			openStep, lastStep = ev.Step, ev.Step
+			openStep, r.steps = ev.Step, ev.Step
+			if abort && !r.aborted {
+				if !p.send(Command{Type: CmdAbort, TurnID: id}) {
+					c.add(RuleProcessExit, "%s: adapter stopped reading stdin (%s)", id, p.exitText())
+					return r, false
+				}
+				r.aborted = true
+				deadline = time.Now().Add(c.opt.AbortTimeout)
+				timeout = c.opt.AbortTimeout
+			}
 		case EvDelta:
 			if openStep == 0 || ev.Step != openStep {
 				c.add(RuleStepOrder, "%s: delta for step %d while open step is %d", id, ev.Step, openStep)
@@ -519,10 +387,15 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 				c.add(RuleToolPair, "%s: step %d ended with running tools %v", id, ev.Step, keys(openCalls))
 				clear(openCalls) // report each unclosed call once
 			}
+			if ev.Model != "" && contexts > 0 && ev.Model != model {
+				c.add(RuleContextModel, "%s: step %d was produced by %q but the latest context says %q; send a context when the model changes",
+					id, ev.Step, ev.Model, model)
+			}
 			openStep = 0
 		case EvNote:
 		case EvTurnEnd:
 			c.ended[id] = true
+			r.end = ev
 			if ev.Outcome != OutcomeAborted {
 				if openStep != 0 {
 					c.add(RuleStepOrder, "%s: turn ended with step %d open", id, openStep)
@@ -530,24 +403,22 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 				if len(openCalls) > 0 {
 					c.add(RuleToolPair, "%s: turn ended with running tools %v", id, keys(openCalls))
 				}
-				if contexts == 0 {
-					c.add(RuleContextFirst, "%s: turn ended without a context line", id)
-				}
 			}
-			return turnResult{end: ev}, true
+			return r, true
 		}
 	}
 }
 
-// checkBlobs finds every object with a "blob_file" key and checks it names
-// a file that exists in FACTORY_BLOB_DIR.
+// checkBlobs finds every object with a "blob_file" key and checks that it
+// is exactly {blob_file, media_type} and names a regular file directly in
+// FACTORY_BLOB_DIR.
 func (c *checker) checkBlobs(turn, field string, raw json.RawMessage) {
 	if len(raw) == 0 {
 		return
 	}
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
-		return // already reported by checkLine
+		return
 	}
 	var walk func(any)
 	walk = func(v any) {
@@ -557,198 +428,39 @@ func (c *checker) checkBlobs(turn, field string, raw json.RawMessage) {
 				walk(e)
 			}
 		case map[string]any:
-			if f, has := x["blob_file"]; has {
-				name, _ := f.(string)
-				mt, _ := x["media_type"].(string)
-				switch {
-				case name == "" || !filepath.IsLocal(name) || filepath.Base(name) != name:
-					c.add(RuleBlobFile, "%s: %s has blob_file %v; want a plain file name in FACTORY_BLOB_DIR", turn, field, f)
-				case mt == "":
-					c.add(RuleBlobFile, "%s: %s blob %s has no media_type", turn, field, name)
-				default:
-					if st, err := os.Stat(filepath.Join(c.dirs[EnvBlobDir], name)); err != nil || !st.Mode().IsRegular() {
-						c.add(RuleBlobFile, "%s: %s refers to blob %s, which is not a file in FACTORY_BLOB_DIR", turn, field, name)
-					}
+			f, has := x["blob_file"]
+			if !has {
+				for _, e := range x {
+					walk(e)
 				}
 				return
 			}
-			for _, e := range x {
-				walk(e)
+			name, _ := f.(string)
+			mt, _ := x["media_type"].(string)
+			switch {
+			case len(x) != 2:
+				c.add(RuleBlobFile, "%s: %s blob object has keys %v; want exactly blob_file and media_type", turn, field, keys(x))
+			case name == "" || !filepath.IsLocal(name) || filepath.Base(name) != name:
+				c.add(RuleBlobFile, "%s: %s has blob_file %v; want a plain file name in FACTORY_BLOB_DIR", turn, field, f)
+			case mt == "":
+				c.add(RuleBlobFile, "%s: %s blob %s has no media_type", turn, field, name)
+			default:
+				if st, err := os.Lstat(filepath.Join(c.dirs[EnvBlobDir], name)); err != nil || !st.Mode().IsRegular() {
+					c.add(RuleBlobFile, "%s: %s refers to blob %s, which is not a regular file in FACTORY_BLOB_DIR", turn, field, name)
+				}
 			}
 		}
 	}
 	walk(v)
 }
 
-// ---- single-line checks ---------------------------------------------------------
-
-type fieldKind int
-
-const (
-	kString fieldKind = iota
-	kInt
-	kBool
-	kObject
-	kArray
-	kJSON // any JSON value
-)
-
-// eventFields lists, per type, every field the type may carry and its JSON
-// kind. "type" is implied. schema/event.schema.json must say the same; a test
-// keeps them in step.
-var eventFields = map[string]map[string]fieldKind{
-	EvReady:     {"protocol": kInt},
-	EvStepStart: {"turn_id": kString, "step": kInt},
-	EvDelta:     {"turn_id": kString, "step": kInt, "channel": kString, "text": kString},
-	EvToolStart: {"turn_id": kString, "step": kInt, "call_id": kString, "parent_call_id": kString, "name": kString, "args": kJSON},
-	EvToolEnd:   {"turn_id": kString, "call_id": kString, "result": kJSON, "is_error": kBool},
-	EvStepEnd:   {"turn_id": kString, "step": kInt, "text": kString, "reasoning": kString, "usage": kObject, "model": kString},
-	EvContext:   {"turn_id": kString, "system_prompt": kString, "tools": kArray, "model": kString},
-	EvNote:      {"turn_id": kString, "kind": kString, "detail": kString},
-	EvTurnEnd:   {"turn_id": kString, "outcome": kString, "final_text": kString, "error": kString, "retry_after_s": kInt},
-}
-
-// eventRequired lists the fields each type must carry with a non-empty value.
-var eventRequired = map[string][]string{
-	EvReady:     {"protocol"},
-	EvStepStart: {"turn_id", "step"},
-	EvDelta:     {"turn_id", "step", "channel", "text"},
-	EvToolStart: {"turn_id", "step", "call_id", "name"},
-	EvToolEnd:   {"turn_id", "call_id"},
-	EvStepEnd:   {"turn_id", "step"},
-	EvContext:   {"turn_id", "model"},
-	EvNote:      {"turn_id", "kind"},
-	EvTurnEnd:   {"turn_id", "outcome"},
-}
-
-var outcomes = map[string]bool{OutcomeCompleted: true, OutcomeAborted: true, OutcomeFailed: true, OutcomeLimited: true, OutcomeAuthRequired: true}
-
-// checkLine records every single-line rule a line breaks. ok is false only
-// when the line cannot be read as an event at all; an event with a wrong or
-// missing field is still returned so the turn can be followed.
-func (c *checker) checkLine(raw []byte) (Event, bool) {
-	var fields map[string]json.RawMessage
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
-		c.add(RuleLineJSON, "not one JSON object per line: %s", clip(string(raw)))
-		return Event{}, false
-	}
-	if err := json.Unmarshal(trimmed, &fields); err != nil {
-		c.add(RuleLineJSON, "not a JSON object: %v", err)
-		return Event{}, false
-	}
-	var typ string
-	if err := json.Unmarshal(fields["type"], &typ); err != nil || typ == "" {
-		c.add(RuleEventType, "line has no string \"type\": %s", clip(string(raw)))
-		return Event{}, false
-	}
-	allowed, known := eventFields[typ]
-	if !known {
-		c.add(RuleEventType, "unknown type %q", typ)
-		return Event{}, false
-	}
-	for name, v := range fields {
-		if name == "type" {
-			continue
-		}
-		kind, has := allowed[name]
-		if !has {
-			c.add(RuleEventFields, "%s: field %q is not part of a %s line", typ, name, typ)
-		} else if !kindOK(kind, v) {
-			c.add(RuleEventFields, "%s: field %q has the wrong JSON type: %s", typ, name, clip(string(v)))
-			return Event{}, false
-		}
-	}
-	var ev Event
-	if err := json.Unmarshal(trimmed, &ev); err != nil {
-		c.add(RuleEventFields, "%s: %v", typ, err)
-		return Event{}, false
-	}
-	for _, name := range eventRequired[typ] {
-		if v, has := fields[name]; !has || isEmpty(v) {
-			c.add(RuleEventFields, "%s: required field %q is missing or empty", typ, name)
-		}
-	}
-	if ev.Step < 0 {
-		c.add(RuleEventFields, "%s: step %d is negative", typ, ev.Step)
-	}
-	switch typ {
-	case EvDelta:
-		if ev.Channel != ChannelText && ev.Channel != ChannelReasoning {
-			c.add(RuleEventFields, "delta: channel %q, want %q or %q", ev.Channel, ChannelText, ChannelReasoning)
-		}
-	case EvNote:
-		if ev.Kind != NoteCompaction && ev.Kind != NoteRetry {
-			c.add(RuleEventFields, "note: kind %q, want %q or %q", ev.Kind, NoteCompaction, NoteRetry)
-		}
-	case EvStepEnd:
-		if u := ev.Usage; u != nil && (u.Input < 0 || u.Output < 0 || u.CacheRead < 0 || u.CacheWrite < 0 || u.CostUSD < 0) {
-			c.add(RuleEventFields, "step_end: negative usage %+v", *u)
-		}
-	case EvTurnEnd:
-		switch {
-		case !outcomes[ev.Outcome]:
-			c.add(RuleTurnOutcome, "%s: unknown outcome %q", ev.TurnID, ev.Outcome)
-		case ev.Outcome == OutcomeFailed && ev.Error == "":
-			c.add(RuleTurnOutcome, "%s: outcome failed without an error", ev.TurnID)
-		case ev.RetryAfterS < 0 || (ev.RetryAfterS != 0 && ev.Outcome != OutcomeLimited):
-			c.add(RuleTurnOutcome, "%s: retry_after_s %d is only for outcome limited and not negative", ev.TurnID, ev.RetryAfterS)
-		}
-	}
-	return ev, true
-}
-
-func kindOK(k fieldKind, v json.RawMessage) bool {
-	v = bytes.TrimSpace(v)
-	if len(v) == 0 {
-		return false
-	}
-	switch k {
-	case kString:
-		return v[0] == '"'
-	case kBool:
-		return string(v) == "true" || string(v) == "false"
-	case kObject:
-		return v[0] == '{'
-	case kArray:
-		return v[0] == '['
-	case kInt:
-		var n int64
-		return json.Unmarshal(v, &n) == nil
-	}
-	return true
-}
-
-func isEmpty(v json.RawMessage) bool {
-	switch string(bytes.TrimSpace(v)) {
-	case `""`, "0", "null", "false", "":
-		return true
-	}
-	return false
-}
-
 // ---- helpers ----------------------------------------------------------------
 
-func keys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
-}
-
-func clip(s string) string {
-	if len(s) > 200 {
-		return s[:200] + "..."
-	}
-	return s
-}
+func keys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
 
 func randHex(n int) string {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(errors.Join(errors.New("crypto/rand"), err))
-	}
+	rand.Read(b)
 	return hex.EncodeToString(b)
 }
 

@@ -46,22 +46,34 @@ Model and instructions are **not** in the environment. They arrive with every
 turn, so a change made on the server applies to the next turn of a pod that
 is already running.
 
-When stdin closes, the adapter exits with status 0 (`process.exit`). It must
-not exit before that (`process.exit`).
+When stdin closes, the adapter exits with status 0 (`process.exit`). It
+keeps stdout open and keeps running until then (`process.exit`). Processes the
+adapter starts are killed with it.
 
-`factory adapter-test` sets `FACTORY_AGENT_*`, `FACTORY_WORKSPACE`,
-`FACTORY_SESSION_DIR` and `FACTORY_BLOB_DIR` to temporary directories and
-leaves `FACTORY_SERVER_URL` and `FACTORY_TOKEN` unset. Pass anything else the
-harness needs, such as `FACTORY_CREDENTIAL_FILE`, with `-env KEY=VALUE`.
+`factory adapter-test`:
+
+- resolves a relative adapter command from the caller's working directory,
+  then starts it with the cwd set to a temporary `FACTORY_WORKSPACE`;
+- sets `FACTORY_AGENT_ID`, `FACTORY_AGENT_NAME`, `FACTORY_WORKSPACE`,
+  `FACTORY_SESSION_DIR` and `FACTORY_BLOB_DIR` itself, drops every other
+  `FACTORY_*` variable of its own environment, and so leaves
+  `FACTORY_SERVER_URL` and `FACTORY_TOKEN` unset;
+- adds `-env KEY=VALUE` values (secrets the harness needs). The only
+  `FACTORY_*` name `-env` accepts is `FACTORY_CREDENTIAL_FILE`; others are a
+  setup error (rule `options`);
+- on unix starts the adapter in its own process group and kills the group at
+  the end.
 
 ## 2. Lines
 
-Every line on stdout is exactly one JSON object followed by `\n`
-(`line.json`). Every object has a string `type` from section 4
-(`event.type`). A line carries only the fields listed for its type, with the
-listed JSON types, and every required field with a non-empty value
-(`event.fields`). [`schema/event.schema.json`](schema/event.schema.json) is
-the same table in JSON Schema.
+Every line on stdout is exactly one JSON object followed by `\n`, also the
+last one, and at most 16 MiB long (`line.json`). Every object has a string
+`type` from section 4 (`event.type`). A line carries only the fields listed for
+its type, each with the listed JSON type, and every required field
+(`event.fields`). `null` is never a valid value, except inside `args` and
+`result`, which are any JSON. [`schema/event.schema.json`](schema/event.schema.json)
+is the same table in JSON Schema; a test keeps the checker and the schema
+agreeing on valid and invalid lines.
 
 The adapter does **not** timestamp lines. The runner stamps each line when it
 reads it.
@@ -78,9 +90,15 @@ ignores fields it does not know. Events may not carry unknown fields.
 {"type":"abort","turn_id":"t_41"}
 ```
 
-- `turn`: run one turn. `model` and `instructions` are the agent's settings
-  **as configured now**; use them for this turn, even if the previous turn had
-  others.
+- `turn`: run one turn. `input` absent means empty. `model` and
+  `instructions` are the agent's settings **as configured now**; use them for
+  this turn, even if the previous turn had others.
+  - `model` is a model identifier in the form the harness registration
+    accepts (for pi, `provider/id`). The adapter reports it back **verbatim**;
+    it does not swap in an alias or a resolved name.
+  - `instructions` is applied the way the harness applies system
+    instructions. If the adapter reports a `system_prompt`, the instructions
+    appear in it verbatim.
 - `abort`: stop the running turn with this `turn_id`. It ends with outcome
   `aborted`. An abort for a turn that is not running is ignored: no output.
 
@@ -99,6 +117,8 @@ before sending the next.
 {"type":"step_end","turn_id":"t_41","step":1,"text":"Looking at the test.","model":"claude-sonnet-5-5","usage":{"input":1200,"output":80}}
 {"type":"turn_end","turn_id":"t_41","outcome":"completed","final_text":"Fixed, pushed fix/12."}
 ```
+
+Strings marked *non-empty* below may not be `""`. `step` is an integer from 1.
 
 | type | fields (required in **bold**) | meaning |
 |---|---|---|
@@ -123,22 +143,23 @@ of a turn is a durable record; put the full text of a step in `step_end`.
 | id | rule |
 |---|---|
 | `ready.first` | The first line is `ready`, printed before the adapter waits for a command (`adapter-test` waits 30 s by default). |
+| `options` | Not an adapter rule: `adapter-test` itself was given a bad command or `-env`. |
 | `ready.protocol` | `ready` announces `"protocol": 1`. |
 | `ready.once` | `ready` is printed once. |
 | `turn.id` | Every other line carries the `turn_id` of the running turn. Nothing is printed between turns. |
 | `turn.end` | Every turn gets **exactly one** `turn_end`, within the turn timeout. |
 | `turn.completed` | The scripted turns of `adapter-test` (section 7) that are not aborted end `completed`. |
 | `turn.outcome` | `outcome` is one of `completed`, `aborted`, `failed`, `limited`, `auth_required`. `failed` carries an `error`. `retry_after_s` only with `limited`. |
-| `context.first` | A turn sends `context` before its first `step_start`, and again whenever system prompt, tools or model change mid-turn (between steps). A harness that cannot read its own system prompt sends what it can and leaves the rest empty. Not required in an aborted turn. |
-| `context.model` | `context.model` is the model the turn asked for. |
-| `context.instructions` | A non-empty `context.system_prompt` contains the turn's `instructions`. |
+| `context.first` | A turn sends `context` before its first `step_start`, and again, between steps, whenever system prompt, tools or model change mid-turn (for example a harness falling back to another model). A harness that cannot read its own system prompt sends what it can and leaves `system_prompt` empty. A turn that ends before any step (`failed`, `limited`, `auth_required`, `aborted`) needs no `context`. |
+| `context.model` | The **first** `context` of a turn has exactly the turn's `model`. A later `context` may name another model only because the harness really switched. A `step_end.model`, when sent, equals the model of the latest `context`. |
+| `context.instructions` | A non-empty `context.system_prompt` contains the turn's `instructions` verbatim. `adapter-test` cannot see what reaches the model, so this rule does not check an adapter that leaves `system_prompt` empty; report the prompt whenever the harness exposes it. |
 | `step.order` | Steps count 1, 2, 3, ... within a turn and do not nest. `delta`, `tool_start` and `step_end` name the open step. A turn that is not aborted ends with no step open. |
 | `tool.pair` | Each `call_id` starts once and gets one `tool_end`, before its step ends. `parent_call_id` names a running call. |
-| `blob.file` | Large content is a blob reference to a file that exists (section 5). |
-| `session.resume` | A `session_id` seen before continues that conversation, also after the adapter process restarts. Keep the state in `FACTORY_SESSION_DIR`. |
+| `blob.file` | Large content is a blob reference: exactly `blob_file` and `media_type`, naming a regular file (not a symlink) directly in `FACTORY_BLOB_DIR` (section 5). |
+| `session.resume` | A `session_id` seen before continues that conversation, in the next turn and after the adapter process restarts. Keep the state in `FACTORY_SESSION_DIR` (`adapter-test` fails an adapter that writes nothing there). |
 | `session.isolated` | A new `session_id` starts a new conversation that knows nothing of the others. |
-| `abort.outcome` | After `abort`, the running turn ends promptly with outcome `aborted`. |
-| `process.exit` | The adapter keeps running until stdin closes, then exits with status 0. |
+| `abort.outcome` | An `abort` that arrives while a step runs (a model request or a tool in flight) ends the turn promptly with outcome `aborted`. |
+| `process.exit` | The adapter keeps running with stdout open until stdin closes, then exits with status 0. |
 
 Outcomes:
 
@@ -160,7 +181,8 @@ inside `args` or `result`:
 {"blob_file": "shot-0012.png", "media_type": "image/png"}
 ```
 
-`blob_file` is a plain file name (no directories) of a file that exists in
+The object has exactly these two keys. `blob_file` is a plain file name (no
+directories) of a regular file, not a symlink, that exists in
 `FACTORY_BLOB_DIR` when the line is printed, and `media_type` is set. The
 runner uploads the file and rewrites the object into a server reference before
 the event is stored.
@@ -194,15 +216,23 @@ minutes left.
 1. Start the adapter; expect `ready`.
 2. Turn 1, session A, model A: "remember this code word". Must complete.
 3. `abort` for turn 1, which has ended: must be ignored.
-4. Turn 2, session A, model B and new instructions. Must complete, and its
-   `context` must show model B.
-5. Turn 3, session B, followed at once by `abort`: must end `aborted`.
-6. Close stdin: the adapter must exit 0.
+4. Turn 2, session A, model B, new instructions: "what was the code word?"
+   Must complete, its first `context` must show model B, and `final_text`
+   must contain the word (same process).
+5. Turn 3, session B: as soon as its first `step_start` arrives, `abort`. Must
+   end `aborted`.
+6. Close stdin: the adapter must exit 0. `FACTORY_SESSION_DIR` must not be
+   empty.
 7. Start the adapter again with the same directories.
 8. Turn 4, session A: "what was the code word?" `final_text` must contain it.
 9. Turn 5, new session C, same question: `final_text` must not contain it.
 10. Close stdin: the adapter must exit 0.
 
-Turns 1, 2, 4 and 5 must end `completed` (`turn.completed`): a harness that
-fails every turn does not pass. With a real model, pass two models it accepts
-with `-model-a` and `-model-b`; the turns cost a few requests.
+Turns 1, 2, 4 and 5 must end `completed` with at least one step
+(`turn.completed`): a harness that fails every turn does not pass. The code
+word is matched ignoring case and anything but letters and digits.
+
+With a real model, pass two models it accepts with `-model-a` and `-model-b`;
+the turns cost a few requests. The recall turns then depend on the model
+answering; a model that evades the question in session C hides a leak, so the
+fake adapter in this package is the deterministic check of the checker itself.

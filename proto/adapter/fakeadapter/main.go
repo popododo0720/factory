@@ -3,12 +3,12 @@
 // `factory adapter-test -- fakeadapter`.
 //
 // It "answers" by listing every input its session has seen, which is enough
-// to show that a session continues across restarts and that sessions do not
-// share state.
+// to show that a session continues across turns and restarts and that
+// sessions do not share state.
 //
-// The -break flag makes it break one rule on purpose. The conformance tests
-// use it to prove that each rule is really checked; a real adapter has no
-// such flag.
+// The -break flag makes it break one rule on purpose, or behave in a legal
+// but awkward way. The conformance tests use it to prove that each rule is
+// really checked; a real adapter has no such flag.
 package main
 
 import (
@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,15 +27,36 @@ import (
 	"github.com/popododo0720/factory/proto/adapter"
 )
 
-var breakMode = flag.String("break", "", "break one protocol rule on purpose (tests only)")
+var (
+	breakMode  = flag.String("break", "", "break one protocol rule on purpose (tests only)")
+	sleepChild = flag.Bool("sleep-child", false, "internal: be a long-running child process")
+)
 
 func main() {
 	flag.Parse()
+	if *sleepChild {
+		if f := os.Getenv("FAKE_CHILD_PIDFILE"); f != "" {
+			os.WriteFile(f, []byte(fmt.Sprint(os.Getpid())), 0o600)
+		}
+		time.Sleep(time.Hour)
+		return
+	}
 	a := &fake{
 		out:      bufio.NewWriter(os.Stdout),
 		sessions: os.Getenv(adapter.EnvSessionDir),
 		blobs:    os.Getenv(adapter.EnvBlobDir),
 		memory:   map[string][]string{},
+	}
+	switch *breakMode {
+	case "long-stderr": // legal: stderr is free-form
+		fmt.Fprintln(os.Stderr, strings.Repeat("x", 1<<20))
+	case "grandchild": // legal: a harness child that inherits stdout
+		child := exec.Command(os.Args[0], "-sleep-child")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "fakeadapter:", err)
+			os.Exit(1)
+		}
 	}
 	switch *breakMode {
 	case "no-ready":
@@ -71,8 +93,14 @@ func main() {
 			}
 		case c, ok := <-cmds:
 			if !ok {
-				if *breakMode == "no-exit" {
+				switch *breakMode {
+				case "no-exit":
 					time.Sleep(time.Hour)
+				case "no-newline":
+					a.mu.Lock()
+					a.out.WriteString(`{"type":"note","turn_id":"late","kind":"retry"}`)
+					a.out.Flush()
+					a.mu.Unlock()
 				}
 				return
 			}
@@ -120,6 +148,11 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	id := c.TurnID
 	end := func(ev adapter.Event) {
 		ev.Type, ev.TurnID = adapter.EvTurnEnd, id
+		if *breakMode == "retry-on-completed" && ev.Outcome == adapter.OutcomeCompleted {
+			b, _ := json.Marshal(ev)
+			a.emitRaw(append(b[:len(b)-1], []byte(`,"retry_after_s":0}`)...))
+			return
+		}
 		a.emit(ev)
 		if *breakMode == "double-turn-end" {
 			a.emit(ev)
@@ -127,19 +160,33 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	}
 	// wait pauses like a model would and reports whether the turn was aborted.
 	wait := func() bool {
+		if *breakMode == "abort-only-before-step" {
+			time.Sleep(50 * time.Millisecond)
+			return false
+		}
 		select {
 		case <-cancel:
 			end(adapter.Event{Outcome: adapter.OutcomeAborted})
 			return true
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(50 * time.Millisecond):
 			return false
 		}
+	}
+	if *breakMode == "close-stdout" {
+		os.Stdout.Close()
+		time.Sleep(time.Hour)
+	}
+	if *breakMode == "long-stderr" {
+		fmt.Fprintln(os.Stderr, strings.Repeat("y", 1<<20))
 	}
 
 	history, err := a.remember(c.SessionID, c.Input)
 	if err != nil {
 		end(adapter.Event{Outcome: adapter.OutcomeFailed, Error: err.Error()})
 		return
+	}
+	if *breakMode == "fresh-each-turn" {
+		history = []string{c.Input}
 	}
 	if *breakMode == "bad-json" {
 		a.emitRaw([]byte("thinking..."))
@@ -157,6 +204,19 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 			SystemPrompt: "You are the reference fake adapter.\n\n" + c.Instructions,
 			Tools:        json.RawMessage(`[{"name":"echo","description":"repeat the input"}]`)})
 	}
+	answer := "Seen in this session: " + strings.Join(history, " | ")
+	if *breakMode == "no-steps" {
+		end(adapter.Event{Outcome: adapter.OutcomeCompleted, FinalText: answer})
+		return
+	}
+	if *breakMode == "abort-only-before-step" {
+		select {
+		case <-cancel:
+			end(adapter.Event{Outcome: adapter.OutcomeAborted})
+			return
+		default:
+		}
+	}
 
 	// Step 1: call a tool whose result carries a blob.
 	if *breakMode == "unknown-field" {
@@ -169,8 +229,15 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		return
 	}
 	blob := "echo-" + id + ".txt"
-	if *breakMode != "blob-missing" {
-		if err := os.WriteFile(filepath.Join(a.blobs, blob), []byte(c.Input), 0o600); err != nil {
+	blobPath := filepath.Join(a.blobs, blob)
+	switch *breakMode {
+	case "blob-missing":
+	case "blob-symlink":
+		outside := filepath.Join(filepath.Dir(a.blobs), "outside-"+id+".txt")
+		os.WriteFile(outside, []byte(c.Input), 0o600)
+		os.Symlink(outside, blobPath)
+	default:
+		if err := os.WriteFile(blobPath, []byte(c.Input), 0o600); err != nil {
 			end(adapter.Event{Outcome: adapter.OutcomeFailed, Error: err.Error()})
 			return
 		}
@@ -183,14 +250,22 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		endID = id + "-call-9"
 	}
 	a.emit(adapter.Event{Type: adapter.EvToolEnd, TurnID: id, CallID: endID, Result: result})
-	a.emit(adapter.Event{Type: adapter.EvStepEnd, TurnID: id, Step: 1, Model: model, Reasoning: "Echo the input first.",
-		Usage: &adapter.Usage{Input: 10, Output: 5}})
+	stepEnd := adapter.Event{Type: adapter.EvStepEnd, TurnID: id, Step: 1, Model: model, Reasoning: "Echo the input first.",
+		Usage: &adapter.Usage{Input: 10, Output: 5}}
+	if *breakMode == "step-model" {
+		stepEnd.Model = model + "-other"
+	}
+	if *breakMode == "usage-empty" {
+		b, _ := json.Marshal(stepEnd)
+		a.emitRaw([]byte(strings.Replace(string(b), `"usage":{"input":10,"output":5}`, `"usage":{}`, 1)))
+	} else {
+		a.emit(stepEnd)
+	}
 	if wait() {
 		return
 	}
 
 	// Step 2: answer.
-	answer := "Seen in this session: " + strings.Join(history, " | ")
 	a.emit(adapter.Event{Type: adapter.EvStepStart, TurnID: id, Step: 2})
 	a.emit(adapter.Event{Type: adapter.EvDelta, TurnID: id, Step: 2, Channel: adapter.ChannelText, Text: answer})
 	a.emit(adapter.Event{Type: adapter.EvStepEnd, TurnID: id, Step: 2, Model: model, Text: answer,
@@ -202,14 +277,17 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 // History lives in FACTORY_SESSION_DIR, one file per session, so it survives
 // a restart of the process.
 func (a *fake) remember(session, input string) ([]string, error) {
+	dir := a.sessions
 	switch *breakMode {
 	case "forget-session": // in memory only: lost on restart
 		a.memory[session] = append(a.memory[session], input)
 		return a.memory[session], nil
 	case "leak-session": // one history for all sessions
 		session = "all"
+	case "session-elsewhere": // in the workspace, not FACTORY_SESSION_DIR
+		dir = "."
 	}
-	path := filepath.Join(a.sessions, hex.EncodeToString([]byte(session))+".json")
+	path := filepath.Join(dir, hex.EncodeToString([]byte(session))+".json")
 	var history []string
 	if b, err := os.ReadFile(path); err == nil {
 		if err := json.Unmarshal(b, &history); err != nil {

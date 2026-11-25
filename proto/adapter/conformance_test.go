@@ -22,6 +22,9 @@ func TestMain(m *testing.M) {
 	if out, err := exec.Command("go", "build", "-o", fakeBin, "./fakeadapter").CombinedOutput(); err != nil {
 		panic("build fakeadapter: " + err.Error() + "\n" + string(out))
 	}
+	// The parent's FACTORY_* values must not reach the adapter.
+	os.Setenv(adapter.EnvSessionDir, filepath.Join(dir, "wrong-session-dir"))
+	os.Setenv(adapter.EnvToken, "parent-token")
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
@@ -40,39 +43,82 @@ func testOptions(t *testing.T) adapter.Options {
 type testLog struct{ t *testing.T }
 
 func (l testLog) Write(p []byte) (int, error) {
-	l.t.Log(strings.TrimRight(string(p), "\n"))
+	s := strings.TrimRight(string(p), "\n")
+	if len(s) > 300 {
+		s = s[:300] + "..."
+	}
+	l.t.Log(s)
 	return len(p), nil
+}
+
+func wantPass(t *testing.T, argv []string, opt adapter.Options) {
+	t.Helper()
+	for _, v := range adapter.Conformance(argv, opt) {
+		t.Error(v)
+	}
 }
 
 func TestReferenceAdapterPasses(t *testing.T) {
 	t.Parallel()
-	if vs := adapter.Conformance([]string{fakeBin}, testOptions(t)); len(vs) != 0 {
-		for _, v := range vs {
-			t.Error(v)
-		}
+	wantPass(t, []string{fakeBin}, testOptions(t))
+}
+
+// Legal but awkward adapters pass, and in bounded time.
+func TestAwkwardAdaptersPass(t *testing.T) {
+	for _, mode := range []string{"long-stderr", "grandchild"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			wantPass(t, []string{fakeBin, "-break=" + mode}, testOptions(t))
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("took %s", d)
+			}
+		})
 	}
 }
 
-// Each broken mode must be caught by the rule it breaks.
+// A relative command is taken from the caller's cwd, not the workspace.
+func TestRelativeCommand(t *testing.T) {
+	t.Parallel()
+	wd, _ := os.Getwd()
+	rel, err := filepath.Rel(wd, fakeBin)
+	if err != nil || filepath.IsAbs(rel) {
+		t.Skip("no relative path to the test binary")
+	}
+	wantPass(t, []string{rel}, testOptions(t))
+}
+
+// Each broken mode must be caught by the rule it breaks, in bounded time.
 func TestBrokenAdaptersFail(t *testing.T) {
 	cases := map[string]string{
-		"no-ready":        adapter.RuleReadyFirst,
-		"bad-protocol":    adapter.RuleReadyProtocol,
-		"bad-json":        adapter.RuleLineJSON,
-		"unknown-field":   adapter.RuleEventFields,
-		"no-context":      adapter.RuleContextFirst,
-		"stale-model":     adapter.RuleContextModel,
-		"tool-unmatched":  adapter.RuleToolPair,
-		"blob-missing":    adapter.RuleBlobFile,
-		"double-turn-end": adapter.RuleTurnEnd,
-		"ignore-abort":    adapter.RuleAbort,
-		"forget-session":  adapter.RuleSessionResume,
-		"leak-session":    adapter.RuleSessionIsolated,
-		"no-exit":         adapter.RuleProcessExit,
+		"no-ready":               adapter.RuleReadyFirst,
+		"bad-protocol":           adapter.RuleReadyProtocol,
+		"bad-json":               adapter.RuleLineJSON,
+		"no-newline":             adapter.RuleLineJSON,
+		"unknown-field":          adapter.RuleEventFields,
+		"usage-empty":            adapter.RuleEventFields,
+		"retry-on-completed":     adapter.RuleTurnOutcome,
+		"no-context":             adapter.RuleContextFirst,
+		"stale-model":            adapter.RuleContextModel,
+		"step-model":             adapter.RuleContextModel,
+		"tool-unmatched":         adapter.RuleToolPair,
+		"blob-missing":           adapter.RuleBlobFile,
+		"blob-symlink":           adapter.RuleBlobFile,
+		"double-turn-end":        adapter.RuleTurnEnd,
+		"no-steps":               adapter.RuleTurnCompleted,
+		"ignore-abort":           adapter.RuleAbort,
+		"abort-only-before-step": adapter.RuleAbort,
+		"forget-session":         adapter.RuleSessionResume,
+		"fresh-each-turn":        adapter.RuleSessionResume,
+		"session-elsewhere":      adapter.RuleSessionResume,
+		"leak-session":           adapter.RuleSessionIsolated,
+		"no-exit":                adapter.RuleProcessExit,
+		"close-stdout":           adapter.RuleProcessExit,
 	}
 	for mode, rule := range cases {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
+			start := time.Now()
 			vs := adapter.Conformance([]string{fakeBin, "-break=" + mode}, testOptions(t))
 			found := false
 			for _, v := range vs {
@@ -82,13 +128,30 @@ func TestBrokenAdaptersFail(t *testing.T) {
 			if !found {
 				t.Errorf("-break=%s: want a %s violation, got %v", mode, rule, vs)
 			}
+			if d := time.Since(start); d > 10*time.Second {
+				t.Errorf("took %s", d)
+			}
 		})
 	}
 }
 
-func TestMissingCommandFails(t *testing.T) {
+func TestBadSetupFails(t *testing.T) {
 	t.Parallel()
-	if vs := adapter.Conformance([]string{filepath.Join(t.TempDir(), "nope")}, testOptions(t)); len(vs) == 0 {
-		t.Fatal("a command that does not exist passed")
+	for name, tc := range map[string]struct {
+		argv []string
+		env  []string
+	}{
+		"missing command": {argv: []string{filepath.Join(t.TempDir(), "nope")}},
+		"no command":      {},
+		"owned env":       {argv: []string{fakeBin}, env: []string{adapter.EnvSessionDir + "=/tmp"}},
+		"server env":      {argv: []string{fakeBin}, env: []string{adapter.EnvToken + "=x"}},
+		"malformed env":   {argv: []string{fakeBin}, env: []string{"NOEQUALS"}},
+	} {
+		opt := testOptions(t)
+		opt.Env = tc.env
+		vs := adapter.Conformance(tc.argv, opt)
+		if len(vs) != 1 || vs[0].Rule != adapter.RuleOptions {
+			t.Errorf("%s: want one %s violation, got %v", name, adapter.RuleOptions, vs)
+		}
 	}
 }

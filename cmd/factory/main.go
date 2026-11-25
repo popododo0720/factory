@@ -78,6 +78,10 @@ func adapterTest(args []string, stdout, stderr io.Writer) int {
 		opt.Log = stderr
 	}
 	vs := adapter.Conformance(cmd, opt)
+	if len(vs) == 1 && vs[0].Rule == adapter.RuleOptions {
+		fmt.Fprintf(stderr, "factory adapter-test: %s\n", vs[0].Detail)
+		return 2
+	}
 	for _, v := range vs {
 		fmt.Fprintf(stdout, "FAIL %s\n", v)
 	}
