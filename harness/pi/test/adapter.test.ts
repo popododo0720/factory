@@ -24,12 +24,14 @@ before(async () => {
 after(() => llm.kill());
 
 // Run one turn in a fresh adapter; return every stdout line as raw text.
-async function turn(input: string, opts: { instructions?: string; credential?: string } = {}): Promise<string[]> {
+type Opts = { instructions?: string; credential?: string; model?: string; settings?: object };
+async function turn(input: string, opts: Opts = {}): Promise<string[]> {
 	const dir = mkdtempSync(join(tmp, "run-"));
 	for (const d of ["agent", "session", "blob", "work"]) mkdirSync(join(dir, d));
 	const provider: Record<string, unknown> = { baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", models: [{ id: "fake-a" }] };
 	if (opts.credential === undefined) provider.apiKey = "fake";
 	writeFileSync(join(dir, "agent", "models.json"), JSON.stringify({ providers: { fake: provider } }));
+	if (opts.settings) writeFileSync(join(dir, "agent", "settings.json"), JSON.stringify(opts.settings));
 	const env: Record<string, string | undefined> = {
 		...process.env,
 		PI_CODING_AGENT_DIR: join(dir, "agent"),
@@ -44,15 +46,17 @@ async function turn(input: string, opts: { instructions?: string; credential?: s
 	const child = spawn(join(here, "..", "adapter"), [], { cwd: join(dir, "work"), env, stdio: ["pipe", "pipe", "ignore"] });
 	const lines: string[] = [];
 	const rl = createInterface({ input: child.stdout! });
-	const ended = new Promise<void>((ok) =>
+	const ended = new Promise<void>((ok, no) => {
 		rl.on("line", (l) => {
 			lines.push(l);
 			if (JSON.parse(l).type === "turn_end") ok();
-		}),
-	);
-	const cmd = { type: "turn", turn_id: "t1", session_id: "s1", input, model: "fake/fake-a", instructions: opts.instructions };
+		});
+		rl.on("close", () => no(new Error("no turn_end before the adapter stopped")));
+	});
+	const cmd = { type: "turn", turn_id: "t1", session_id: "s1", input, model: opts.model ?? "fake/fake-a", instructions: opts.instructions };
 	child.stdin!.write(`${JSON.stringify(cmd)}\n`);
-	await ended;
+	const late = setTimeout(() => child.kill(), 60_000);
+	await ended.finally(() => clearTimeout(late));
 	child.stdin!.end();
 	const code = await new Promise((ok) => child.on("exit", ok));
 	assert.equal(code, 0);
@@ -88,4 +92,18 @@ test("a token rotated during a request is retried with the new token", async () 
 test("a rejected token that was not rotated is auth_required", async () => {
 	const end = turnEnd(await turn("SCENARIO:reject401", { credential: "first" }));
 	assert.equal(end.outcome, "auth_required", JSON.stringify(end));
+});
+
+test("a turn_end that would not fit still ends the turn, failed and cut down", async () => {
+	const lines = await turn("hi", { model: `fake/${"x".repeat(16 * 1024 * 1024)}` });
+	for (const l of lines) assert.ok(Buffer.byteLength(l) + 1 <= 16 * 1024 * 1024, "line too long");
+	const end = turnEnd(lines);
+	assert.equal(end.outcome, "failed");
+	assert.match(end.error, /cut: line over 16 MiB/);
+});
+
+test("a token rotated during a request that pi does not retry is failed, not auth_required", async () => {
+	const end = turnEnd(await turn("SCENARIO:rotate", { credential: "first", settings: { retry: { enabled: false } } }));
+	assert.equal(end.outcome, "failed", JSON.stringify(end));
+	assert.match(end.error, /credential rotated/);
 });

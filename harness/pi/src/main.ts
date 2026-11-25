@@ -52,6 +52,14 @@ function emit(ev: Record<string, unknown>): boolean {
 	return true;
 }
 
+// Every turn gets exactly one turn_end (SPEC turn.end), so this one cannot be refused for
+// size: a turn_end that does not fit becomes failed, with the error cut down to fit.
+function endTurn(turnId: string, outcome: string, extra: Record<string, unknown>): void {
+	if (emit({ type: "turn_end", turn_id: turnId, outcome, ...extra })) return;
+	const why = typeof extra.error === "string" ? extra.error : `${outcome} turn_end does not fit in a 16 MiB line`;
+	emit({ type: "turn_end", turn_id: turnId, outcome: "failed", error: `${why.slice(0, 4096)} [cut: line over 16 MiB]` });
+}
+
 function wire(v: unknown): unknown {
 	try {
 		return toWire(v, blobDir);
@@ -126,7 +134,7 @@ async function runTurn(cmd: Turn): Promise<void> {
 	running = state;
 	const end = (outcome: string, extra: Record<string, unknown> = {}) => {
 		running = undefined;
-		emit({ type: "turn_end", turn_id: turnId, outcome, ...extra });
+		endTurn(turnId, outcome, extra);
 	};
 
 	const ref = splitModel(cmd.model);
@@ -321,13 +329,18 @@ async function runTurn(cmd: Turn): Promise<void> {
 		// error here already comes after a fresh read (SPEC §4, auth_required).
 		const c = classifyError(err);
 		if (c.outcome === "limited") return end("limited");
-		if (c.outcome === "auth_required") return end("auth_required");
+		if (c.outcome === "auth_required") {
+			// auth_required only when the credential now in the file is the one that was
+			// rejected (SPEC §4). A newer token that pi did not retry (retries off or used up)
+			// is unverified: report failed so the turn can be sent again.
+			if (credentialFile && !thrown && readCredential() !== undefined && readCredential() !== lastServed) {
+				return end("failed", { error: `credential rotated after the request was rejected; not retried: ${err}` });
+			}
+			return end("auth_required");
+		}
 		return end("failed", { error: err });
 	}
 	if (step === 0) return end("failed", { error: "pi ran no model step" });
-	if (!fits(JSON.stringify({ type: "turn_end", turn_id: turnId, outcome: "completed", final_text: finalText }))) {
-		return end("failed", { error: "final_text does not fit in a 16 MiB line" });
-	}
 	return end("completed", { final_text: finalText });
 }
 
@@ -359,7 +372,7 @@ function handle(line: string): void {
 			console.error("turn crashed:", e);
 			if (running?.id === cmd.turn_id) {
 				running = undefined;
-				emit({ type: "turn_end", turn_id: cmd.turn_id, outcome: "failed", error: String((e as Error)?.message || e) });
+				endTurn(cmd.turn_id, "failed", { error: String((e as Error)?.message || e) });
 			}
 		});
 		return;
