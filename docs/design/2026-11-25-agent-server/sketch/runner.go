@@ -5,13 +5,7 @@
 // SKETCH (4th edition): signatures only.
 package runner
 
-import (
-	"context"
-	"encoding/json"
-	"time"
-
-	"factory/proto/adapter"
-)
+import "context"
 
 // Config comes from FACTORY_* env vars set by BuildPod / BuildKeeperPod.
 type Config struct {
@@ -42,34 +36,8 @@ func RunAgent(ctx context.Context, cfg Config) error { panic("not implemented") 
 // reconnect. Nothing is spooled and nothing is logged: the line is a secret.
 func RunKeeper(ctx context.Context, cfg Config) error { panic("not implemented") }
 
-// ---- runner <-> server wire (private; may change with the server) --------------
-
-type ToRunner struct {
-	Type string `json:"type"` // "turn" | "abort" | "ack" | "credential"
-
-	// turn, abort
-	TurnID       string `json:"turn_id,omitempty"`
-	SessionID    string `json:"session_id,omitempty"`
-	Input        string `json:"input,omitempty"`
-	Model        string `json:"model,omitempty"`
-	Instructions string `json:"instructions,omitempty"`
-
-	// ack
-	AckSeq int64 `json:"ack_seq,omitempty"`
-
-	// credential (agent role)
-	Credential json.RawMessage `json:"credential,omitempty"`
-}
-
-// FromRunner: agent role. Seq 0 = live-only delta, not spooled.
-type FromRunner struct {
-	PodRun string        `json:"pod_run"`
-	Seq    int64         `json:"seq"`
-	At     time.Time     `json:"at"` // when the adapter emitted it
-	Event  adapter.Event `json:"event"`
-}
-
-// FromKeeper: keeper role.
-type FromKeeper struct {
-	Line adapter.KeeperLine `json:"line"`
-}
+// ---- runner <-> server wire ---------------------------------------------------
+//
+// The messages are in internal/runnerwire (private, standard library only;
+// design: 2026-11-25-gateway-wire). FromRunner.Event is the adapter's line as
+// json.RawMessage, and seq 0 is exactly the deltas.
