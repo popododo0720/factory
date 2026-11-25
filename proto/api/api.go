@@ -88,7 +88,8 @@ type ErrorResponse struct {
 // Error: code is closed (ErrorCode). message is English, for logs; a client
 // shows its own text per code. reason is set with ErrRefused (a refuse reason,
 // or "one_task_target" for a Send to a disposable agent); retry_after_s with
-// ErrPairingLocked.
+// ErrPairingLocked: the time left, rounded UP to whole seconds, so it is
+// always at least 1 and never omitted.
 type Error struct {
 	Code        ErrorCode `json:"code"`
 	Message     string    `json:"message"`
@@ -113,8 +114,10 @@ const (
 	ErrUnavailable   ErrorCode = "unavailable"    // starting or shutting down; try again
 )
 
-// ErrorCodes lists every ErrorCode, for clients and tests.
-var ErrorCodes = []ErrorCode{
-	ErrUnauthenticated, ErrForbidden, ErrNotFound, ErrInvalid, ErrRefused,
-	ErrPairingCode, ErrPairingLocked, ErrUnavailable,
+// ErrorCodes returns every ErrorCode, in a new slice.
+func ErrorCodes() []ErrorCode {
+	return []ErrorCode{
+		ErrUnauthenticated, ErrForbidden, ErrNotFound, ErrInvalid, ErrRefused,
+		ErrPairingCode, ErrPairingLocked, ErrUnavailable,
+	}
 }

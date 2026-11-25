@@ -64,7 +64,8 @@ func TestUnknownFieldsAreIgnored(t *testing.T) {
 	}
 }
 
-// ErrorCodes lists exactly the ErrorCode constants of this package, once each.
+// ErrorCodes returns exactly the ErrorCode constants of this package, once each,
+// in a slice the caller owns.
 func TestErrorCodesListsEveryConstant(t *testing.T) {
 	f, err := parser.ParseFile(token.NewFileSet(), "api.go", nil, 0)
 	if err != nil {
@@ -85,7 +86,12 @@ func TestErrorCodesListsEveryConstant(t *testing.T) {
 			consts = append(consts, ErrorCode(v))
 		}
 	}
-	got := slices.Clone(ErrorCodes)
+	got := ErrorCodes()
+	got[0] = "changed"
+	if ErrorCodes()[0] == "changed" {
+		t.Error("ErrorCodes returns a shared slice")
+	}
+	got = ErrorCodes()
 	slices.Sort(got)
 	slices.Sort(consts)
 	if !slices.Equal(got, consts) || len(slices.Compact(slices.Clone(got))) != len(got) {
