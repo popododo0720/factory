@@ -129,6 +129,15 @@ func TestFailedPairingKeepsTheCode(t *testing.T) {
 			return s.PairDevice(ctx, hash("B"), t0, device("dv_2", t0), hash("t2"),
 				func(domain.DeviceID) (json.RawMessage, error) { return nil, nil })
 		},
+		"payload null": func() error {
+			return s.PairDevice(ctx, hash("B"), t0, device("dv_2", t0), hash("t2"),
+				func(domain.DeviceID) (json.RawMessage, error) { return json.RawMessage("null"), nil })
+		},
+		"payload not an object": func() error {
+			return s.PairDevice(ctx, hash("B"), t0, device("dv_2", t0), hash("t2"),
+				func(domain.DeviceID) (json.RawMessage, error) { return json.RawMessage(`["dv_2"]`), nil })
+		},
+		"no payload func": func() error { return s.PairDevice(ctx, hash("B"), t0, device("dv_2", t0), hash("t2"), nil) },
 		"same device id": func() error {
 			return s.PairDevice(ctx, hash("B"), t0, device("dv_1", t0), hash("t2"), paired("dv_1", t0))
 		},
@@ -247,6 +256,9 @@ func TestTimesOutOfRangeAreRefused(t *testing.T) {
 		t.Errorf("device changed: %+v", d)
 	}
 	// A failed revoke wrote nothing, and a bad payload aborts a good revoke.
+	if err := s.RevokeDevice(ctx, "dv_1", t0, json.RawMessage("null")); err == nil {
+		t.Error("revoke with a null payload accepted")
+	}
 	if err := s.RevokeDevice(ctx, "dv_1", t0, json.RawMessage("{")); err == nil {
 		t.Error("revoke with a payload that is not JSON accepted")
 	}

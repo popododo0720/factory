@@ -82,11 +82,15 @@ func (s *Store) AddPairingCode(ctx context.Context, codeHash []byte, expiresAt t
 // payload builds the record's payload from the device that issued the code
 // ("" for `factoryd pair`). It runs inside the write transaction, which holds
 // the store's only connection: it must only encode, never call the store,
-// and return a JSON value. An error or invalid JSON aborts the pairing.
+// and return a JSON object. An error or anything but an object aborts the
+// pairing; a nil payload is refused before the transaction.
 func (s *Store) PairDevice(ctx context.Context, codeHash []byte, now time.Time, dev domain.Device, tokenHash []byte,
 	payload func(issuedBy domain.DeviceID) (json.RawMessage, error)) error {
 	if len(codeHash) != HashLen || len(tokenHash) != HashLen {
 		return fmt.Errorf("store: hashes must have %d bytes", HashLen)
+	}
+	if payload == nil {
+		return errors.New("store: no payload func")
 	}
 	if !storable(dev.CreatedAt) || !storable(now) {
 		return errTime
@@ -163,7 +167,8 @@ func (s *Store) ListDevices(ctx context.Context) ([]domain.Device, error) {
 }
 
 // RevokeDevice marks the device revoked at now, in one transaction with its
-// device_revoked record at now, whose payload the caller gives. ErrNotFound
+// device_revoked record at now, whose payload (a JSON object) the caller
+// gives. ErrNotFound
 // for an unknown device. Revoking a revoked device changes nothing and writes
 // no record.
 func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.Time, payload json.RawMessage) error {
@@ -194,10 +199,12 @@ func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.T
 
 // insertServerRecord writes one server-level record (SourceServer, no agent,
 // no turn) of type typ at at, inside tx. Server records are never
-// deduplicated.
+// deduplicated. The payload must be a JSON object; its fields are
+// internal/api's to check.
 func insertServerRecord(ctx context.Context, tx *sql.Tx, typ string, at time.Time, payload json.RawMessage) error {
-	if !json.Valid(payload) {
-		return fmt.Errorf("store: %s payload is not JSON", typ)
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &obj); err != nil || obj == nil {
+		return fmt.Errorf("store: %s payload is not a JSON object", typ)
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', ?, ?, ?)`,
 		nanos(at), typ, []byte(payload))
