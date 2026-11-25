@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 )
 
 // Single-line rules: one line on its own, without the turn around it.
@@ -18,7 +20,6 @@ const (
 	kString   fieldKind = iota // any string
 	kID                        // non-empty string
 	kStep                      // integer >= 1
-	kInt                       // integer
 	kUint                      // integer >= 0
 	kBool                      // boolean
 	kArray                     // array
@@ -27,13 +28,13 @@ const (
 	kNoteKind                  // NoteCompaction | NoteRetry
 	kOutcome                   // Outcome*
 	kUsage                     // Usage object
-	kNumber                    // number >= 0
+	kNumber                    // number >= 0 that fits in a double
 )
 
 // eventFields lists, per type, every field the type may carry. "type" is
 // implied.
 var eventFields = map[string]map[string]fieldKind{
-	EvReady:     {"protocol": kInt},
+	EvReady:     {"protocol": kUint},
 	EvStepStart: {"turn_id": kID, "step": kStep},
 	EvDelta:     {"turn_id": kID, "step": kStep, "channel": kChannel, "text": kID},
 	EvToolStart: {"turn_id": kID, "step": kStep, "call_id": kID, "parent_call_id": kID, "name": kID, "args": kJSON},
@@ -58,6 +59,10 @@ var eventRequired = map[string][]string{
 }
 
 var usageFields = map[string]fieldKind{"input": kUint, "output": kUint, "cache_read": kUint, "cache_write": kUint, "cost_usd": kNumber}
+
+// plainInt is how SPEC.md writes integers: digits only, no sign, decimal
+// point or exponent.
+var plainInt = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
 
 var enums = map[fieldKind][]string{
 	kChannel:  {ChannelText, ChannelReasoning},
@@ -112,8 +117,7 @@ func parseLine(raw []byte) (ev Event, readable bool, vs []Violation) {
 	if !readable {
 		return Event{}, false, vs
 	}
-	ev, err := DecodeEvent(raw) // cannot fail after checkValue; kept as a guard
-	if err != nil {
+	if err := json.Unmarshal(raw, &ev); err != nil { // cannot fail after checkValue; kept as a guard
 		add(RuleEventFields, "%s: %v", typ, err)
 		return Event{}, false, vs
 	}
@@ -151,17 +155,24 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 		if e := enums[k]; e != nil && !slices.Contains(e, s) {
 			return fmt.Sprintf("is %q, want one of %v", s, e)
 		}
-	case kStep, kInt, kUint:
-		n, err := intValue(v)
-		if err != nil {
-			return err.Error()
+	case kStep, kUint:
+		if !plainInt.Match(v) {
+			return "must be written as an integer like 1, got " + clip(string(v))
 		}
-		if (k == kStep && n < 1) || (k == kUint && n < 0) {
-			return fmt.Sprintf("is %d, too small", n)
+		n, err := strconv.ParseUint(string(v), 10, 64)
+		if err != nil || n > MaxInt {
+			return fmt.Sprintf("is above %d: %s", uint64(MaxInt), clip(string(v)))
+		}
+		if k == kStep && n < 1 {
+			return "is 0; steps count from 1"
 		}
 	case kNumber:
-		if _, err := costValue(v); err != nil {
-			return err.Error()
+		var f float64
+		if err := json.Unmarshal(v, &f); err != nil {
+			return "is not a number that fits in a double: " + clip(string(v))
+		}
+		if f < 0 {
+			return "is negative: " + clip(string(v))
 		}
 	case kBool:
 		if string(v) != "true" && string(v) != "false" {
@@ -193,4 +204,11 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+func clip(s string) string {
+	if len(s) > 200 {
+		return s[:200] + "..."
+	}
+	return s
 }
