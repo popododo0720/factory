@@ -204,7 +204,8 @@ Outcomes:
 - `aborted`: an `abort` stopped it.
 - `failed`: anything else went wrong; say what in `error`.
 - `limited`: a subscription or rate limit was reached. `retry_after_s` when the
-  harness knows it.
+  harness knows it. `0` means the same as leaving it out: the server cools the
+  login for its default time.
 - `auth_required`: report it only after re-reading `FACTORY_CREDENTIAL_FILE`
   and finding it missing, expired, or rejected by the provider.
 
