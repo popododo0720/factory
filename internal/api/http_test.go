@@ -274,7 +274,7 @@ func TestCheckPublicURL(t *testing.T) {
 		"https://f.example/?a=b", "https://f.example?", "https://f.example/#x", "https://f.example#",
 		"https://u:p@f.example", "https://u@f.example", "https://f.example/a b", "https://f.example/\x00", "https://f.éxample",
 		"https://f.example:65536", "https://f.example:0", "https://f.example:99999999999999999999", "http://[::1]:70000",
-		"http://999.999.999.999/", "http://1.2.3", "http://0x7f.1", "http://256.0.0.1", "http://01.2.3.4", "https://f.123", "https://f.0x",
+		"http://999.999.999.999/", "http://1.2.3", "http://0x7f.1", "http://256.0.0.1", "http://01.2.3.4", "https://f.123", "https://f.0x", "https://f.0xff", "http://999.1.1.1.",
 		"http://[::1%25eth0]", "http://[1.2.3.4]", "http://[::g]",
 		"https://f.example/sub//nested/", "https://f.example/a/../b/", "https://f.example/./a", "https://f.example//", "https://f.example/a%2Fb",
 	} {
