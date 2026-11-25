@@ -77,7 +77,8 @@ type Plan struct {
 //
 // A turn fails only for what is still missing once the plan is applied:
 // room freed by StopPods (rule 5, rule 6, evictions) counts, and a login that
-// ends cooling may come back Ready.
+// ends cooling may come back Ready, or NeedsHuman and so free the pod that
+// waits for it. A turn that depends on either keeps its state for a tick.
 func Schedule(s Snapshot) Plan {
 	p := Plan{
 		Deliver:   map[AgentID]LoginID{},
@@ -220,6 +221,16 @@ func Schedule(s Snapshot) Plan {
 	evictable := func(id AgentID) bool {
 		return idleOnDemand(id) || (onDemand(id) && !busy[id] && !loginReady(agents[id]) && !loginSettling(agents[id]))
 	}
+	// heldBySettling: a pod that would be evictable, were it not waiting on
+	// a login that ends cooling in this plan. Its fate is known next tick.
+	heldBySettling := func() bool {
+		for _, id := range podIDs {
+			if onDemand(id) && !busy[id] && !loginReady(agents[id]) && loginSettling(agents[id]) {
+				return true
+			}
+		}
+		return false
+	}
 	// room makes room for one more pod, evicting the longest-idle evictable
 	// pods while the limit is reached (several, if a lowered limit is already
 	// exceeded). False when there is still no room.
@@ -295,6 +306,8 @@ func Schedule(s Snapshot) Plan {
 			if room() {
 				start(t.Agent)
 				wait(t, WaitPod)
+			} else if heldBySettling() {
+				// The room may come free once the cooling ends: decide next tick.
 			} else {
 				wait(t, WaitCapacity)
 				ahead[t.Agent] = WaitCapacity

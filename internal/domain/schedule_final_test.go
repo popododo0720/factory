@@ -18,7 +18,15 @@ import (
 func schedule(t *testing.T, s Snapshot) Plan {
 	t.Helper()
 	p := Schedule(s)
-	next := applied(s, p)
+	for _, cooled := range []LoginState{LoginReady{ValidUntil: s.Now.Add(2 * time.Hour)}, LoginNeedsHuman{Why: "x"}} {
+		checkFinal(t, s, p, applied(s, p, cooled))
+	}
+	return p
+}
+
+// checkFinal checks p against next, the snapshot once p is applied.
+func checkFinal(t *testing.T, s Snapshot, p Plan, next Snapshot) {
+	t.Helper()
 	if len(p.StartPods) > 0 && len(next.Pods) > s.Limits.MaxRunningPods {
 		t.Errorf("plan leaves %d pods, limit %d: %+v", len(next.Pods), s.Limits.MaxRunningPods, p)
 	}
@@ -39,12 +47,11 @@ func schedule(t *testing.T, s Snapshot) Plan {
 			t.Errorf("%s failed with %s, but waits for %s once the plan is applied: %+v", orig.ID, why, r, p)
 		}
 	}
-	return p
 }
 
 // applied is s after the server has applied p, with every login whose cooling
-// ended set Ready (the case where failing early would be wrong).
-func applied(s Snapshot, p Plan) Snapshot {
+// ended set to cooled. schedule tries both outcomes, Ready and NeedsHuman.
+func applied(s Snapshot, p Plan, cooled LoginState) Snapshot {
 	gone := map[AgentID]bool{}
 	for _, id := range p.DeleteDone {
 		gone[id] = true
@@ -106,7 +113,7 @@ func applied(s Snapshot, p Plan) Snapshot {
 	n.Logins = append([]Login(nil), s.Logins...)
 	for i, l := range n.Logins {
 		if ended[l.ID] {
-			n.Logins[i].State = LoginReady{ValidUntil: n.Now.Add(time.Hour)}
+			n.Logins[i].State = cooled
 		}
 	}
 	n.Keepers = map[LoginID]bool{}
@@ -188,6 +195,9 @@ func TestScheduleFailuresAreFinal(t *testing.T) {
 						for sn, from := range senders {
 							s := snap()
 							s.Limits.MaxRunningPods = limit
+							if limit == 1 {
+								s.Agents, s.Pods = s.Agents[1:], map[AgentID]PodInfo{} // bot and oc compete for the one slot
+							}
 							s.Logins = s.Logins[:1]
 							s.Logins[0].State = ls
 							if bp != nil {
@@ -217,5 +227,28 @@ func TestScheduleFailuresAreFinal(t *testing.T) {
 	}
 	if n != 3*2*5*4*4*2 {
 		t.Fatalf("grid has %d cases", n)
+	}
+}
+
+// Review #8 r2: a pod held only by a login that ends cooling may come free
+// (NeedsHuman), so another agent's turn that needs its room waits a tick.
+func TestScheduleSettlingPodHoldsCapacityFailure(t *testing.T) {
+	s := snap()
+	s.Limits.MaxRunningPods = 1
+	s.Agents = s.Agents[1:] // no always-on agent
+	s.Logins = s.Logins[:1]
+	s.Logins[0].State = LoginCooling{Until: s.Now}
+	s.Pods = map[AgentID]PodInfo{"bot": {Run: "pr_bot", Connected: true}}
+	s.Turns = []Turn{
+		queued("tu_bot", "bot", human, 1, WaitLogin),
+		queued("tu_oc", "oc", AgentPrincipal("other"), 2, ""),
+	}
+	got := schedule(t, s)
+	if len(got.FailTurns)+len(got.StopPods)+len(got.StartPods) != 0 {
+		t.Fatalf("%+v", got)
+	}
+	s.Logins[0].State = LoginNeedsHuman{Why: "logged out"}
+	if got := schedule(t, s); fmt.Sprint(got.StopPods) != "[bot]" || fmt.Sprint(got.StartPods) != "[oc]" {
+		t.Fatalf("after NeedsHuman: %+v", got)
 	}
 }
