@@ -13,7 +13,8 @@
 // files are out, and an "_dir" package is in as soon as something imports
 // it). This runs once under the caller's build settings and once per
 // platform and set of custom build tags (configs), so a file behind a GOOS,
-// a tag, or several of them is checked too. harness/ is checked on disk.
+// a tag, or several of them is checked too, and a file that none of these
+// builds is reported. harness/ is checked on disk.
 //
 // The test walks the whole module itself, so a new file anywhere changes its
 // cache key and `go test` never reports a stale pass.
@@ -109,7 +110,7 @@ func check(root string) ([]string, error) {
 		}
 	}
 
-	tags, err := walkModule(root)
+	files, tags, err := walkModule(root)
 	if err != nil {
 		return nil, err
 	}
@@ -118,8 +119,9 @@ func check(root string) ([]string, error) {
 		return nil, err
 	}
 	seen := map[string]bool{}
+	built := map[string]bool{}
 	for _, cfg := range cfgs {
-		msgs, err := checkBuild(root, cfg)
+		msgs, err := checkBuild(root, cfg, built)
 		if err != nil {
 			return nil, err
 		}
@@ -133,8 +135,23 @@ func check(root string) ([]string, error) {
 			}
 		}
 	}
+	// Every file the go tool could build must have been checked in some
+	// config; one that never was is reported, not passed.
+	for _, f := range files {
+		if !built[f] {
+			out = append(out, fmt.Sprintf("%s: built under none of the settings archtest checks (the caller's, and %s with every set of the tags %v), so its rules were not checked. Add the GOOS/GOARCH it needs to platforms in internal/archtest/deps_test.go, or change its build constraint.", f, platformList(), tags))
+		}
+	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func platformList() string {
+	var l []string
+	for _, pl := range platforms {
+		l = append(l, pl[0]+"/"+pl[1])
+	}
+	return strings.Join(l, ", ")
 }
 
 // buildConfig is one way the go tool may build the module. The zero value is
@@ -187,8 +204,9 @@ func configs(root string, tags []string) ([]buildConfig, error) {
 	return cfgs, nil
 }
 
-// platformWords are the build words that are not custom tags: every GOOS and
-// GOARCH the toolchain knows, and the go tool's own.
+// platformWords are the build words that -tags cannot turn on: every GOOS
+// and GOARCH the toolchain knows, and cgo, gc and gccgo. Any other word
+// (purego, race, ...) is a tag the configs try.
 func platformWords(root string) (map[string]bool, error) {
 	cmd := exec.Command("go", "tool", "dist", "list")
 	cmd.Dir = root
@@ -196,7 +214,7 @@ func platformWords(root string) (map[string]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("go tool dist list: %v", err)
 	}
-	known := map[string]bool{"unix": true, "cgo": true, "gc": true, "gccgo": true, "race": true, "msan": true, "asan": true, "purego": true, "ignore": true}
+	known := map[string]bool{"unix": true, "cgo": true, "gc": true, "gccgo": true}
 	for _, l := range strings.Fields(string(raw)) {
 		goos, goarch, _ := strings.Cut(l, "/")
 		known[goos], known[goarch] = true, true
@@ -204,27 +222,37 @@ func platformWords(root string) (map[string]bool, error) {
 	return known, nil
 }
 
-// walkModule reads every directory and Go file of the module and returns the
-// custom build tags their //go:build lines use ("ignore" files are never
-// built and do not count). Reading them here is also what keys the go test
-// cache to the module: the go list child process does not count, so without
-// it a new file would leave a stale "(cached)" pass.
-func walkModule(root string) ([]string, error) {
+// walkModule reads every directory and Go file of the module. It returns the
+// files the go tool could build into a package of ./... (slash paths from
+// root: no test file, nothing in a nested module, under harness/, or in a
+// directory or file that starts with "_" or ".", or testdata, and no file
+// constrained by "ignore"), and the custom tags their constraints use,
+// //go:build and the older // +build alike.
+//
+// Reading every file here is also what keys the go test cache to the module:
+// the go list child process does not count, so without it a new file would
+// leave a stale "(cached)" pass.
+func walkModule(root string) (files, tags []string, err error) {
 	known, err := platformWords(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	found := map[string]bool{}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if path != root && d.Name() == ".git" {
+			if path == root {
+				return nil
+			}
+			if d.Name() == ".git" {
 				return filepath.SkipDir
 			}
-			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil && path != root {
-				return filepath.SkipDir // another module; its tags are not this one's
+			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+				return filepath.SkipDir // another module
 			}
 			return nil
 		}
@@ -235,14 +263,15 @@ func walkModule(root string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		for _, line := range strings.Split(string(src), "\n") {
-			if !constraint.IsGoBuild(line) {
-				continue
-			}
-			expr, err := constraint.Parse(line)
-			if err != nil {
-				continue // the go tool reports it
-			}
+		if strings.HasSuffix(path, "_test.go") || under(rel, noGoIn) || skippedByGo(rel) {
+			return nil
+		}
+		expr := fileConstraint(src)
+		if expr != nil && mentions(expr, "ignore") {
+			return nil
+		}
+		files = append(files, rel)
+		if expr != nil {
 			expr.Eval(func(tag string) bool {
 				if !known[tag] && !strings.HasPrefix(tag, "go1.") {
 					found[tag] = true
@@ -252,18 +281,68 @@ func walkModule(root string) ([]string, error) {
 		}
 		return nil
 	})
-	var tags []string
 	for t := range found {
 		tags = append(tags, t)
 	}
 	sort.Strings(tags)
-	return tags, err
+	sort.Strings(files)
+	return files, tags, err
+}
+
+// skippedByGo: ./... leaves out directories and files that start with "_" or
+// ".", and testdata.
+func skippedByGo(rel string) bool {
+	for _, el := range strings.Split(rel, "/") {
+		if strings.HasPrefix(el, "_") || strings.HasPrefix(el, ".") || el == "testdata" {
+			return true
+		}
+	}
+	return false
+}
+
+// fileConstraint is the build constraint the go tool uses for src: its
+// //go:build line, else its // +build lines together, read from the header
+// before the package clause. Nil when there is none.
+func fileConstraint(src []byte) constraint.Expr {
+	var plus constraint.Expr
+	for _, line := range strings.Split(string(src), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "package ") {
+			break
+		}
+		switch {
+		case constraint.IsGoBuild(line):
+			if e, err := constraint.Parse(line); err == nil {
+				return e
+			}
+		case constraint.IsPlusBuild(line):
+			if e, err := constraint.Parse(line); err == nil {
+				if plus == nil {
+					plus = e
+				} else {
+					plus = &constraint.AndExpr{X: plus, Y: e}
+				}
+			}
+		}
+	}
+	return plus
+}
+
+func mentions(e constraint.Expr, tag string) bool {
+	hit := false
+	e.Eval(func(t string) bool {
+		hit = hit || t == tag
+		return false
+	})
+	return hit
 }
 
 // checkBuild checks the module as the go tool builds it under cfg. The
 // caller's environment (GOFLAGS included) always applies; a set cfg adds its
 // GOOS and GOARCH and an explicit -tags, which wins over any -tags in GOFLAGS.
-func checkBuild(root string, cfg buildConfig) ([]string, error) {
+//
+// built gets the slash path (from root) of every file it checked.
+func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, error) {
 	var out []string
 	pkgs, err := goList(root, cfg)
 	if err != nil {
@@ -297,6 +376,11 @@ func checkBuild(root string, cfg buildConfig) ([]string, error) {
 			continue
 		}
 		dir := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
+		for _, f := range append(append([]string(nil), p.GoFiles...), p.CgoFiles...) {
+			if rel, err := filepath.Rel(root, filepath.Join(p.Dir, f)); err == nil {
+				built[filepath.ToSlash(rel)] = true
+			}
+		}
 		for _, im := range p.Imports {
 			if v := checkImport(dir, im, byPath[im].Standard); v != "" {
 				out = append(out, v)

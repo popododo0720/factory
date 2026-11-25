@@ -110,6 +110,18 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/runner/integration.go": "//go:build integration\n\npackage runner\n",
 			runner:                           "package runner\n"},
 			"-tags desktop,integration"},
+		{"purego is a tag too", map[string]string{
+			"internal/runner/fast_windows.go": "//go:build purego\n\npackage runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			runner:                            "package runner\n"},
+			"GOOS=windows GOARCH=amd64 -tags purego"},
+		{"legacy +build line", map[string]string{
+			"internal/runner/legacy.go": "// +build legacydesktop\n\npackage runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			runner:                      "package runner\n"},
+			"-tags legacydesktop"},
+		{"a file no checked platform builds", map[string]string{
+			"internal/runner/r_plan9.go": "package runner\n",
+			runner:                       "package runner\n"},
+			"internal/runner/r_plan9.go: built under none of the settings"},
 		{"normalised before comparing", map[string]string{
 			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) bool { return strings.ToLower(harness) == \"pi\" }\n"},
 			"compares a harness with a name"},
@@ -134,6 +146,14 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"386 sizes, with the caller's GOARCH", map[string]string{
 			"internal/runner/r_386.go": "package runner\n\nimport \"unsafe\"\n\nvar pad [4 - unsafe.Sizeof(uintptr(0))]byte\n",
 			runner:                     "package runner\n"}, ""},
+		{"tags of test files do not count", map[string]string{
+			"internal/runner/a_test.go": "//go:build t1\n\npackage runner\n",
+			"internal/runner/b_test.go": "//go:build t2\n\npackage runner\n",
+			"internal/runner/c_test.go": "//go:build t3\n\npackage runner\n",
+			"internal/runner/d_test.go": "//go:build t4\n\npackage runner\n",
+			"internal/runner/e_test.go": "//go:build t5\n\npackage runner\n",
+			"tools/gen.go":              "//go:build ignore\n\npackage main\n",
+			runner:                      "package runner\n"}, ""},
 		{"test files and ignored files may name harnesses", map[string]string{
 			"internal/runner/r_test.go":   "package runner\n\nfunc g(harness string) bool { return harness == \"pi\" }\n",
 			"internal/runner/_ignored.go": "package runner\n\nfunc h(harness string) bool { return harness == \"pi\" }\n",
