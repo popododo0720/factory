@@ -11,8 +11,10 @@
 // What is checked: every package of this module that `go list -deps ./...`
 // reaches, with the files the go tool compiles for it (so "_x.go" and test
 // files are out, and an "_dir" package is in as soon as something imports
-// it), under the caller's build settings: run it with GOOS, GOARCH or
-// GOFLAGS=-tags=… to check another build. harness/ is checked on disk.
+// it). This runs once under the caller's build settings and once per
+// platform and set of custom build tags (configs), so a file behind a GOOS,
+// a tag, or several of them is checked too, and a file that none of these
+// builds is reported. harness/ is checked on disk.
 //
 // The test walks the whole module itself, so a new file anywhere changes its
 // cache key and `go test` never reports a stale pass.
@@ -23,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -32,6 +35,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -107,43 +111,307 @@ func check(root string) ([]string, error) {
 		}
 	}
 
-	if err := walkModule(root); err != nil {
-		return nil, err
-	}
-	msgs, err := checkBuild(root)
+	files, err := walkModule(root)
 	if err != nil {
 		return nil, err
 	}
-	out = append(out, msgs...)
+	seen := map[string]bool{}
+	built := map[string]bool{} // files checked, and the directories of packages listed
+	ran := map[string]bool{}
+	// The tags of a hidden package count only once some config lists it, and
+	// they may make more configs list more: run until the tags settle.
+	tags := tagsOf(files, built)
+	for {
+		cfgs, err := configs(root, tags)
+		if err != nil {
+			return nil, err
+		}
+		for _, cfg := range cfgs {
+			key := fmt.Sprint(cfg.set, cfg)
+			if ran[key] {
+				continue
+			}
+			ran[key] = true
+			msgs, err := checkBuild(root, cfg, built)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range msgs {
+				if !seen[m] {
+					seen[m] = true
+					if l := cfg.String(); l != "" {
+						m += " [" + l + "]"
+					}
+					out = append(out, m)
+				}
+			}
+		}
+		next := tagsOf(files, built)
+		if strings.Join(next, ",") == strings.Join(tags, ",") {
+			break
+		}
+		tags = next
+	}
+	// Every file the go tool could build must have been checked in some
+	// config; one that never was is reported, not passed.
+	for _, f := range files {
+		if !built[f.path] && f.inBuild(built) {
+			out = append(out, fmt.Sprintf("%s: built under none of the settings archtest checks (the caller's, and %s with every set of the tags %v), so its rules were not checked. Add the GOOS/GOARCH it needs to platforms in internal/archtest/deps_test.go, or change its build constraint.", f.path, platformList(), tags))
+		}
+	}
 	sort.Strings(out)
 	return out, nil
 }
 
-// walkModule reads every directory and Go file of the module. The go test
-// cache keys a test to the files and directories it opens, and the go list
-// child process does not count, so without this a new file would leave a
-// stale "(cached)" pass.
-func walkModule(root string) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+func platformList() string {
+	var l []string
+	for _, pl := range platforms {
+		l = append(l, pl[0]+"/"+pl[1])
+	}
+	return strings.Join(l, ", ")
+}
+
+// buildConfig is one way the go tool may build the module. The zero value is
+// the caller's own settings (GOOS, GOARCH, GOFLAGS from the environment).
+type buildConfig struct {
+	set          bool // false: the caller's settings
+	GOOS, GOARCH string
+	Tags         []string
+}
+
+func (c buildConfig) String() string {
+	if !c.set {
+		return ""
+	}
+	l := "GOOS=" + c.GOOS + " GOARCH=" + c.GOARCH
+	if len(c.Tags) > 0 {
+		l += " -tags " + strings.Join(c.Tags, ",")
+	}
+	return l
+}
+
+// platforms are checked besides the caller's settings. 386 is there for its sizes.
+var platforms = [][2]string{
+	{"linux", "amd64"}, {"linux", "386"}, {"windows", "amd64"}, {"darwin", "arm64"},
+}
+
+// maxTags bounds the tag sets: every subset of the custom tags is checked on
+// every platform, 2^n runs each.
+const maxTags = 4
+
+// configs: the caller's settings, then every platform with every subset of
+// the custom tags, so a file that needs a GOOS and a tag, or two tags, is
+// checked too.
+func configs(root string, tags []string) ([]buildConfig, error) {
+	if len(tags) > maxTags {
+		return nil, fmt.Errorf("the module uses %d custom build tags (%s); archtest checks every combination and allows at most %d. Merge tags, or change maxTags and accept the longer run", len(tags), strings.Join(tags, ", "), maxTags)
+	}
+	cfgs := []buildConfig{{}}
+	for _, pl := range platforms {
+		for mask := 0; mask < 1<<len(tags); mask++ {
+			var set []string
+			for i, t := range tags {
+				if mask&(1<<i) != 0 {
+					set = append(set, t)
+				}
+			}
+			cfgs = append(cfgs, buildConfig{set: true, GOOS: pl[0], GOARCH: pl[1], Tags: set})
+		}
+	}
+	return cfgs, nil
+}
+
+// platformWords are the build words that -tags cannot turn on: every GOOS
+// and GOARCH the toolchain knows, and cgo, gc and gccgo. Any other word
+// (purego, race, ...) is a tag the configs try.
+func platformWords(root string) (map[string]bool, error) {
+	cmd := exec.Command("go", "tool", "dist", "list")
+	cmd.Dir = root
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go tool dist list: %v", err)
+	}
+	known := map[string]bool{"unix": true, "cgo": true, "gc": true, "gccgo": true}
+	for _, l := range strings.Fields(string(raw)) {
+		goos, goarch, _ := strings.Cut(l, "/")
+		known[goos], known[goarch] = true, true
+	}
+	return known, nil
+}
+
+// moduleFile is a Go file the go tool could build into a package of the
+// module. hidden: in a directory ./... leaves out ("_x", ".x", testdata);
+// such a package is built only when something imports it.
+type moduleFile struct {
+	path   string // slash path from root
+	hidden bool
+	tags   []string // the custom tags its constraint uses
+}
+
+// inBuild: the file's package is one the go tool builds: not hidden, or
+// listed by some config (built holds the directories of listed packages).
+func (f moduleFile) inBuild(built map[string]bool) bool {
+	return !f.hidden || built[path.Dir(f.path)+"/"]
+}
+
+// tagsOf: the custom tags of the files whose package is built.
+func tagsOf(files []moduleFile, built map[string]bool) []string {
+	found := map[string]bool{}
+	for _, f := range files {
+		if f.inBuild(built) {
+			for _, t := range f.tags {
+				found[t] = true
+			}
+		}
+	}
+	var tags []string
+	for t := range found {
+		tags = append(tags, t)
+	}
+	sort.Strings(tags)
+	return tags
+}
+
+// walkModule reads every directory and Go file of the module. It returns the
+// files the go tool could build (no test file, nothing in a nested module or
+// under harness/, no file whose name starts with "_" or ".", and no file
+// whose constraint holds only with the "ignore" tag), and the custom tags
+// their constraints use, //go:build and the older // +build alike.
+//
+// Reading every file here is also what keys the go test cache to the module:
+// the go list child process does not count, so without it a new file would
+// leave a stale "(cached)" pass.
+func walkModule(root string) (files []moduleFile, err error) {
+	known, err := platformWords(root)
+	if err != nil {
+		return nil, err
+	}
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && path != root && d.Name() == ".git" {
-			return filepath.SkipDir
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if p == root {
+				return nil
+			}
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(p, "go.mod")); err == nil {
+				return filepath.SkipDir // another module
+			}
+			return nil
 		}
-		if !d.IsDir() && strings.HasSuffix(path, ".go") {
-			_, err = os.ReadFile(path)
+		if !strings.HasSuffix(p, ".go") {
+			return nil
 		}
-		return err
+		src, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		name := path.Base(rel)
+		if strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || under(rel, noGoIn) {
+			return nil
+		}
+		expr := fileConstraint(src)
+		if expr != nil && !satisfiable(expr, "ignore") {
+			return nil // a //go:build ignore file: never built
+		}
+		f := moduleFile{path: rel, hidden: skippedByGo(path.Dir(rel))}
+		if expr != nil {
+			found := map[string]bool{}
+			expr.Eval(func(tag string) bool {
+				if !known[tag] && tag != "ignore" && !strings.HasPrefix(tag, "go1.") && !found[tag] {
+					found[tag] = true
+					f.tags = append(f.tags, tag)
+				}
+				return false
+			})
+		}
+		files = append(files, f)
+		return nil
 	})
+	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+	return files, err
 }
 
-// checkBuild checks the module as the go tool builds it with the caller's
-// build settings: GOOS, GOARCH and GOFLAGS (for example -tags) from the
-// environment apply to the go list it runs and to the type sizes.
-func checkBuild(root string) ([]string, error) {
+// satisfiable: some setting of the tags in e, with off held false, makes e
+// true. ("ignore" is a convention: no build turns it on.)
+func satisfiable(e constraint.Expr, off string) bool {
+	var vars []string
+	e.Eval(func(t string) bool {
+		if t != off {
+			vars = append(vars, t)
+		}
+		return false
+	})
+	if len(vars) > 16 {
+		return true // too many to try; count it as buildable
+	}
+	for mask := 0; mask < 1<<len(vars); mask++ {
+		on := map[string]bool{}
+		for i, v := range vars {
+			on[v] = mask&(1<<i) != 0
+		}
+		if e.Eval(func(t string) bool { return on[t] }) {
+			return true
+		}
+	}
+	return false
+}
+
+// skippedByGo: ./... leaves out directories that start with "_" or ".", and
+// testdata. rel is a directory, slash path from root.
+func skippedByGo(rel string) bool {
+	if rel == "." {
+		return false
+	}
+	for _, el := range strings.Split(rel, "/") {
+		if strings.HasPrefix(el, "_") || strings.HasPrefix(el, ".") || el == "testdata" {
+			return true
+		}
+	}
+	return false
+}
+
+// fileConstraint is the build constraint the go tool uses for src: its
+// //go:build line, else its // +build lines together, read from the header
+// before the package clause. Nil when there is none.
+func fileConstraint(src []byte) constraint.Expr {
+	var plus constraint.Expr
+	for _, line := range strings.Split(string(src), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "package ") {
+			break
+		}
+		switch {
+		case constraint.IsGoBuild(line):
+			if e, err := constraint.Parse(line); err == nil {
+				return e
+			}
+		case constraint.IsPlusBuild(line):
+			if e, err := constraint.Parse(line); err == nil {
+				if plus == nil {
+					plus = e
+				} else {
+					plus = &constraint.AndExpr{X: plus, Y: e}
+				}
+			}
+		}
+	}
+	return plus
+}
+
+// checkBuild checks the module as the go tool builds it under cfg. The
+// caller's environment (GOFLAGS included) always applies; a set cfg adds its
+// GOOS and GOARCH and an explicit -tags, which wins over any -tags in GOFLAGS.
+//
+// built gets the slash path (from root) of every file it checked.
+func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, error) {
 	var out []string
-	pkgs, err := goList(root)
+	pkgs, err := goList(root, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +426,11 @@ func checkBuild(root string) ([]string, error) {
 		}
 		return os.Open(p.Export)
 	}
-	arch, err := goEnv(root, "GOARCH")
-	if err != nil {
-		return nil, err
+	arch := cfg.GOARCH
+	if !cfg.set {
+		if arch, err = goEnv(root, "GOARCH"); err != nil {
+			return nil, err
+		}
 	}
 	sizes := types.SizesFor("gc", arch)
 
@@ -173,6 +443,14 @@ func checkBuild(root string) ([]string, error) {
 			continue
 		}
 		dir := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
+		for _, f := range append(append([]string(nil), p.GoFiles...), p.CgoFiles...) {
+			if rel, err := filepath.Rel(root, filepath.Join(p.Dir, f)); err == nil {
+				built[filepath.ToSlash(rel)] = true
+			}
+		}
+		if rel, err := filepath.Rel(root, p.Dir); err == nil {
+			built[filepath.ToSlash(rel)+"/"] = true // listed, so its files count
+		}
 		for _, im := range p.Imports {
 			if v := checkImport(dir, im, byPath[im].Standard); v != "" {
 				out = append(out, v)
@@ -198,9 +476,16 @@ func goEnv(root, name string) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
-func goList(root string) ([]listedPackage, error) {
-	cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-json", "./...")
+func goList(root string, cfg buildConfig) ([]listedPackage, error) {
+	args := []string{"list", "-e", "-export", "-deps", "-json"}
+	if cfg.set {
+		args = append(args, "-tags="+strings.Join(cfg.Tags, ","))
+	}
+	cmd := exec.Command("go", append(args, "./...")...)
 	cmd.Dir = root
+	if cfg.set {
+		cmd.Env = append(os.Environ(), "GOOS="+cfg.GOOS, "GOARCH="+cfg.GOARCH, "CGO_ENABLED=0")
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	raw, err := cmd.Output()
