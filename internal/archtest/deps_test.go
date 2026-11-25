@@ -111,35 +111,51 @@ func check(root string) ([]string, error) {
 		}
 	}
 
-	files, tags, err := walkModule(root)
-	if err != nil {
-		return nil, err
-	}
-	cfgs, err := configs(root, tags)
+	files, err := walkModule(root)
 	if err != nil {
 		return nil, err
 	}
 	seen := map[string]bool{}
 	built := map[string]bool{} // files checked, and the directories of packages listed
-	for _, cfg := range cfgs {
-		msgs, err := checkBuild(root, cfg, built)
+	ran := map[string]bool{}
+	// The tags of a hidden package count only once some config lists it, and
+	// they may make more configs list more: run until the tags settle.
+	tags := tagsOf(files, built)
+	for {
+		cfgs, err := configs(root, tags)
 		if err != nil {
 			return nil, err
 		}
-		for _, m := range msgs {
-			if !seen[m] {
-				seen[m] = true
-				if l := cfg.String(); l != "" {
-					m += " [" + l + "]"
+		for _, cfg := range cfgs {
+			key := fmt.Sprint(cfg.set, cfg)
+			if ran[key] {
+				continue
+			}
+			ran[key] = true
+			msgs, err := checkBuild(root, cfg, built)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range msgs {
+				if !seen[m] {
+					seen[m] = true
+					if l := cfg.String(); l != "" {
+						m += " [" + l + "]"
+					}
+					out = append(out, m)
 				}
-				out = append(out, m)
 			}
 		}
+		next := tagsOf(files, built)
+		if strings.Join(next, ",") == strings.Join(tags, ",") {
+			break
+		}
+		tags = next
 	}
 	// Every file the go tool could build must have been checked in some
 	// config; one that never was is reported, not passed.
 	for _, f := range files {
-		if !built[f.path] && (!f.hidden || built[path.Dir(f.path)+"/"]) {
+		if !built[f.path] && f.inBuild(built) {
 			out = append(out, fmt.Sprintf("%s: built under none of the settings archtest checks (the caller's, and %s with every set of the tags %v), so its rules were not checked. Add the GOOS/GOARCH it needs to platforms in internal/archtest/deps_test.go, or change its build constraint.", f.path, platformList(), tags))
 		}
 	}
@@ -229,6 +245,31 @@ func platformWords(root string) (map[string]bool, error) {
 type moduleFile struct {
 	path   string // slash path from root
 	hidden bool
+	tags   []string // the custom tags its constraint uses
+}
+
+// inBuild: the file's package is one the go tool builds: not hidden, or
+// listed by some config (built holds the directories of listed packages).
+func (f moduleFile) inBuild(built map[string]bool) bool {
+	return !f.hidden || built[path.Dir(f.path)+"/"]
+}
+
+// tagsOf: the custom tags of the files whose package is built.
+func tagsOf(files []moduleFile, built map[string]bool) []string {
+	found := map[string]bool{}
+	for _, f := range files {
+		if f.inBuild(built) {
+			for _, t := range f.tags {
+				found[t] = true
+			}
+		}
+	}
+	var tags []string
+	for t := range found {
+		tags = append(tags, t)
+	}
+	sort.Strings(tags)
+	return tags
 }
 
 // walkModule reads every directory and Go file of the module. It returns the
@@ -240,12 +281,11 @@ type moduleFile struct {
 // Reading every file here is also what keys the go test cache to the module:
 // the go list child process does not count, so without it a new file would
 // leave a stale "(cached)" pass.
-func walkModule(root string) (files []moduleFile, tags []string, err error) {
+func walkModule(root string) (files []moduleFile, err error) {
 	known, err := platformWords(root)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	found := map[string]bool{}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -279,23 +319,22 @@ func walkModule(root string) (files []moduleFile, tags []string, err error) {
 		if expr != nil && !satisfiable(expr, "ignore") {
 			return nil // a //go:build ignore file: never built
 		}
-		files = append(files, moduleFile{rel, skippedByGo(path.Dir(rel))})
+		f := moduleFile{path: rel, hidden: skippedByGo(path.Dir(rel))}
 		if expr != nil {
+			found := map[string]bool{}
 			expr.Eval(func(tag string) bool {
-				if !known[tag] && tag != "ignore" && !strings.HasPrefix(tag, "go1.") {
+				if !known[tag] && tag != "ignore" && !strings.HasPrefix(tag, "go1.") && !found[tag] {
 					found[tag] = true
+					f.tags = append(f.tags, tag)
 				}
 				return false
 			})
 		}
+		files = append(files, f)
 		return nil
 	})
-	for t := range found {
-		tags = append(tags, t)
-	}
-	sort.Strings(tags)
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	return files, tags, err
+	return files, err
 }
 
 // satisfiable: some setting of the tags in e, with off held false, makes e

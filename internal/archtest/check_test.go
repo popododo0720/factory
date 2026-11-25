@@ -163,6 +163,20 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/runner/e_test.go": "//go:build t5\n\npackage runner\n",
 			"tools/gen.go":              "//go:build ignore\n\npackage main\n",
 			runner:                      "package runner\n"}, ""},
+		{"many tags in an underscore package nobody imports", map[string]string{
+			"internal/_old/a.go": "//go:build t1\n\npackage old\n",
+			"internal/_old/b.go": "//go:build t2\n\npackage old\n",
+			"internal/_old/c.go": "//go:build t3\n\npackage old\n",
+			"internal/_old/d.go": "//go:build t4\n\npackage old\n",
+			"internal/_old/e.go": "//go:build t5\n\npackage old\n",
+			runner:               "package runner\n"}, ""},
+		{"an underscore package imported only under a tag", map[string]string{
+			"internal/_adapter/a.go": "package adapter\n",
+			"internal/_adapter/d.go": "//go:build extra\n\npackage adapter\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			"internal/runner/use.go": "//go:build desktop\n\npackage runner\n\nimport _ \"" + module + "/internal/_adapter\"\n",
+			runner:                   "package runner\n",
+			"cmd/factoryd/main.go":   useRunner},
+			"-tags desktop,extra"},
 		{"an underscore package nobody imports", map[string]string{
 			"internal/_old/o.go": "//go:build desktop\n\npackage old\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
 			runner:               "package runner\n"}, ""},
