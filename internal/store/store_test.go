@@ -1,14 +1,22 @@
 package store
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
+
+	"github.com/popododo0720/factory/internal/domain"
 )
 
 func open(t *testing.T, path string) *Store {
@@ -19,6 +27,217 @@ func open(t *testing.T, path string) *Store {
 	}
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+
+var t0 = time.Date(2026, 11, 25, 10, 0, 0, 123456789, time.UTC)
+
+// recs builds adapter records with seqs from..to.
+func recs(from, to int64) []domain.Event {
+	var out []domain.Event
+	for seq := from; seq <= to; seq++ {
+		out = append(out, domain.Event{Turn: "tu_1", Seq: seq, At: t0.Add(time.Duration(seq) * time.Second),
+			Type: "step_start", Payload: json.RawMessage(fmt.Sprintf(`{"step":%d}`, seq))})
+	}
+	return out
+}
+
+func all(t *testing.T, s *Store) []domain.Event {
+	t.Helper()
+	evs, err := s.EventsAfter(context.Background(), 0, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return evs
+}
+
+func appendOK(t *testing.T, s *Store, agent domain.AgentID, run domain.PodRunID, evs []domain.Event, want int64) {
+	t.Helper()
+	got, err := s.AppendAdapterEvents(context.Background(), agent, run, evs)
+	if err != nil || got != want {
+		t.Fatalf("append %d records: acked %d, %v; want %d", len(evs), got, err, want)
+	}
+}
+
+func TestAdapterRecordsRoundTrip(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "f.db"))
+	appendOK(t, s, "ag_1", "run_1", recs(1, 2), 2)
+	evs := all(t, s)
+	if len(evs) != 2 {
+		t.Fatalf("got %d records", len(evs))
+	}
+	e := evs[1]
+	if e.ID <= evs[0].ID || e.Agent != "ag_1" || e.Turn != "tu_1" || e.Source != domain.SourceAdapter ||
+		e.PodRun != "run_1" || e.Seq != 2 || !e.At.Equal(t0.Add(2*time.Second)) || e.Type != "step_start" || string(e.Payload) != `{"step":2}` {
+		t.Errorf("got %+v", e)
+	}
+	if key, ok := e.ReplayKey(); !ok || key != (domain.ReplayKey{Agent: "ag_1", PodRun: "run_1", Seq: 2}) {
+		t.Errorf("replay key %+v %v", key, ok)
+	}
+	if after, _ := s.EventsAfter(context.Background(), evs[0].ID, 10); len(after) != 1 || after[0].ID != e.ID {
+		t.Errorf("EventsAfter(first id) = %+v", after)
+	}
+}
+
+// A runner resends its spool after a reconnect: replays are skipped, new
+// records are added once, and a gap stores nothing.
+func TestReplayIsDeduplicated(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "f.db"))
+	appendOK(t, s, "ag_1", "run_1", recs(1, 3), 3)
+	appendOK(t, s, "ag_1", "run_1", recs(1, 3), 3) // full replay
+	appendOK(t, s, "ag_1", "run_1", recs(2, 5), 5) // overlap
+	appendOK(t, s, "ag_1", "run_1", nil, 5)        // nothing new: tells the acked seq
+	if _, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_1", recs(7, 8)); !errors.Is(err, ErrSeqGap) {
+		t.Errorf("gap: err %v, want ErrSeqGap", err)
+	}
+	// Another pod run and another agent count from 1 on their own.
+	appendOK(t, s, "ag_1", "run_2", recs(1, 2), 2)
+	appendOK(t, s, "ag_2", "run_1", recs(1, 1), 1)
+
+	seen := map[domain.ReplayKey]int{}
+	for _, e := range all(t, s) {
+		k, _ := e.ReplayKey()
+		seen[k]++
+	}
+	if len(seen) != 8 {
+		t.Errorf("stored %d distinct records, want 8: %v", len(seen), seen)
+	}
+	for k, n := range seen {
+		if n != 1 {
+			t.Errorf("%+v stored %d times", k, n)
+		}
+	}
+}
+
+func TestBadBatchesStoreNothing(t *testing.T) {
+	s := open(t, filepath.Join(t.TempDir(), "f.db"))
+	noType := recs(1, 1)
+	noType[0].Type = ""
+	tooLate := recs(1, 1)
+	tooLate[0].At = time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC) // beyond int64 nanoseconds
+	for _, tc := range []struct {
+		name string
+		evs  []domain.Event
+		gap  bool
+	}{
+		{"seq 0", recs(0, 1), false},
+		{"not contiguous", []domain.Event{recs(1, 1)[0], recs(3, 3)[0]}, true},
+		{"repeated in batch", []domain.Event{recs(1, 1)[0], recs(1, 1)[0]}, true},
+		{"no type", noType, false},
+		{"time out of range", tooLate, false},
+		{"gap from start", recs(2, 3), true},
+	} {
+		_, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_1", tc.evs)
+		if err == nil || errors.Is(err, ErrSeqGap) != tc.gap {
+			t.Errorf("%s: err %v, want ErrSeqGap %v", tc.name, err, tc.gap)
+		}
+	}
+	// After an ack, a gap inside a batch is the same error as at its start.
+	appendOK(t, s, "ag_1", "run_9", recs(1, 1), 1)
+	if _, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_9", []domain.Event{recs(2, 2)[0], recs(4, 4)[0]}); !errors.Is(err, ErrSeqGap) {
+		t.Errorf("gap 2,4 after ack 1: err %v, want ErrSeqGap", err)
+	}
+	if _, err := s.AppendAdapterEvents(context.Background(), "", "run_1", recs(1, 1)); err == nil {
+		t.Error("no agent: no error")
+	}
+	if n := len(all(t, s)); n != 1 {
+		t.Errorf("stored %d records, want only run_9 seq 1", n)
+	}
+}
+
+// crashChildEnv makes the test binary a writer that appends batches forever
+// and prints each acked seq; TestKilledServerLosesNoAckedRecord kills it.
+const crashChildEnv = "STORE_TEST_CRASH_CHILD_DB"
+
+func TestMain(m *testing.M) {
+	if path := os.Getenv(crashChildEnv); path != "" {
+		s, err := Open(context.Background(), path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		w := bufio.NewWriter(os.Stdout)
+		// Past seq 1000, stop for good inside the write transaction, after
+		// the batch's first insert and before its commit, and say so.
+		testHookAfterInsert = func(seq int64) {
+			if seq > 1000 && seq%5 == 1 {
+				fmt.Fprintln(w, "mid")
+				w.Flush()
+				time.Sleep(time.Hour)
+			}
+		}
+		for next := int64(1); ; next += 5 {
+			acked, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_1", recs(next, next+4))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			fmt.Fprintln(w, acked)
+			w.Flush()
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// Kill the server process mid-write: every seq it acknowledged is on disk
+// after a restart, and the runner's resend of everything stores each record
+// exactly once (build step 2: no records missing after a server restart).
+func TestKilledServerLosesNoAckedRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.db")
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), crashChildEnv+"="+path)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Every seq the writer printed was acknowledged. "mid" means it is
+	// stopped inside a write transaction with an insert not yet committed.
+	var acked int64
+	mid := false
+	sc := bufio.NewScanner(out)
+	deadline := time.AfterFunc(30*time.Second, func() { cmd.Process.Kill() })
+	for !mid && sc.Scan() {
+		if sc.Text() == "mid" {
+			mid = true
+			break
+		}
+		if acked, err = strconv.ParseInt(sc.Text(), 10, 64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline.Stop()
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait()
+	if !mid || acked != 1000 {
+		t.Fatalf("writer did not stop mid-transaction after ack 1000: mid %v, acked %d", mid, acked)
+	}
+
+	s := open(t, path)
+	stored, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exactly the acked records: none lost, nothing of the open batch kept.
+	if n := len(all(t, s)); stored != acked || int64(n) != acked {
+		t.Fatalf("after the kill: acked %d, stored seq up to %d in %d records", acked, stored, n)
+	}
+	// The runner resends its whole spool, plus records the server never saw.
+	appendOK(t, s, "ag_1", "run_1", recs(1, stored+10), stored+10)
+	evs := all(t, s)
+	if int64(len(evs)) != stored+10 {
+		t.Fatalf("stored %d records, want %d", len(evs), stored+10)
+	}
+	for i, e := range evs {
+		if e.Seq != int64(i)+1 {
+			t.Fatalf("record %d has seq %d", i, e.Seq)
+		}
+	}
+	t.Logf("killed mid-transaction after ack %d; %d on disk after restart", acked, stored)
 }
 
 // insertAdapter adds adapter record seq of ag_1/run_1 the way the store
