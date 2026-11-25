@@ -1,0 +1,50 @@
+# Helm chart values SKETCH (charts/factory/values.yaml). Example values only.
+# This file is the single place for install-time settings and harness
+# registration. Agents are NOT declared here: they live in the server and are
+# created through the API, CLI or UI.
+
+server:
+  image: ghcr.io/EXAMPLE-ORG/factoryd:0.1        # example name
+  storage:
+    size: 20Gi                                   # SQLite + blobs (screenshots)
+    storageClass: ""                             # cluster default
+  # How clients outside the cluster (desktop app, phone, CLI) reach the server.
+  # Only the API port is exposed; the runner port stays inside the cluster.
+  publicURL: https://factory.EXAMPLE.com         # example; printed into pairing links
+  ingress:
+    enabled: false                               # false = you expose the API port yourself (VPN, tailnet, port-forward)
+    className: ""
+    host: factory.EXAMPLE.com                    # example
+    tlsSecretName: ""                            # required when enabled: the chart refuses to render without TLS
+
+agents:
+  namespace: factory-agents
+  runtimeClass: kata                             # every pod the server creates is a Kata microVM
+  runnerImage: ghcr.io/EXAMPLE-ORG/factory-runner:0.1
+  workspaceSize: 10Gi
+  secretLabel: factory.example/agent-secret      # only Secrets with this label may be granted
+  limits:
+    maxRunningPods: 6                            # example; measure on the real node first
+    maxAlwaysOnPods: 3                           # must be below maxRunningPods
+    maxDepth: 3
+    maxChildren: 8
+    sleepAfterIdle: 10m                          # on_demand pods only
+
+harnesses:
+  # The one harness the chart ships. Built only on the public spec, like any plugin.
+  pi:
+    image: ghcr.io/EXAMPLE-ORG/factory-pi:0.1    # Ubuntu LTS desktop image: virtual display, XFCE, browser, pi
+    adapter: ["node", "/opt/pi-adapter/main.js"]
+    login:
+      volumePath: /login                         # keeper pod only; pi's config dir there (PI_CODING_AGENT_DIR=/login)
+      command: ["pi"]                            # human runs /login inside the keeper pod
+      keeper: ["node", "/opt/pi-adapter/keeper.js"]   # refreshes the login, prints a short-lived token (no refresh token)
+      deliverTo: /run/factory/credential.json    # agent pods: where the current token is written
+    egress: ["*"]                                # desktop + browser need the public web; cluster-internal stays blocked
+
+  # A user-added plugin. The chart and the core contain nothing about Claude Code:
+  # the user builds the image (CLI + adapter) and adds these lines.
+  # claude-code:
+  #   image: ghcr.io/EXAMPLE-USER/factory-claude-code:1
+  #   adapter: ["/usr/local/bin/claude-adapter"]
+  #   egress: ["api.anthropic.com", "claude.ai"]
