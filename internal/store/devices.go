@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -11,11 +12,15 @@ import (
 )
 
 // Paired devices and one-time pairing codes (rationale 4-7). Only hashes of
-// device tokens and codes are stored: a 32-byte digest the caller computes
-// (internal/api). The schema refuses anything else, so a raw token cannot be
-// stored by mistake. The rules (who may issue a code, ten minutes, locking
-// after wrong codes) are internal/api's; this file keeps the state and writes
-// each change and its server record in one transaction.
+// device tokens and codes are stored. Hashing is the caller's job
+// (internal/api): the schema can only check that a value is a 32-byte BLOB,
+// which a raw code or token of another length or type is not, but it cannot
+// tell a digest from 32 raw bytes. The rules (who may issue a code, ten
+// minutes, locking after wrong codes) are internal/api's too. This file keeps
+// the state and writes each change with its server record in one
+// transaction. The store decides that record's type, source, time and scope
+// (no agent, no turn); the caller gives only the payload, which is a wire
+// type internal/api owns.
 const devicesSchema = `
 CREATE TABLE IF NOT EXISTS devices (
 	id         TEXT    PRIMARY KEY CHECK (id <> ''),
@@ -51,7 +56,7 @@ func (s *Store) AddPairingCode(ctx context.Context, codeHash []byte, expiresAt t
 		return fmt.Errorf("store: code hash has %d bytes, want %d", len(codeHash), HashLen)
 	}
 	if !storable(expiresAt) || !storable(now) {
-		return errors.New("store: times must be set and within 1678-2262")
+		return errTime
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -69,18 +74,22 @@ func (s *Store) AddPairingCode(ctx context.Context, codeHash []byte, expiresAt t
 }
 
 // PairDevice uses up a pairing code and adds the device with its token hash,
-// in one transaction with its device_paired record. The code must be stored
-// and not expired at now; else the error is ErrCodeInvalid and nothing
-// changes, except that an expired code is removed. record builds that record from the device that issued the code
-// ("" for `factoryd pair`), so the payload stays internal/api's to write.
-// dev.ID must be new; dev.LastSeen is set to dev.CreatedAt.
+// in one transaction with its device_paired record at now. The code must be
+// stored and not expired at now; else the error is ErrCodeInvalid and nothing
+// changes, except that an expired code is removed. dev.ID must be new;
+// dev.LastSeen is set to dev.CreatedAt.
+//
+// payload builds the record's payload from the device that issued the code
+// ("" for `factoryd pair`). It runs inside the write transaction, which holds
+// the store's only connection: it must only encode, never call the store,
+// and return a JSON value. An error or invalid JSON aborts the pairing.
 func (s *Store) PairDevice(ctx context.Context, codeHash []byte, now time.Time, dev domain.Device, tokenHash []byte,
-	record func(issuedBy domain.DeviceID) (domain.Event, error)) error {
+	payload func(issuedBy domain.DeviceID) (json.RawMessage, error)) error {
 	if len(codeHash) != HashLen || len(tokenHash) != HashLen {
 		return fmt.Errorf("store: hashes must have %d bytes", HashLen)
 	}
 	if !storable(dev.CreatedAt) || !storable(now) {
-		return errors.New("store: times must be set and within 1678-2262")
+		return errTime
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -105,7 +114,7 @@ func (s *Store) PairDevice(ctx context.Context, codeHash []byte, now time.Time, 
 		}
 		return ErrCodeInvalid
 	}
-	rec, err := record(domain.DeviceID(issuedBy.String))
+	p, err := payload(domain.DeviceID(issuedBy.String))
 	if err != nil {
 		return err
 	}
@@ -113,7 +122,7 @@ func (s *Store) PairDevice(ctx context.Context, codeHash []byte, now time.Time, 
 		string(dev.ID), dev.Name, tokenHash, nanos(dev.CreatedAt), nanos(dev.CreatedAt)); err != nil {
 		return err
 	}
-	if err := insertServerRecord(ctx, tx, rec); err != nil {
+	if err := insertServerRecord(ctx, tx, domain.ServerDevicePaired, now, p); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -128,6 +137,9 @@ func (s *Store) DeviceByTokenHash(ctx context.Context, tokenHash []byte) (domain
 
 // TouchDevice records that the device was just used.
 func (s *Store) TouchDevice(ctx context.Context, id domain.DeviceID, now time.Time) error {
+	if !storable(now) {
+		return errTime
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE devices SET last_seen = ? WHERE id = ? AND last_seen < ?`, nanos(now), string(id), nanos(now))
 	return err
 }
@@ -151,9 +163,13 @@ func (s *Store) ListDevices(ctx context.Context) ([]domain.Device, error) {
 }
 
 // RevokeDevice marks the device revoked at now, in one transaction with its
-// device_revoked record. ErrNotFound for an unknown device. Revoking a
-// revoked device changes nothing and writes no record.
-func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.Time, rec domain.Event) error {
+// device_revoked record at now, whose payload the caller gives. ErrNotFound
+// for an unknown device. Revoking a revoked device changes nothing and writes
+// no record.
+func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.Time, payload json.RawMessage) error {
+	if !storable(now) {
+		return errTime
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -170,23 +186,21 @@ func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.T
 	if _, err := tx.ExecContext(ctx, `UPDATE devices SET revoked_at = ? WHERE id = ?`, nanos(now), string(id)); err != nil {
 		return err
 	}
-	if err := insertServerRecord(ctx, tx, rec); err != nil {
+	if err := insertServerRecord(ctx, tx, domain.ServerDeviceRevoked, now, payload); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// insertServerRecord writes one record of the server's own (SourceServer)
-// inside tx. Server records are never deduplicated.
-func insertServerRecord(ctx context.Context, tx *sql.Tx, e domain.Event) error {
-	if e.Source != domain.SourceServer || e.Type == "" || len(e.Payload) == 0 {
-		return fmt.Errorf("store: a server record needs source %q, a type, a time and a payload", domain.SourceServer)
+// insertServerRecord writes one server-level record (SourceServer, no agent,
+// no turn) of type typ at at, inside tx. Server records are never
+// deduplicated.
+func insertServerRecord(ctx context.Context, tx *sql.Tx, typ string, at time.Time, payload json.RawMessage) error {
+	if !json.Valid(payload) {
+		return fmt.Errorf("store: %s payload is not JSON", typ)
 	}
-	if !storable(e.At) {
-		return fmt.Errorf("store: server record time %s is not set or outside 1678-2262", e.At)
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, ?, 'server', ?, ?, ?)`,
-		string(e.Agent), string(e.Turn), e.At.UTC().UnixNano(), e.Type, []byte(e.Payload))
+	_, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', ?, ?, ?)`,
+		nanos(at), typ, []byte(payload))
 	return err
 }
 
@@ -214,6 +228,8 @@ func scanDevice(r scanner) (domain.Device, error) {
 }
 
 func nanos(t time.Time) int64 { return t.UTC().UnixNano() }
+
+var errTime = errors.New("store: times must be set and within 1678-2262")
 
 // storable: set, and int64 unix nanoseconds hold it exactly.
 func storable(t time.Time) bool { return !t.IsZero() && time.Unix(0, t.UnixNano()).Equal(t) }

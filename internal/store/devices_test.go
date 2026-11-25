@@ -16,10 +16,9 @@ var ctx = context.Background()
 
 func hash(s string) []byte { h := sha256.Sum256([]byte(s)); return h[:] }
 
-func paired(dev domain.DeviceID, at time.Time) func(domain.DeviceID) (domain.Event, error) {
-	return func(by domain.DeviceID) (domain.Event, error) {
-		p, _ := json.Marshal(map[string]string{"device": string(dev), "by": string(by)})
-		return domain.Event{Source: domain.SourceServer, At: at, Type: domain.ServerDevicePaired, Payload: p}, nil
+func paired(dev domain.DeviceID, _ time.Time) func(domain.DeviceID) (json.RawMessage, error) {
+	return func(by domain.DeviceID) (json.RawMessage, error) {
+		return json.Marshal(map[string]string{"device": string(dev), "by": string(by)})
 	}
 }
 
@@ -46,7 +45,7 @@ func TestPairDevice(t *testing.T) {
 	var gotBy domain.DeviceID = "unset"
 	rec := paired("dv_02", t0.Add(time.Minute))
 	err := s.PairDevice(ctx, hash("K7QD-2M9X"), t0.Add(time.Minute), device("dv_02", t0.Add(time.Minute)), hash("token-2"),
-		func(by domain.DeviceID) (domain.Event, error) { gotBy = by; return rec(by) })
+		func(by domain.DeviceID) (json.RawMessage, error) { gotBy = by; return rec(by) })
 	if err != nil || gotBy != "dv_01" {
 		t.Fatalf("pair: %v, issued by %q", err, gotBy)
 	}
@@ -55,8 +54,9 @@ func TestPairDevice(t *testing.T) {
 		t.Errorf("device %+v, %v", d, err)
 	}
 	evs := all(t, s)
+	// The store decides type, source, scope and time; the caller only the payload.
 	if len(evs) != 1 || evs[0].Source != domain.SourceServer || evs[0].Type != domain.ServerDevicePaired || evs[0].Agent != "" ||
-		string(evs[0].Payload) != `{"by":"dv_01","device":"dv_02"}` {
+		evs[0].Turn != "" || !evs[0].At.Equal(t0.Add(time.Minute)) || string(evs[0].Payload) != `{"by":"dv_01","device":"dv_02"}` {
 		t.Errorf("records %+v", evs)
 	}
 	if n := count(t, s, "pairing_codes"); n != 0 {
@@ -65,7 +65,7 @@ func TestPairDevice(t *testing.T) {
 	// A code from `factoryd pair` has no issuer.
 	s.AddPairingCode(ctx, hash("FIRST"), t0.Add(10*time.Minute), "", t0)
 	if err := s.PairDevice(ctx, hash("FIRST"), t0, device("dv_03", t0), hash("token-3"),
-		func(by domain.DeviceID) (domain.Event, error) { gotBy = by; return rec(by) }); err != nil || gotBy != "" {
+		func(by domain.DeviceID) (json.RawMessage, error) { gotBy = by; return rec(by) }); err != nil || gotBy != "" {
 		t.Errorf("factoryd pair code: %v, issued by %q", err, gotBy)
 	}
 }
@@ -119,13 +119,15 @@ func TestFailedPairingKeepsTheCode(t *testing.T) {
 	for name, try := range map[string]func() error{
 		"record fails": func() error {
 			return s.PairDevice(ctx, hash("B"), t0, device("dv_2", t0), hash("t2"),
-				func(domain.DeviceID) (domain.Event, error) { return domain.Event{}, boom })
+				func(domain.DeviceID) (json.RawMessage, error) { return nil, boom })
 		},
-		"bad record": func() error {
+		"payload not JSON": func() error {
 			return s.PairDevice(ctx, hash("B"), t0, device("dv_2", t0), hash("t2"),
-				func(domain.DeviceID) (domain.Event, error) {
-					return domain.Event{Source: domain.SourceAdapter, At: t0, Type: "x", Payload: []byte("{}")}, nil
-				})
+				func(domain.DeviceID) (json.RawMessage, error) { return json.RawMessage("{"), nil })
+		},
+		"no payload": func() error {
+			return s.PairDevice(ctx, hash("B"), t0, device("dv_2", t0), hash("t2"),
+				func(domain.DeviceID) (json.RawMessage, error) { return nil, nil })
 		},
 		"same device id": func() error {
 			return s.PairDevice(ctx, hash("B"), t0, device("dv_1", t0), hash("t2"), paired("dv_1", t0))
@@ -175,7 +177,7 @@ func TestRevokeDevice(t *testing.T) {
 	s := newStore(t)
 	s.AddPairingCode(ctx, hash("A"), t0.Add(time.Minute), "", t0)
 	s.PairDevice(ctx, hash("A"), t0, device("dv_1", t0), hash("t1"), paired("dv_1", t0))
-	revokedRec := domain.Event{Source: domain.SourceServer, At: t0.Add(time.Hour), Type: domain.ServerDeviceRevoked, Payload: []byte(`{"device":"dv_1"}`)}
+	revokedRec := json.RawMessage(`{"device":"dv_1"}`)
 	if err := s.RevokeDevice(ctx, "dv_1", t0.Add(time.Hour), revokedRec); err != nil {
 		t.Fatal(err)
 	}
@@ -189,8 +191,12 @@ func TestRevokeDevice(t *testing.T) {
 	if err := s.RevokeDevice(ctx, "dv_9", t0, revokedRec); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unknown device: %v", err)
 	}
+	if err := s.RevokeDevice(ctx, "dv_1", t0, json.RawMessage("nope")); err != nil {
+		t.Errorf("revoking a revoked device: %v", err)
+	}
 	evs := all(t, s)
-	if len(evs) != 2 || evs[1].Type != domain.ServerDeviceRevoked {
+	if len(evs) != 2 || evs[1].Type != domain.ServerDeviceRevoked || evs[1].Source != domain.SourceServer || evs[1].Agent != "" ||
+		evs[1].Turn != "" || !evs[1].At.Equal(t0.Add(time.Hour)) || string(evs[1].Payload) != `{"device":"dv_1"}` {
 		t.Errorf("records %+v, want paired then one revoked", evs)
 	}
 	if d, _ := s.DeviceByTokenHash(ctx, hash("t1")); !d.RevokedAt.Equal(t0.Add(time.Hour)) {
@@ -211,7 +217,7 @@ func TestListAndTouchDevices(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.RevokeDevice(ctx, "dv_b", t0.Add(time.Hour), domain.Event{Source: domain.SourceServer, At: t0.Add(time.Hour), Type: domain.ServerDeviceRevoked, Payload: []byte(`{}`)})
+	s.RevokeDevice(ctx, "dv_b", t0.Add(time.Hour), json.RawMessage(`{}`))
 	if err := s.TouchDevice(ctx, "dv_a", t0.Add(3*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -219,5 +225,32 @@ func TestListAndTouchDevices(t *testing.T) {
 	ds, err := s.ListDevices(ctx)
 	if err != nil || len(ds) != 2 || ds[0].ID != "dv_b" || ds[0].RevokedAt == nil || ds[1].ID != "dv_a" || !ds[1].LastSeen.Equal(t0.Add(3*time.Hour)) {
 		t.Errorf("devices %+v, %v", ds, err)
+	}
+}
+
+// Every write checks its times before turning them into nanoseconds.
+func TestTimesOutOfRangeAreRefused(t *testing.T) {
+	s := newStore(t)
+	s.AddPairingCode(ctx, hash("A"), t0.Add(time.Minute), "", t0)
+	s.PairDevice(ctx, hash("A"), t0, device("dv_1", t0), hash("t1"), paired("dv_1", t0))
+	late := time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := s.TouchDevice(ctx, "dv_1", late); err == nil {
+		t.Error("touch in 2500 accepted")
+	}
+	if err := s.RevokeDevice(ctx, "dv_1", late, json.RawMessage(`{}`)); err == nil {
+		t.Error("revoke in 2500 accepted")
+	}
+	if err := s.AddPairingCode(ctx, hash("B"), late, "", t0); err == nil {
+		t.Error("code expiring in 2500 accepted")
+	}
+	if d, _ := s.DeviceByTokenHash(ctx, hash("t1")); d.RevokedAt != nil || !d.LastSeen.Equal(t0) {
+		t.Errorf("device changed: %+v", d)
+	}
+	// A failed revoke wrote nothing, and a bad payload aborts a good revoke.
+	if err := s.RevokeDevice(ctx, "dv_1", t0, json.RawMessage("{")); err == nil {
+		t.Error("revoke with a payload that is not JSON accepted")
+	}
+	if d, _ := s.DeviceByTokenHash(ctx, hash("t1")); d.RevokedAt != nil || len(all(t, s)) != 1 {
+		t.Errorf("revoke left state behind: %+v", d)
 	}
 }
