@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Single-line rules: one line on its own, without the turn around it.
@@ -171,7 +172,10 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 		if err := json.Unmarshal(v, &f); err != nil {
 			return "is not a number that fits in a double: " + clip(string(v))
 		}
-		if f < 0 {
+		// -1e-500 reads as -0: look at the literal, not only the value.
+		// -0 itself is zero and fine.
+		mant, _, _ := strings.Cut(strings.ToLower(string(v)), "e")
+		if f < 0 || strings.HasPrefix(mant, "-") && strings.ContainsAny(mant, "123456789") {
 			return "is negative: " + clip(string(v))
 		}
 	case kBool:
