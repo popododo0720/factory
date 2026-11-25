@@ -121,7 +121,7 @@ func TestImportsOnlyStdlib(t *testing.T) {
 
 // validate is a small JSON Schema evaluator for the keywords the schema
 // files use: $ref (local), oneOf, allOf, if/then, type, const, enum,
-// minLength, pattern, minimum, required, properties, additionalProperties: false.
+// minLength, pattern, not, minimum, required, properties, additionalProperties: false.
 func validate(root, s map[string]any, v any) bool {
 	if ref, ok := s["$ref"].(string); ok {
 		def := root["$defs"].(map[string]any)[strings.TrimPrefix(ref, "#/$defs/")].(map[string]any)
@@ -188,10 +188,19 @@ func validate(root, s map[string]any, v any) bool {
 		}
 	}
 	if p, ok := s["pattern"].(string); ok {
-		// The schema's patterns use only syntax that RE2 and ECMA-262 read alike.
-		if str, isStr := v.(string); isStr && !regexp.MustCompile(p).MatchString(str) {
-			return false
+		// Read a pattern as the most lenient common reader does: Python's re
+		// also matches $ before a final newline. A schema that is right under
+		// that reading is right under RE2 and ECMA-262 too.
+		if str, isStr := v.(string); isStr {
+			re := regexp.MustCompile(p)
+			trimmed, nl := strings.CutSuffix(str, "\n")
+			if !re.MatchString(str) && !(nl && re.MatchString(trimmed)) {
+				return false
+			}
 		}
+	}
+	if not, ok := s["not"].(map[string]any); ok && validate(root, not, v) {
+		return false
 	}
 	if r := rat(v); r != nil {
 		if m := rat(s["minimum"]); m != nil && r.Cmp(m) < 0 {

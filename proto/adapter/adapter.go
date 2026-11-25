@@ -25,13 +25,14 @@ const MaxInt = 1<<53 - 1
 
 // MaxIDLen is the longest turn_id or session_id, in bytes. With the
 // characters ValidID allows, bytes, code points and UTF-16 units agree, and
-// an id stays below the 255-byte file name limit with room for a suffix.
+// an id stays below the usual 255-byte file name limit with room for a suffix.
 const MaxIDLen = 128
 
 // ValidID reports whether s is a valid turn_id or session_id (SPEC.md
 // section 3): 1 to MaxIDLen ASCII letters, digits, '.', '_' or '-', the
-// first a letter or digit. The runner sends only such ids; an adapter may
-// use one as a file name as it is.
+// first a letter or digit. The runner sends only such ids. An id has no path
+// separator, but it may still be a reserved name or differ from another only
+// in case (SPEC.md section 3).
 func ValidID(s string) bool {
 	if len(s) == 0 || len(s) > MaxIDLen {
 		return false

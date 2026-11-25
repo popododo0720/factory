@@ -176,8 +176,8 @@ func (c *checker) log(prefix string, b []byte) {
 
 func (c *checker) script(argv []string) {
 	word := codeWord()
-	// Session A and turn 2 use ids of the longest allowed length (SPEC.md
-	// section 3).
+	// Session A, turn 2 and the abort turns 3 (also in their abort command)
+	// use ids of the longest allowed length (SPEC.md section 3).
 	sessA, sessB, sessC := maxID("sess-"+randHex(4)+"-"), "sess-"+randHex(4), "sess-"+randHex(4)
 	instr := func(n int) string { return fmt.Sprintf("conformance-instructions-%s-%d", randHex(4), n) }
 	m := c.opt.Models
@@ -212,7 +212,7 @@ func (c *checker) script(argv []string) {
 	// abortTries attempts fails.
 	var tried []string
 	for i := range abortTries {
-		t3 := Command{Type: CmdTurn, TurnID: fmt.Sprintf("turn-3.%d", i+1), SessionID: fmt.Sprintf("%s-%d", sessB, i+1),
+		t3 := Command{Type: CmdTurn, TurnID: maxID(fmt.Sprintf("turn-3.%d-", i+1)), SessionID: maxID(fmt.Sprintf("%s-%d-", sessB, i+1)),
 			Model: m[0], Instructions: instr(3), Input: "Write a 3000-word essay on the history of bridges."}
 		r, ok := c.runTurn(p, t3, true)
 		if !ok {

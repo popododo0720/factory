@@ -65,7 +65,10 @@
     "id": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
-      "description": "1 to 128 characters: ASCII letters, digits, '.', '_' and '-', starting with a letter or digit. Set by the runner; see SPEC.md section 3."
+      "not": {
+        "pattern": "[^A-Za-z0-9._-]"
+      },
+      "description": "1 to 128 characters: ASCII letters, digits, '.', '_' and '-', starting with a letter or digit. Set by the runner; see SPEC.md section 3. The 'not' clause keeps readers whose $ also matches before a final newline (Python re) from accepting \"a\\n\"."
     }
   }
 }

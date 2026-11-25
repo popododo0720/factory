@@ -301,7 +301,9 @@ func (a *fake) remember(session, input string) ([]string, error) {
 	case "session-elsewhere": // in the workspace, not FACTORY_SESSION_DIR
 		dir = "."
 	}
-	// A valid session_id is a safe file name as it is (SPEC.md section 3).
+	// A valid session_id has no path separator and fits a file name (SPEC.md
+	// section 3). The ids adapter-test sends are lowercase and not reserved
+	// names, so this test adapter uses them as they are; a real one hashes.
 	name := session
 	if *breakMode == "hex-session-file" { // hex doubles a 128-byte id past the 255-byte name limit
 		name = hex.EncodeToString([]byte(session))
