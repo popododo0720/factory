@@ -261,6 +261,41 @@ func TestPairingLink(t *testing.T) {
 	}
 }
 
+func TestCheckPublicURL(t *testing.T) {
+	for _, ok := range []string{"", "https://f.example", "https://f.example/", "http://10.0.0.5:8080", "https://f.example/sub/", "HTTPS://f.example"} {
+		if err := CheckPublicURL(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"f.example", "//f.example", "ftp://f.example", "https:f.example", "https://", "https://:443", "/sub",
+		"https://f.example/?a=b", "https://f.example?", "https://f.example/#x", "https://f.example#",
+		"https://u:p@f.example", "https://u@f.example", "https://f.example/a b", "https://f.example/\x00", "https://f.éxample",
+	} {
+		if err := CheckPublicURL(bad); err == nil {
+			t.Errorf("%q: accepted", bad)
+		}
+	}
+}
+
+// Every 401 names the scheme to use (RFC 9110 §11.6.1); no other answer does.
+func TestUnauthorizedSaysBearer(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	for _, req := range [][]string{nil, {"Authorization", "Bearer nope"}, {"Authorization", "Basic x"}} {
+		resp := c.do("GET", "/api/v1/devices", "", req...)
+		failure(t, resp, http.StatusUnauthorized, wire.ErrUnauthenticated)
+		if got := resp.Header.Get("WWW-Authenticate"); got != "Bearer" {
+			t.Errorf("%q: WWW-Authenticate %q", req, got)
+		}
+	}
+	resp := c.do("POST", "/api/v1/pair", `{"code":"ZZZZ-ZZZZ","name":"x"}`)
+	failure(t, resp, http.StatusBadRequest, wire.ErrPairingCode)
+	if got := resp.Header.Get("WWW-Authenticate"); got != "" {
+		t.Errorf("400: WWW-Authenticate %q", got)
+	}
+}
+
 // Every route the handler serves is a path of openapi.yaml.
 func TestRoutesAreInOpenAPI(t *testing.T) {
 	b, err := os.ReadFile("../../proto/api/openapi.yaml")

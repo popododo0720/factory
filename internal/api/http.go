@@ -11,6 +11,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -120,6 +121,36 @@ func PairingLink(publicURL, code string) string {
 		return ""
 	}
 	return publicURL + "/#pair=" + code
+}
+
+// CheckPublicURL says whether s can start a pairing link: "" (no link), or an
+// absolute http or https address with a host and no user, query or fragment,
+// in printable ASCII without spaces. Anything else would make a link a client
+// cannot read, so factoryd refuses to start with it.
+func CheckPublicURL(s string) error {
+	if s == "" {
+		return nil
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= ' ' || s[i] >= 0x7f {
+			return errors.New("spaces, control or non-ASCII characters")
+		}
+	}
+	if strings.ContainsAny(s, "?#") {
+		return errors.New("no query or fragment")
+	}
+	u, err := url.Parse(s)
+	switch {
+	case err != nil:
+		return errors.New("not a URL")
+	case u.Scheme != "http" && u.Scheme != "https":
+		return errors.New("want http:// or https://")
+	case u.Hostname() == "":
+		return errors.New("no host")
+	case u.User != nil:
+		return errors.New("no user")
+	}
+	return nil
 }
 
 func (h *handler) pair(w http.ResponseWriter, r *http.Request) {
@@ -271,6 +302,9 @@ func writeErrorStatus(w http.ResponseWriter, r *http.Request, status int, err er
 	}
 	if status == 0 {
 		status = statusOf[e.Code]
+	}
+	if status == http.StatusUnauthorized { // RFC 9110 §11.6.1
+		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
 	writeJSON(w, status, wire.ErrorResponse{Error: out})
 }

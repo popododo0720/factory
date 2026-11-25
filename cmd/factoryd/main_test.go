@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -54,6 +55,22 @@ func TestUsage(t *testing.T) {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
+	}
+	// A public URL that would make an unreadable link stops the start, before
+	// the database is opened.
+	db := filepath.Join(t.TempDir(), "factory.db")
+	for _, cmd := range []string{"pair", "serve"} {
+		var errb bytes.Buffer
+		args := []string{cmd, "--db", db, "--api-addr", "127.0.0.1:0", "--public-url", "https://f.example/?x=1"}
+		if cmd == "pair" {
+			args = append(args[:3], args[5:]...)
+		}
+		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") {
+			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
+		}
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Errorf("the database was opened: %v", err)
 	}
 	if code := run(context.Background(), []string{"help"}, io.Discard, io.Discard); code != 0 {
 		t.Errorf("help: exit %d", code)
