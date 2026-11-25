@@ -12,6 +12,5 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      # only the module's packages: docs/design keeps unformatted sketches in a module of its own
-      - run: out="$(go list -f '{{.Dir}}' ./... | xargs gofmt -l)"; test -z "$out" || { echo "$out"; exit 1; }
+      - run: scripts/check-fmt.sh
       - run: go test -count=1 ./...
