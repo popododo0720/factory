@@ -1,0 +1,183 @@
+openapi: 3.1.0
+info:
+  title: factory API
+  version: "1"
+  description: |
+    The public HTTP API of factoryd (proto/api holds the same types in Go).
+    Within /api/v1 fields and calls are only ever added: a client ignores
+    fields it does not know.
+
+    Every call but POST /api/v1/pair sends the device token in the
+    Authorization header, "Bearer <token>". The token is never read from a
+    URL or a cookie. Every failure answers with an ErrorResponse.
+
+    This part covers pairing and devices (rationale 4-7); the rest of the
+    API follows.
+servers:
+  - url: "{publicURL}"
+    variables:
+      publicURL:
+        default: https://factory.example
+security:
+  - deviceToken: []
+paths:
+  /api/v1/pairings:
+    post:
+      operationId: newPairing
+      summary: A one-time code for the next device. A paired human only.
+      description: Valid ten minutes, single use. Agent tokens are refused.
+      responses:
+        "201":
+          description: The code, shown once.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Pairing" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/pair:
+    post:
+      operationId: pair
+      summary: Trade a code for a new device and its token. No token needed.
+      description: |
+        A wrong, expired or used code is pairing_code_invalid; the three are
+        not told apart. Wrong codes are counted server-wide: after too many,
+        every pair call is pairing_locked for a while (retry_after_s), a right
+        code too. A bad name is invalid and does not use up the code.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PairRequest" }
+      responses:
+        "201":
+          description: The device and its token. The token is never shown again.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Paired" }
+        "400": { $ref: "#/components/responses/Error" }
+        "429":
+          description: pairing_locked
+          headers:
+            Retry-After:
+              description: Seconds, the same number as retry_after_s.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/devices:
+    get:
+      operationId: listDevices
+      summary: Every device, revoked ones too, oldest first. Human only.
+      responses:
+        "200":
+          description: The devices.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeviceList" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/devices/{id}:
+    delete:
+      operationId: revokeDevice
+      summary: Revoke a device. Human only; a device may revoke itself (sign out).
+      description: Revoking a revoked device succeeds and changes nothing.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Revoked. }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    deviceToken:
+      type: http
+      scheme: bearer
+  responses:
+    Error:
+      description: Any failure. A client shows its own text per code.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+  schemas:
+    Pairing:
+      type: object
+      required: [code, expires_at]
+      properties:
+        code:
+          type: string
+          description: '"K7QD-2M9X". Case, dashes and spaces do not matter when typed; O reads as 0, I and L as 1.'
+        expires_at: { type: string, format: date-time }
+        link:
+          type: string
+          description: '"<public url>/#pair=K7QD-2M9X", for a QR code. Absent when the server has no public URL.'
+    PairRequest:
+      type: object
+      required: [code, name]
+      properties:
+        code: { type: string }
+        name: { type: string, minLength: 1, maxLength: 64, description: 'Chosen by the human: "laptop cli", "phone". No control characters.' }
+    Paired:
+      type: object
+      required: [device, token]
+      properties:
+        device: { $ref: "#/components/schemas/Device" }
+        token: { type: string, description: 'Shown once. Send it as "Authorization: Bearer <token>".' }
+    DeviceList:
+      type: object
+      required: [devices]
+      properties:
+        devices:
+          type: array
+          items: { $ref: "#/components/schemas/Device" }
+    Device:
+      type: object
+      required: [id, name, created_at, last_seen]
+      properties:
+        id: { type: string, description: '"dv_…"' }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        last_seen: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time, description: Absent while the device is paired. }
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { $ref: "#/components/schemas/Error" }
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { $ref: "#/components/schemas/ErrorCode" }
+        message: { type: string, description: English, for logs. }
+        reason: { type: string, description: With refused. }
+        retry_after_s:
+          type: integer
+          minimum: 1
+          description: With pairing_locked, always; the time left rounded up to whole seconds.
+    ErrorCode:
+      type: string
+      description: Closed list.
+      enum:
+        - unauthenticated
+        - forbidden
+        - not_found
+        - invalid
+        - refused
+        - pairing_code_invalid
+        - pairing_locked
+        - unavailable

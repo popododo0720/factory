@@ -1,0 +1,131 @@
+// Command factoryd is the factory server.
+//
+//	factoryd serve --db PATH --api-addr ADDR [--public-url URL]
+//	factoryd pair  --db PATH [--public-url URL]
+//
+// serve listens on the api port only; the runner port comes with the agents.
+// pair is run inside the server pod (kubectl exec) and prints the code for
+// the first device: whoever can run it already has the database.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/store"
+)
+
+const usage = `usage: factoryd <command> [flags]
+
+commands:
+  serve --db PATH --api-addr ADDR [--public-url URL]
+      run the server: the HTTP API on ADDR
+  pair --db PATH [--public-url URL]
+      print a one-time code (ten minutes) to pair a device
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	fs := flag.NewFlagSet("factoryd "+args[0], flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	db := fs.String("db", "", "SQLite database file")
+	publicURL := fs.String("public-url", "", "the https address clients type in, for pairing links")
+	var addr *string
+	switch args[0] {
+	case "serve":
+		addr = fs.String("api-addr", "", "address of the api port, e.g. :8080")
+	case "pair":
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, usage)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "factoryd: unknown command %q\n%s", args[0], usage)
+		return 2
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if *db == "" || fs.NArg() > 0 || addr != nil && *addr == "" {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	st, err := store.Open(ctx, *db)
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryd: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+	svc := api.New(st, nil, nil)
+	if addr == nil {
+		err = pair(ctx, svc, *publicURL, stdout)
+	} else {
+		err = serve(ctx, svc, *addr, *publicURL, stderr)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "factoryd: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func pair(ctx context.Context, svc *api.Service, publicURL string, stdout io.Writer) error {
+	p, err := svc.NewLocalPairing(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "code:    %s\nexpires: %s\n", p.Code, p.ExpiresAt.Format(time.RFC3339))
+	if link := api.PairingLink(publicURL, p.Code); link != "" {
+		fmt.Fprintf(stdout, "link:    %s\n", link)
+	}
+	return nil
+}
+
+// serve runs until ctx ends, then lets running calls finish for a few seconds.
+func serve(ctx context.Context, svc *api.Service, addr, publicURL string, stderr io.Writer) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Handler:           api.NewHandler(svc, publicURL),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
+	fmt.Fprintf(stderr, "factoryd: api on %s\n", ln.Addr())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		return err
+	}
+	if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
