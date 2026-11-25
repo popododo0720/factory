@@ -30,7 +30,9 @@ type Store struct {
 
 const schema = `
 CREATE TABLE IF NOT EXISTS events (
-	id      INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: readers resume after an id
+	-- never reused: readers resume after an id. Positive, so no stored row has
+	-- the id a BEFORE INSERT trigger sees for a row that has none yet (-1).
+	id      INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
 	agent   TEXT    NOT NULL,
 	turn    TEXT    NOT NULL,
 	source  TEXT    NOT NULL CHECK (source IN ('server', 'adapter', 'derived')),

@@ -354,4 +354,12 @@ func TestOtherConnectionCannotReplace(t *testing.T) {
 	if evs := all(t, s); len(evs) != 1 || evs[0].ID != 1 || evs[0].Source != domain.SourceAdapter || string(evs[0].Payload) != `{"step":1}` {
 		t.Errorf("records changed: %+v", evs)
 	}
+	// Ids are positive, so no stored row matches the id a BEFORE INSERT
+	// trigger may see for a row that has none yet, and later appends work.
+	for _, id := range []int{-1, 0} {
+		if _, err := raw.Exec(fmt.Sprintf(`INSERT INTO events (id, agent, turn, source, at, type, payload) VALUES (%d, 'ag_1', '', 'server', 0, 'x', x'00')`, id)); err == nil {
+			t.Errorf("id %d allowed", id)
+		}
+	}
+	appendOK(t, s, "ag_1", "run_1", recs(2, 3), 3)
 }
