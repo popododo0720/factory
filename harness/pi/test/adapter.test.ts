@@ -24,7 +24,7 @@ before(async () => {
 after(() => llm.kill());
 
 // Run one turn in a fresh adapter; return every stdout line as raw text.
-type Opts = { instructions?: string; credential?: string; model?: string; settings?: object; turnId?: string };
+type Opts = { instructions?: string; credential?: string; model?: string; settings?: object; turnId?: string; sessionId?: string };
 async function turn(input: string, opts: Opts = {}): Promise<string[]> {
 	const dir = mkdtempSync(join(tmp, "run-"));
 	for (const d of ["agent", "session", "blob", "work"]) mkdirSync(join(dir, d));
@@ -53,7 +53,7 @@ async function turn(input: string, opts: Opts = {}): Promise<string[]> {
 		});
 		rl.on("close", () => no(new Error("no turn_end before the adapter stopped")));
 	});
-	const cmd = { type: "turn", turn_id: opts.turnId ?? "t1", session_id: "s1", input, model: opts.model ?? "fake/fake-a", instructions: opts.instructions };
+	const cmd = { type: "turn", turn_id: opts.turnId ?? "t1", session_id: opts.sessionId ?? "s1", input, model: opts.model ?? "fake/fake-a", instructions: opts.instructions };
 	child.stdin!.write(`${JSON.stringify(cmd)}\n`);
 	const late = setTimeout(() => child.kill(), 60_000);
 	await ended.finally(() => clearTimeout(late));
@@ -94,25 +94,29 @@ test("a rejected token that was not rotated is auth_required", async () => {
 	assert.equal(end.outcome, "auth_required", JSON.stringify(end));
 });
 
-test("a turn_end that would not fit still ends the turn, failed and cut down", async () => {
-	const lines = await turn("hi", { model: `fake/${"x".repeat(16 * 1024 * 1024)}` });
+// The longest ids the runner may send (SPEC §3).
+const id128 = (c: string) => c + "-".repeat(126) + c;
+
+test("a turn_end that would not fit still ends the turn, failed and cut down, with the full turn_id", async () => {
+	const turnId = id128("t");
+	const lines = await turn("hi", { model: `fake/${"x".repeat(16 * 1024 * 1024)}`, turnId, sessionId: id128("s") });
 	for (const l of lines) assert.ok(Buffer.byteLength(l) + 1 <= 16 * 1024 * 1024, "line too long");
 	const end = turnEnd(lines);
 	assert.equal(end.outcome, "failed");
-	assert.match(end.error, /cut: line over 16 MiB/);
+	assert.equal(end.turn_id, turnId);
+	assert.match(end.error, /^\[cut: line over 16 MiB\] unknown model /);
+	assert.ok(end.error.length <= 4096 + 30, `error not cut: ${end.error.length}`);
+});
+
+test("128-character turn_id and session_id run a turn", async () => {
+	const lines = await turn("SCENARIO:plain", { turnId: id128("t"), sessionId: id128("s") });
+	const end = turnEnd(lines);
+	assert.equal(end.outcome, "completed", JSON.stringify(end));
+	for (const e of events(lines).filter((e) => "turn_id" in e)) assert.equal(e.turn_id, id128("t"));
 });
 
 test("a token rotated during a request that pi does not retry is failed, not auth_required", async () => {
 	const end = turnEnd(await turn("SCENARIO:rotate", { credential: "first", settings: { retry: { enabled: false } } }));
 	assert.equal(end.outcome, "failed", JSON.stringify(end));
 	assert.match(end.error, /credential rotated/);
-});
-
-test("a turn_end with a turn_id that nearly fills the line still fits", async () => {
-	const big = "t".repeat(16 * 1024 * 1024 - 300);
-	const lines = await turn("hi", { model: `fake/${"x".repeat(2000)}`, turnId: big });
-	for (const l of lines) assert.ok(Buffer.byteLength(l) + 1 <= 16 * 1024 * 1024, "line too long");
-	const end = turnEnd(lines);
-	assert.equal(end.outcome, "failed");
-	assert.equal(end.turn_id, big);
 });
