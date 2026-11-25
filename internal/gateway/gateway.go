@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -163,15 +162,22 @@ func (g *Gateway) keepAlive(ctx context.Context, c *websocket.Conn) {
 var envelopeKeys = []string{"pod_run", "seq", "at", "event"}
 
 // decode reads one message from a pod. Every key of envelopeKeys must be
-// there once, spelled exactly, and nothing else: a message that says two
-// things (two "seq", "seq" and "Seq") is refused, not read as one of them.
+// there once, spelled exactly, with a value that is not null, and nothing
+// else: a message that says two things (two "seq", "seq" and "Seq") is
+// refused, not read as one of them, and "seq":null is not read as seq 0.
 func decode(data []byte) (runnerwire.FromRunner, error) {
-	keys, err := objectKeys(data)
+	fields, err := objectFields(data)
 	if err != nil {
 		return runnerwire.FromRunner{}, fmt.Errorf("%w: message: %v", errMessage, err)
 	}
-	if len(keys) != len(envelopeKeys) || !keysAre(keys, envelopeKeys) {
-		return runnerwire.FromRunner{}, fmt.Errorf("%w: message keys %q, want %q", errMessage, keys, envelopeKeys)
+	if len(fields) != len(envelopeKeys) {
+		return runnerwire.FromRunner{}, fmt.Errorf("%w: message has %d keys, want %q", errMessage, len(fields), envelopeKeys)
+	}
+	for _, k := range envelopeKeys {
+		v, ok := fields[k]
+		if !ok || bytes.Equal(v, []byte("null")) {
+			return runnerwire.FromRunner{}, fmt.Errorf("%w: message needs %q, not null", errMessage, k)
+		}
 	}
 	var m runnerwire.FromRunner
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -180,37 +186,29 @@ func decode(data []byte) (runnerwire.FromRunner, error) {
 	return m, nil
 }
 
-func keysAre(keys, want []string) bool {
-	for _, k := range keys {
-		if !slices.Contains(want, k) {
-			return false
-		}
-	}
-	return true
-}
-
-// objectKeys returns the top-level keys of one JSON object, in order, and
-// refuses anything else: not an object, a key twice, data after it.
-func objectKeys(data []byte) ([]string, error) {
+// objectFields reads one JSON object into its top-level fields, values as
+// sent, and refuses anything else: not an object, a key twice, data after
+// it. Linear in the input: each key is looked up once in a map.
+func objectFields(data []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return nil, errors.New("not a JSON object")
 	}
-	var keys []string
+	fields := map[string]json.RawMessage{}
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
 			return nil, err
 		}
 		k := tok.(string) // inside an object the decoder yields only string keys
-		if slices.Contains(keys, k) {
+		if _, dup := fields[k]; dup {
 			return nil, fmt.Errorf("key %q twice", k)
 		}
-		keys = append(keys, k)
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
 			return nil, err
 		}
+		fields[k] = v
 	}
 	if _, err := dec.Token(); err != nil { // the closing brace
 		return nil, err
@@ -218,7 +216,7 @@ func objectKeys(data []byte) ([]string, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("data after the object")
 	}
-	return keys, nil
+	return fields, nil
 }
 
 // stored are the adapter line types that become records. "ready" never
@@ -253,12 +251,9 @@ func record(pod Pod, m runnerwire.FromRunner) (e domain.Event, live bool, err er
 	if len(m.Event) > adapter.MaxLineBytes {
 		return bad("event of %d bytes, an adapter line has at most %d", len(m.Event), adapter.MaxLineBytes)
 	}
-	if _, err := objectKeys(m.Event); err != nil {
+	obj, err := objectFields(m.Event)
+	if err != nil {
 		return bad("event: %v", err)
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(m.Event, &obj); err != nil {
-		return bad("event is not a JSON object")
 	}
 	var typ, turn string
 	if json.Unmarshal(obj["type"], &typ) != nil || json.Unmarshal(obj["turn_id"], &turn) != nil {

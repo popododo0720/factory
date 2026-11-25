@@ -387,6 +387,10 @@ func TestDecode(t *testing.T) {
 		"not an object":    `[1]`,
 		"two objects":      good + good,
 		"broken":           `{"pod_run":`,
+		"seq null":         `{"pod_run":"pr_9","seq":null,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","turn_id":"tu_1"}}`,
+		"at null":          `{"pod_run":"pr_9","seq":0,"at":null,"event":{"type":"delta","turn_id":"tu_1"}}`,
+		"event null":       `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":null}`,
+		"pod_run null":     `{"pod_run":null,"seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
 		"seq not a number": `{"pod_run":"pr_9","seq":"1","at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
 	} {
 		if _, err := decode([]byte(data)); err == nil || !errors.Is(err, errMessage) {
@@ -471,5 +475,24 @@ func TestUnansweredPingDropsTheConnection(t *testing.T) {
 	_, _, err := dead.c.Read(ctx)
 	if err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("silent runner still connected: %v", err)
+	}
+}
+
+// Many keys cost linear time: 400k distinct keys (about 4 MiB) are read in
+// well under a second. A quadratic duplicate check takes minutes here.
+func TestManyKeysAreLinear(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"type":"note","turn_id":"tu_1"`)
+	for i := range 400_000 {
+		fmt.Fprintf(&b, `,"k%d":0`, i)
+	}
+	b.WriteString(`}`)
+	start := time.Now()
+	fields, err := objectFields([]byte(b.String()))
+	if err != nil || len(fields) != 400_002 {
+		t.Fatalf("%d fields, %v", len(fields), err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("400k keys took %v", d)
 	}
 }
