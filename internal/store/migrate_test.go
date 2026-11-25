@@ -1,7 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -102,18 +105,51 @@ func TestFailedMigrationChangesNothing(t *testing.T) {
 	}
 }
 
-// A database of a newer schema than this binary knows is refused, untouched.
-func TestNewerDatabaseIsRefused(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "f.db")
-	open(t, path).Close()
-	db, _ := sql.Open("sqlite", path)
-	db.Exec(`PRAGMA user_version = 99`)
-	db.Close()
-	if _, err := Open(ctx, path); err == nil || !strings.Contains(err.Error(), "version 99") {
-		t.Fatalf("open: %v", err)
+// A database at a version this binary does not know (newer, or negative) is
+// refused before anything is written: the file keeps its bytes and its
+// journal mode, and Open fails without a panic.
+func TestUnknownVersionIsRefusedUntouched(t *testing.T) {
+	for _, v := range []int{99, len(migrations) + 1, -1} {
+		path := filepath.Join(t.TempDir(), "f.db")
+		db, err := sql.Open("sqlite", path) // default journal mode: delete
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE later (x INTEGER) STRICT; PRAGMA user_version = %d`, v)); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		before, _ := os.ReadFile(path)
+		if _, err := Open(ctx, path); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("version %d;", v)) {
+			t.Errorf("version %d: open: %v", v, err)
+		}
+		after, _ := os.ReadFile(path)
+		if !bytes.Equal(before, after) {
+			t.Errorf("version %d: the file changed", v)
+		}
+		db, _ = sql.Open("sqlite", path)
+		var mode string
+		db.QueryRow(`PRAGMA journal_mode`).Scan(&mode)
+		db.Close()
+		if mode != "delete" || userVersion(t, path) != v {
+			t.Errorf("version %d: journal %s, version now %d", v, mode, userVersion(t, path))
+		}
 	}
-	if v := userVersion(t, path); v != 99 {
-		t.Errorf("version changed to %d", v)
+}
+
+// Between Open's check and the migration another factoryd may have moved the
+// database on; the migration checks again under its lock.
+func TestMigrateChecksUnderItsLock(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "f.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`PRAGMA user_version = 99`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(ctx, db); err == nil || !strings.Contains(err.Error(), "version 99;") {
+		t.Errorf("migrate: %v", err)
 	}
 }
 

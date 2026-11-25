@@ -104,6 +104,12 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// One connection: SQLite has one writer anyway, and this keeps every
 	// read-then-write in AppendAdapterEvents free of races.
 	db.SetMaxOpenConns(1)
+	// Refuse a database this binary cannot migrate before anything is
+	// written to it: setting WAL changes the file.
+	if err := checkVersion(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := setWAL(ctx, db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: set WAL mode: %w", err)
@@ -146,6 +152,14 @@ func setWAL(ctx context.Context, db *sql.DB) error {
 // that a database may already have run is never edited, a later one changes
 // what it made. Version 1 is the schema as it was before versions (its
 // statements say IF NOT EXISTS, so a database made then takes it unchanged).
+//
+// Each runs inside a transaction on a connection with foreign_keys on, and
+// PRAGMA foreign_keys does nothing inside a transaction. So an entry here is
+// a step that is valid with foreign keys on. Rebuilding a table that others
+// reference (create new, copy, drop old, rename) is not such a step: it needs
+// a migration kind of its own that sets foreign_keys off on its connection
+// before BEGIN, runs PRAGMA foreign_key_check before COMMIT, and sets it on
+// again. None exists yet; add it with the first such rebuild.
 var migrations = []string{
 	schema + devicesSchema + agentsSchema,
 }
@@ -163,6 +177,24 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	}
 }
 
+// checkVersion refuses, before Open writes anything, a database whose
+// version this binary does not know. migrateOne checks again under its lock.
+func checkVersion(ctx context.Context, db *sql.DB) error {
+	var v int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
+		return err
+	}
+	return versionKnown(v)
+}
+
+// versionKnown: 0 up to len(migrations). user_version is any 32-bit number.
+func versionKnown(v int) error {
+	if v < 0 || v > len(migrations) {
+		return fmt.Errorf("store: the database is at schema version %d; this factoryd knows 0 to %d", v, len(migrations))
+	}
+	return nil
+}
+
 func migrateOne(ctx context.Context, db *sql.DB) (done bool, err error) {
 	tx, err := db.BeginTx(ctx, nil) // immediate: another process waits here
 	if err != nil {
@@ -173,10 +205,10 @@ func migrateOne(ctx context.Context, db *sql.DB) (done bool, err error) {
 	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
 		return false, err
 	}
-	switch {
-	case v > len(migrations):
-		return false, fmt.Errorf("store: the database is at schema version %d; this factoryd knows up to %d", v, len(migrations))
-	case v == len(migrations):
+	if err := versionKnown(v); err != nil {
+		return false, err
+	}
+	if v == len(migrations) {
 		return true, nil
 	}
 	if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
