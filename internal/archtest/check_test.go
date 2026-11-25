@@ -122,6 +122,15 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/runner/r_plan9.go": "package runner\n",
 			runner:                       "package runner\n"},
 			"internal/runner/r_plan9.go: built under none of the settings"},
+		{"not ignore and a tag", map[string]string{
+			"internal/runner/d.go": "//go:build !ignore && desktop\n\npackage runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			runner:                 "package runner\n"},
+			"-tags desktop"},
+		{"tagged file in an imported underscore package", map[string]string{
+			"internal/_adapter/a.go": "package adapter\n",
+			"internal/_adapter/d.go": "//go:build desktop\n\npackage adapter\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			"cmd/factoryd/main.go":   "package main\n\nimport _ \"" + module + "/internal/_adapter\"\n\nfunc main() {}\n"},
+			"internal/_adapter/d.go:5: compares a harness with a name"},
 		{"normalised before comparing", map[string]string{
 			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) bool { return strings.ToLower(harness) == \"pi\" }\n"},
 			"compares a harness with a name"},
@@ -154,6 +163,9 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/runner/e_test.go": "//go:build t5\n\npackage runner\n",
 			"tools/gen.go":              "//go:build ignore\n\npackage main\n",
 			runner:                      "package runner\n"}, ""},
+		{"an underscore package nobody imports", map[string]string{
+			"internal/_old/o.go": "//go:build desktop\n\npackage old\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			runner:               "package runner\n"}, ""},
 		{"test files and ignored files may name harnesses", map[string]string{
 			"internal/runner/r_test.go":   "package runner\n\nfunc g(harness string) bool { return harness == \"pi\" }\n",
 			"internal/runner/_ignored.go": "package runner\n\nfunc h(harness string) bool { return harness == \"pi\" }\n",
