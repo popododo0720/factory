@@ -41,7 +41,7 @@ type Command struct {
 	// turn only
 	SessionID    string `json:"session_id,omitempty"`
 	Input        string `json:"input,omitempty"`
-	Model        string `json:"model,omitempty"`        // the agent's model as configured now
+	Model        string `json:"model,omitempty"`        // the agent's model as configured now; never empty in a turn
 	Instructions string `json:"instructions,omitempty"` // the agent's instructions as configured now
 }
 
@@ -53,7 +53,9 @@ const (
 // ---- adapter -> runner --------------------------------------------------------
 
 // Event is one line the adapter writes to stdout. Which fields a type may
-// carry is listed in SPEC.md and schema/event.schema.json.
+// carry is listed in SPEC.md and schema/event.schema.json. Read lines with
+// DecodeEvent: the wire may write an integer as 1.0 or 1e0, which
+// json.Unmarshal into these fields rejects.
 //
 // The adapter does not timestamp lines. The runner stamps each line when it
 // reads it, and that time is stored with the record.
@@ -62,10 +64,10 @@ type Event struct {
 	TurnID string `json:"turn_id,omitempty"`
 
 	// ready
-	Protocol int `json:"protocol,omitempty"`
+	Protocol int64 `json:"protocol,omitempty"`
 
 	// step_start, delta, step_end, tool_start
-	Step int `json:"step,omitempty"`
+	Step int64 `json:"step,omitempty"`
 
 	// delta
 	Channel string `json:"channel,omitempty"` // ChannelText | ChannelReasoning
@@ -99,7 +101,7 @@ type Event struct {
 	Outcome     string `json:"outcome,omitempty"` // Outcome*
 	FinalText   string `json:"final_text,omitempty"`
 	Error       string `json:"error,omitempty"`
-	RetryAfterS int    `json:"retry_after_s,omitempty"` // with OutcomeLimited
+	RetryAfterS int64  `json:"retry_after_s,omitempty"` // with OutcomeLimited
 }
 
 const (
@@ -142,7 +144,8 @@ type Usage struct {
 }
 
 // BlobFile is what an adapter puts inside "args" or "result" instead of large
-// content. The file lives in FACTORY_BLOB_DIR; the runner uploads it and
+// content. Only an object with exactly these two string keys is a blob
+// reference; any other object is ordinary data. The file lives in FACTORY_BLOB_DIR; the runner uploads it and
 // rewrites the object into a server reference before the event is stored.
 type BlobFile struct {
 	BlobFile  string `json:"blob_file"`

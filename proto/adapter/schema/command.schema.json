@@ -18,7 +18,8 @@
       "required": [
         "type",
         "turn_id",
-        "session_id"
+        "session_id",
+        "model"
       ],
       "properties": {
         "type": {
@@ -38,7 +39,8 @@
         },
         "model": {
           "type": "string",
-          "description": "The agent's model as configured now."
+          "minLength": 1,
+          "description": "The agent's model as configured now, in the form the harness registration accepts. Always set."
         },
         "instructions": {
           "type": "string",
