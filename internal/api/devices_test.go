@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +40,8 @@ type recorder struct {
 	*store.Store
 	mu   sync.Mutex
 	args [][]byte // every hash, id, name and payload the store was given
+	// duringPair, if set, runs while PairDevice checks the code.
+	duringPair func()
 }
 
 func (r *recorder) keep(vs ...[]byte) {
@@ -56,6 +60,9 @@ func (r *recorder) AddPairingCode(ctx context.Context, h []byte, exp time.Time, 
 func (r *recorder) PairDevice(ctx context.Context, h []byte, now time.Time, d domain.Device, th []byte,
 	payload func(domain.DeviceID) (json.RawMessage, error)) error {
 	r.keep(h, th, []byte(d.ID), []byte(d.Name))
+	if r.duringPair != nil {
+		r.duringPair()
+	}
 	return r.Store.PairDevice(ctx, h, now, d, th, func(by domain.DeviceID) (json.RawMessage, error) {
 		p, err := payload(by)
 		r.keep(p)
@@ -433,5 +440,62 @@ func TestNoRandomnessNoSecrets(t *testing.T) {
 	}
 	if len(f.records(t)) != 0 {
 		t.Error("records written")
+	}
+}
+
+// The lock lasts LockFor from the moment the last wrong code is known to be
+// wrong, however long the store took to say so.
+func TestLockStartsWhenTheCodeIsFoundWrong(t *testing.T) {
+	f := newFixture(t)
+	for range MaxWrongCodes - 1 {
+		f.svc.Pair(ctx, "nope", "x")
+	}
+	f.st.duringPair = func() { f.clk.add(30 * time.Second) }
+	if _, _, err := f.svc.Pair(ctx, "ZZZZ-ZZZZ", "x"); code(t, err) != wire.ErrPairingCode {
+		t.Fatalf("last wrong code: %v", err)
+	}
+	f.st.duringPair = nil
+	_, _, err := f.svc.Pair(ctx, "ZZZZ-ZZZZ", "x")
+	var e *Error
+	if !errors.As(err, &e) || e.Code != wire.ErrPairingLocked || e.RetryAfter != LockFor {
+		t.Errorf("right after the lock: %v, want locked for %v", err, LockFor)
+	}
+}
+
+// onlyOne fails a read that overlaps another one.
+type onlyOne struct{ busy atomic.Bool }
+
+func (r *onlyOne) Read(b []byte) (int, error) {
+	if !r.busy.CompareAndSwap(false, true) {
+		return 0, errors.New("concurrent read")
+	}
+	defer r.busy.Store(false)
+	time.Sleep(50 * time.Microsecond)
+	return rand.Read(b)
+}
+
+// The injected reader is never read from two goroutines at once.
+func TestRandomnessReadsAreSerialized(t *testing.T) {
+	f := newFixture(t)
+	f.svc = New(f.st, f.clk.now, &onlyOne{})
+	_, _, me := f.first(t, "laptop")
+	var wg sync.WaitGroup
+	errs := make(chan error, 40)
+	for range 20 {
+		wg.Go(func() {
+			p, err := f.svc.NewPairing(ctx, me)
+			if err == nil {
+				_, _, err = f.svc.Pair(ctx, p.Code, "phone")
+			}
+			errs <- err
+		})
+		wg.Go(func() { _, err := f.svc.NewLocalPairing(ctx); errs <- err })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
 	}
 }

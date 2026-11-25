@@ -70,9 +70,10 @@ func refuse(code wire.ErrorCode, msg string) error { return &Error{Code: code, M
 
 // Service holds the rules. Safe for concurrent use.
 type Service struct {
-	st   Store
-	now  func() time.Time
-	rand io.Reader
+	st     Store
+	now    func() time.Time
+	randMu sync.Mutex // the injected reader need not be safe for concurrent use
+	rand   io.Reader
 
 	mu          sync.Mutex // serializes Pair, so the wrong-code count is exact
 	wrong       int
@@ -80,7 +81,9 @@ type Service struct {
 }
 
 // New returns a Service. now and rnd are the clock and the randomness; nil
-// means time.Now and crypto/rand.
+// means time.Now and crypto/rand. now is called from many goroutines at once
+// and must be safe for that, as time.Now is; reads from rnd are serialized
+// here.
 func New(st Store, now func() time.Time, rnd io.Reader) *Service {
 	if now == nil {
 		now = time.Now
@@ -171,7 +174,7 @@ func (s *Service) Pair(ctx context.Context, code, deviceName string) (domain.Dev
 	}
 	norm := normalizeCode(code)
 	if !wellFormedCode(norm) {
-		return domain.Device{}, "", s.wrongCode(now)
+		return domain.Device{}, "", s.wrongCode()
 	}
 	id, err := s.randomText(10)
 	if err != nil {
@@ -191,7 +194,7 @@ func (s *Service) Pair(ctx context.Context, code, deviceName string) (domain.Dev
 		return json.Marshal(p)
 	})
 	if errors.Is(err, store.ErrCodeInvalid) {
-		return domain.Device{}, "", s.wrongCode(now)
+		return domain.Device{}, "", s.wrongCode()
 	}
 	if err != nil {
 		return domain.Device{}, "", err
@@ -199,10 +202,12 @@ func (s *Service) Pair(ctx context.Context, code, deviceName string) (domain.Dev
 	return dev, token, nil
 }
 
-// wrongCode counts one wrong code; s.mu is held.
-func (s *Service) wrongCode(now time.Time) error {
+// wrongCode counts one wrong code; s.mu is held. The lock starts when the
+// failure is counted, not when the request came in, so a slow store check
+// does not shorten it.
+func (s *Service) wrongCode() error {
 	if s.wrong++; s.wrong >= MaxWrongCodes {
-		s.wrong, s.lockedUntil = 0, now.Add(LockFor)
+		s.wrong, s.lockedUntil = 0, s.now().Add(LockFor)
 	}
 	return refuse(wire.ErrPairingCode, "pairing code is wrong, expired or used")
 }
@@ -277,7 +282,7 @@ const codeAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 // newCode: 8 symbols of 5 bits = 40 random bits, as "XXXX-XXXX".
 func (s *Service) newCode() (string, error) {
 	var b [5]byte
-	if _, err := io.ReadFull(s.rand, b[:]); err != nil {
+	if err := s.read(b[:]); err != nil {
 		return "", err
 	}
 	v := uint64(b[0])<<32 | uint64(b[1])<<24 | uint64(b[2])<<16 | uint64(b[3])<<8 | uint64(b[4])
@@ -316,10 +321,17 @@ func wellFormedCode(norm string) bool {
 // randomText: n random bytes, base64url without padding.
 func (s *Service) randomText(n int) (string, error) {
 	b := make([]byte, n)
-	if _, err := io.ReadFull(s.rand, b); err != nil {
+	if err := s.read(b); err != nil {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func (s *Service) read(b []byte) error {
+	s.randMu.Lock()
+	defer s.randMu.Unlock()
+	_, err := io.ReadFull(s.rand, b)
+	return err
 }
 
 // hashOf is the only form in which a token or a code reaches the store.
