@@ -348,59 +348,44 @@ func TestEventSchemaMatchesGoTypes(t *testing.T) {
 	}
 }
 
-// Every number notation the schema accepts, DecodeEvent reads by value;
-// what the schema rejects as a number, DecodeEvent rejects too.
-func TestDecodeEventReadsNumbersByValue(t *testing.T) {
+// With integers as plain digits, the standard decoder is the rule: valid
+// lines unmarshal into Event, and the notations the schema accepts but
+// SPEC.md forbids are exactly the ones json.Unmarshal rejects.
+func TestStandardDecoderIsTheRule(t *testing.T) {
 	raw := loadRawSchema(t, "event.schema.json")
-	one := "1" + strings.Repeat("0", 1001) + "e-1001"
-	for _, tc := range []struct {
-		line string
-		want Event
-	}{
-		{`{"type":"ready","protocol":1e0}`, Event{Type: EvReady, Protocol: 1}},
-		{`{"type":"step_start","turn_id":"t","step":1.0}`, Event{Type: EvStepStart, TurnID: "t", Step: 1}},
-		{`{"type":"step_start","turn_id":"t","step":10e-1}`, Event{Type: EvStepStart, TurnID: "t", Step: 1}},
-		{`{"type":"step_start","turn_id":"t","step":` + one + `}`, Event{Type: EvStepStart, TurnID: "t", Step: 1}},
-		{`{"type":"step_start","turn_id":"t","step":0.02e2}`, Event{Type: EvStepStart, TurnID: "t", Step: 2}},
-		{`{"type":"step_start","turn_id":"t","step":2147483648}`, Event{Type: EvStepStart, TurnID: "t", Step: 2147483648}},
-		{`{"type":"step_start","turn_id":"t","step":9.223372036854775807e18}`, Event{Type: EvStepStart, TurnID: "t", Step: 9223372036854775807}},
-		{`{"type":"turn_end","turn_id":"t","outcome":"limited","retry_after_s":6e1}`, Event{Type: EvTurnEnd, TurnID: "t", Outcome: OutcomeLimited, RetryAfterS: 60}},
-		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1.0,"output":2e0,"cost_usd":` + MaxCostUSD + `}}`,
-			Event{Type: EvStepEnd, TurnID: "t", Step: 1, Usage: &Usage{Input: 1, Output: 2, CostUSD: 1.7976931348623157e308}}},
-	} {
-		if !schemaAccepts(t, raw, tc.line) {
-			t.Errorf("schema rejects %s", clip(tc.line))
-		}
-		got, err := DecodeEvent([]byte(tc.line))
-		if err != nil || !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("DecodeEvent(%s) = %+v, %v; want %+v", clip(tc.line), got, err, tc.want)
-		}
-	}
 	for _, line := range []string{
-		`{"type":"step_start","turn_id":"t","step":1.5}`,
-		`{"type":"step_start","turn_id":"t","step":1.00000000000000000001}`,
-		`{"type":"step_start","turn_id":"t","step":9223372036854775808}`,
-		`{"type":"step_start","turn_id":"t","step":1e19}`,
-		`{"type":"step_start","turn_id":"t","step":1e-2000}`,
-		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":1,"cost_usd":-1e-500}}`,
-		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":1,"cost_usd":1.797693134862315705e308}}`,
-		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":1,"cost_usd":1e400}}`,
+		`{"type":"ready","protocol":1}`,
+		`{"type":"step_start","turn_id":"t","step":9007199254740991}`,
+		`{"type":"turn_end","turn_id":"t","outcome":"limited","retry_after_s":60}`,
+		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":0,"output":2,"cost_usd":1e-400}}`,
+		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":2,"cost_usd":-0}}`,
+		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":2,"cost_usd":1.7976931348623157e308}}`,
 	} {
-		if schemaAccepts(t, raw, line) {
-			t.Errorf("schema accepts %s", line)
-		}
-		if ev, err := DecodeEvent([]byte(line)); err == nil {
-			t.Errorf("DecodeEvent(%s) = %+v, want an error", line, ev)
+		var ev Event
+		if !schemaAccepts(t, raw, line) || json.Unmarshal([]byte(line), &ev) != nil {
+			t.Errorf("valid line not read by schema and json.Unmarshal: %s", line)
 		}
 	}
-}
-
-// The schema's cost maximum is the same decimal as MaxCostUSD.
-func TestMaxCostMatchesSchema(t *testing.T) {
-	raw := loadRawSchema(t, "event.schema.json")
-	m := raw["$defs"].(map[string]any)["usage"].(map[string]any)["properties"].(map[string]any)["cost_usd"].(map[string]any)["maximum"]
-	want, _ := new(big.Rat).SetString(MaxCostUSD)
-	if r := rat(m); r == nil || r.Cmp(want) != 0 {
-		t.Errorf("schema maximum %v, MaxCostUSD %s", m, MaxCostUSD)
+	// Schema passes, SPEC rejects: integers not written as digits, a cost
+	// beyond a double. json.Unmarshal into Event rejects each of them.
+	for _, line := range []string{
+		`{"type":"ready","protocol":1.0}`,
+		`{"type":"step_start","turn_id":"t","step":1e0}`,
+		`{"type":"step_start","turn_id":"t","step":10e-1}`,
+		`{"type":"turn_end","turn_id":"t","outcome":"limited","retry_after_s":6e1}`,
+		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1.0,"output":2}}`,
+		`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":2,"cost_usd":1e400}}`,
+	} {
+		var ev Event
+		if !schemaAccepts(t, raw, line) {
+			t.Errorf("schema rejects %s; it was meant to show where SPEC is stricter", line)
+		}
+		if json.Unmarshal([]byte(line), &ev) == nil {
+			t.Errorf("json.Unmarshal accepts %s, which SPEC forbids", line)
+		}
+	}
+	// Both reject: out of range for 2^53-1.
+	if schemaAccepts(t, raw, `{"type":"step_start","turn_id":"t","step":9007199254740992}`) {
+		t.Error("schema accepts a step above 2^53-1")
 	}
 }

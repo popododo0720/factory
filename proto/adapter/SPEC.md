@@ -72,21 +72,24 @@ last one, and at most 16 MiB long (`line.json`). Every object has a string
 `type` from section 4 (`event.type`). A line carries only the fields listed for
 its type, each with the listed JSON type, and every required field
 (`event.fields`). `null` is never a valid value, except inside `args` and
-`result`, which are any JSON. Numbers are read by value, as JSON Schema
-does: an integer may be written in any JSON number form whose value has no
-fractional part (`1`, `1.0`, `1e0`, `10e-1`) and must fit in a signed 64-bit
-integer; `cost_usd` is at most `1.7976931348623157e308` (`MaxCostUSD`). JSON
-whitespace around the object is allowed. In Go, read lines with
-`adapter.DecodeEvent`, which applies these number rules; plain
-`json.Unmarshal` into `Event` rejects `1.0`. [`schema/event.schema.json`](schema/event.schema.json)
-is the same table in JSON Schema; a test keeps the checker and the schema
-agreeing on valid and invalid lines.
+`result`, which are any JSON. JSON whitespace around the object is allowed.
 
-The adapter does **not** timestamp lines. The runner stamps each line when it
-reads it.
+Numbers:
 
-Commands from the runner may gain fields in later versions; the adapter
-ignores fields it does not know. Events may not carry unknown fields.
+- **Integer fields** (`protocol`, `step`, `retry_after_s` and the token counts
+  in `usage`) are written as plain digits: `^(0|[1-9][0-9]*)$`, at most
+  9007199254740991 (2^53-1). No sign, decimal point or exponent: `1.0` and
+  `1e0` are invalid.
+- **`cost_usd`** is a JSON number that is not negative and fits in a double
+  (a standard JSON decoder reads it into a 64-bit float without error).
+
+[`schema/event.schema.json`](schema/event.schema.json) states the shape of
+every line: fields, JSON types, enums, required fields. It cannot state the
+notation of numbers, so it accepts a little more (`1.0` where an integer
+goes, a `cost_usd` beyond a double). **Where the schema and this document
+differ, this document wins**, and `adapter-test` checks this document. With
+these rules a standard decoder (in Go, `json.Unmarshal` into `Event`) reads
+every valid line.
 
 ## 3. Commands (runner → adapter)
 

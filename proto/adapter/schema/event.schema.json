@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/popododo0720/factory/proto/adapter/schema/event.schema.json",
   "title": "factory adapter event, protocol 1",
-  "description": "One line an adapter writes to stdout. See SPEC.md.",
+  "description": "One line an adapter writes to stdout. See SPEC.md. This schema states the shape (fields, types, enums); SPEC.md also fixes the notation (integers as plain digits, cost_usd within a double), which a schema cannot express. Where they differ, SPEC.md wins.",
   "oneOf": [
     {
       "$ref": "#/$defs/ready"
@@ -44,27 +44,26 @@
         "input": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         },
         "output": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         },
         "cache_read": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         },
         "cache_write": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         },
         "cost_usd": {
           "type": "number",
-          "minimum": 0,
-          "maximum": 1.7976931348623157e+308
+          "minimum": 0
         }
       }
     },
@@ -105,7 +104,7 @@
         "step": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         }
       }
     },
@@ -131,7 +130,7 @@
         "step": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         },
         "channel": {
           "enum": [
@@ -167,7 +166,7 @@
         "step": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         },
         "call_id": {
           "type": "string",
@@ -235,7 +234,7 @@
         "step": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         },
         "text": {
           "type": "string"
@@ -343,7 +342,7 @@
         "retry_after_s": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 9223372036854775807
+          "maximum": 9007199254740991
         }
       },
       "allOf": [
