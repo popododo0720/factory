@@ -60,7 +60,8 @@ export function messageText(msg: any): { text: string; reasoning: string } {
 // Its providers write a failed HTTP call as "<status> <body>", "<status>: <body>" or
 // "<Name> API error (<status>): <body>" (the same prefixes pi itself parses in
 // pi-ai utils/overflow.js), and an error event inside a 200 stream as the bare JSON of
-// that event, for example {"type":"error","error":{"type":"rate_limit_error",...}}.
+// that event, for example {"type":"error","error":{"type":"rate_limit_error",...}}, or
+// as "<code>: <message>".
 // Only that status, the provider's error type in the JSON, and pi's own missing-key
 // error count; a number elsewhere in the text (a request id, a byte count) does not.
 // Anything that cannot be pinned down is "failed", since the server treats the other
@@ -76,6 +77,9 @@ export function classifyError(message: string): { outcome: Outcome } {
 		const t = typeof e === "object" ? (e?.type ?? e?.code ?? e?.status) : undefined;
 		if (typeof t === "string") type = t.toLowerCase();
 	} catch {}
+	// pi writes an error event of a 200 stream that carries a code as "<code>: <message>",
+	// for example OpenAI Responses `rate_limit_exceeded: Rate limited`.
+	if (!type && !m) type = /^([a-z][a-z0-9_]*): /.exec(message)?.[1] ?? "";
 	if (status === 401 || /authentication|invalid_api_key|unauthenticated|invalid_token|token_expired/.test(type)) {
 		return { outcome: "auth_required" };
 	}

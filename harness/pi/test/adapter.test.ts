@@ -24,7 +24,7 @@ before(async () => {
 after(() => llm.kill());
 
 // Run one turn in a fresh adapter; return every stdout line as raw text.
-type Opts = { instructions?: string; credential?: string; model?: string; settings?: object };
+type Opts = { instructions?: string; credential?: string; model?: string; settings?: object; turnId?: string };
 async function turn(input: string, opts: Opts = {}): Promise<string[]> {
 	const dir = mkdtempSync(join(tmp, "run-"));
 	for (const d of ["agent", "session", "blob", "work"]) mkdirSync(join(dir, d));
@@ -53,7 +53,7 @@ async function turn(input: string, opts: Opts = {}): Promise<string[]> {
 		});
 		rl.on("close", () => no(new Error("no turn_end before the adapter stopped")));
 	});
-	const cmd = { type: "turn", turn_id: "t1", session_id: "s1", input, model: opts.model ?? "fake/fake-a", instructions: opts.instructions };
+	const cmd = { type: "turn", turn_id: opts.turnId ?? "t1", session_id: "s1", input, model: opts.model ?? "fake/fake-a", instructions: opts.instructions };
 	child.stdin!.write(`${JSON.stringify(cmd)}\n`);
 	const late = setTimeout(() => child.kill(), 60_000);
 	await ended.finally(() => clearTimeout(late));
@@ -106,4 +106,13 @@ test("a token rotated during a request that pi does not retry is failed, not aut
 	const end = turnEnd(await turn("SCENARIO:rotate", { credential: "first", settings: { retry: { enabled: false } } }));
 	assert.equal(end.outcome, "failed", JSON.stringify(end));
 	assert.match(end.error, /credential rotated/);
+});
+
+test("a turn_end with a turn_id that nearly fills the line still fits", async () => {
+	const big = "t".repeat(16 * 1024 * 1024 - 300);
+	const lines = await turn("hi", { model: `fake/${"x".repeat(2000)}`, turnId: big });
+	for (const l of lines) assert.ok(Buffer.byteLength(l) + 1 <= 16 * 1024 * 1024, "line too long");
+	const end = turnEnd(lines);
+	assert.equal(end.outcome, "failed");
+	assert.equal(end.turn_id, big);
 });

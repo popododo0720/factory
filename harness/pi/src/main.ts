@@ -53,11 +53,19 @@ function emit(ev: Record<string, unknown>): boolean {
 }
 
 // Every turn gets exactly one turn_end (SPEC turn.end), so this one cannot be refused for
-// size: a turn_end that does not fit becomes failed, with the error cut down to fit.
+// size: a turn_end that does not fit becomes failed, with the error cut until the whole
+// line (turn_id included) fits. Only a turn_id that alone fills the line leaves nothing
+// to send.
 function endTurn(turnId: string, outcome: string, extra: Record<string, unknown>): void {
 	if (emit({ type: "turn_end", turn_id: turnId, outcome, ...extra })) return;
-	const why = typeof extra.error === "string" ? extra.error : `${outcome} turn_end does not fit in a 16 MiB line`;
-	emit({ type: "turn_end", turn_id: turnId, outcome: "failed", error: `${why.slice(0, 4096)} [cut: line over 16 MiB]` });
+	let why = `[cut: line over 16 MiB] ${typeof extra.error === "string" ? extra.error : `${outcome} turn_end`}`;
+	while (!emit({ type: "turn_end", turn_id: turnId, outcome: "failed", error: why })) {
+		if (why.length <= 1) {
+			console.error("turn_end does not fit in a 16 MiB line even without an error: turn_id is too long");
+			return;
+		}
+		why = why.slice(0, Math.floor(why.length / 2));
+	}
 }
 
 function wire(v: unknown): unknown {
