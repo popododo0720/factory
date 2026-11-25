@@ -210,7 +210,7 @@ func TestCheckCatchesEachRule(t *testing.T) {
 	}
 }
 
-// The Kubernetes rule reads import paths only, so it is checked without
+// The Kubernetes and WebSocket rules read import paths only, so it is checked without
 // downloading a client.
 func TestKubernetesImportRule(t *testing.T) {
 	for _, c := range []struct {
@@ -223,6 +223,11 @@ func TestKubernetesImportRule(t *testing.T) {
 		{"internal/compute", "k8s.io/client-go/kubernetes", false},
 		{"internal/compute/apply", "k8s.io/api/core/v1", false},
 		{"internal/store", "sigs.k8s.io/yaml", false},
+		{"internal/api", "github.com/coder/websocket", true},
+		{"internal/runner", "github.com/coder/websocket/wsjson", true},
+		{"internal/gateway", "github.com/coder/websocket", false},
+		{"internal/gateway/x", "github.com/coder/websocket/wsjson", false},
+		{"internal/api", "github.com/coder/websocketx", false},
 	} {
 		if got := checkImport(c.dir, c.path, false) != ""; got != c.bad {
 			t.Errorf("%s importing %s: flagged=%v", c.dir, c.path, got)

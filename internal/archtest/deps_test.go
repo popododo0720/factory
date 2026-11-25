@@ -1,9 +1,10 @@
 // Package archtest checks the dependency rules of module-map.md ("의존 방향")
 // on the code the go tool actually builds, so a reviewer never has to:
 //
-//   - internal/domain and proto/adapter import only the standard library (and
-//     their own subtree);
+//   - internal/domain, proto/adapter, proto/api and internal/runnerwire import
+//     only the standard library (and their own subtree);
 //   - only internal/compute imports a Kubernetes client;
+//   - only internal/gateway imports the WebSocket library;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
 //   - no code branches on a harness name (`if harness == "pi"`).
@@ -46,7 +47,7 @@ const module = "github.com/popododo0720/factory"
 
 // stdlibOnly: packages under these directories import only the standard
 // library and their own subtree.
-var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api"}
+var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire"}
 
 // kubernetesOnlyIn is the one directory that may import a Kubernetes client.
 const kubernetesOnlyIn = "internal/compute"
@@ -59,6 +60,12 @@ var kubernetesClients = []string{
 	"k8s.io/apimachinery",
 	"sigs.k8s.io/controller-runtime",
 }
+
+// websocketOnlyIn is the one directory that may import websocketLib.
+const (
+	websocketOnlyIn = "internal/gateway"
+	websocketLib    = "github.com/coder/websocket"
+)
 
 // noGoIn holds plugins written against the spec, not against Go packages.
 const noGoIn = "harness"
@@ -517,6 +524,9 @@ func checkImport(dir, path string, standard bool) string {
 		if under(path, k) && !under(dir, kubernetesOnlyIn) {
 			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
 		}
+	}
+	if under(path, websocketLib) && !under(dir, websocketOnlyIn) {
+		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, websocketOnlyIn)
 	}
 	return ""
 }
