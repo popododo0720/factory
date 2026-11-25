@@ -1,0 +1,154 @@
+// Package store is the SQLite store, the single source of truth of the
+// server (module-map.md, "상태의 주인"). This first part holds the events
+// table: the append-only log of server, adapter and derived records.
+//
+// Append-only is enforced by the schema, not only by this API: triggers
+// abort every UPDATE and DELETE on events. Adapter records are deduplicated
+// on their replay key (agent, pod run, seq), so a runner can resend its spool
+// after a reconnect or a server restart and nothing is stored twice.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/popododo0720/factory/internal/domain"
+
+	_ "modernc.org/sqlite" // pure Go: no cgo, so the server cross-compiles
+)
+
+// Store is an open database. It is safe for concurrent use.
+type Store struct {
+	db *sql.DB
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS events (
+	id      INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: readers resume after an id
+	agent   TEXT    NOT NULL,
+	turn    TEXT    NOT NULL,
+	source  TEXT    NOT NULL CHECK (source IN ('server', 'adapter', 'derived')),
+	pod_run TEXT,
+	seq     INTEGER,
+	at      INTEGER NOT NULL, -- unix nanoseconds, UTC
+	type    TEXT    NOT NULL,
+	payload BLOB    NOT NULL,
+	CHECK ((source = 'adapter') = (pod_run IS NOT NULL AND seq IS NOT NULL AND seq >= 1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS events_replay ON events (agent, pod_run, seq) WHERE source = 'adapter';
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+`
+
+// Open opens or creates the database at path. A commit is on disk when it
+// returns (WAL, synchronous=FULL), so a record the server acknowledged
+// survives a crash of the server or the machine.
+func Open(ctx context.Context, path string) (*Store, error) {
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// One connection: SQLite has one writer anyway, and this keeps every
+	// read-then-write in AppendAdapterEvents free of races.
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: create schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// ErrSeqGap means a batch does not continue the records already stored for
+// its pod run. The runner must resend from ackedSeq+1.
+var ErrSeqGap = errors.New("store: adapter records do not continue the stored sequence")
+
+// AppendAdapterEvents stores records of one pod run of an agent. Each record
+// carries Seq, Turn, At, Type and Payload; Agent, PodRun and Source are set
+// here. Seqs within the batch count up by one. Records at or below the stored
+// ackedSeq are replays and are skipped; the rest must start at ackedSeq+1,
+// else nothing is stored and the error is ErrSeqGap. It returns the highest
+// seq stored for the pod run, which the runner may drop from its spool.
+//
+// The derived records that follow from adapter records (context_change) are
+// not written yet; that comes with the gateway.
+func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error) {
+	if agent == "" || run == "" {
+		return 0, errors.New("store: adapter records need an agent and a pod run")
+	}
+	for i, e := range events {
+		if e.Seq < 1 {
+			return 0, fmt.Errorf("store: adapter record seq %d, want >= 1", e.Seq)
+		}
+		if i > 0 && e.Seq != events[i-1].Seq+1 {
+			return 0, fmt.Errorf("store: adapter record seq %d after %d, want %d", e.Seq, events[i-1].Seq, events[i-1].Seq+1)
+		}
+		if e.Type == "" || e.At.IsZero() || len(e.Payload) == 0 {
+			return 0, fmt.Errorf("store: adapter record seq %d needs a type, a time and a payload", e.Seq)
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE source = 'adapter' AND agent = ? AND pod_run = ?`,
+		string(agent), string(run)).Scan(&ackedSeq); err != nil {
+		return 0, err
+	}
+	for _, e := range events {
+		if e.Seq <= ackedSeq {
+			continue // a replay of a stored record
+		}
+		if e.Seq != ackedSeq+1 {
+			return 0, fmt.Errorf("%w: got seq %d, stored up to %d", ErrSeqGap, e.Seq, ackedSeq)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES (?, ?, 'adapter', ?, ?, ?, ?, ?)`,
+			string(agent), string(e.Turn), string(run), e.Seq, e.At.UTC().UnixNano(), e.Type, []byte(e.Payload)); err != nil {
+			return 0, err
+		}
+		ackedSeq = e.Seq
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return ackedSeq, nil
+}
+
+// EventsAfter returns up to limit records with an id above afterID, in id
+// order: the reading order, and where a reader resumes.
+func (s *Store) EventsAfter(ctx context.Context, afterID int64, limit int) ([]domain.Event, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, agent, turn, source, COALESCE(pod_run, ''), COALESCE(seq, 0), at, type, payload
+		 FROM events WHERE id > ? ORDER BY id LIMIT ?`, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Event
+	for rows.Next() {
+		var (
+			e                           domain.Event
+			agent, turn, source, podRun string
+			at                          int64
+			payload                     []byte
+		)
+		if err := rows.Scan(&e.ID, &agent, &turn, &source, &podRun, &e.Seq, &at, &e.Type, &payload); err != nil {
+			return nil, err
+		}
+		e.Agent, e.Turn, e.Source, e.PodRun = domain.AgentID(agent), domain.TurnID(turn), domain.EventSource(source), domain.PodRunID(podRun)
+		e.At, e.Payload = time.Unix(0, at).UTC(), payload
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
