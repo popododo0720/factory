@@ -32,7 +32,7 @@ func emptyPlan() Plan {
 }
 
 func TestScheduleQuietTick(t *testing.T) {
-	if got := Schedule(snap()); !reflect.DeepEqual(got, emptyPlan()) {
+	if got := schedule(t, snap()); !reflect.DeepEqual(got, emptyPlan()) {
 		t.Fatalf("nothing to do, got %+v", got)
 	}
 }
@@ -42,7 +42,7 @@ func TestScheduleKeepersAndAlwaysOn(t *testing.T) {
 	s := snap()
 	s.Keepers = map[LoginID]bool{"lg_b": true}
 	s.Pods = map[AgentID]PodInfo{}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.StartKeepers, []LoginID{"lg_a"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
 		t.Fatalf("%+v", got)
 	}
@@ -52,14 +52,14 @@ func TestScheduleKeepersAndAlwaysOn(t *testing.T) {
 func TestScheduleStartsPodForQueuedTurn(t *testing.T) {
 	s := snap()
 	s.Turns = []Turn{queued("tu_1", "bot", AgentPrincipal("lead"), 1, WaitCapacity)}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.StartPods, []AgentID{"bot"}) || got.Requeue["tu_1"] != WaitPod || len(got.FailTurns) != 0 {
 		t.Fatalf("%+v", got)
 	}
 	// The next tick, pod created but not connected: no new turn_state.
 	s.Turns = []Turn{queued("tu_1", "bot", AgentPrincipal("lead"), 1, WaitPod)}
 	s.Pods["bot"] = PodInfo{Run: "pr_bot"}
-	if got := Schedule(s); !reflect.DeepEqual(got, emptyPlan()) {
+	if got := schedule(t, s); !reflect.DeepEqual(got, emptyPlan()) {
 		t.Fatalf("waiting for the runner: %+v", got)
 	}
 }
@@ -72,7 +72,7 @@ func TestScheduleCapacity(t *testing.T) {
 	s.Pods["other"] = PodInfo{Run: "pr_o", Connected: true, LastBusy: s.Now.Add(-2 * time.Minute)}
 	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-5 * time.Minute)}
 	s.Turns = []Turn{queued("tu_1", "bot", human, 1, "")}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"bot"}) || got.Requeue["tu_1"] != WaitPod {
 		t.Fatalf("evict: %+v", got)
 	}
@@ -81,12 +81,12 @@ func TestScheduleCapacity(t *testing.T) {
 	s.Turns = append(s.Turns,
 		Turn{ID: "tu_o", Agent: "other", From: human, State: Running{}},
 		Turn{ID: "tu_oc", Agent: "oc", From: human, State: Running{}})
-	got = Schedule(s)
+	got = schedule(t, s)
 	if got.Requeue["tu_1"] != WaitCapacity || len(got.StartPods) != 0 || len(got.StopPods) != 0 {
 		t.Fatalf("human waits: %+v", got)
 	}
 	s.Turns[0].From = AgentPrincipal("lead")
-	got = Schedule(s)
+	got = schedule(t, s)
 	if got.FailTurns["tu_1"] != string(WaitCapacity) || len(got.Requeue) != 0 {
 		t.Fatalf("agent turn fails: %+v", got)
 	}
@@ -98,13 +98,13 @@ func TestScheduleSleepsIdlePods(t *testing.T) {
 	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-s.Limits.SleepAfterIdle)}
 	s.Pods["other"] = PodInfo{Run: "pr_o", Connected: true, LastBusy: s.Now.Add(-time.Minute)}
 	s.Pods["busy"] = PodInfo{Run: "pr_x", Connected: true} // agent unknown to the snapshot: left alone
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) {
 		t.Fatalf("%+v", got)
 	}
 	// Always-on pods never sleep.
 	s.Pods["lead"] = PodInfo{Run: "pr_lead", Connected: true, LastBusy: s.Now.Add(-24 * time.Hour)}
-	if got := Schedule(s); !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) {
+	if got := schedule(t, s); !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) {
 		t.Fatalf("always-on stopped: %+v", got)
 	}
 }
@@ -115,24 +115,24 @@ func TestScheduleLogins(t *testing.T) {
 	s := snap()
 	s.Pods["bot"] = PodInfo{Run: "pr_bot", Connected: true, Login: lgp("lg_b")}
 	s.Turns = []Turn{queued("tu_1", "bot", human, 1, WaitPod)}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.Dispatch, []TurnID{"tu_1"}) || len(got.Deliver) != 0 {
 		t.Fatalf("keep lg_b: %+v", got)
 	}
 
 	s.Logins[1].State = LoginCooling{Until: s.Now.Add(time.Minute)}
-	got = Schedule(s)
+	got = schedule(t, s)
 	if got.Deliver["bot"] != "lg_a" || !reflect.DeepEqual(got.Dispatch, []TurnID{"tu_1"}) || len(got.StopPods) != 0 {
 		t.Fatalf("move to lg_a: %+v", got)
 	}
 
 	s.Logins[0].State = LoginNeedsHuman{Why: "logged out"}
-	got = Schedule(s)
+	got = schedule(t, s)
 	if got.Requeue["tu_1"] != WaitLogin || len(got.Dispatch) != 0 {
 		t.Fatalf("human waits: %+v", got)
 	}
 	s.Turns[0].From = AgentPrincipal("lead")
-	got = Schedule(s)
+	got = schedule(t, s)
 	if got.FailTurns["tu_1"] != string(WaitLogin) {
 		t.Fatalf("agent turn fails: %+v", got)
 	}
@@ -146,7 +146,7 @@ func TestScheduleLogins(t *testing.T) {
 	}
 	s.Keepers = map[LoginID]bool{"lg_old": true, "lg_cc": true}
 	s.Turns = []Turn{queued("tu_1", "bot", human, 1, WaitPod)}
-	if got := Schedule(s); got.Requeue["tu_1"] != WaitLogin {
+	if got := schedule(t, s); got.Requeue["tu_1"] != WaitLogin {
 		t.Fatalf("no fitting login: %+v", got)
 	}
 
@@ -154,7 +154,7 @@ func TestScheduleLogins(t *testing.T) {
 	s = snap()
 	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true}
 	s.Turns = []Turn{queued("tu_1", "oc", AgentPrincipal("other"), 1, WaitPod)}
-	if got := Schedule(s); !reflect.DeepEqual(got.Dispatch, []TurnID{"tu_1"}) || len(got.Deliver) != 0 {
+	if got := schedule(t, s); !reflect.DeepEqual(got.Dispatch, []TurnID{"tu_1"}) || len(got.Deliver) != 0 {
 		t.Fatalf("no group: %+v", got)
 	}
 }
@@ -167,12 +167,12 @@ func TestScheduleOneTurnPerAgent(t *testing.T) {
 		queued("tu_late", "oc", human, 9, WaitPod),
 		queued("tu_early", "oc", human, 1, WaitPod),
 	}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.Dispatch, []TurnID{"tu_early"}) || len(got.Requeue) != 0 {
 		t.Fatalf("%+v", got)
 	}
 	s.Turns = append(s.Turns, Turn{ID: "tu_run", Agent: "oc", From: human, State: Running{}})
-	if got := Schedule(s); len(got.Dispatch) != 0 {
+	if got := schedule(t, s); len(got.Dispatch) != 0 {
 		t.Fatalf("dispatched beside a running turn: %+v", got)
 	}
 }
@@ -184,7 +184,7 @@ func TestScheduleDeletesFinishedOneTask(t *testing.T) {
 		Agent{ID: "tmp_done", Parent: idp("bot"), Lifetime: OneTask{"t"}},
 		Agent{ID: "tmp_busy", Parent: idp("bot"), Lifetime: OneTask{"t"}})
 	s.Turns = []Turn{{ID: "tu_busy", Agent: "tmp_busy", From: AgentPrincipal("bot"), State: Running{}}}
-	if got := Schedule(s); !reflect.DeepEqual(got.DeleteDone, []AgentID{"tmp_done"}) {
+	if got := schedule(t, s); !reflect.DeepEqual(got.DeleteDone, []AgentID{"tmp_done"}) {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -202,7 +202,7 @@ func TestScheduleCancelsOrphanApprovals(t *testing.T) {
 		{ID: "ap_gone", By: "bot", ByTurn: "tu_aborted", State: ApprovalPending},
 		{ID: "ap_decided", By: "bot", ByTurn: "tu_aborted", State: ApprovalApproved},
 	}
-	if got := Schedule(s); !reflect.DeepEqual(got.CancelApprovals, []ApprovalID{"ap_requeued", "ap_gone"}) {
+	if got := schedule(t, s); !reflect.DeepEqual(got.CancelApprovals, []ApprovalID{"ap_requeued", "ap_gone"}) {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -220,12 +220,12 @@ func TestScheduleAlwaysOnRespectsCapacity(t *testing.T) {
 		{ID: "tu_b", Agent: "bot", From: human, State: Running{}},
 		{ID: "tu_oc", Agent: "oc", From: human, State: Running{}},
 	}
-	if got := Schedule(s); len(got.StartPods) != 0 || len(got.StopPods) != 0 {
+	if got := schedule(t, s); len(got.StartPods) != 0 || len(got.StopPods) != 0 {
 		t.Fatalf("over the limit: %+v", got)
 	}
 	s.Turns = s.Turns[:1]
 	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-time.Minute)}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
 		t.Fatalf("evict for always-on: %+v", got)
 	}
@@ -244,7 +244,7 @@ func TestScheduleAgentTurnBehindWaitingTurnFails(t *testing.T) {
 		queued("tu_agent", "bot", AgentPrincipal("lead"), 2, WaitPod),
 		queued("tu_human2", "bot", human, 3, WaitPod),
 	}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if got.FailTurns["tu_agent"] != string(WaitLogin) || got.Requeue["tu_human2"] != WaitLogin || len(got.Requeue) != 1 {
 		t.Fatalf("login: %+v", got)
 	}
@@ -255,7 +255,7 @@ func TestScheduleAgentTurnBehindWaitingTurnFails(t *testing.T) {
 		queued("tu_human", "oc", human, 1, WaitCapacity),
 		queued("tu_agent", "oc", AgentPrincipal("other"), 2, WaitPod),
 	}
-	got = Schedule(s)
+	got = schedule(t, s)
 	if got.FailTurns["tu_agent"] != string(WaitCapacity) || len(got.Requeue) != 0 {
 		t.Fatalf("capacity: %+v", got)
 	}
@@ -267,7 +267,7 @@ func TestScheduleAgentTurnBehindWaitingTurnFails(t *testing.T) {
 		queued("tu_agent", "oc", AgentPrincipal("other"), 2, WaitPod),
 	}
 	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true}
-	if got := Schedule(s); len(got.FailTurns) != 0 || len(got.Requeue) != 0 || len(got.Dispatch) != 0 {
+	if got := schedule(t, s); len(got.FailTurns) != 0 || len(got.Requeue) != 0 || len(got.Dispatch) != 0 {
 		t.Fatalf("behind a running turn: %+v", got)
 	}
 }
@@ -280,7 +280,7 @@ func TestScheduleSkipsDoomedSubtree(t *testing.T) {
 		Agent{ID: "tmp_parent", Parent: idp("bot"), Lifetime: OneTask{"t"}},
 		Agent{ID: "tmp_child", Parent: idp("tmp_parent"), Lifetime: OneTask{"c"}})
 	s.Turns = []Turn{queued("tu_child", "tmp_child", AgentPrincipal("tmp_parent"), 1, WaitPod)}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.DeleteDone, []AgentID{"tmp_parent"}) || len(got.StartPods) != 0 || len(got.Requeue)+len(got.FailTurns)+len(got.Dispatch) != 0 {
 		t.Fatalf("%+v", got)
 	}
@@ -294,7 +294,7 @@ func TestScheduleEndsCooling(t *testing.T) {
 	s.Logins[1].State = LoginCooling{Until: s.Now.Add(time.Second)}
 	s.Pods["bot"] = PodInfo{Run: "pr_bot", Connected: true}
 	s.Turns = []Turn{queued("tu_1", "bot", human, 1, WaitLogin)}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.EndCooling, []LoginID{"lg_a"}) || len(got.Dispatch) != 0 {
 		t.Fatalf("%+v", got)
 	}
@@ -308,7 +308,7 @@ func TestSchedulePointerStates(t *testing.T) {
 		{ID: "tu_run", Agent: "oc", From: human, State: &Running{}},
 		{ID: "tu_q", Agent: "oc", From: human, State: &Queued{Reason: WaitPod}, CreatedAt: t0},
 	}
-	if got := Schedule(s); len(got.Dispatch) != 0 || len(got.Requeue) != 0 {
+	if got := schedule(t, s); len(got.Dispatch) != 0 || len(got.Requeue) != 0 {
 		t.Fatalf("*Running ignored: %+v", got)
 	}
 	st, cur := StatusOf(s.Agents[3], &PodInfo{Connected: true}, s.Turns)
@@ -319,7 +319,7 @@ func TestSchedulePointerStates(t *testing.T) {
 	s.Logins = s.Logins[:1]
 	s.Pods["bot"] = PodInfo{Run: "pr_bot", Connected: true}
 	s.Turns = []Turn{queued("tu_b", "bot", human, 1, WaitPod)}
-	if got := Schedule(s); got.Deliver["bot"] != "lg_a" {
+	if got := schedule(t, s); got.Deliver["bot"] != "lg_a" {
 		t.Fatalf("*LoginReady not ready: %+v", got)
 	}
 }
@@ -338,14 +338,14 @@ func TestScheduleOverLimit(t *testing.T) {
 		{ID: "tu_b", Agent: "bot", From: human, State: Running{}},
 		{ID: "tu_o", Agent: "other", From: human, State: Running{}},
 	}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if len(got.StartPods) != 0 {
 		t.Fatalf("started over the limit: %+v", got)
 	}
 	// With two idle pods, both go and the always-on pod starts.
 	s.Turns = s.Turns[:1]
 	s.Pods["other"] = PodInfo{Run: "pr_o", Connected: true, LastBusy: s.Now.Add(-2 * time.Minute)}
-	got = Schedule(s)
+	got = schedule(t, s)
 	if !reflect.DeepEqual(got.StopPods, []AgentID{"other", "oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
 		t.Fatalf("evict down to the limit: %+v", got)
 	}
@@ -364,7 +364,7 @@ func TestScheduleLoginWaitingPodGivesWay(t *testing.T) {
 		queued("tu_bot", "bot", human, 1, WaitLogin),
 		queued("tu_oc", "oc", AgentPrincipal("other"), 2, WaitPod),
 	}
-	got := Schedule(s)
+	got := schedule(t, s)
 	if !reflect.DeepEqual(got.StopPods, []AgentID{"bot"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"oc"}) || len(got.FailTurns) != 0 {
 		t.Fatalf("%+v", got)
 	}
@@ -372,7 +372,7 @@ func TestScheduleLoginWaitingPodGivesWay(t *testing.T) {
 	delete(s.Pods, "bot")
 	s.Pods["oc"] = PodInfo{Run: "pr_oc"}
 	s.Turns[1] = queued("tu_oc", "oc", AgentPrincipal("other"), 2, WaitPod)
-	if got := Schedule(s); len(got.StartPods) != 0 || len(got.Requeue) != 0 {
+	if got := schedule(t, s); len(got.StartPods) != 0 || len(got.Requeue) != 0 {
 		t.Fatalf("restarted a pod that cannot run its turn: %+v", got)
 	}
 }
@@ -383,7 +383,7 @@ func TestScheduleCancelsApprovalOnForeignTurn(t *testing.T) {
 	s := snap()
 	s.Turns = []Turn{{ID: "tu_x", Agent: "lead", From: human, State: Running{}}}
 	s.Approvals = []Approval{{ID: "ap_1", By: "bot", ByTurn: "tu_x", State: ApprovalPending}}
-	if got := Schedule(s); !reflect.DeepEqual(got.CancelApprovals, []ApprovalID{"ap_1"}) {
+	if got := schedule(t, s); !reflect.DeepEqual(got.CancelApprovals, []ApprovalID{"ap_1"}) {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -397,11 +397,11 @@ func TestScheduleLoginBeforePod(t *testing.T) {
 	}
 	s.Pods["bot"] = PodInfo{Run: "pr_bot"} // created, runner not connected
 	s.Turns = []Turn{queued("tu_child", "bot", AgentPrincipal("lead"), 1, WaitPod)}
-	if got := Schedule(s); got.FailTurns["tu_child"] != string(WaitLogin) {
+	if got := schedule(t, s); got.FailTurns["tu_child"] != string(WaitLogin) {
 		t.Fatalf("agent turn: %+v", got)
 	}
 	s.Turns[0].From = human
-	if got := Schedule(s); got.Requeue["tu_child"] != WaitLogin || len(got.FailTurns) != 0 {
+	if got := schedule(t, s); got.Requeue["tu_child"] != WaitLogin || len(got.FailTurns) != 0 {
 		t.Fatalf("human turn: %+v", got)
 	}
 }
