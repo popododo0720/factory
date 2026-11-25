@@ -179,8 +179,8 @@ func (c *checker) script(argv []string) {
 		return
 	}
 	// An abort for a turn that already ended must be ignored.
-	if !p.send(Command{Type: CmdAbort, TurnID: t1.TurnID}, time.Now().Add(c.opt.TurnTimeout)) {
-		c.add(RuleProcessExit, "adapter stopped reading stdin (%s)", p.exitText())
+	if err := p.send(Command{Type: CmdAbort, TurnID: t1.TurnID}, time.Now().Add(c.opt.TurnTimeout)); err != nil {
+		c.sendFailed(p, t1.TurnID, "abort", c.opt.TurnTimeout, RuleTurnEnd, err)
 		return
 	}
 	// Same session, same process, other model and instructions.
@@ -306,13 +306,13 @@ type turnResult struct {
 // ok is false when the script cannot go on.
 func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 	var r turnResult
+	id := cmd.TurnID
 	timeout := c.opt.TurnTimeout
 	deadline := time.Now().Add(timeout)
-	if !p.send(cmd, deadline) {
-		c.add(RuleTurnEnd, "%s: adapter did not read the turn command within %s (%s)", cmd.TurnID, timeout, p.exitText())
+	if err := p.send(cmd, deadline); err != nil {
+		c.sendFailed(p, id, "turn command", timeout, RuleTurnEnd, err)
 		return r, false
 	}
-	id := cmd.TurnID
 	var (
 		contexts  int
 		model     string // model of the latest context
@@ -366,8 +366,8 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 			if abort && !r.aborted {
 				timeout = c.opt.AbortTimeout
 				deadline = time.Now().Add(timeout)
-				if !p.send(Command{Type: CmdAbort, TurnID: id}, deadline) {
-					c.add(RuleAbort, "%s: adapter did not read the abort within %s (%s)", id, timeout, p.exitText())
+				if err := p.send(Command{Type: CmdAbort, TurnID: id}, deadline); err != nil {
+					c.sendFailed(p, id, "abort", timeout, RuleAbort, err)
 					return r, false
 				}
 				r.aborted = true

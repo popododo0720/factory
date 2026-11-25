@@ -77,6 +77,15 @@ func TestAwkwardAdaptersPass(t *testing.T) {
 	}
 }
 
+// The exit timeout counts from closing stdin, so a short one still passes
+// a prompt adapter.
+func TestShortExitTimeout(t *testing.T) {
+	t.Parallel()
+	opt := testOptions(t)
+	opt.ExitTimeout = 50 * time.Millisecond
+	wantPass(t, []string{fakeBin}, opt)
+}
+
 // A relative command is taken from the caller's cwd, not the workspace.
 func TestRelativeCommand(t *testing.T) {
 	t.Parallel()

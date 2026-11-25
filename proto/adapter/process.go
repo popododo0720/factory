@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -176,10 +177,13 @@ func (p *proc) readStderr() {
 	}
 }
 
+// errSendTimeout means the adapter did not read a command in time.
+var errSendTimeout = errors.New("not read in time")
+
 // send writes one command and gives up at deadline: an adapter that does
 // not read stdin must not hold the checker. A write that timed out is
 // abandoned; cleanup closes stdin, which ends it.
-func (p *proc) send(cmd Command, deadline time.Time) bool {
+func (p *proc) send(cmd Command, deadline time.Time) error {
 	b, _ := json.Marshal(cmd)
 	p.c.log("> ", b)
 	done := make(chan error, 1)
@@ -191,10 +195,19 @@ func (p *proc) send(cmd Command, deadline time.Time) bool {
 	defer t.Stop()
 	select {
 	case err := <-done:
-		return err == nil
+		return err
 	case <-t.C:
-		return false
+		return errSendTimeout
 	}
+}
+
+// sendFailed records why a command could not be sent.
+func (c *checker) sendFailed(p *proc, turn, what string, timeout time.Duration, timeoutRule string, err error) {
+	if errors.Is(err, errSendTimeout) {
+		c.add(timeoutRule, "%s: adapter did not read the %s within %s (%s)", turn, what, timeout, p.exitText())
+		return
+	}
+	c.add(RuleProcessExit, "%s: adapter stopped reading stdin: %v (%s)", turn, err, p.exitText())
 }
 
 // cleanup kills the adapter and everything it started, and stops the
@@ -302,7 +315,6 @@ const settle = 100 * time.Millisecond
 // late output.
 func (c *checker) stop(p *proc) {
 	defer p.cleanup()
-	deadline := time.Now().Add(c.opt.ExitTimeout)
 	if c.drainUntil(p, time.Now().Add(settle)) {
 		if !p.broken {
 			c.add(RuleProcessExit, "adapter exited (%s) before stdin closed", p.exitText())
@@ -310,7 +322,7 @@ func (c *checker) stop(p *proc) {
 		return
 	}
 	p.stdin.Close()
-	if !c.drainUntil(p, deadline) {
+	if !c.drainUntil(p, time.Now().Add(c.opt.ExitTimeout)) { // the exit timeout starts here
 		c.add(RuleProcessExit, "adapter did not exit within %s after stdin closed", c.opt.ExitTimeout)
 		return
 	}

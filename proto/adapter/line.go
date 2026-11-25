@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Single-line rules: one line on its own, without the turn around it.
@@ -180,12 +182,8 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 			return fmt.Sprintf("is %d, too small", n)
 		}
 	case kNumber:
-		var x any
-		if json.Unmarshal(v, &x) != nil {
-			return "is not JSON"
-		}
-		if f, ok := x.(float64); !ok || f < 0 {
-			return "is not a number >= 0: " + clip(string(v))
+		if _, msg := numberValue(v); msg != "" {
+			return msg
 		}
 	case kBool:
 		if string(v) != "true" && string(v) != "false" {
@@ -220,30 +218,85 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 }
 
 // intValue reads a JSON integer the way JSON Schema does: any number with
-// no fractional part (1, 1.0, 1e0) that fits in an int64.
+// no fractional part (1, 1.0, 1e0) that fits in an int64. The literal is
+// read exactly; nothing is rounded before the check.
 func intValue(v json.RawMessage) (int64, string) {
-	d := json.NewDecoder(bytes.NewReader(v))
+	r, msg := exactNumber(v)
+	switch {
+	case msg != "":
+		return 0, msg
+	case r == nil: // magnitude beyond 1e1000 or below 1e-1000, not zero
+		return 0, "is not an integer in the 64-bit range: " + clip(string(v))
+	case !r.IsInt():
+		return 0, "is not an integer: " + clip(string(v))
+	case !r.Num().IsInt64():
+		return 0, "is outside the 64-bit integer range: " + clip(string(v))
+	}
+	return r.Num().Int64(), ""
+}
+
+// numberValue reads a JSON number >= 0 that fits in a float64.
+func numberValue(v json.RawMessage) (float64, string) {
+	lit := strings.TrimSpace(string(v))
+	r, msg := exactNumber(v)
+	switch {
+	case msg != "":
+		return 0, msg
+	case r == nil && strings.HasPrefix(lit, "-"):
+		return 0, "is negative: " + clip(lit)
+	case r == nil && !hugeExp(lit):
+		return 0, "" // positive and below 1e-1000: 0 as a float64
+	case r == nil:
+		return 0, "is outside the float64 range: " + clip(lit)
+	case r.Sign() < 0:
+		return 0, "is negative: " + clip(lit)
+	}
+	if r.Cmp(maxFloat) > 0 {
+		return 0, "is outside the float64 range: " + clip(lit)
+	}
+	f, _ := r.Float64()
+	return f, ""
+}
+
+var maxFloat = new(big.Rat).SetFloat64(math.MaxFloat64)
+
+// maxExp bounds the exponents read exactly, so a literal like 1e999999999
+// cannot make the checker allocate without bound.
+const maxExp = 1000
+
+// exactNumber parses a JSON number literal exactly. It returns nil (and no
+// message) for a non-zero number whose exponent is beyond ±maxExp.
+func exactNumber(v json.RawMessage) (*big.Rat, string) {
+	lit := strings.TrimSpace(string(v))
+	d := json.NewDecoder(strings.NewReader(lit))
 	d.UseNumber()
 	var x any
 	if d.Decode(&x) != nil {
-		return 0, "is not JSON"
+		return nil, "is not JSON"
 	}
-	num, ok := x.(json.Number)
+	if _, ok := x.(json.Number); !ok {
+		return nil, "is not a number: " + clip(lit)
+	}
+	mant, exp, _ := strings.Cut(strings.ToLower(lit), "e")
+	if strings.Trim(mant, "-0.") == "" {
+		return new(big.Rat), "" // zero, whatever the exponent
+	}
+	if exp != "" {
+		e, err := strconv.Atoi(strings.TrimPrefix(exp, "+"))
+		if err != nil || e > maxExp || e < -maxExp {
+			return nil, ""
+		}
+	}
+	r, ok := new(big.Rat).SetString(lit)
 	if !ok {
-		return 0, "is not an integer: " + clip(string(v))
+		return nil, "is not a number: " + clip(lit)
 	}
-	if n, err := num.Int64(); err == nil {
-		return n, ""
-	}
-	f, ok := new(big.Float).SetString(num.String())
-	if !ok || !f.IsInt() {
-		return 0, "is not an integer: " + clip(string(v))
-	}
-	n, acc := f.Int64()
-	if acc != big.Exact {
-		return 0, "is outside the 64-bit integer range: " + clip(string(v))
-	}
-	return n, ""
+	return r, ""
+}
+
+func hugeExp(lit string) bool {
+	_, exp, _ := strings.Cut(strings.ToLower(lit), "e")
+	return !strings.HasPrefix(exp, "-")
 }
 
 func clip(s string) string {
