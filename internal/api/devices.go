@@ -233,7 +233,7 @@ func (s *Service) RevokeDevice(ctx context.Context, by domain.Principal, id doma
 	}
 	err = s.st.RevokeDevice(ctx, id, s.now(), payload)
 	if errors.Is(err, store.ErrNotFound) {
-		return refuse(wire.ErrNotFound, "no device "+string(id))
+		return refuse(wire.ErrNotFound, "no such device")
 	}
 	return err
 }

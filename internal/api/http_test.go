@@ -162,7 +162,9 @@ func TestErrorsAreJSON(t *testing.T) {
 		t.Errorf("Allow %q", resp.Header.Get("Allow"))
 	}
 	failure(t, c.do("PUT", "/api/v1/devices/dv_1", "", bearer(tok)...), http.StatusMethodNotAllowed, wire.ErrInvalid)
-	failure(t, c.do("DELETE", "/api/v1/devices/dv_nope", "", bearer(tok)...), http.StatusNotFound, wire.ErrNotFound)
+	if e := failure(t, c.do("DELETE", "/api/v1/devices/dv_nope-secret", "", bearer(tok)...), http.StatusNotFound, wire.ErrNotFound); strings.Contains(e.Message, "secret") {
+		t.Errorf("message %q repeats the id", e.Message)
+	}
 	for name, body := range map[string]string{
 		"empty":        ``,
 		"null":         `null`,
