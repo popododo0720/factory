@@ -93,14 +93,14 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"alias conversion", map[string]string{
 			runner: "package runner\n\nimport \"" + module + "/internal/domain\"\n\ntype Name = domain.HarnessName\n\nvar X = Name(\"pi\")\n"},
 			"names a harness in code"},
-		{"file behind a build tag", map[string]string{
+		{"file behind a build tag, with the caller's -tags", map[string]string{
 			"internal/runner/desktop.go": "//go:build desktop\n\npackage runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
 			runner:                       "package runner\n"},
-			"-tags desktop"},
-		{"windows-only file", map[string]string{
+			"must not branch on a harness name"},
+		{"windows-only file, with the caller's GOOS", map[string]string{
 			"internal/runner/r_windows.go": "package runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
 			runner:                         "package runner\n"},
-			"GOOS=windows"},
+			"must not branch on a harness name"},
 		{"normalised before comparing", map[string]string{
 			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) bool { return strings.ToLower(harness) == \"pi\" }\n"},
 			"compares a harness with a name"},
@@ -122,7 +122,7 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			runner: "package runner\n\nfunc normalizeHarnessName(s string) string { return s }\n\nvar X = normalizeHarnessName(\"pi\")\n"}, ""},
 		{"reshaping a harness for display", map[string]string{
 			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) string { return strings.ReplaceAll(harness, \"-\", \" \") }\n"}, ""},
-		{"386 sizes", map[string]string{
+		{"386 sizes, with the caller's GOARCH", map[string]string{
 			"internal/runner/r_386.go": "package runner\n\nimport \"unsafe\"\n\nvar pad [4 - unsafe.Sizeof(uintptr(0))]byte\n",
 			runner:                     "package runner\n"}, ""},
 		{"test files and ignored files may name harnesses", map[string]string{
@@ -130,8 +130,17 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/runner/_ignored.go": "package runner\n\nfunc h(harness string) bool { return harness == \"pi\" }\n",
 			runner:                        "package runner\n"}, ""},
 	}
+	// The caller's build settings, by case.
+	envs := map[string]map[string]string{
+		"file behind a build tag, with the caller's -tags": {"GOFLAGS": "-tags=desktop"},
+		"windows-only file, with the caller's GOOS":        {"GOOS": "windows", "GOARCH": "amd64"},
+		"386 sizes, with the caller's GOARCH":              {"GOARCH": "386"},
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			for k, v := range envs[c.name] {
+				t.Setenv(k, v)
+			}
 			got, err := check(fixture(t, c.files))
 			if err != nil {
 				t.Fatal(err)

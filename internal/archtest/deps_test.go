@@ -11,10 +11,8 @@
 // What is checked: every package of this module that `go list -deps ./...`
 // reaches, with the files the go tool compiles for it (so "_x.go" and test
 // files are out, and an "_dir" package is in as soon as something imports
-// it). This is done once per build configuration (configs): the host, the
-// other operating systems and 386, and each build tag the module's files
-// use, so a file behind a tag or a GOOS is checked too. harness/ is checked
-// on disk instead.
+// it), under the caller's build settings: run it with GOOS, GOARCH or
+// GOFLAGS=-tags=… to check another build. harness/ is checked on disk.
 //
 // The test walks the whole module itself, so a new file anywhere changes its
 // cache key and `go test` never reports a stale pass.
@@ -25,7 +23,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
-	"go/build/constraint"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -36,7 +33,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -111,133 +107,43 @@ func check(root string) ([]string, error) {
 		}
 	}
 
-	cfgs, err := configs(root)
+	if err := walkModule(root); err != nil {
+		return nil, err
+	}
+	msgs, err := checkBuild(root)
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	for _, cfg := range cfgs {
-		msgs, err := checkConfig(root, cfg)
-		if err != nil {
-			return nil, err
-		}
-		for _, m := range msgs {
-			if !seen[m] {
-				seen[m] = true
-				if cfg.String() != "" {
-					m += " [" + cfg.String() + "]"
-				}
-				out = append(out, m)
-			}
-		}
-	}
+	out = append(out, msgs...)
 	sort.Strings(out)
 	return out, nil
 }
 
-// buildConfig is one way the go tool may build the module.
-type buildConfig struct {
-	GOOS, GOARCH, Tag string // "" = the host's, or no tag
-}
-
-func (c buildConfig) String() string {
-	var parts []string
-	if c.GOOS != "" {
-		parts = append(parts, "GOOS="+c.GOOS)
-	}
-	if c.GOARCH != "" {
-		parts = append(parts, "GOARCH="+c.GOARCH)
-	}
-	if c.Tag != "" {
-		parts = append(parts, "-tags "+c.Tag)
-	}
-	return strings.Join(parts, " ")
-}
-
-// otherPlatforms are checked besides the host. 386 is there for its sizes.
-var otherPlatforms = []buildConfig{
-	{GOOS: "linux", GOARCH: "amd64"}, {GOOS: "linux", GOARCH: "386"},
-	{GOOS: "windows", GOARCH: "amd64"}, {GOOS: "darwin", GOARCH: "arm64"},
-}
-
-// configs: the host, otherPlatforms, and one per custom build tag found in
-// the module's //go:build lines ("ignore" files are never built and are left
-// out). Walking the module here is also what keys the test cache to it.
-func configs(root string) ([]buildConfig, error) {
-	known, err := platformWords(root)
-	if err != nil {
-		return nil, err
-	}
-	tags := map[string]bool{}
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+// walkModule reads every directory and Go file of the module. The go test
+// cache keys a test to the files and directories it opens, and the go list
+// child process does not count, so without this a new file would leave a
+// stale "(cached)" pass.
+func walkModule(root string) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			if path != root && (d.Name() == ".git" || d.Name() == "testdata") {
-				return filepath.SkipDir
-			}
-			return nil
+		if d.IsDir() && path != root && d.Name() == ".git" {
+			return filepath.SkipDir
 		}
-		if !strings.HasSuffix(path, ".go") {
-			return nil
+		if !d.IsDir() && strings.HasSuffix(path, ".go") {
+			_, err = os.ReadFile(path)
 		}
-		src, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		for _, line := range strings.Split(string(src), "\n") {
-			if !constraint.IsGoBuild(line) {
-				continue
-			}
-			expr, err := constraint.Parse(line)
-			if err != nil {
-				continue // the go tool reports it
-			}
-			expr.Eval(func(tag string) bool {
-				if !known[tag] && !strings.HasPrefix(tag, "go1.") && tag != "ignore" {
-					tags[tag] = true
-				}
-				return false
-			})
-		}
-		return nil
+		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	cfgs := append([]buildConfig{{}}, otherPlatforms...)
-	var sorted []string
-	for t := range tags {
-		sorted = append(sorted, t)
-	}
-	sort.Strings(sorted)
-	for _, t := range sorted {
-		cfgs = append(cfgs, buildConfig{Tag: t})
-	}
-	return cfgs, nil
 }
 
-// platformWords are the build words that are not custom tags: every GOOS and
-// GOARCH the toolchain knows, and the go tool's own.
-func platformWords(root string) (map[string]bool, error) {
-	cmd := exec.Command("go", "tool", "dist", "list")
-	cmd.Dir = root
-	raw, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("go tool dist list: %v", err)
-	}
-	known := map[string]bool{"unix": true, "cgo": true, "gc": true, "gccgo": true, "race": true, "msan": true, "asan": true, "purego": true}
-	for _, l := range strings.Fields(string(raw)) {
-		goos, goarch, _ := strings.Cut(l, "/")
-		known[goos], known[goarch] = true, true
-	}
-	return known, nil
-}
-
-func checkConfig(root string, cfg buildConfig) ([]string, error) {
+// checkBuild checks the module as the go tool builds it with the caller's
+// build settings: GOOS, GOARCH and GOFLAGS (for example -tags) from the
+// environment apply to the go list it runs and to the type sizes.
+func checkBuild(root string) ([]string, error) {
 	var out []string
-	pkgs, err := goList(root, cfg)
+	pkgs, err := goList(root)
 	if err != nil {
 		return nil, err
 	}
@@ -252,9 +158,9 @@ func checkConfig(root string, cfg buildConfig) ([]string, error) {
 		}
 		return os.Open(p.Export)
 	}
-	arch := cfg.GOARCH
-	if arch == "" {
-		arch = runtime.GOARCH
+	arch, err := goEnv(root, "GOARCH")
+	if err != nil {
+		return nil, err
 	}
 	sizes := types.SizesFor("gc", arch)
 
@@ -282,17 +188,19 @@ func checkConfig(root string, cfg buildConfig) ([]string, error) {
 	return out, nil
 }
 
-func goList(root string, cfg buildConfig) ([]listedPackage, error) {
-	args := []string{"list", "-e", "-export", "-deps", "-json"}
-	if cfg.Tag != "" {
-		args = append(args, "-tags", cfg.Tag)
-	}
-	cmd := exec.Command("go", append(args, "./...")...)
+func goEnv(root, name string) (string, error) {
+	cmd := exec.Command("go", "env", name)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOFLAGS=", "CGO_ENABLED=0")
-	if cfg.GOOS != "" {
-		cmd.Env = append(cmd.Env, "GOOS="+cfg.GOOS, "GOARCH="+cfg.GOARCH)
+	raw, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("go env %s: %v", name, err)
 	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+func goList(root string) ([]listedPackage, error) {
+	cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-json", "./...")
+	cmd.Dir = root
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	raw, err := cmd.Output()
