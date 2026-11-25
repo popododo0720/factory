@@ -1,0 +1,3 @@
+#!/bin/sh
+# factory adapter for pi: `factory adapter-test -- harness/pi/adapter`
+exec node "$(dirname "$0")/src/main.ts" "$@"
