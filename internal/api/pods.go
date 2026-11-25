@@ -1,0 +1,66 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/store"
+	wire "github.com/popododo0720/factory/proto/api"
+)
+
+// Pod tokens. Each start of an agent's pod (a pod run) gets a new token; only
+// its hash is stored, and only the agent's live run has one that works. The
+// API reads it as the agent (Authenticate); the runner port reads the same
+// token as (agent, pod run) (PodOf).
+
+// NewPodRun mints a run id and a pod token for the agent, stores the hash
+// with the pod_started record, and returns the token once. Not an HTTP call:
+// `factoryd pod-run` calls it by hand in step 2, the control loop's pod start
+// later. image goes into the record ("" while the runner is started by hand).
+// The agent's live run, if any, must be ended first (store.ErrRunLive).
+func (s *Service) NewPodRun(ctx context.Context, agent domain.AgentID, image string) (domain.PodRunID, string, error) {
+	a, err := s.st.Agent(ctx, agent)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", "", refuse(wire.ErrNotFound, "no such agent")
+	}
+	if err != nil {
+		return "", "", err
+	}
+	id, err := s.randomText(10)
+	if err != nil {
+		return "", "", err
+	}
+	token, err := s.randomText(32)
+	if err != nil {
+		return "", "", err
+	}
+	run := domain.PodRunID("pr_" + id)
+	payload, err := json.Marshal(wire.PodStartedPayload{PodRun: string(run), Harness: string(a.Harness), Image: image})
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.st.StartPodRun(ctx, agent, run, hashOf(token), s.now(), payload); err != nil {
+		if errors.Is(err, store.ErrNotFound) { // deleted
+			return "", "", refuse(wire.ErrNotFound, "no such agent")
+		}
+		return "", "", err
+	}
+	return run, token, nil
+}
+
+// PodOf is the runner port's view of a pod token: the agent and the live pod
+// run it was minted for. An empty, unknown or ended token, a device token, or
+// one of a deleted agent is ErrUnauthenticated. cmd/factoryd wraps it into a
+// gateway.PodAuth, so this package and the gateway do not import each other.
+func (s *Service) PodOf(ctx context.Context, bearer string) (domain.AgentID, domain.PodRunID, error) {
+	if bearer == "" {
+		return "", "", refuse(wire.ErrUnauthenticated, "no valid pod token")
+	}
+	agent, run, err := s.st.PodRunByTokenHash(ctx, hashOf(bearer))
+	if errors.Is(err, store.ErrNotFound) {
+		return "", "", refuse(wire.ErrUnauthenticated, "no valid pod token")
+	}
+	return agent, run, err
+}
