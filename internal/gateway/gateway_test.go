@@ -27,6 +27,7 @@ var (
 
 type fixture struct {
 	st  *store.Store
+	gw  *Gateway
 	srv *httptest.Server
 }
 
@@ -43,7 +44,8 @@ func newFixture(t *testing.T) *fixture {
 		}
 		return pod, nil
 	}
-	f := &fixture{st: st, srv: httptest.NewServer(New(st, auth))}
+	f := &fixture{st: st, gw: New(st, auth)}
+	f.srv = httptest.NewServer(f.gw)
 	t.Cleanup(func() { f.srv.Close(); st.Close() })
 	return f
 }
@@ -340,6 +342,8 @@ func TestRecord(t *testing.T) {
 		{"record without a seq", ok(0, `{"type":"note","turn_id":"tu_1"}`), false, ""},
 		{"negative seq", ok(-1, `{"type":"note","turn_id":"tu_1"}`), false, ""},
 		{"negative seq, delta", ok(-1, `{"type":"delta","turn_id":"tu_1"}`), false, ""},
+		{"type twice", ok(1, `{"type":"delta","type":"note","turn_id":"tu_1"}`), false, ""},
+		{"turn_id twice", ok(1, `{"type":"note","turn_id":"tu_1","turn_id":"tu_2"}`), false, ""},
 		{"no time", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
 	} {
 		e, live, err := record(pod, c.m)
@@ -363,5 +367,109 @@ func TestRecord(t *testing.T) {
 				t.Errorf("%s: %+v %s %v, want payload %s", c.name, e, e.Payload, err, c.payload)
 			}
 		}
+	}
+}
+
+// decode takes each envelope key once, spelled exactly, and nothing else.
+func TestDecode(t *testing.T) {
+	const ev = `{"type":"note","turn_id":"tu_1"}`
+	good := `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`
+	if m, err := decode([]byte(good)); err != nil || m.Seq != 1 || m.PodRun != "pr_9" || string(m.Event) != ev || !m.At.Equal(t0) {
+		t.Fatalf("%+v %v", m, err)
+	}
+	for name, data := range map[string]string{
+		"seq twice":        `{"pod_run":"pr_9","seq":1,"seq":2,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
+		"event twice":      `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `,"event":` + ev + `}`,
+		"Seq for seq":      `{"pod_run":"pr_9","Seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
+		"seq and SEQ":      `{"pod_run":"pr_9","seq":1,"SEQ":2,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
+		"unknown key":      `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `,"agent":"ag_2"}`,
+		"no seq":           `{"pod_run":"pr_9","at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
+		"not an object":    `[1]`,
+		"two objects":      good + good,
+		"broken":           `{"pod_run":`,
+		"seq not a number": `{"pod_run":"pr_9","seq":"1","at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
+	} {
+		if _, err := decode([]byte(data)); err == nil || !errors.Is(err, errMessage) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// A message or an event that says two things is refused on the wire and
+// stores nothing.
+func TestDuplicateKeysAreRefused(t *testing.T) {
+	for name, data := range map[string]string{
+		"two seqs":         `{"pod_run":"pr_9","seq":2,"seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1"}}`,
+		"two types":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","type":"note","turn_id":"tu_1"}}`,
+		"two turns":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_2","turn_id":"tu_1"}}`,
+		"two other fields": `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1","text":"a","text":"b"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			r := f.connect(t)
+			if err := r.c.Write(context.Background(), websocket.MessageText, []byte(data)); err != nil {
+				t.Fatal(err)
+			}
+			r.closed(websocket.StatusPolicyViolation)
+			if n := len(f.records(t)); n != 0 {
+				t.Errorf("%d records", n)
+			}
+		})
+	}
+}
+
+// The event itself is held to the adapter line limit, not only the message.
+func TestEventLongerThanALineIsRefused(t *testing.T) {
+	head := `{"type":"tool_end","turn_id":"tu_1","result":"`
+	ev := json.RawMessage(head + strings.Repeat("a", adapter.MaxLineBytes-len(head)-1) + `"}`) // one byte over
+	if len(ev) != adapter.MaxLineBytes+1 {
+		t.Fatalf("event of %d bytes", len(ev))
+	}
+	if _, _, err := record(pod, msg(1, ev)); err == nil {
+		t.Fatal("accepted")
+	}
+	f := newFixture(t)
+	r := f.connect(t)
+	r.send(msg(1, ev)) // fits the read limit with its envelope
+	r.closed(websocket.StatusPolicyViolation)
+	if n := len(f.records(t)); n != 0 {
+		t.Errorf("%d records", n)
+	}
+}
+
+// A runner that stops answering pings is dropped; one that answers stays,
+// however long it is quiet.
+func TestUnansweredPingDropsTheConnection(t *testing.T) {
+	f := newFixture(t)
+	f.gw.pingEvery, f.gw.pingTimeout = 20*time.Millisecond, 20*time.Millisecond
+
+	live := f.connect(t)
+	acks := make(chan int64, 4)
+	go func() { // reading answers the pings
+		for {
+			_, m, err := live.c.Read(context.Background())
+			if err != nil {
+				close(acks)
+				return
+			}
+			var a runnerwire.ToRunner
+			json.Unmarshal(m, &a)
+			acks <- a.AckSeq
+		}
+	}()
+	live.send(msg(1, line(1, adapter.EvNote)))
+	time.Sleep(200 * time.Millisecond) // ten pings
+	live.send(msg(2, line(2, adapter.EvNote)))
+	if a, b := <-acks, <-acks; a != 1 || b != 2 {
+		t.Errorf("acks %d %d from a quiet runner that answers pings", a, b)
+	}
+
+	dead := f.connect(t) // never reads, so never answers
+	time.Sleep(200 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, err := dead.c.Read(ctx)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("silent runner still connected: %v", err)
 	}
 }

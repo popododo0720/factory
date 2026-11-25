@@ -17,8 +17,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -49,13 +52,28 @@ type Records interface {
 // connection on the first large tool result, and again on every resend.
 const readLimit = adapter.MaxLineBytes + 4<<10
 
+// A runner may be quiet for hours: an idle agent has nothing to send. So the
+// server does not time reads out; it pings, and a connection that does not
+// answer within pingTimeout is dropped. An ack that cannot be written within
+// writeTimeout drops the connection too. Either way the runner reconnects and
+// resends from its last ack, which the store dedupes.
+const (
+	pingEvery    = 30 * time.Second
+	pingTimeout  = 10 * time.Second
+	writeTimeout = 10 * time.Second
+)
+
 // Gateway serves the runner port.
 type Gateway struct {
 	st   Records
 	auth PodAuth
+
+	pingEvery, pingTimeout, writeTimeout time.Duration // tests shorten them
 }
 
-func New(st Records, auth PodAuth) *Gateway { return &Gateway{st: st, auth: auth} }
+func New(st Records, auth PodAuth) *Gateway {
+	return &Gateway{st: st, auth: auth, pingEvery: pingEvery, pingTimeout: pingTimeout, writeTimeout: writeTimeout}
+}
 
 // ServeHTTP upgrades one runner connection. The token comes in the
 // Authorization header only; without a valid one there is no upgrade. Per
@@ -79,7 +97,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.CloseNow()
 	c.SetReadLimit(readLimit)
-	ctx := r.Context()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go g.keepAlive(ctx, c)
 	for {
 		typ, data, err := c.Read(ctx)
 		if err != nil {
@@ -89,9 +109,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			c.Close(websocket.StatusUnsupportedData, "text messages only")
 			return
 		}
-		var m runnerwire.FromRunner
-		if err := json.Unmarshal(data, &m); err != nil {
-			c.Close(websocket.StatusPolicyViolation, "not a message")
+		m, err := decode(data)
+		if err != nil {
+			c.Close(websocket.StatusPolicyViolation, reason(err))
 			return
 		}
 		e, live, err := record(pod, m)
@@ -108,10 +128,97 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ack, _ := json.Marshal(runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: acked})
-		if err := c.Write(ctx, websocket.MessageText, ack); err != nil {
+		wctx, done := context.WithTimeout(ctx, g.writeTimeout)
+		err = c.Write(wctx, websocket.MessageText, ack)
+		done()
+		if err != nil {
 			return
 		}
 	}
+}
+
+// keepAlive pings until ctx ends, and drops the connection at the first ping
+// that gets no answer in time. The pong is read by the Read in ServeHTTP.
+func (g *Gateway) keepAlive(ctx context.Context, c *websocket.Conn) {
+	t := time.NewTicker(g.pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		pctx, done := context.WithTimeout(ctx, g.pingTimeout)
+		err := c.Ping(pctx)
+		done()
+		if err != nil {
+			c.CloseNow()
+			return
+		}
+	}
+}
+
+// envelopeKeys are the keys of a runnerwire.FromRunner, exactly: Go would
+// also take "Seq" or "SEQ" for "seq".
+var envelopeKeys = []string{"pod_run", "seq", "at", "event"}
+
+// decode reads one message from a pod. Every key of envelopeKeys must be
+// there once, spelled exactly, and nothing else: a message that says two
+// things (two "seq", "seq" and "Seq") is refused, not read as one of them.
+func decode(data []byte) (runnerwire.FromRunner, error) {
+	keys, err := objectKeys(data)
+	if err != nil {
+		return runnerwire.FromRunner{}, fmt.Errorf("%w: message: %v", errMessage, err)
+	}
+	if len(keys) != len(envelopeKeys) || !keysAre(keys, envelopeKeys) {
+		return runnerwire.FromRunner{}, fmt.Errorf("%w: message keys %q, want %q", errMessage, keys, envelopeKeys)
+	}
+	var m runnerwire.FromRunner
+	if err := json.Unmarshal(data, &m); err != nil {
+		return runnerwire.FromRunner{}, fmt.Errorf("%w: message: %v", errMessage, err)
+	}
+	return m, nil
+}
+
+func keysAre(keys, want []string) bool {
+	for _, k := range keys {
+		if !slices.Contains(want, k) {
+			return false
+		}
+	}
+	return true
+}
+
+// objectKeys returns the top-level keys of one JSON object, in order, and
+// refuses anything else: not an object, a key twice, data after it.
+func objectKeys(data []byte) ([]string, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	var keys []string
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		k := tok.(string) // inside an object the decoder yields only string keys
+		if slices.Contains(keys, k) {
+			return nil, fmt.Errorf("key %q twice", k)
+		}
+		keys = append(keys, k)
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the object")
+	}
+	return keys, nil
 }
 
 // stored are the adapter line types that become records. "ready" never
@@ -127,7 +234,8 @@ var errMessage = errors.New("gateway")
 // domain.Event. Pure. live is true for a delta, which has no record.
 //
 //   - m.PodRun is the pod run of the token
-//   - m.Event is one JSON object with a string "type" and "turn_id"
+//   - m.Event is at most adapter.MaxLineBytes, one JSON object with no key
+//     twice, and a string "type" and "turn_id"
 //   - turn_id is adapter.ValidID
 //   - m.Seq is 0 exactly when type is "delta"; never negative
 //   - m.Seq >= 1: type is a stored type, and m.At is set
@@ -142,8 +250,14 @@ func record(pod Pod, m runnerwire.FromRunner) (e domain.Event, live bool, err er
 	if m.PodRun != string(pod.Run) {
 		return bad("pod run %q is not this connection's", m.PodRun)
 	}
+	if len(m.Event) > adapter.MaxLineBytes {
+		return bad("event of %d bytes, an adapter line has at most %d", len(m.Event), adapter.MaxLineBytes)
+	}
+	if _, err := objectKeys(m.Event); err != nil {
+		return bad("event: %v", err)
+	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(m.Event, &obj); err != nil || obj == nil {
+	if err := json.Unmarshal(m.Event, &obj); err != nil {
 		return bad("event is not a JSON object")
 	}
 	var typ, turn string
