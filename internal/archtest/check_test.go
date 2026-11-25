@@ -87,6 +87,26 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/_adapter/a.go": "package adapter\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
 			"cmd/factoryd/main.go":   "package main\n\nimport _ \"" + module + "/internal/_adapter\"\n\nfunc main() {}\n"},
 			"must not branch on a harness name"},
+		{"alias of HarnessName", map[string]string{
+			runner: "package runner\n\nimport \"" + module + "/internal/domain\"\n\ntype Name = domain.HarnessName\n\nfunc F(n Name) bool { return n == \"pi\" }\n"},
+			"compares a harness with a name"},
+		{"alias conversion", map[string]string{
+			runner: "package runner\n\nimport \"" + module + "/internal/domain\"\n\ntype Name = domain.HarnessName\n\nvar X = Name(\"pi\")\n"},
+			"names a harness in code"},
+		{"file behind a build tag", map[string]string{
+			"internal/runner/desktop.go": "//go:build desktop\n\npackage runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			runner:                       "package runner\n"},
+			"-tags desktop"},
+		{"windows-only file", map[string]string{
+			"internal/runner/r_windows.go": "package runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			runner:                         "package runner\n"},
+			"GOOS=windows"},
+		{"normalised before comparing", map[string]string{
+			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) bool { return strings.ToLower(harness) == \"pi\" }\n"},
+			"compares a harness with a name"},
+		{"parenthesised strings.EqualFold", map[string]string{
+			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) bool { return (strings.EqualFold)(harness, \"pi\") }\n"},
+			"strings.EqualFold"},
 		{"kubernetes client outside compute", map[string]string{
 			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/client-go/kubernetes\"\n"},
 			"only internal/compute may import a Kubernetes client"},
@@ -100,6 +120,11 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			runner: "package runner\n\ntype C struct{ HarnessImage string }\n\nfunc F(c C) bool { return c.HarnessImage == \"default\" }\n"}, ""},
 		{"a function call that is no conversion", map[string]string{
 			runner: "package runner\n\nfunc normalizeHarnessName(s string) string { return s }\n\nvar X = normalizeHarnessName(\"pi\")\n"}, ""},
+		{"reshaping a harness for display", map[string]string{
+			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) string { return strings.ReplaceAll(harness, \"-\", \" \") }\n"}, ""},
+		{"386 sizes", map[string]string{
+			"internal/runner/r_386.go": "package runner\n\nimport \"unsafe\"\n\nvar pad [4 - unsafe.Sizeof(uintptr(0))]byte\n",
+			runner:                     "package runner\n"}, ""},
 		{"test files and ignored files may name harnesses", map[string]string{
 			"internal/runner/r_test.go":   "package runner\n\nfunc g(harness string) bool { return harness == \"pi\" }\n",
 			"internal/runner/_ignored.go": "package runner\n\nfunc h(harness string) bool { return harness == \"pi\" }\n",
