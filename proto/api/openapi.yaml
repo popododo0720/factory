@@ -9,7 +9,19 @@ info:
 
     Every call but POST /api/v1/pair sends the device token in the
     Authorization header, "Bearer <token>". The token is never read from a
-    URL or a cookie. Every failure answers with an ErrorResponse.
+    URL or a cookie. Every failure answers with an ErrorResponse, a path
+    that is not in canonical form (//, ./, ../, a trailing slash) too: it is
+    not_found, never a redirect.
+
+    Any origin may call the API: answers carry
+    "Access-Control-Allow-Origin: *" (no credentials) and a preflight
+    (OPTIONS with Access-Control-Request-Method) is answered 204, allowing
+    GET, POST, DELETE and the headers Authorization and Content-Type.
+
+    A request body is one JSON object, at most 64 KiB, no key twice; each
+    required field spelled exactly, with a value of its type (not null).
+    Unknown fields are ignored. A body of the wrong shape is invalid and, for
+    /pair, does not use up or count as a wrong code.
 
     This part covers pairing and devices (rationale 4-7); the rest of the
     API follows.

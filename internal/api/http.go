@@ -2,12 +2,16 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"math"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +27,11 @@ const maxBody = 64 << 10
 // encodes; the rules are svc's. publicURL is the address clients type in, for
 // the pairing link; "" leaves the link out. The runner port is another
 // listener with another handler (internal/gateway).
+//
+// Any origin may call the API (sketch/server.go): the token travels in the
+// Authorization header, which a browser never adds on its own, and no cookie
+// is read. So every answer allows every origin, without credentials, and a
+// preflight is answered here, before routing.
 func NewHandler(svc *Service, publicURL string) http.Handler {
 	h := &handler{svc: svc, publicURL: publicURL}
 	mux := http.NewServeMux()
@@ -31,9 +40,26 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/devices", h.method(http.MethodGet, h.listDevices))
 	mux.HandleFunc("/api/v1/devices/{id}", h.method(http.MethodDelete, h.revokeDevice))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, refuse(wire.ErrNotFound, "no such call: "+r.URL.Path))
+		writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// The mux would answer a path such as /api/v1//devices or
+		// /api/v1/./devices with an HTML redirect.
+		if p := r.URL.Path; p == "" || path.Clean(p) != p {
+			writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 type handler struct {
@@ -46,7 +72,7 @@ func (h *handler) method(m string, f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != m {
 			w.Header().Set("Allow", m)
-			writeErrorStatus(w, http.StatusMethodNotAllowed, refuse(wire.ErrInvalid, r.Method+" is not allowed here; use "+m))
+			writeErrorStatus(w, r, http.StatusMethodNotAllowed, refuse(wire.ErrInvalid, "method not allowed here; use "+m))
 			return
 		}
 		f(w, r)
@@ -62,7 +88,7 @@ func (h *handler) principal(w http.ResponseWriter, r *http.Request) (domain.Prin
 	}
 	p, err := h.svc.Authenticate(r.Context(), token)
 	if err != nil {
-		writeError(w, err)
+		writeError(w, r, err)
 		return domain.Principal{}, false
 	}
 	return p, true
@@ -75,7 +101,7 @@ func (h *handler) newPairing(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := h.svc.NewPairing(r.Context(), by)
 	if err != nil {
-		writeError(w, err)
+		writeError(w, r, err)
 		return
 	}
 	noStore(w)
@@ -97,13 +123,13 @@ func PairingLink(publicURL, code string) string {
 }
 
 func (h *handler) pair(w http.ResponseWriter, r *http.Request) {
-	var req wire.PairRequest
-	if !readJSON(w, r, &req) {
+	req, ok := readStrings(w, r, "code", "name") // wire.PairRequest
+	if !ok {
 		return
 	}
-	d, token, err := h.svc.Pair(r.Context(), req.Code, req.Name)
+	d, token, err := h.svc.Pair(r.Context(), req["code"], req["name"])
 	if err != nil {
-		writeError(w, err)
+		writeError(w, r, err)
 		return
 	}
 	noStore(w)
@@ -117,7 +143,7 @@ func (h *handler) listDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	ds, err := h.svc.ListDevices(r.Context(), by)
 	if err != nil {
-		writeError(w, err)
+		writeError(w, r, err)
 		return
 	}
 	out := wire.DeviceList{Devices: make([]wire.Device, 0, len(ds))}
@@ -133,7 +159,7 @@ func (h *handler) revokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.svc.RevokeDevice(r.Context(), by, domain.DeviceID(r.PathValue("id"))); err != nil {
-		writeError(w, err)
+		writeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -143,24 +169,65 @@ func wireDevice(d domain.Device) wire.Device {
 	return wire.Device{ID: string(d.ID), Name: d.Name, CreatedAt: d.CreatedAt, LastSeen: d.LastSeen, RevokedAt: d.RevokedAt}
 }
 
-// readJSON reads one JSON object of at most maxBody bytes. Unknown fields are
-// ignored, as a newer client may send them; anything after the object is not.
-func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+// readStrings reads a body that is one JSON object of at most maxBody bytes,
+// in which each of names is there once, spelled exactly, with a string value.
+// Anything else is ErrInvalid, before any rule runs: a body of the wrong
+// shape is not a wrong pairing code and is not counted as one. Unknown fields
+// are ignored, as a newer client may send them.
+func readStrings(w http.ResponseWriter, r *http.Request, names ...string) (map[string]string, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
-		writeError(w, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
-		return false
+		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
+		return nil, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	if err := dec.Decode(v); err != nil || bytes.TrimSpace(body)[0] != '{' {
-		writeError(w, refuse(wire.ErrInvalid, "body: want one JSON object"))
-		return false
+	fields, err := objectFields(body)
+	if err != nil {
+		writeError(w, r, refuse(wire.ErrInvalid, "body: want one JSON object: "+err.Error()))
+		return nil, false
+	}
+	out := make(map[string]string, len(names))
+	for _, n := range names {
+		var v string
+		raw, ok := fields[n]
+		if !ok || len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &v) != nil {
+			writeError(w, r, refuse(wire.ErrInvalid, n+": want a string"))
+			return nil, false
+		}
+		out[n] = v
+	}
+	return out, true
+}
+
+// objectFields reads one JSON object into its top-level fields and refuses
+// anything else: not an object, a key twice, data after it.
+func objectFields(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not an object")
+	}
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("malformed")
+		}
+		k := tok.(string) // inside an object the decoder yields only string keys
+		if _, dup := fields[k]; dup {
+			return nil, errors.New("a key twice")
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, errors.New("malformed")
+		}
+		fields[k] = v
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, errors.New("malformed")
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		writeError(w, refuse(wire.ErrInvalid, "body: data after the JSON object"))
-		return false
+		return nil, errors.New("data after the object")
 	}
-	return true
+	return fields, nil
 }
 
 func noStore(w http.ResponseWriter) { w.Header().Set("Cache-Control", "no-store") }
@@ -183,17 +250,19 @@ var statusOf = map[wire.ErrorCode]int{
 	wire.ErrUnavailable:     http.StatusServiceUnavailable,
 }
 
-func writeError(w http.ResponseWriter, err error) { writeErrorStatus(w, 0, err) }
+func writeError(w http.ResponseWriter, r *http.Request, err error) { writeErrorStatus(w, r, 0, err) }
 
 // writeErrorStatus answers err as a wire.ErrorResponse. A refusal (*Error)
-// keeps its code and message; any other error is the server's own failure,
-// logged here and answered as "unavailable" without its text. status 0 means
-// the code's status.
-func writeErrorStatus(w http.ResponseWriter, status int, err error) {
+// keeps its code and message, which never echo the request. Any other error
+// is the server's own failure: answered as "unavailable" with an incident id,
+// and logged with that id, the route and a class only, never the error's
+// text, which may carry input. status 0 means the code's status.
+func writeErrorStatus(w http.ResponseWriter, r *http.Request, status int, err error) {
 	var e *Error
 	if !errors.As(err, &e) {
-		log.Printf("api: %v", err)
-		e = &Error{Code: wire.ErrUnavailable, Message: "internal error; try again"}
+		id := incident()
+		log.Printf("api: internal error %s on %s %q: %s", id, r.Method, r.Pattern, errorClass(err))
+		e = &Error{Code: wire.ErrUnavailable, Message: "internal error " + id + "; try again"}
 	}
 	out := wire.Error{Code: e.Code, Message: e.Message}
 	if e.Code == wire.ErrPairingLocked {
@@ -210,4 +279,22 @@ func writeErrorStatus(w http.ResponseWriter, status int, err error) {
 // a client never retries at once and the field is never left out.
 func retryAfterS(d time.Duration) int64 {
 	return max(1, int64(math.Ceil(d.Seconds())))
+}
+
+// errorClass names what kind of failure err is, without its text.
+func errorClass(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	}
+	return "store or encoding"
+}
+
+// incident is a random id that ties an answer to its log line.
+func incident() string {
+	var b [6]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }

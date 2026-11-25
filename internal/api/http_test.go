@@ -1,13 +1,16 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +33,7 @@ func (f *fixture) serve(t *testing.T) *client {
 // do sends one request; header are extra headers.
 func (c *client) do(method, path, body string, header ...string) *http.Response {
 	c.t.Helper()
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequest(method, c.srv.URL+path, strings.NewReader(body))
 	if err != nil {
 		c.t.Fatal(err)
@@ -37,7 +41,7 @@ func (c *client) do(method, path, body string, header ...string) *http.Response 
 	for i := 0; i+1 < len(header); i += 2 {
 		req.Header.Set(header[i], header[i+1])
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -196,7 +200,7 @@ func TestLockedAnswersRetryAfter(t *testing.T) {
 		t.Errorf("retry after %d, header %q; want 2", e.RetryAfterS, resp.Header.Get("Retry-After"))
 	}
 	f.clk.add(1500*time.Millisecond - time.Nanosecond) // 1 ns left
-	if e := failure(t, c.do("POST", "/api/v1/pair", `{}`), http.StatusTooManyRequests, wire.ErrPairingLocked); e.RetryAfterS != 1 {
+	if e := failure(t, c.do("POST", "/api/v1/pair", `{"code":"x","name":"x"}`), http.StatusTooManyRequests, wire.ErrPairingLocked); e.RetryAfterS != 1 {
 		t.Errorf("1 ns left: retry after %d, want 1", e.RetryAfterS)
 	}
 }
@@ -221,16 +225,24 @@ func (brokenStore) DeviceByTokenHash(context.Context, []byte) (domain.Device, er
 	return domain.Device{}, errSecret
 }
 
-// The server's own failure is "unavailable", without its text.
+// The server's own failure is "unavailable", without its text, in the answer
+// and in the log; an incident id ties the two.
 func TestInternalErrorsSayNothing(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	f := newFixture(t)
 	svc := New(brokenStore{f.st}, f.clk.now, nil)
 	srv := httptest.NewServer(NewHandler(svc, ""))
 	defer srv.Close()
 	c := &client{t, srv}
 	e := failure(t, c.do("GET", "/api/v1/devices", "", bearer("x")...), http.StatusServiceUnavailable, wire.ErrUnavailable)
-	if strings.Contains(e.Message, "secret") {
-		t.Errorf("message %q", e.Message)
+	if strings.Contains(e.Message, "secret") || strings.Contains(logged.String(), "secret") {
+		t.Errorf("message %q, log %q", e.Message, logged.String())
+	}
+	id := regexp.MustCompile(`internal error ([0-9a-f]{12});`).FindStringSubmatch(e.Message)
+	if id == nil || !strings.Contains(logged.String(), id[1]) {
+		t.Errorf("message %q, log %q: no shared incident id", e.Message, logged.String())
 	}
 }
 
@@ -260,4 +272,69 @@ func TestRoutesAreInOpenAPI(t *testing.T) {
 			t.Errorf("openapi.yaml has no %s %s", method, route)
 		}
 	}
+}
+
+// A browser on any origin may call the API: preflights are answered, and
+// every answer allows the origin, without credentials.
+func TestCORS(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	resp := c.do("OPTIONS", "/api/v1/devices", "", "Origin", "https://app.example",
+		"Access-Control-Request-Method", "GET", "Access-Control-Request-Headers", "authorization")
+	read(t, resp, http.StatusNoContent, nil)
+	h := resp.Header
+	if h.Get("Access-Control-Allow-Origin") != "*" || !strings.Contains(h.Get("Access-Control-Allow-Headers"), "Authorization") ||
+		!strings.Contains(h.Get("Access-Control-Allow-Methods"), "DELETE") || h.Get("Access-Control-Allow-Credentials") != "" {
+		t.Errorf("preflight headers %v", h)
+	}
+	first, _ := f.svc.NewLocalPairing(ctx)
+	tok := c.pair(first.Code, "laptop").Token
+	for _, resp := range []*http.Response{
+		c.do("GET", "/api/v1/devices", "", append(bearer(tok), "Origin", "https://app.example")...),
+		c.do("GET", "/api/v1/devices", "", "Origin", "https://app.example"),
+	} {
+		if resp.Header.Get("Access-Control-Allow-Origin") != "*" || resp.Header.Get("Access-Control-Expose-Headers") != "Retry-After" {
+			t.Errorf("%d answer headers %v", resp.StatusCode, resp.Header)
+		}
+	}
+	// A plain OPTIONS is not a preflight: it is a method this API has not.
+	failure(t, c.do("OPTIONS", "/api/v1/devices", ""), http.StatusMethodNotAllowed, wire.ErrInvalid)
+}
+
+// A path the router would clean up is a JSON not_found, not an HTML redirect,
+// and no error repeats the path.
+func TestUncleanPathsAreJSON(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	for _, p := range []string{"/api/v1//devices", "/api/v1/./devices", "/api/v1/x/../devices", "/api/v1/devices/", "//api/v1/devices", "/api/v1/nope-secret"} {
+		if e := failure(t, c.do("GET", p, ""), http.StatusNotFound, wire.ErrNotFound); strings.Contains(e.Message, "secret") || strings.Contains(e.Message, "/") {
+			t.Errorf("%s: message %q repeats the path", p, e.Message)
+		}
+	}
+}
+
+// A body of the wrong shape is invalid before any rule: it does not use up a
+// code and does not count as a wrong one.
+func TestBodyShapeIsNotAWrongCode(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	p, _ := f.svc.NewLocalPairing(ctx)
+	bodies := []string{
+		`{"name":"x"}`,
+		`{"code":null,"name":"x"}`,
+		`{"code":1,"name":"x"}`,
+		`{"Code":"` + p.Code + `","name":"x"}`,
+		`{"code":"` + p.Code + `","code":"` + p.Code + `","name":"x"}`,
+		`{"code":"` + p.Code + `"}`,
+		`{"code":"` + p.Code + `","name":["x"]}`,
+	}
+	for range 2 {
+		for _, b := range bodies {
+			failure(t, c.do("POST", "/api/v1/pair", b), http.StatusBadRequest, wire.ErrInvalid)
+		}
+	}
+	if 2*len(bodies) < MaxWrongCodes {
+		t.Fatal("too few bodies to reach the lock")
+	}
+	c.pair(p.Code, "laptop") // not locked, and the code is still there
 }
