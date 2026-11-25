@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/popododo0720/factory/proto/adapter/schema/command.schema.json",
+  "title": "factory adapter command, protocol 1",
+  "description": "One line the runner writes to the adapter's stdin. Adapters must ignore fields they do not know.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/turn"
+    },
+    {
+      "$ref": "#/$defs/abort"
+    }
+  ],
+  "$defs": {
+    "turn": {
+      "description": "Run one turn. Exactly one turn runs at a time.",
+      "type": "object",
+      "required": [
+        "type",
+        "turn_id",
+        "session_id",
+        "model"
+      ],
+      "properties": {
+        "type": {
+          "const": "turn"
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input": {
+          "type": "string",
+          "description": "The message for this turn. Absent means empty."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The agent's model as configured now, in the form the harness registration accepts. Always set."
+        },
+        "instructions": {
+          "type": "string",
+          "description": "The agent's instructions as configured now."
+        }
+      }
+    },
+    "abort": {
+      "description": "Stop the running turn with this turn_id; it ends with outcome aborted. Ignore it when that turn is not running.",
+      "type": "object",
+      "required": [
+        "type",
+        "turn_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "abort"
+        },
+        "turn_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
