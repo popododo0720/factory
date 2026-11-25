@@ -23,6 +23,30 @@ const ProtocolVersion = 1
 // JSON reader holds it exactly. Integers are written as plain digits.
 const MaxInt = 1<<53 - 1
 
+// MaxIDLen is the longest turn_id or session_id, in bytes. With the
+// characters ValidID allows, bytes, code points and UTF-16 units agree, and
+// an id stays below the usual 255-byte file name limit with room for a suffix.
+const MaxIDLen = 128
+
+// ValidID reports whether s is a valid turn_id or session_id (SPEC.md
+// section 3): 1 to MaxIDLen ASCII letters, digits, '.', '_' or '-', the
+// first a letter or digit. The runner sends only such ids. An id has no path
+// separator, but it may still be a reserved name or differ from another only
+// in case (SPEC.md section 3).
+func ValidID(s string) bool {
+	if len(s) == 0 || len(s) > MaxIDLen {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		alnum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if !alnum && (i == 0 || c != '.' && c != '_' && c != '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // Environment the adapter process receives. See SPEC.md.
 const (
 	EnvAgentID        = "FACTORY_AGENT_ID"
@@ -39,11 +63,11 @@ const (
 
 // Command is one line the runner writes to the adapter's stdin.
 type Command struct {
-	Type   string `json:"type"` // CmdTurn | CmdAbort
-	TurnID string `json:"turn_id"`
+	Type   string `json:"type"`    // CmdTurn | CmdAbort
+	TurnID string `json:"turn_id"` // an id: ValidID
 
 	// turn only
-	SessionID    string `json:"session_id,omitempty"`
+	SessionID    string `json:"session_id,omitempty"` // an id: ValidID
 	Input        string `json:"input,omitempty"`
 	Model        string `json:"model,omitempty"`        // the agent's model as configured now; never empty in a turn
 	Instructions string `json:"instructions,omitempty"` // the agent's instructions as configured now

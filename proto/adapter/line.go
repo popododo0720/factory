@@ -20,6 +20,7 @@ type fieldKind int
 const (
 	kString   fieldKind = iota // any string
 	kID                        // non-empty string
+	kTurnID                    // a turn_id: ValidID
 	kStep                      // integer >= 1
 	kUint                      // integer >= 0
 	kBool                      // boolean
@@ -36,14 +37,14 @@ const (
 // implied.
 var eventFields = map[string]map[string]fieldKind{
 	EvReady:     {"protocol": kUint},
-	EvStepStart: {"turn_id": kID, "step": kStep},
-	EvDelta:     {"turn_id": kID, "step": kStep, "channel": kChannel, "text": kID},
-	EvToolStart: {"turn_id": kID, "step": kStep, "call_id": kID, "parent_call_id": kID, "name": kID, "args": kJSON},
-	EvToolEnd:   {"turn_id": kID, "call_id": kID, "result": kJSON, "is_error": kBool},
-	EvStepEnd:   {"turn_id": kID, "step": kStep, "text": kString, "reasoning": kString, "usage": kUsage, "model": kString},
-	EvContext:   {"turn_id": kID, "system_prompt": kString, "tools": kArray, "model": kID},
-	EvNote:      {"turn_id": kID, "kind": kNoteKind, "detail": kString},
-	EvTurnEnd:   {"turn_id": kID, "outcome": kOutcome, "final_text": kString, "error": kString, "retry_after_s": kUint},
+	EvStepStart: {"turn_id": kTurnID, "step": kStep},
+	EvDelta:     {"turn_id": kTurnID, "step": kStep, "channel": kChannel, "text": kID},
+	EvToolStart: {"turn_id": kTurnID, "step": kStep, "call_id": kID, "parent_call_id": kID, "name": kID, "args": kJSON},
+	EvToolEnd:   {"turn_id": kTurnID, "call_id": kID, "result": kJSON, "is_error": kBool},
+	EvStepEnd:   {"turn_id": kTurnID, "step": kStep, "text": kString, "reasoning": kString, "usage": kUsage, "model": kString},
+	EvContext:   {"turn_id": kTurnID, "system_prompt": kString, "tools": kArray, "model": kID},
+	EvNote:      {"turn_id": kTurnID, "kind": kNoteKind, "detail": kString},
+	EvTurnEnd:   {"turn_id": kTurnID, "outcome": kOutcome, "final_text": kString, "error": kString, "retry_after_s": kUint},
 }
 
 // eventRequired lists the fields each type must carry.
@@ -145,13 +146,16 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 		return "is null"
 	}
 	switch k {
-	case kString, kID, kChannel, kNoteKind, kOutcome:
+	case kString, kID, kTurnID, kChannel, kNoteKind, kOutcome:
 		var s string
 		if json.Unmarshal(v, &s) != nil {
 			return "is not a string: " + clip(string(v))
 		}
 		if k == kID && s == "" {
 			return "is empty"
+		}
+		if k == kTurnID && !ValidID(s) {
+			return fmt.Sprintf("is not a valid id (1 to %d of A-Z a-z 0-9 . _ -, first a letter or digit): %q", MaxIDLen, clip(s))
 		}
 		if e := enums[k]; e != nil && !slices.Contains(e, s) {
 			return fmt.Sprintf("is %q, want one of %v", s, e)
