@@ -72,9 +72,13 @@ last one, and at most 16 MiB long (`line.json`). Every object has a string
 `type` from section 4 (`event.type`). A line carries only the fields listed for
 its type, each with the listed JSON type, and every required field
 (`event.fields`). `null` is never a valid value, except inside `args` and
-`result`, which are any JSON. Integers may be written in any JSON number form
-without a fractional part (`1`, `1.0`, `1e0`) and must fit in 64 bits. JSON
-whitespace around the object is allowed. [`schema/event.schema.json`](schema/event.schema.json)
+`result`, which are any JSON. Numbers are read by value, as JSON Schema
+does: an integer may be written in any JSON number form whose value has no
+fractional part (`1`, `1.0`, `1e0`, `10e-1`) and must fit in a signed 64-bit
+integer; `cost_usd` is at most `1.7976931348623157e308` (`MaxCostUSD`). JSON
+whitespace around the object is allowed. In Go, read lines with
+`adapter.DecodeEvent`, which applies these number rules; plain
+`json.Unmarshal` into `Event` rejects `1.0`. [`schema/event.schema.json`](schema/event.schema.json)
 is the same table in JSON Schema; a test keeps the checker and the schema
 agreeing on valid and invalid lines.
 
@@ -93,7 +97,8 @@ ignores fields it does not know. Events may not carry unknown fields.
 {"type":"abort","turn_id":"t_41"}
 ```
 
-- `turn`: run one turn. `input` absent means empty. `model` and
+- `turn`: run one turn. `input` absent means empty. `model` is always set and
+  never empty. `model` and
   `instructions` are the agent's settings **as configured now**; use them for
   this turn, even if the previous turn had others.
   - `model` is a model identifier in the form the harness registration
@@ -158,8 +163,8 @@ of a turn is a durable record; put the full text of a step in `step_end`.
 | `context.instructions` | A non-empty `context.system_prompt` contains the turn's `instructions` verbatim. `adapter-test` cannot see what reaches the model, so this rule does not check an adapter that leaves `system_prompt` empty; report the prompt whenever the harness exposes it. |
 | `step.order` | Steps count 1, 2, 3, ... within a turn and do not nest. `delta`, `tool_start` and `step_end` name the open step. A turn that is not aborted ends with no step open. |
 | `tool.pair` | Each `call_id` starts once and gets one `tool_end`, before its step ends. `parent_call_id` names a running call. |
-| `blob.file` | Large content is a blob reference: exactly `blob_file` and `media_type`, naming a regular file (not a symlink) directly in `FACTORY_BLOB_DIR` (section 5). |
-| `session.resume` | A `session_id` seen before continues that conversation, in the next turn and after the adapter process restarts. Keep the state in `FACTORY_SESSION_DIR` (`adapter-test` fails an adapter that writes nothing there). |
+| `blob.file` | A blob reference (an object of exactly `blob_file` and `media_type`, section 5) names a regular file (not a symlink) directly in `FACTORY_BLOB_DIR` and has a media type. |
+| `session.resume` | A `session_id` seen before continues that conversation, in the next turn and after the adapter process restarts. Keep the state in `FACTORY_SESSION_DIR`: `adapter-test` restarts the adapter with the same session directory but a new workspace and blob directory. |
 | `session.isolated` | A new `session_id` starts a new conversation that knows nothing of the others. |
 | `abort.outcome` | An `abort` that arrives while a step runs (a model request or a tool in flight) ends the turn promptly with outcome `aborted`. A turn that legitimately finished before the abort reached the adapter is not a violation, so `adapter-test` tries up to 3 turns and fails only when none ends `aborted`. |
 | `process.exit` | The adapter reads stdin and keeps running with stdout open until stdin closes, then exits with status 0. Exiting earlier, also right after the last turn, breaks this rule. A command the adapter does not read within the turn timeout breaks `turn.end`. |
@@ -184,9 +189,13 @@ inside `args` or `result`:
 {"blob_file": "shot-0012.png", "media_type": "image/png"}
 ```
 
-The object has exactly these two keys. `blob_file` is a plain file name (no
-directories) of a regular file, not a symlink, that exists in
-`FACTORY_BLOB_DIR` when the line is printed, and `media_type` is set. The
+**Only an object with exactly these two keys, both strings, is a blob
+reference.** Any other object, also one with a `blob_file` key next to other
+keys, is ordinary data and passes through unchanged; a tool whose own data
+has exactly this shape must wrap it (for example in another object) to keep
+it from being read as a reference. In a reference, `blob_file` is a plain file
+name (no directories) of a regular file, not a symlink, that exists in
+`FACTORY_BLOB_DIR` when the line is printed, and `media_type` is not empty. The
 runner uploads the file and rewrites the object into a server reference before
 the event is stored.
 
@@ -225,8 +234,9 @@ minutes left.
 5. Turn 3, a new session: as soon as its first `step_start` arrives, `abort`.
    Must end `aborted`; up to 3 tries, each in its own session.
 6. Wait 100 ms (the adapter must still run), close stdin: the adapter must
-   exit 0. `FACTORY_SESSION_DIR` must not be empty.
-7. Start the adapter again with the same directories.
+   exit 0.
+7. Start the adapter again with the same `FACTORY_SESSION_DIR` and a new,
+   empty `FACTORY_WORKSPACE` and `FACTORY_BLOB_DIR`.
 8. Turn 4, session A: "what was the code word?" `final_text` must contain it.
 9. Turn 5, new session C, same question: `final_text` must not contain it.
 10. Wait 100 ms, close stdin: the adapter must exit 0.
