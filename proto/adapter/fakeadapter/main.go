@@ -251,6 +251,13 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	}
 	args, _ := json.Marshal(map[string]string{"text": c.Input})
 	result, _ := json.Marshal(map[string]any{"saved": adapter.BlobFile{BlobFile: blob, MediaType: "text/plain"}})
+	switch *breakMode {
+	case "blob-big-number": // a missing blob next to a number no float64 holds
+		os.Remove(blobPath)
+		result = []byte(`{"n":1e400,"saved":{"blob_file":"` + blob + `","media_type":"text/plain"}}`)
+	case "blob-like-data": // legal: ordinary data that merely has a blob_file key
+		result = []byte(`{"saved":{"blob_file":"` + blob + `","media_type":"text/plain"},"meta":{"blob_file":"not/a/ref","size":3}}`)
+	}
 	a.emit(adapter.Event{Type: adapter.EvToolStart, TurnID: id, Step: 1, CallID: id + "-call-1", Name: "echo", Args: args})
 	endID := id + "-call-1"
 	if *breakMode == "tool-unmatched" {

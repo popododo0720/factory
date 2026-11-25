@@ -65,7 +65,7 @@ func TestReferenceAdapterPasses(t *testing.T) {
 
 // Legal but awkward adapters pass, and in bounded time.
 func TestAwkwardAdaptersPass(t *testing.T) {
-	for _, mode := range []string{"long-stderr", "grandchild"} {
+	for _, mode := range []string{"long-stderr", "grandchild", "blob-like-data"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			start := time.Now()
@@ -113,6 +113,7 @@ func TestBrokenAdaptersFail(t *testing.T) {
 		"tool-unmatched":         adapter.RuleToolPair,
 		"blob-missing":           adapter.RuleBlobFile,
 		"blob-symlink":           adapter.RuleBlobFile,
+		"blob-big-number":        adapter.RuleBlobFile,
 		"double-turn-end":        adapter.RuleTurnEnd,
 		"no-steps":               adapter.RuleTurnCompleted,
 		"ignore-abort":           adapter.RuleAbort,

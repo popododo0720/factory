@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -114,20 +115,17 @@ func Conformance(adapterCmd []string, opt Options) []Violation {
 		return c.vs
 	}
 	defer os.RemoveAll(root)
+	c.root = root
 	c.dirs = map[string]string{
 		EnvAgentID:    "agent-conformance",
 		EnvAgentName:  "conformance",
-		EnvWorkspace:  filepath.Join(root, "workspace"),
 		EnvSessionDir: filepath.Join(root, "session"),
-		EnvBlobDir:    filepath.Join(root, "blob"),
 	}
-	for _, k := range []string{EnvWorkspace, EnvSessionDir, EnvBlobDir} {
-		if err := os.Mkdir(c.dirs[k], 0o700); err != nil {
-			c.add(RuleOptions, "cannot create %s: %v", c.dirs[k], err)
-			return c.vs
-		}
+	if err := os.Mkdir(c.dirs[EnvSessionDir], 0o700); err != nil {
+		c.add(RuleOptions, "cannot create %s: %v", c.dirs[EnvSessionDir], err)
+		return c.vs
 	}
-	if c.env, err = adapterEnv(os.Environ(), c.dirs, opt.Env, runtime.GOOS == "windows"); err != nil {
+	if err := c.freshDirs(1); err != nil {
 		c.add(RuleOptions, "%v", err)
 		return c.vs
 	}
@@ -135,11 +133,27 @@ func Conformance(adapterCmd []string, opt Options) []Violation {
 	return c.vs
 }
 
+// freshDirs gives the next adapter process a new, empty workspace and blob
+// directory. Only FACTORY_SESSION_DIR carries over between processes.
+func (c *checker) freshDirs(n int) error {
+	for _, k := range []string{EnvWorkspace, EnvBlobDir} {
+		dir := filepath.Join(c.root, fmt.Sprintf("%s-%d", strings.ToLower(strings.TrimPrefix(k, "FACTORY_")), n))
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return fmt.Errorf("cannot create %s: %v", dir, err)
+		}
+		c.dirs[k] = dir
+	}
+	env, err := adapterEnv(os.Environ(), c.dirs, c.opt.Env, runtime.GOOS == "windows")
+	c.env = env
+	return err
+}
+
 // abortTries is how many turns the abort check runs before it fails.
 const abortTries = 3
 
 type checker struct {
 	opt   Options
+	root  string            // temporary directory of this run
 	bin   string            // absolute adapter path
 	dirs  map[string]string // FACTORY_* values the checker owns
 	env   []string
@@ -216,11 +230,13 @@ func (c *checker) script(argv []string) {
 		c.add(RuleAbort, "no turn ended %q in %d tries: %s", OutcomeAborted, abortTries, strings.Join(tried, "; "))
 	}
 	c.stop(p)
-	if entries, err := os.ReadDir(c.dirs[EnvSessionDir]); err == nil && len(entries) == 0 {
-		c.add(RuleSessionResume, "nothing was written to FACTORY_SESSION_DIR; conversations must live there")
-	}
 
-	// Second process, same directories: the session must continue.
+	// Second process with the same FACTORY_SESSION_DIR only: the session
+	// must continue.
+	if err := c.freshDirs(2); err != nil {
+		c.add(RuleOptions, "%v", err)
+		return
+	}
 	p, ok = c.start(argv)
 	if !ok {
 		return
@@ -296,7 +312,7 @@ func (c *checker) unexpected(ev Event, raw []byte, current string) {
 
 type turnResult struct {
 	end       Event
-	steps     int
+	steps     int64
 	aborted   bool // abort was sent
 	completed bool // set by wantCompleted
 }
@@ -316,7 +332,7 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 	var (
 		contexts  int
 		model     string // model of the latest context
-		openStep  int    // 0 when no step is open
+		openStep  int64  // 0 when no step is open
 		openCalls = map[string]bool{}
 		allCalls  = map[string]bool{}
 	)
@@ -424,15 +440,19 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 	}
 }
 
-// checkBlobs finds every object with a "blob_file" key and checks that it
-// is exactly {blob_file, media_type} and names a regular file directly in
-// FACTORY_BLOB_DIR.
+// checkBlobs finds every blob reference (an object of exactly the keys
+// blob_file and media_type) and checks that it names a regular file directly
+// in FACTORY_BLOB_DIR. Numbers are kept as written, so any valid JSON can be
+// walked.
 func (c *checker) checkBlobs(turn, field string, raw json.RawMessage) {
 	if len(raw) == 0 {
 		return
 	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	if err := d.Decode(&v); err != nil {
+		c.add(RuleBlobFile, "%s: cannot read %s to look for blob references: %v", turn, field, err)
 		return
 	}
 	var walk func(any)
@@ -443,22 +463,21 @@ func (c *checker) checkBlobs(turn, field string, raw json.RawMessage) {
 				walk(e)
 			}
 		case map[string]any:
-			f, has := x["blob_file"]
-			if !has {
+			_, hasFile := x["blob_file"]
+			_, hasType := x["media_type"]
+			if !hasFile || !hasType || len(x) != 2 {
 				for _, e := range x {
 					walk(e)
 				}
 				return
 			}
-			name, _ := f.(string)
+			name, _ := x["blob_file"].(string)
 			mt, _ := x["media_type"].(string)
 			switch {
-			case len(x) != 2:
-				c.add(RuleBlobFile, "%s: %s blob object has keys %v; want exactly blob_file and media_type", turn, field, keys(x))
 			case name == "" || !filepath.IsLocal(name) || filepath.Base(name) != name:
-				c.add(RuleBlobFile, "%s: %s has blob_file %v; want a plain file name in FACTORY_BLOB_DIR", turn, field, f)
+				c.add(RuleBlobFile, "%s: %s has blob_file %v; want a plain file name in FACTORY_BLOB_DIR", turn, field, x["blob_file"])
 			case mt == "":
-				c.add(RuleBlobFile, "%s: %s blob %s has no media_type", turn, field, name)
+				c.add(RuleBlobFile, "%s: %s blob %s has no media_type string", turn, field, name)
 			default:
 				if st, err := os.Lstat(filepath.Join(c.dirs[EnvBlobDir], name)); err != nil || !st.Mode().IsRegular() {
 					c.add(RuleBlobFile, "%s: %s refers to blob %s, which is not a regular file in FACTORY_BLOB_DIR", turn, field, name)

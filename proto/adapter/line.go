@@ -5,11 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
-	"math/big"
 	"slices"
-	"strconv"
-	"strings"
 )
 
 // Single-line rules: one line on its own, without the turn around it.
@@ -116,26 +112,8 @@ func parseLine(raw []byte) (ev Event, readable bool, vs []Violation) {
 	if !readable {
 		return Event{}, false, vs
 	}
-	// JSON integers may be written 1.0 or 1e0; rewrite them for the Go types.
-	for name, kind := range allowed {
-		if v, has := fields[name]; has && (kind == kStep || kind == kInt || kind == kUint) {
-			n, _ := intValue(v)
-			fields[name] = json.RawMessage(strconv.FormatInt(n, 10))
-		}
-	}
-	if u, has := fields["usage"]; has {
-		var m map[string]json.RawMessage
-		json.Unmarshal(u, &m)
-		for name, v := range m {
-			if usageFields[name] == kUint {
-				n, _ := intValue(v)
-				m[name] = json.RawMessage(strconv.FormatInt(n, 10))
-			}
-		}
-		fields["usage"], _ = json.Marshal(m)
-	}
-	norm, _ := json.Marshal(fields)
-	if err := json.Unmarshal(norm, &ev); err != nil { // cannot fail after checkValue; kept as a guard
+	ev, err := DecodeEvent(raw) // cannot fail after checkValue; kept as a guard
+	if err != nil {
 		add(RuleEventFields, "%s: %v", typ, err)
 		return Event{}, false, vs
 	}
@@ -174,16 +152,16 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 			return fmt.Sprintf("is %q, want one of %v", s, e)
 		}
 	case kStep, kInt, kUint:
-		n, msg := intValue(v)
-		if msg != "" {
-			return msg
+		n, err := intValue(v)
+		if err != nil {
+			return err.Error()
 		}
 		if (k == kStep && n < 1) || (k == kUint && n < 0) {
 			return fmt.Sprintf("is %d, too small", n)
 		}
 	case kNumber:
-		if _, msg := numberValue(v); msg != "" {
-			return msg
+		if _, err := costValue(v); err != nil {
+			return err.Error()
 		}
 	case kBool:
 		if string(v) != "true" && string(v) != "false" {
@@ -215,93 +193,4 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 		}
 	}
 	return ""
-}
-
-// intValue reads a JSON integer the way JSON Schema does: any number with
-// no fractional part (1, 1.0, 1e0) that fits in an int64. The literal is
-// read exactly; nothing is rounded before the check.
-func intValue(v json.RawMessage) (int64, string) {
-	r, msg := exactNumber(v)
-	switch {
-	case msg != "":
-		return 0, msg
-	case r == nil: // magnitude beyond 1e1000 or below 1e-1000, not zero
-		return 0, "is not an integer in the 64-bit range: " + clip(string(v))
-	case !r.IsInt():
-		return 0, "is not an integer: " + clip(string(v))
-	case !r.Num().IsInt64():
-		return 0, "is outside the 64-bit integer range: " + clip(string(v))
-	}
-	return r.Num().Int64(), ""
-}
-
-// numberValue reads a JSON number >= 0 that fits in a float64.
-func numberValue(v json.RawMessage) (float64, string) {
-	lit := strings.TrimSpace(string(v))
-	r, msg := exactNumber(v)
-	switch {
-	case msg != "":
-		return 0, msg
-	case r == nil && strings.HasPrefix(lit, "-"):
-		return 0, "is negative: " + clip(lit)
-	case r == nil && !hugeExp(lit):
-		return 0, "" // positive and below 1e-1000: 0 as a float64
-	case r == nil:
-		return 0, "is outside the float64 range: " + clip(lit)
-	case r.Sign() < 0:
-		return 0, "is negative: " + clip(lit)
-	}
-	if r.Cmp(maxFloat) > 0 {
-		return 0, "is outside the float64 range: " + clip(lit)
-	}
-	f, _ := r.Float64()
-	return f, ""
-}
-
-var maxFloat = new(big.Rat).SetFloat64(math.MaxFloat64)
-
-// maxExp bounds the exponents read exactly, so a literal like 1e999999999
-// cannot make the checker allocate without bound.
-const maxExp = 1000
-
-// exactNumber parses a JSON number literal exactly. It returns nil (and no
-// message) for a non-zero number whose exponent is beyond ±maxExp.
-func exactNumber(v json.RawMessage) (*big.Rat, string) {
-	lit := strings.TrimSpace(string(v))
-	d := json.NewDecoder(strings.NewReader(lit))
-	d.UseNumber()
-	var x any
-	if d.Decode(&x) != nil {
-		return nil, "is not JSON"
-	}
-	if _, ok := x.(json.Number); !ok {
-		return nil, "is not a number: " + clip(lit)
-	}
-	mant, exp, _ := strings.Cut(strings.ToLower(lit), "e")
-	if strings.Trim(mant, "-0.") == "" {
-		return new(big.Rat), "" // zero, whatever the exponent
-	}
-	if exp != "" {
-		e, err := strconv.Atoi(strings.TrimPrefix(exp, "+"))
-		if err != nil || e > maxExp || e < -maxExp {
-			return nil, ""
-		}
-	}
-	r, ok := new(big.Rat).SetString(lit)
-	if !ok {
-		return nil, "is not a number: " + clip(lit)
-	}
-	return r, ""
-}
-
-func hugeExp(lit string) bool {
-	_, exp, _ := strings.Cut(strings.ToLower(lit), "e")
-	return !strings.HasPrefix(exp, "-")
-}
-
-func clip(s string) string {
-	if len(s) > 200 {
-		return s[:200] + "..."
-	}
-	return s
 }
