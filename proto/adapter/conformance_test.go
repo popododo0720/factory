@@ -135,6 +135,52 @@ func TestBrokenAdaptersFail(t *testing.T) {
 	}
 }
 
+// Exiting with stdin still open breaks process.exit, also with a child that
+// keeps stdout open, and also after the last turn. It is found quickly.
+func TestEarlyExitFails(t *testing.T) {
+	for name, argv := range map[string][]string{
+		"after turn 1":              {fakeBin, "-exit-after=turn-1"},
+		"after the last turn":       {fakeBin, "-exit-after=turn-5"},
+		"child holds stdout":        {fakeBin, "-break=grandchild", "-exit-after=turn-1"},
+		"child holds stdout at end": {fakeBin, "-break=grandchild", "-exit-after=turn-5"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			vs := adapter.Conformance(argv, testOptions(t))
+			found := false
+			for _, v := range vs {
+				t.Log("violation:", v)
+				found = found || v.Rule == adapter.RuleProcessExit
+			}
+			if !found {
+				t.Errorf("want a %s violation, got %v", adapter.RuleProcessExit, vs)
+			}
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("took %s", d)
+			}
+		})
+	}
+}
+
+// An adapter that never reads stdin cannot hold the checker past the turn
+// timeout, even when the command does not fit in the pipe.
+func TestUnreadStdinIsBounded(t *testing.T) {
+	t.Parallel()
+	opt := testOptions(t)
+	opt.TurnTimeout = 300 * time.Millisecond
+	opt.Models = [2]string{strings.Repeat("m", 1<<20), "b"}
+	opt.Log = nil
+	start := time.Now()
+	vs := adapter.Conformance([]string{fakeBin, "-break=no-read"}, opt)
+	if len(vs) == 0 || vs[0].Rule != adapter.RuleTurnEnd {
+		t.Errorf("want %s, got %v", adapter.RuleTurnEnd, vs)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %s", d)
+	}
+}
+
 func TestBadSetupFails(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {

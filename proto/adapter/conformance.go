@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -126,13 +127,16 @@ func Conformance(adapterCmd []string, opt Options) []Violation {
 			return c.vs
 		}
 	}
-	if c.env, err = adapterEnv(os.Environ(), c.dirs, opt.Env); err != nil {
+	if c.env, err = adapterEnv(os.Environ(), c.dirs, opt.Env, runtime.GOOS == "windows"); err != nil {
 		c.add(RuleOptions, "%v", err)
 		return c.vs
 	}
 	c.script(adapterCmd)
 	return c.vs
 }
+
+// abortTries is how many turns the abort check runs before it fails.
+const abortTries = 3
 
 type checker struct {
 	opt   Options
@@ -175,7 +179,7 @@ func (c *checker) script(argv []string) {
 		return
 	}
 	// An abort for a turn that already ended must be ignored.
-	if !p.send(Command{Type: CmdAbort, TurnID: t1.TurnID}) {
+	if !p.send(Command{Type: CmdAbort, TurnID: t1.TurnID}, time.Now().Add(c.opt.TurnTimeout)) {
 		c.add(RuleProcessExit, "adapter stopped reading stdin (%s)", p.exitText())
 		return
 	}
@@ -187,18 +191,29 @@ func (c *checker) script(argv []string) {
 		c.add(RuleSessionResume, "%s: session %s did not remember %q in the next turn; final_text %q",
 			t2.TurnID, sessA, word, clip(r.end.FinalText))
 	}
-	// Abort while the first step runs.
-	t3 := Command{Type: CmdTurn, TurnID: "turn-3", SessionID: sessB, Model: m[0], Instructions: instr(3),
-		Input: "Write a 3000-word essay on the history of bridges."}
-	r, ok := c.runTurn(p, t3, true)
-	if !ok {
-		return
+	// Abort while the first step runs. A turn may legally finish before the
+	// abort reaches the adapter, so only a turn that never ends aborted in
+	// abortTries attempts fails.
+	var tried []string
+	for i := range abortTries {
+		t3 := Command{Type: CmdTurn, TurnID: fmt.Sprintf("turn-3.%d", i+1), SessionID: fmt.Sprintf("%s-%d", sessB, i+1),
+			Model: m[0], Instructions: instr(3), Input: "Write a 3000-word essay on the history of bridges."}
+		r, ok := c.runTurn(p, t3, true)
+		if !ok {
+			return
+		}
+		if r.aborted && r.end.Outcome == OutcomeAborted {
+			tried = nil
+			break
+		}
+		if !r.aborted {
+			tried = append(tried, fmt.Sprintf("%s ended %q before its first step_start", t3.TurnID, r.end.Outcome))
+		} else {
+			tried = append(tried, fmt.Sprintf("%s ended %q after an abort sent during step 1", t3.TurnID, r.end.Outcome))
+		}
 	}
-	switch {
-	case !r.aborted:
-		c.add(RuleAbort, "%s: turn ended (outcome %q) before its first step_start, so abort could not be sent", t3.TurnID, r.end.Outcome)
-	case r.end.Outcome != OutcomeAborted:
-		c.add(RuleAbort, "%s: abort sent during step 1, outcome %q, want %q", t3.TurnID, r.end.Outcome, OutcomeAborted)
+	if tried != nil {
+		c.add(RuleAbort, "no turn ended %q in %d tries: %s", OutcomeAborted, abortTries, strings.Join(tried, "; "))
 	}
 	c.stop(p)
 	if entries, err := os.ReadDir(c.dirs[EnvSessionDir]); err == nil && len(entries) == 0 {
@@ -291,12 +306,12 @@ type turnResult struct {
 // ok is false when the script cannot go on.
 func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 	var r turnResult
-	if !p.send(cmd) {
-		c.add(RuleProcessExit, "%s: adapter stopped reading stdin (%s)", cmd.TurnID, p.exitText())
-		return r, false
-	}
 	timeout := c.opt.TurnTimeout
 	deadline := time.Now().Add(timeout)
+	if !p.send(cmd, deadline) {
+		c.add(RuleTurnEnd, "%s: adapter did not read the turn command within %s (%s)", cmd.TurnID, timeout, p.exitText())
+		return r, false
+	}
 	id := cmd.TurnID
 	var (
 		contexts  int
@@ -313,7 +328,7 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 			return r, false
 		case gotStop:
 			if !p.broken {
-				c.add(RuleProcessExit, "%s: stdout closed during the turn (%s)", id, p.exitText())
+				c.add(RuleProcessExit, "%s: adapter stopped during the turn: stdout closed or process ended (%s)", id, p.exitText())
 			}
 			return r, false
 		case gotBad:
@@ -349,13 +364,13 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 			}
 			openStep, r.steps = ev.Step, ev.Step
 			if abort && !r.aborted {
-				if !p.send(Command{Type: CmdAbort, TurnID: id}) {
-					c.add(RuleProcessExit, "%s: adapter stopped reading stdin (%s)", id, p.exitText())
+				timeout = c.opt.AbortTimeout
+				deadline = time.Now().Add(timeout)
+				if !p.send(Command{Type: CmdAbort, TurnID: id}, deadline) {
+					c.add(RuleAbort, "%s: adapter did not read the abort within %s (%s)", id, timeout, p.exitText())
 					return r, false
 				}
 				r.aborted = true
-				deadline = time.Now().Add(c.opt.AbortTimeout)
-				timeout = c.opt.AbortTimeout
 			}
 		case EvDelta:
 			if openStep == 0 || ev.Step != openStep {

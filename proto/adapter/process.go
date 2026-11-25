@@ -32,16 +32,17 @@ type item struct {
 // separately: an adapter can close stdout and keep running, and a child of
 // the adapter can keep stdout open after the adapter exited.
 type proc struct {
-	c      *checker
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	outR   *os.File
-	errR   *os.File
-	lines  chan item     // closed at stdout EOF or after kill
-	quit   chan struct{} // closed by cleanup: readers stop delivering
-	exited chan struct{} // closed when the process has been reaped
-	broken bool          // a fatal stream violation was already recorded
-	done   bool          // cleanup ran
+	c        *checker
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	outR     *os.File
+	errR     *os.File
+	lines    chan item     // closed at stdout EOF or after kill
+	quit     chan struct{} // closed by cleanup: readers stop delivering
+	exited   chan struct{} // closed when the process has been reaped
+	broken   bool          // a fatal stream violation was already recorded
+	exitedAt time.Time     // when the exit was first seen by next
+	done     bool          // cleanup ran
 }
 
 // resolveCommand makes argv[0] independent of the adapter's working
@@ -175,11 +176,25 @@ func (p *proc) readStderr() {
 	}
 }
 
-func (p *proc) send(cmd Command) bool {
+// send writes one command and gives up at deadline: an adapter that does
+// not read stdin must not hold the checker. A write that timed out is
+// abandoned; cleanup closes stdin, which ends it.
+func (p *proc) send(cmd Command, deadline time.Time) bool {
 	b, _ := json.Marshal(cmd)
 	p.c.log("> ", b)
-	_, err := p.stdin.Write(append(b, '\n'))
-	return err == nil
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.stdin.Write(append(b, '\n'))
+		done <- err
+	}()
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-t.C:
+		return false
+	}
 }
 
 // cleanup kills the adapter and everything it started, and stops the
@@ -219,102 +234,134 @@ const (
 	gotStop        // stdout ended or broke; no more lines
 )
 
-// next reads one line and applies the single-line rules.
+// exitGrace is how long lines may still arrive after the adapter exited.
+// A child of the adapter may keep stdout open; do not wait for it.
+const exitGrace = 500 * time.Millisecond
+
+// next reads one line and applies the single-line rules. It returns
+// gotStop when stdout ends, or when the adapter has exited and no line came
+// within exitGrace.
 func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
 	if timeout <= 0 {
 		return Event{}, nil, gotTimeout
 	}
 	t := time.NewTimer(timeout)
 	defer t.Stop()
-	select {
-	case it, ok := <-p.lines:
-		if !ok {
-			return Event{}, nil, gotStop
-		}
-		p.c.log("< ", it.raw)
-		switch {
-		case it.tooLong:
-			p.c.add(RuleLineJSON, "line longer than %d bytes: %s", MaxLineBytes, clip(string(it.raw)))
-			p.broken = true
-			p.cleanup()
-			return Event{}, nil, gotStop
-		case it.noNewline:
-			p.c.add(RuleLineJSON, "last line has no newline: %s", clip(string(it.raw)))
-		}
-		ev, ok, vs := parseLine(it.raw)
-		p.c.vs = append(p.c.vs, vs...)
-		if !ok {
-			return ev, it.raw, gotBad
-		}
-		return ev, it.raw, gotEvent
-	case <-t.C:
-		return Event{}, nil, gotTimeout
-	}
-}
-
-// stop closes stdin and expects the adapter to exit 0 within the exit
-// timeout. Lines printed meanwhile are checked as late output.
-func (c *checker) stop(p *proc) {
-	defer p.cleanup()
-	p.stdin.Close()
-	deadline := time.Now().Add(c.opt.ExitTimeout)
-	exited := p.exited
-	for exited != nil {
+	for {
+		exited, grace := p.exitWatch()
 		select {
+		case it, ok := <-p.lines:
+			if !ok {
+				return Event{}, nil, gotStop
+			}
+			return p.take(it)
 		case <-exited:
-			if !p.cmd.ProcessState.Success() {
-				c.add(RuleProcessExit, "adapter exited with %s after stdin closed, want exit status 0", p.cmd.ProcessState)
-			}
-			exited = nil
-		case <-time.After(time.Until(deadline)):
-			c.add(RuleProcessExit, "adapter did not exit within %s after stdin closed", c.opt.ExitTimeout)
-			return
-		case it, ok := <-p.lines:
-			if !ok {
-				p.lines = nil // stdout closed; keep waiting for the exit
-				continue
-			}
-			c.lateLine(p, it)
-		}
-	}
-	// Read what is left in the pipe. A child of the adapter may hold stdout
-	// open; do not wait for it.
-	grace := time.After(min(time.Until(deadline), 500*time.Millisecond))
-	for p.lines != nil {
-		select {
-		case it, ok := <-p.lines:
-			if !ok {
-				return
-			}
-			c.lateLine(p, it)
+			p.exitedAt = time.Now()
 		case <-grace:
-			return
+			return Event{}, nil, gotStop
+		case <-t.C:
+			return Event{}, nil, gotTimeout
 		}
 	}
 }
 
-func (c *checker) lateLine(p *proc, it item) {
-	c.log("< ", it.raw)
-	if it.tooLong || it.noNewline {
-		c.add(RuleLineJSON, "last line has no newline or is too long: %s", clip(string(it.raw)))
-		if it.tooLong {
-			return
-		}
+// exitWatch returns the channel that reports the exit (until it has been
+// seen) and, after it, the end of the grace period.
+func (p *proc) exitWatch() (<-chan struct{}, <-chan time.Time) {
+	if p.exitedAt.IsZero() {
+		return p.exited, nil
+	}
+	return nil, time.After(time.Until(p.exitedAt.Add(exitGrace)))
+}
+
+func (p *proc) take(it item) (Event, []byte, got) {
+	p.c.log("< ", it.raw)
+	switch {
+	case it.tooLong:
+		p.c.add(RuleLineJSON, "line longer than %d bytes: %s", MaxLineBytes, clip(string(it.raw)))
+		p.broken = true
+		p.cleanup()
+		return Event{}, nil, gotStop
+	case it.noNewline:
+		p.c.add(RuleLineJSON, "last line has no newline: %s", clip(string(it.raw)))
 	}
 	ev, ok, vs := parseLine(it.raw)
-	c.vs = append(c.vs, vs...)
-	if ok {
-		c.unexpected(ev, it.raw, "")
+	p.c.vs = append(p.c.vs, vs...)
+	if !ok {
+		return ev, it.raw, gotBad
+	}
+	return ev, it.raw, gotEvent
+}
+
+// settle is how long stop waits before closing stdin, to see whether the
+// adapter exits on its own (which it must not).
+const settle = 100 * time.Millisecond
+
+// stop expects the adapter to still run, closes stdin and expects it to
+// exit 0 within the exit timeout. Lines printed meanwhile are checked as
+// late output.
+func (c *checker) stop(p *proc) {
+	defer p.cleanup()
+	deadline := time.Now().Add(c.opt.ExitTimeout)
+	if c.drainUntil(p, time.Now().Add(settle)) {
+		if !p.broken {
+			c.add(RuleProcessExit, "adapter exited (%s) before stdin closed", p.exitText())
+		}
+		return
+	}
+	p.stdin.Close()
+	if !c.drainUntil(p, deadline) {
+		c.add(RuleProcessExit, "adapter did not exit within %s after stdin closed", c.opt.ExitTimeout)
+		return
+	}
+	if !p.broken && !p.cmd.ProcessState.Success() {
+		c.add(RuleProcessExit, "adapter exited with %s after stdin closed, want exit status 0", p.cmd.ProcessState)
+	}
+}
+
+// drainUntil checks late lines until the adapter has exited and its stdout
+// is drained (or exitGrace passed), or until deadline. It reports whether
+// the adapter exited.
+func (c *checker) drainUntil(p *proc, deadline time.Time) bool {
+	for {
+		ev, raw, st := p.next(time.Until(deadline))
+		switch st {
+		case gotEvent:
+			c.unexpected(ev, raw, "")
+		case gotTimeout:
+			select {
+			case <-p.exited:
+				return true
+			default:
+				return false
+			}
+		case gotStop:
+			t := time.NewTimer(max(time.Until(deadline), 0))
+			defer t.Stop()
+			select {
+			case <-p.exited:
+				return true
+			case <-t.C:
+				return false
+			}
+		}
 	}
 }
 
 // adapterEnv is the parent's environment without any FACTORY_* variable,
 // then the checker's own values, then extra. extra may not set FACTORY_*
-// variables other than FACTORY_CREDENTIAL_FILE.
-func adapterEnv(parent []string, own map[string]string, extra []string) ([]string, error) {
+// variables other than FACTORY_CREDENTIAL_FILE. With foldCase (Windows),
+// names compare without case, as the OS does.
+func adapterEnv(parent []string, own map[string]string, extra []string, foldCase bool) ([]string, error) {
+	norm := func(k string) string {
+		if foldCase {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
 	var env []string
 	for _, kv := range parent {
-		if !strings.HasPrefix(kv, "FACTORY_") {
+		if k, _, _ := strings.Cut(kv, "="); !strings.HasPrefix(norm(k), "FACTORY_") {
 			env = append(env, kv)
 		}
 	}
@@ -326,7 +373,7 @@ func adapterEnv(parent []string, own map[string]string, extra []string) ([]strin
 		switch {
 		case !ok || k == "":
 			return nil, fmt.Errorf("env %q is not KEY=VALUE", kv)
-		case strings.HasPrefix(k, "FACTORY_") && k != EnvCredentialFile:
+		case strings.HasPrefix(norm(k), "FACTORY_") && norm(k) != EnvCredentialFile:
 			return nil, fmt.Errorf("env %s is set by adapter-test or left unset on purpose; only %s may be passed", k, EnvCredentialFile)
 		}
 		env = append(env, kv)

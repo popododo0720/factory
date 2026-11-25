@@ -30,6 +30,7 @@ import (
 var (
 	breakMode  = flag.String("break", "", "break one protocol rule on purpose (tests only)")
 	sleepChild = flag.Bool("sleep-child", false, "internal: be a long-running child process")
+	exitAfter  = flag.String("exit-after", "", "exit 0 right after this turn ends, with stdin still open (tests only)")
 )
 
 func main() {
@@ -71,6 +72,9 @@ func main() {
 		cancel  chan struct{} // closed to abort the running turn
 		done    = make(chan string)
 	)
+	if *breakMode == "no-read" {
+		time.Sleep(time.Hour)
+	}
 	cmds := make(chan adapter.Command)
 	go func() {
 		defer close(cmds)
@@ -88,6 +92,9 @@ func main() {
 	for {
 		select {
 		case id := <-done:
+			if id == *exitAfter {
+				os.Exit(0)
+			}
 			if id == running {
 				running, cancel = "", nil
 			}

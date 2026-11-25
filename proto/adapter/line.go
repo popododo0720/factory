@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"slices"
+	"strconv"
 )
 
 // Single-line rules: one line on its own, without the turn around it.
@@ -27,6 +29,7 @@ const (
 	kNoteKind                  // NoteCompaction | NoteRetry
 	kOutcome                   // Outcome*
 	kUsage                     // Usage object
+	kNumber                    // number >= 0
 )
 
 // eventFields lists, per type, every field the type may carry. "type" is
@@ -56,7 +59,7 @@ var eventRequired = map[string][]string{
 	EvTurnEnd:   {"turn_id", "outcome"},
 }
 
-var usageFields = map[string]fieldKind{"input": kUint, "output": kUint, "cache_read": kUint, "cache_write": kUint, "cost_usd": kJSON}
+var usageFields = map[string]fieldKind{"input": kUint, "output": kUint, "cache_read": kUint, "cache_write": kUint, "cost_usd": kNumber}
 
 var enums = map[fieldKind][]string{
 	kChannel:  {ChannelText, ChannelReasoning},
@@ -72,6 +75,7 @@ func parseLine(raw []byte) (ev Event, readable bool, vs []Violation) {
 	add := func(rule, format string, a ...any) {
 		vs = append(vs, Violation{Rule: rule, Detail: fmt.Sprintf(format, a...)})
 	}
+	raw = bytes.Trim(raw, " \t\r") // JSON whitespace around the object is fine
 	var fields map[string]json.RawMessage
 	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) || json.Unmarshal(raw, &fields) != nil {
 		add(RuleLineJSON, "not one JSON object per line: %s", clip(string(raw)))
@@ -110,7 +114,26 @@ func parseLine(raw []byte) (ev Event, readable bool, vs []Violation) {
 	if !readable {
 		return Event{}, false, vs
 	}
-	if err := json.Unmarshal(raw, &ev); err != nil { // cannot fail after checkValue; kept as a guard
+	// JSON integers may be written 1.0 or 1e0; rewrite them for the Go types.
+	for name, kind := range allowed {
+		if v, has := fields[name]; has && (kind == kStep || kind == kInt || kind == kUint) {
+			n, _ := intValue(v)
+			fields[name] = json.RawMessage(strconv.FormatInt(n, 10))
+		}
+	}
+	if u, has := fields["usage"]; has {
+		var m map[string]json.RawMessage
+		json.Unmarshal(u, &m)
+		for name, v := range m {
+			if usageFields[name] == kUint {
+				n, _ := intValue(v)
+				m[name] = json.RawMessage(strconv.FormatInt(n, 10))
+			}
+		}
+		fields["usage"], _ = json.Marshal(m)
+	}
+	norm, _ := json.Marshal(fields)
+	if err := json.Unmarshal(norm, &ev); err != nil { // cannot fail after checkValue; kept as a guard
 		add(RuleEventFields, "%s: %v", typ, err)
 		return Event{}, false, vs
 	}
@@ -149,12 +172,20 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 			return fmt.Sprintf("is %q, want one of %v", s, e)
 		}
 	case kStep, kInt, kUint:
-		var n int64
-		if json.Unmarshal(v, &n) != nil {
-			return "is not an integer: " + clip(string(v))
+		n, msg := intValue(v)
+		if msg != "" {
+			return msg
 		}
 		if (k == kStep && n < 1) || (k == kUint && n < 0) {
 			return fmt.Sprintf("is %d, too small", n)
+		}
+	case kNumber:
+		var x any
+		if json.Unmarshal(v, &x) != nil {
+			return "is not JSON"
+		}
+		if f, ok := x.(float64); !ok || f < 0 {
+			return "is not a number >= 0: " + clip(string(v))
 		}
 	case kBool:
 		if string(v) != "true" && string(v) != "false" {
@@ -175,13 +206,6 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 			if !has {
 				return fmt.Sprintf("has unknown field %q", name)
 			}
-			if name == "cost_usd" {
-				var f float64
-				if json.Unmarshal(u[name], &f) != nil || f < 0 {
-					return "cost_usd is not a number >= 0"
-				}
-				continue
-			}
 			if msg := checkValue(sub, u[name]); msg != "" {
 				return name + " " + msg
 			}
@@ -193,6 +217,33 @@ func checkValue(k fieldKind, v json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+// intValue reads a JSON integer the way JSON Schema does: any number with
+// no fractional part (1, 1.0, 1e0) that fits in an int64.
+func intValue(v json.RawMessage) (int64, string) {
+	d := json.NewDecoder(bytes.NewReader(v))
+	d.UseNumber()
+	var x any
+	if d.Decode(&x) != nil {
+		return 0, "is not JSON"
+	}
+	num, ok := x.(json.Number)
+	if !ok {
+		return 0, "is not an integer: " + clip(string(v))
+	}
+	if n, err := num.Int64(); err == nil {
+		return n, ""
+	}
+	f, ok := new(big.Float).SetString(num.String())
+	if !ok || !f.IsInt() {
+		return 0, "is not an integer: " + clip(string(v))
+	}
+	n, acc := f.Int64()
+	if acc != big.Exact {
+		return 0, "is outside the 64-bit integer range: " + clip(string(v))
+	}
+	return n, ""
 }
 
 func clip(s string) string {

@@ -275,6 +275,11 @@ func TestSchemaAndCheckerAgreeOnLines(t *testing.T) {
 		{`{"type":"context","turn_id":"t","model":"m","tools":{}}`, false},
 		{`{"type":"context","turn_id":"t"}`, false},
 		{`{"type":"step_start","turn_id":"t","step":1}`, true},
+		{` {"type":"step_start","turn_id":"t","step":1}` + "\t", true},
+		{`{"type":"step_start","turn_id":"t","step":1.0}`, true},
+		{`{"type":"step_start","turn_id":"t","step":1e0}`, true},
+		{`{"type":"step_start","turn_id":"t","step":1.5}`, false},
+		{`{"type":"step_start","turn_id":"t","step":true}`, false},
 		{`{"type":"step_start","turn_id":"t","step":0}`, false},
 		{`{"type":"step_start","turn_id":"","step":1}`, false},
 		{`{"type":"step_start","turn_id":"t","step":"1"}`, false},
@@ -290,6 +295,10 @@ func TestSchemaAndCheckerAgreeOnLines(t *testing.T) {
 		{`{"type":"tool_end","turn_id":"t","call_id":"c","is_error":"yes"}`, false},
 		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":2,"cache_read":0,"cost_usd":0.5}}`, true},
 		{`{"type":"step_end","turn_id":"t","step":1,"usage":{}}`, false},
+		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":2,"cost_usd":null}}`, false},
+		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":2,"cost_usd":"1"}}`, false},
+		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1.0,"output":2e0,"cost_usd":0}}`, true},
+		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":null,"output":2}}`, false},
 		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1}}`, false},
 		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":-1}}`, false},
 		{`{"type":"step_end","turn_id":"t","step":1,"usage":{"input":1,"output":1,"tokens":3}}`, false},
@@ -299,6 +308,7 @@ func TestSchemaAndCheckerAgreeOnLines(t *testing.T) {
 		{`{"type":"note","turn_id":"t","kind":"other"}`, false},
 		{`{"type":"turn_end","turn_id":"t","outcome":"completed","final_text":"done"}`, true},
 		{`{"type":"turn_end","turn_id":"t","outcome":"limited","retry_after_s":60}`, true},
+		{`{"type":"turn_end","turn_id":"t","outcome":"limited","retry_after_s":6e1}`, true},
 		{`{"type":"turn_end","turn_id":"t","outcome":"limited","retry_after_s":-1}`, false},
 		{`{"type":"turn_end","turn_id":"t","outcome":"completed","retry_after_s":0}`, false},
 		{`{"type":"turn_end","turn_id":"t","outcome":"limited","retry_after_s":null}`, false},
@@ -318,6 +328,13 @@ func TestSchemaAndCheckerAgreeOnLines(t *testing.T) {
 		if checker != tc.valid || schema != tc.valid {
 			t.Errorf("%s: want valid=%v, checker %v (%v), schema %v", tc.line, tc.valid, checker, vs, schema)
 		}
+	}
+}
+
+func TestIntegersInAnyNotation(t *testing.T) {
+	ev, ok, vs := parseLine([]byte(`{"type":"step_end","turn_id":"t","step":2e0,"usage":{"input":1.0,"output":3}}`))
+	if !ok || len(vs) != 0 || ev.Step != 2 || ev.Usage == nil || ev.Usage.Input != 1 || ev.Usage.Output != 3 {
+		t.Errorf("got %+v %v %v", ev, ok, vs)
 	}
 }
 
@@ -348,7 +365,7 @@ func TestGoTypesMatchSchemas(t *testing.T) {
 func TestAdapterEnv(t *testing.T) {
 	own := map[string]string{EnvAgentID: "a", EnvAgentName: "n", EnvWorkspace: "/w", EnvSessionDir: "/s", EnvBlobDir: "/b"}
 	parent := []string{"PATH=/bin", "FACTORY_TOKEN=leak", "FACTORY_SERVER_URL=http://x", "FACTORY_SESSION_DIR=/wrong"}
-	env, err := adapterEnv(parent, own, []string{"API_KEY=k", EnvCredentialFile + "=/c"})
+	env, err := adapterEnv(parent, own, []string{"API_KEY=k", EnvCredentialFile + "=/c"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,8 +375,19 @@ func TestAdapterEnv(t *testing.T) {
 		t.Errorf("env %v\nwant %v", env, want)
 	}
 	for _, bad := range []string{"FACTORY_BLOB_DIR=/x", "FACTORY_TOKEN=x", "=x", "NOEQUALS"} {
-		if _, err := adapterEnv(nil, own, []string{bad}); err == nil {
+		if _, err := adapterEnv(nil, own, []string{bad}, false); err == nil {
 			t.Errorf("extra env %q accepted", bad)
 		}
+	}
+	// Windows compares names without case.
+	env, err = adapterEnv([]string{"Path=C:\\", "factory_token=leak"}, own, []string{"factory_credential_file=/c"}, true)
+	if err != nil || slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "factory_token") }) {
+		t.Errorf("fold case: env %v, err %v", env, err)
+	}
+	if _, err := adapterEnv(nil, own, []string{"Factory_Session_Dir=/x"}, true); err == nil {
+		t.Error("fold case: mixed-case FACTORY_SESSION_DIR accepted")
+	}
+	if _, err := adapterEnv(nil, own, []string{"factory_session_dir=/x"}, false); err != nil {
+		t.Errorf("case-sensitive OS: lower-case name is another variable, got %v", err)
 	}
 }

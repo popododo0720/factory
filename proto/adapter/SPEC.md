@@ -60,7 +60,8 @@ adapter starts are killed with it.
   `FACTORY_SERVER_URL` and `FACTORY_TOKEN` unset;
 - adds `-env KEY=VALUE` values (secrets the harness needs). The only
   `FACTORY_*` name `-env` accepts is `FACTORY_CREDENTIAL_FILE`; others are a
-  setup error (rule `options`);
+  setup error (rule `options`). On Windows these names compare without case,
+  as the OS does;
 - on unix starts the adapter in its own process group and kills the group at
   the end.
 
@@ -71,7 +72,9 @@ last one, and at most 16 MiB long (`line.json`). Every object has a string
 `type` from section 4 (`event.type`). A line carries only the fields listed for
 its type, each with the listed JSON type, and every required field
 (`event.fields`). `null` is never a valid value, except inside `args` and
-`result`, which are any JSON. [`schema/event.schema.json`](schema/event.schema.json)
+`result`, which are any JSON. Integers may be written in any JSON number form
+without a fractional part (`1`, `1.0`, `1e0`) and must fit in 64 bits. JSON
+whitespace around the object is allowed. [`schema/event.schema.json`](schema/event.schema.json)
 is the same table in JSON Schema; a test keeps the checker and the schema
 agreeing on valid and invalid lines.
 
@@ -158,8 +161,8 @@ of a turn is a durable record; put the full text of a step in `step_end`.
 | `blob.file` | Large content is a blob reference: exactly `blob_file` and `media_type`, naming a regular file (not a symlink) directly in `FACTORY_BLOB_DIR` (section 5). |
 | `session.resume` | A `session_id` seen before continues that conversation, in the next turn and after the adapter process restarts. Keep the state in `FACTORY_SESSION_DIR` (`adapter-test` fails an adapter that writes nothing there). |
 | `session.isolated` | A new `session_id` starts a new conversation that knows nothing of the others. |
-| `abort.outcome` | An `abort` that arrives while a step runs (a model request or a tool in flight) ends the turn promptly with outcome `aborted`. |
-| `process.exit` | The adapter keeps running with stdout open until stdin closes, then exits with status 0. |
+| `abort.outcome` | An `abort` that arrives while a step runs (a model request or a tool in flight) ends the turn promptly with outcome `aborted`. A turn that legitimately finished before the abort reached the adapter is not a violation, so `adapter-test` tries up to 3 turns and fails only when none ends `aborted`. |
+| `process.exit` | The adapter reads stdin and keeps running with stdout open until stdin closes, then exits with status 0. Exiting earlier, also right after the last turn, breaks this rule. A command the adapter does not read within the turn timeout breaks `turn.end`. |
 
 Outcomes:
 
@@ -219,14 +222,14 @@ minutes left.
 4. Turn 2, session A, model B, new instructions: "what was the code word?"
    Must complete, its first `context` must show model B, and `final_text`
    must contain the word (same process).
-5. Turn 3, session B: as soon as its first `step_start` arrives, `abort`. Must
-   end `aborted`.
-6. Close stdin: the adapter must exit 0. `FACTORY_SESSION_DIR` must not be
-   empty.
+5. Turn 3, a new session: as soon as its first `step_start` arrives, `abort`.
+   Must end `aborted`; up to 3 tries, each in its own session.
+6. Wait 100 ms (the adapter must still run), close stdin: the adapter must
+   exit 0. `FACTORY_SESSION_DIR` must not be empty.
 7. Start the adapter again with the same directories.
 8. Turn 4, session A: "what was the code word?" `final_text` must contain it.
 9. Turn 5, new session C, same question: `final_text` must not contain it.
-10. Close stdin: the adapter must exit 0.
+10. Wait 100 ms, close stdin: the adapter must exit 0.
 
 Turns 1, 2, 4 and 5 must end `completed` with at least one step
 (`turn.completed`): a harness that fails every turn does not pass. The code
