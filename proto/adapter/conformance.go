@@ -176,7 +176,9 @@ func (c *checker) log(prefix string, b []byte) {
 
 func (c *checker) script(argv []string) {
 	word := codeWord()
-	sessA, sessB, sessC := "sess-"+randHex(4), "sess-"+randHex(4), "sess-"+randHex(4)
+	// Session A and turn 2 use ids of the longest allowed length (SPEC.md
+	// section 3).
+	sessA, sessB, sessC := maxID("sess-"+randHex(4)+"-"), "sess-"+randHex(4), "sess-"+randHex(4)
 	instr := func(n int) string { return fmt.Sprintf("conformance-instructions-%s-%d", randHex(4), n) }
 	m := c.opt.Models
 	recall := "What was the code word I asked you to remember? Reply with the word only."
@@ -198,7 +200,7 @@ func (c *checker) script(argv []string) {
 		return
 	}
 	// Same session, same process, other model and instructions.
-	t2 := Command{Type: CmdTurn, TurnID: "turn-2", SessionID: sessA, Model: m[1], Instructions: instr(2), Input: recall}
+	t2 := Command{Type: CmdTurn, TurnID: maxID("turn-2-"), SessionID: sessA, Model: m[1], Instructions: instr(2), Input: recall}
 	if r, ok := c.wantCompleted(p, t2); !ok {
 		return
 	} else if r.completed && !mentions(r.end.FinalText, word) {
@@ -256,6 +258,9 @@ func (c *checker) script(argv []string) {
 	}
 	c.stop(p)
 }
+
+// maxID pads prefix to an id of MaxIDLen bytes.
+func maxID(prefix string) string { return prefix + strings.Repeat("x", MaxIDLen-len(prefix)) }
 
 // wantCompleted runs a turn that must complete with at least one step.
 // ok is false when the script cannot go on.

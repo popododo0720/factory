@@ -129,6 +129,14 @@ ignores fields it does not know. Events may not carry unknown fields.
 The runner sends at most one turn at a time and waits for its `turn_end`
 before sending the next.
 
+`turn_id` and `session_id` are **ids**: 1 to 128 ASCII letters, digits, `.`,
+`_` and `-`, the first a letter or digit,
+`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (bytes, code points and UTF-16 units
+all count the same here). The runner sends no other. So an id takes a small,
+fixed part of a line, and an adapter can use one as it is in a file name
+(with a short suffix, it stays below the usual 255-byte limit) or a command
+line argument. `adapter-test` sends ids of the full 128 characters.
+
 ## 4. Events (adapter → runner)
 
 ```json
@@ -143,6 +151,8 @@ before sending the next.
 ```
 
 Strings marked *non-empty* below may not be `""`. `step` is an integer from 1.
+`turn_id` is the id of the turn (section 3); a line whose `turn_id` is not an
+id breaks `event.fields`.
 
 | type | fields (required in **bold**) | meaning |
 |---|---|---|
@@ -243,6 +253,7 @@ minutes left.
 
 1. Start the adapter; expect `ready`.
 2. Turn 1, session A, model A: "remember this code word". Must complete.
+   The id of session A, and of turn 2, is 128 characters long.
 3. `abort` for turn 1, which has ended: must be ignored.
 4. Turn 2, session A, model B, new instructions: "what was the code word?"
    Must complete, its first `context` must show model B, and `final_text`

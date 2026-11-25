@@ -26,12 +26,10 @@
           "const": "turn"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "session_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "input": {
           "type": "string",
@@ -60,10 +58,14 @@
           "const": "abort"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         }
       }
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "1 to 128 characters: ASCII letters, digits, '.', '_' and '-', starting with a letter or digit. Set by the runner; see SPEC.md section 3."
     }
   }
 }
