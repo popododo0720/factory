@@ -101,6 +101,15 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/runner/r_windows.go": "package runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
 			runner:                         "package runner\n"},
 			"must not branch on a harness name"},
+		{"a GOOS and a tag together", map[string]string{
+			"internal/runner/desktop_windows.go": "//go:build desktop\n\npackage runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			runner:                               "package runner\n"},
+			"GOOS=windows GOARCH=amd64 -tags desktop"},
+		{"two tags together", map[string]string{
+			"internal/runner/combined.go":    "//go:build desktop && integration\n\npackage runner\n\nfunc F(harness string) bool { return harness == \"pi\" }\n",
+			"internal/runner/integration.go": "//go:build integration\n\npackage runner\n",
+			runner:                           "package runner\n"},
+			"-tags desktop,integration"},
 		{"normalised before comparing", map[string]string{
 			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) bool { return strings.ToLower(harness) == \"pi\" }\n"},
 			"compares a harness with a name"},

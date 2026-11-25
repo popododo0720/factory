@@ -11,8 +11,9 @@
 // What is checked: every package of this module that `go list -deps ./...`
 // reaches, with the files the go tool compiles for it (so "_x.go" and test
 // files are out, and an "_dir" package is in as soon as something imports
-// it), under the caller's build settings: run it with GOOS, GOARCH or
-// GOFLAGS=-tags=… to check another build. harness/ is checked on disk.
+// it). This runs once under the caller's build settings and once per
+// platform and set of custom build tags (configs), so a file behind a GOOS,
+// a tag, or several of them is checked too. harness/ is checked on disk.
 //
 // The test walks the whole module itself, so a new file anywhere changes its
 // cache key and `go test` never reports a stale pass.
@@ -23,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -107,43 +109,163 @@ func check(root string) ([]string, error) {
 		}
 	}
 
-	if err := walkModule(root); err != nil {
-		return nil, err
-	}
-	msgs, err := checkBuild(root)
+	tags, err := walkModule(root)
 	if err != nil {
 		return nil, err
 	}
-	out = append(out, msgs...)
+	cfgs, err := configs(root, tags)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, cfg := range cfgs {
+		msgs, err := checkBuild(root, cfg)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range msgs {
+			if !seen[m] {
+				seen[m] = true
+				if l := cfg.String(); l != "" {
+					m += " [" + l + "]"
+				}
+				out = append(out, m)
+			}
+		}
+	}
 	sort.Strings(out)
 	return out, nil
 }
 
-// walkModule reads every directory and Go file of the module. The go test
-// cache keys a test to the files and directories it opens, and the go list
-// child process does not count, so without this a new file would leave a
-// stale "(cached)" pass.
-func walkModule(root string) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+// buildConfig is one way the go tool may build the module. The zero value is
+// the caller's own settings (GOOS, GOARCH, GOFLAGS from the environment).
+type buildConfig struct {
+	set          bool // false: the caller's settings
+	GOOS, GOARCH string
+	Tags         []string
+}
+
+func (c buildConfig) String() string {
+	if !c.set {
+		return ""
+	}
+	l := "GOOS=" + c.GOOS + " GOARCH=" + c.GOARCH
+	if len(c.Tags) > 0 {
+		l += " -tags " + strings.Join(c.Tags, ",")
+	}
+	return l
+}
+
+// platforms are checked besides the caller's settings. 386 is there for its sizes.
+var platforms = [][2]string{
+	{"linux", "amd64"}, {"linux", "386"}, {"windows", "amd64"}, {"darwin", "arm64"},
+}
+
+// maxTags bounds the tag sets: every subset of the custom tags is checked on
+// every platform, 2^n runs each.
+const maxTags = 4
+
+// configs: the caller's settings, then every platform with every subset of
+// the custom tags, so a file that needs a GOOS and a tag, or two tags, is
+// checked too.
+func configs(root string, tags []string) ([]buildConfig, error) {
+	if len(tags) > maxTags {
+		return nil, fmt.Errorf("the module uses %d custom build tags (%s); archtest checks every combination and allows at most %d. Merge tags, or change maxTags and accept the longer run", len(tags), strings.Join(tags, ", "), maxTags)
+	}
+	cfgs := []buildConfig{{}}
+	for _, pl := range platforms {
+		for mask := 0; mask < 1<<len(tags); mask++ {
+			var set []string
+			for i, t := range tags {
+				if mask&(1<<i) != 0 {
+					set = append(set, t)
+				}
+			}
+			cfgs = append(cfgs, buildConfig{set: true, GOOS: pl[0], GOARCH: pl[1], Tags: set})
+		}
+	}
+	return cfgs, nil
+}
+
+// platformWords are the build words that are not custom tags: every GOOS and
+// GOARCH the toolchain knows, and the go tool's own.
+func platformWords(root string) (map[string]bool, error) {
+	cmd := exec.Command("go", "tool", "dist", "list")
+	cmd.Dir = root
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go tool dist list: %v", err)
+	}
+	known := map[string]bool{"unix": true, "cgo": true, "gc": true, "gccgo": true, "race": true, "msan": true, "asan": true, "purego": true, "ignore": true}
+	for _, l := range strings.Fields(string(raw)) {
+		goos, goarch, _ := strings.Cut(l, "/")
+		known[goos], known[goarch] = true, true
+	}
+	return known, nil
+}
+
+// walkModule reads every directory and Go file of the module and returns the
+// custom build tags their //go:build lines use ("ignore" files are never
+// built and do not count). Reading them here is also what keys the go test
+// cache to the module: the go list child process does not count, so without
+// it a new file would leave a stale "(cached)" pass.
+func walkModule(root string) ([]string, error) {
+	known, err := platformWords(root)
+	if err != nil {
+		return nil, err
+	}
+	found := map[string]bool{}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && path != root && d.Name() == ".git" {
-			return filepath.SkipDir
+		if d.IsDir() {
+			if path != root && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil && path != root {
+				return filepath.SkipDir // another module; its tags are not this one's
+			}
+			return nil
 		}
-		if !d.IsDir() && strings.HasSuffix(path, ".go") {
-			_, err = os.ReadFile(path)
+		if !strings.HasSuffix(path, ".go") {
+			return nil
 		}
-		return err
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(src), "\n") {
+			if !constraint.IsGoBuild(line) {
+				continue
+			}
+			expr, err := constraint.Parse(line)
+			if err != nil {
+				continue // the go tool reports it
+			}
+			expr.Eval(func(tag string) bool {
+				if !known[tag] && !strings.HasPrefix(tag, "go1.") {
+					found[tag] = true
+				}
+				return false
+			})
+		}
+		return nil
 	})
+	var tags []string
+	for t := range found {
+		tags = append(tags, t)
+	}
+	sort.Strings(tags)
+	return tags, err
 }
 
-// checkBuild checks the module as the go tool builds it with the caller's
-// build settings: GOOS, GOARCH and GOFLAGS (for example -tags) from the
-// environment apply to the go list it runs and to the type sizes.
-func checkBuild(root string) ([]string, error) {
+// checkBuild checks the module as the go tool builds it under cfg. The
+// caller's environment (GOFLAGS included) always applies; a set cfg adds its
+// GOOS and GOARCH and an explicit -tags, which wins over any -tags in GOFLAGS.
+func checkBuild(root string, cfg buildConfig) ([]string, error) {
 	var out []string
-	pkgs, err := goList(root)
+	pkgs, err := goList(root, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -158,9 +280,11 @@ func checkBuild(root string) ([]string, error) {
 		}
 		return os.Open(p.Export)
 	}
-	arch, err := goEnv(root, "GOARCH")
-	if err != nil {
-		return nil, err
+	arch := cfg.GOARCH
+	if !cfg.set {
+		if arch, err = goEnv(root, "GOARCH"); err != nil {
+			return nil, err
+		}
 	}
 	sizes := types.SizesFor("gc", arch)
 
@@ -198,9 +322,16 @@ func goEnv(root, name string) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
-func goList(root string) ([]listedPackage, error) {
-	cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-json", "./...")
+func goList(root string, cfg buildConfig) ([]listedPackage, error) {
+	args := []string{"list", "-e", "-export", "-deps", "-json"}
+	if cfg.set {
+		args = append(args, "-tags="+strings.Join(cfg.Tags, ","))
+	}
+	cmd := exec.Command("go", append(args, "./...")...)
 	cmd.Dir = root
+	if cfg.set {
+		cmd.Env = append(os.Environ(), "GOOS="+cfg.GOOS, "GOARCH="+cfg.GOARCH, "CGO_ENABLED=0")
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	raw, err := cmd.Output()
