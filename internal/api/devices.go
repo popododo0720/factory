@@ -1,0 +1,329 @@
+// Package api is the server's application surface: the rules behind the HTTP
+// API, the one place a token becomes a domain.Principal (Authenticate), and
+// the conversion between the wire types of proto/api and internal/domain.
+//
+// This first part has pairing and devices (rationale 4-7). It has no HTTP:
+// the handlers come next and only decode, call a method and encode.
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/store"
+	wire "github.com/popododo0720/factory/proto/api"
+)
+
+// Rules of rationale 4-7 that have a number.
+const (
+	// CodeTTL: a pairing code is valid for ten minutes, once.
+	CodeTTL = 10 * time.Minute
+	// MaxWrongCodes wrong codes, counted server-wide, lock Pair for LockFor.
+	// A code has 40 random bits, so this only has to stop a guesser, not a
+	// person who mistypes.
+	MaxWrongCodes = 10
+	LockFor       = time.Minute
+	// touchEvery: Authenticate writes last_seen at most this often per device.
+	touchEvery = time.Minute
+	// maxDeviceName is in characters.
+	maxDeviceName = 64
+)
+
+// Store is what this part needs of internal/store. Every []byte is a SHA-256
+// hash: the token and the code themselves never leave this package.
+type Store interface {
+	AddPairingCode(ctx context.Context, codeHash []byte, expiresAt time.Time, issuedBy domain.DeviceID, now time.Time) error
+	PairDevice(ctx context.Context, codeHash []byte, now time.Time, dev domain.Device, tokenHash []byte,
+		payload func(issuedBy domain.DeviceID) (json.RawMessage, error)) error
+	DeviceByTokenHash(ctx context.Context, tokenHash []byte) (domain.Device, error)
+	TouchDevice(ctx context.Context, id domain.DeviceID, now time.Time) error
+	ListDevices(ctx context.Context) ([]domain.Device, error)
+	RevokeDevice(ctx context.Context, id domain.DeviceID, now time.Time, payload json.RawMessage) error
+}
+
+var _ Store = (*store.Store)(nil)
+
+// Error is a refusal the HTTP layer sends as wire.ErrorResponse. Any other
+// error is the server's own failure.
+type Error struct {
+	Code    wire.ErrorCode
+	Message string
+	// RetryAfter is set with ErrPairingLocked: the time left on the lock.
+	RetryAfter time.Duration
+}
+
+func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
+
+func refuse(code wire.ErrorCode, msg string) error { return &Error{Code: code, Message: msg} }
+
+// Service holds the rules. Safe for concurrent use.
+type Service struct {
+	st   Store
+	now  func() time.Time
+	rand io.Reader
+
+	mu          sync.Mutex // serializes Pair, so the wrong-code count is exact
+	wrong       int
+	lockedUntil time.Time
+}
+
+// New returns a Service. now and rnd are the clock and the randomness; nil
+// means time.Now and crypto/rand.
+func New(st Store, now func() time.Time, rnd io.Reader) *Service {
+	if now == nil {
+		now = time.Now
+	}
+	if rnd == nil {
+		rnd = rand.Reader
+	}
+	return &Service{st: st, now: func() time.Time { return now().UTC().Round(0) }, rand: rnd}
+}
+
+// Pairing is shown once to the human who asked for it.
+type Pairing struct {
+	Code      string // "K7QD-2M9X": 40 random bits
+	ExpiresAt time.Time
+}
+
+// Authenticate is the one place a bearer token becomes a Principal: a device
+// token -> domain.UserPrincipal(device). An empty, unknown or revoked token is
+// ErrUnauthenticated. bearer is the token alone, without "Bearer ".
+//
+// Pod tokens (-> domain.AgentPrincipal) come with the agents table.
+func (s *Service) Authenticate(ctx context.Context, bearer string) (domain.Principal, error) {
+	unauth := refuse(wire.ErrUnauthenticated, "no valid device token")
+	if bearer == "" {
+		return domain.Principal{}, unauth
+	}
+	d, err := s.st.DeviceByTokenHash(ctx, hashOf(bearer))
+	if errors.Is(err, store.ErrNotFound) {
+		return domain.Principal{}, unauth
+	}
+	if err != nil {
+		return domain.Principal{}, err
+	}
+	if d.RevokedAt != nil {
+		return domain.Principal{}, unauth
+	}
+	if now := s.now(); now.Sub(d.LastSeen) >= touchEvery {
+		if err := s.st.TouchDevice(ctx, d.ID, now); err != nil {
+			return domain.Principal{}, err
+		}
+	}
+	return domain.UserPrincipal(d.ID), nil
+}
+
+// NewPairing makes a one-time code for the next device: human only (through a
+// paired device), valid CodeTTL, single use.
+func (s *Service) NewPairing(ctx context.Context, by domain.Principal) (Pairing, error) {
+	dev, err := human(by)
+	if err != nil {
+		return Pairing{}, err
+	}
+	return s.newPairing(ctx, dev)
+}
+
+// NewLocalPairing makes the code `factoryd pair` prints, inside the server
+// pod. Whoever can run it already has the database, so it asks for no
+// principal. It is never reachable over HTTP.
+func (s *Service) NewLocalPairing(ctx context.Context) (Pairing, error) { return s.newPairing(ctx, "") }
+
+func (s *Service) newPairing(ctx context.Context, issuedBy domain.DeviceID) (Pairing, error) {
+	code, err := s.newCode()
+	if err != nil {
+		return Pairing{}, err
+	}
+	now := s.now()
+	p := Pairing{Code: code, ExpiresAt: now.Add(CodeTTL)}
+	if err := s.st.AddPairingCode(ctx, hashOf(normalizeCode(code)), p.ExpiresAt, issuedBy, now); err != nil {
+		return Pairing{}, err
+	}
+	return p, nil
+}
+
+// Pair needs no token. It trades a code for a new device and its token; the
+// token is returned here once and never again. A wrong, expired or used code
+// is ErrPairingCode, and counts: after MaxWrongCodes of them, server-wide,
+// every Pair is ErrPairingLocked for LockFor, a right code too. A bad device
+// name is ErrInvalid; it does not use the code and does not count.
+func (s *Service) Pair(ctx context.Context, code, deviceName string) (domain.Device, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if left := s.lockedUntil.Sub(now); left > 0 {
+		return domain.Device{}, "", &Error{Code: wire.ErrPairingLocked, Message: "too many wrong pairing codes", RetryAfter: left}
+	}
+	name, err := checkDeviceName(deviceName)
+	if err != nil {
+		return domain.Device{}, "", err
+	}
+	norm := normalizeCode(code)
+	if !wellFormedCode(norm) {
+		return domain.Device{}, "", s.wrongCode(now)
+	}
+	id, err := s.randomText(10)
+	if err != nil {
+		return domain.Device{}, "", err
+	}
+	token, err := s.randomText(32)
+	if err != nil {
+		return domain.Device{}, "", err
+	}
+	dev := domain.Device{ID: domain.DeviceID("dv_" + id), Name: name, CreatedAt: now, LastSeen: now}
+	err = s.st.PairDevice(ctx, hashOf(norm), now, dev, hashOf(token), func(issuedBy domain.DeviceID) (json.RawMessage, error) {
+		p := wire.DevicePairedPayload{Device: string(dev.ID), Name: dev.Name}
+		if issuedBy != "" {
+			by := wirePrincipal(domain.UserPrincipal(issuedBy))
+			p.By = &by
+		}
+		return json.Marshal(p)
+	})
+	if errors.Is(err, store.ErrCodeInvalid) {
+		return domain.Device{}, "", s.wrongCode(now)
+	}
+	if err != nil {
+		return domain.Device{}, "", err
+	}
+	return dev, token, nil
+}
+
+// wrongCode counts one wrong code; s.mu is held.
+func (s *Service) wrongCode(now time.Time) error {
+	if s.wrong++; s.wrong >= MaxWrongCodes {
+		s.wrong, s.lockedUntil = 0, now.Add(LockFor)
+	}
+	return refuse(wire.ErrPairingCode, "pairing code is wrong, expired or used")
+}
+
+// ListDevices lists every device, revoked ones too, oldest first. Human only.
+func (s *Service) ListDevices(ctx context.Context, by domain.Principal) ([]domain.Device, error) {
+	if _, err := human(by); err != nil {
+		return nil, err
+	}
+	return s.st.ListDevices(ctx)
+}
+
+// RevokeDevice ends that device's token. Human only; a device may revoke
+// itself (sign out). Revoking a revoked device is not an error and writes no
+// second record. Closing its open streams comes with the streams.
+func (s *Service) RevokeDevice(ctx context.Context, by domain.Principal, id domain.DeviceID) error {
+	if _, err := human(by); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(wire.DeviceRevokedPayload{Device: string(id), By: wirePrincipal(by)})
+	if err != nil {
+		return err
+	}
+	err = s.st.RevokeDevice(ctx, id, s.now(), payload)
+	if errors.Is(err, store.ErrNotFound) {
+		return refuse(wire.ErrNotFound, "no device "+string(id))
+	}
+	return err
+}
+
+// human: domain.CanManageDevices, and the human must be acting through a
+// device, as every principal Authenticate makes does.
+func human(by domain.Principal) (domain.DeviceID, error) {
+	dev, ok := by.Device()
+	if !domain.CanManageDevices(by) || !ok || dev == "" {
+		return "", refuse(wire.ErrForbidden, "devices are managed by the human only")
+	}
+	return dev, nil
+}
+
+func checkDeviceName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	n := utf8.RuneCountInString(name)
+	bad := !utf8.ValidString(name) || n == 0 || n > maxDeviceName ||
+		strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) })
+	if bad {
+		return "", refuse(wire.ErrInvalid, fmt.Sprintf("name: 1 to %d characters, no control characters", maxDeviceName))
+	}
+	return name, nil
+}
+
+// wirePrincipal converts for record payloads and responses.
+func wirePrincipal(p domain.Principal) wire.Principal {
+	if dev, ok := p.Device(); ok {
+		return wire.Principal{Type: wire.PrincipalUser, Device: string(dev)}
+	}
+	if ag, ok := p.Agent(); ok {
+		return wire.Principal{Type: wire.PrincipalAgent, Agent: string(ag)}
+	}
+	if p.IsSystem() {
+		return wire.Principal{Type: wire.PrincipalSystem}
+	}
+	return wire.Principal{}
+}
+
+// ---- Codes, tokens, hashes ---------------------------------------------------------
+
+// codeAlphabet is Crockford's base32: no I, L, O, U, so a code read aloud or
+// off a phone screen is not mistyped.
+const codeAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// newCode: 8 symbols of 5 bits = 40 random bits, as "XXXX-XXXX".
+func (s *Service) newCode() (string, error) {
+	var b [5]byte
+	if _, err := io.ReadFull(s.rand, b[:]); err != nil {
+		return "", err
+	}
+	v := uint64(b[0])<<32 | uint64(b[1])<<24 | uint64(b[2])<<16 | uint64(b[3])<<8 | uint64(b[4])
+	var c [9]byte
+	for i, j := 7, 8; i >= 0; i, j = i-1, j-1 {
+		if j == 4 {
+			c[j] = '-'
+			j--
+		}
+		c[j] = codeAlphabet[v&31]
+		v >>= 5
+	}
+	return string(c[:]), nil
+}
+
+// normalizeCode is what is hashed: upper case, no dashes or spaces, and the
+// letters Crockford reads as digits (O -> 0, I and L -> 1).
+func normalizeCode(code string) string {
+	return strings.Map(func(r rune) rune {
+		switch r = unicode.ToUpper(r); {
+		case r == '-' || unicode.IsSpace(r):
+			return -1
+		case r == 'O':
+			return '0'
+		case r == 'I' || r == 'L':
+			return '1'
+		}
+		return r
+	}, code)
+}
+
+func wellFormedCode(norm string) bool {
+	return len(norm) == 8 && strings.Trim(norm, codeAlphabet) == ""
+}
+
+// randomText: n random bytes, base64url without padding.
+func (s *Service) randomText(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(s.rand, b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// hashOf is the only form in which a token or a code reaches the store.
+func hashOf(secret string) []byte {
+	h := sha256.Sum256([]byte(secret))
+	return h[:]
+}
