@@ -48,8 +48,15 @@ func TestDependencyRules(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "vendor", "testdata", "node_modules":
+			// Skip what the go tool skips: vendor, testdata, "." and "_"
+			// directories, and nested modules (docs/design keeps the sketches
+			// in a module of their own, so they are never built).
+			name := d.Name()
+			if path != root && (name == "vendor" || name == "testdata" || name == "node_modules" ||
+				strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")) {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil && path != root {
 				return filepath.SkipDir
 			}
 			return nil
