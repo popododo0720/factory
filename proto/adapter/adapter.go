@@ -53,9 +53,9 @@ const (
 // ---- adapter -> runner --------------------------------------------------------
 
 // Event is one line the adapter writes to stdout. Which fields a type may
-// carry is listed in SPEC.md and schema/event.schema.json. Read lines with
-// DecodeEvent: the wire may write an integer as 1.0 or 1e0, which
-// json.Unmarshal into these fields rejects.
+// carry is listed in SPEC.md and schema/event.schema.json. Integers on the
+// wire are plain digits, so json.Unmarshal into Event is the reference
+// decoder.
 //
 // The adapter does not timestamp lines. The runner stamps each line when it
 // reads it, and that time is stored with the record.
