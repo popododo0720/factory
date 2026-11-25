@@ -19,6 +19,10 @@ import "encoding/json"
 // ProtocolVersion is the version an adapter announces in its ready line.
 const ProtocolVersion = 1
 
+// MaxInt is the largest integer an event may carry, 2^53-1, so that every
+// JSON reader holds it exactly. Integers are written as plain digits.
+const MaxInt = 1<<53 - 1
+
 // Environment the adapter process receives. See SPEC.md.
 const (
 	EnvAgentID        = "FACTORY_AGENT_ID"
