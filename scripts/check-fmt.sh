@@ -1,10 +1,17 @@
 #!/bin/sh
 # Lists Go files that gofmt would change and fails if there are any, or if
-# gofmt cannot read one. docs/design holds copies of design sketches that are
-# never built and are kept exactly as written, so it is left out.
+# the file search or gofmt fails. docs/design holds copies of design sketches
+# that are never built and are kept exactly as written, so it is left out.
 set -eu
 cd "$(dirname "$0")/.."
-out="$(find . \( -path ./.git -o -path ./docs/design \) -prune -o -type f -name '*.go' -print0 | xargs -0 -r gofmt -l)" || {
+list="$(mktemp)"
+trap 'rm -f "$list"' EXIT
+# The search and gofmt run apart: in a pipe, a failed find would be lost.
+find . \( -path ./.git -o -path ./docs/design \) -prune -o -type f -name '*.go' -print0 >"$list" || {
+	echo "find failed: some Go files could not be listed (see above)" >&2
+	exit 1
+}
+out="$(xargs -0 -r gofmt -l <"$list")" || {
 	echo "gofmt failed" >&2
 	exit 1
 }
