@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -61,6 +62,22 @@ func TestUsage(t *testing.T) {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
+	}
+	// A public URL outside the set stops the start before the database is
+	// opened, and the message leaves the value out.
+	db := filepath.Join(t.TempDir(), "factory.db")
+	for _, cmd := range []string{"pair", "serve"} {
+		var errb bytes.Buffer
+		args := []string{cmd, "--db", db, "--public-url", "https://u:hunter2@f.example/"}
+		if cmd == "serve" {
+			args = append(args, "--api-addr", "127.0.0.1:0")
+		}
+		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") || strings.Contains(errb.String(), "hunter2") {
+			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
+		}
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Errorf("the database was opened: %v", err)
 	}
 	if code := run(context.Background(), []string{"help"}, io.Discard, io.Discard); code != 0 {
 		t.Errorf("help: exit %d", code)
