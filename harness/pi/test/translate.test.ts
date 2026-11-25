@@ -46,6 +46,9 @@ test("classifyError trusts the leading status and the provider error type only",
 	assert.equal(classifyError("rate_limit_exceeded: Rate limited").outcome, "limited");
 	assert.equal(classifyError("invalid_api_key: Incorrect API key provided").outcome, "auth_required");
 	assert.equal(classifyError("server_error: something broke").outcome, "failed");
+	assert.equal(classifyError("authentication_method_not_supported: nope").outcome, "failed");
+	assert.equal(classifyError("quota_config_invalid: nope").outcome, "failed");
+	assert.equal(classifyError('{"type":"error","error":{"type":"authentication_error_x"}}').outcome, "failed");
 	assert.equal(classifyError("Error: rate limited").outcome, "failed");
 	assert.equal(classifyError("socket hang up after 401 bytes").outcome, "failed");
 	assert.equal(classifyError("You have reached your usage limit").outcome, "failed");
