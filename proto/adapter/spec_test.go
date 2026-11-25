@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -120,7 +121,7 @@ func TestImportsOnlyStdlib(t *testing.T) {
 
 // validate is a small JSON Schema evaluator for the keywords the schema
 // files use: $ref (local), oneOf, allOf, if/then, type, const, enum,
-// minLength, minimum, required, properties, additionalProperties: false.
+// minLength, pattern, not, minimum, required, properties, additionalProperties: false.
 func validate(root, s map[string]any, v any) bool {
 	if ref, ok := s["$ref"].(string); ok {
 		def := root["$defs"].(map[string]any)[strings.TrimPrefix(ref, "#/$defs/")].(map[string]any)
@@ -185,6 +186,21 @@ func validate(root, s map[string]any, v any) bool {
 		if str, isStr := v.(string); isStr && big.NewRat(int64(len(str)), 1).Cmp(n) < 0 {
 			return false
 		}
+	}
+	if p, ok := s["pattern"].(string); ok {
+		// Read a pattern as the most lenient common reader does: Python's re
+		// also matches $ before a final newline. A schema that is right under
+		// that reading is right under RE2 and ECMA-262 too.
+		if str, isStr := v.(string); isStr {
+			re := regexp.MustCompile(p)
+			trimmed, nl := strings.CutSuffix(str, "\n")
+			if !re.MatchString(str) && !(nl && re.MatchString(trimmed)) {
+				return false
+			}
+		}
+	}
+	if not, ok := s["not"].(map[string]any); ok && validate(root, not, v) {
+		return false
 	}
 	if r := rat(v); r != nil {
 		if m := rat(s["minimum"]); m != nil && r.Cmp(m) < 0 {
@@ -387,5 +403,27 @@ func TestStandardDecoderIsTheRule(t *testing.T) {
 	// Both reject: out of range for 2^53-1.
 	if schemaAccepts(t, raw, `{"type":"step_start","turn_id":"t","step":9007199254740992}`) {
 		t.Error("schema accepts a step above 2^53-1")
+	}
+}
+
+// ValidID, the command schema and the event schema accept the same ids.
+func TestValidIDMatchesSchemas(t *testing.T) {
+	cmd := loadRawSchema(t, "command.schema.json")
+	ev := loadRawSchema(t, "event.schema.json")
+	for _, id := range []string{
+		"t", "tu_01", "se_01JD.x-y", "0", strings.Repeat("a", MaxIDLen), strings.Repeat("a", MaxIDLen+1),
+		"", ".", "..", "-a", "_a", ".a", "a/b", `a\b`, "a b", "a\n", "a\x00", "é", "a:b",
+	} {
+		q, _ := json.Marshal(id)
+		for name, ok := range map[string]bool{
+			"turn turn_id":    schemaAccepts(t, cmd, `{"type":"turn","turn_id":`+string(q)+`,"session_id":"s","model":"m"}`),
+			"turn session_id": schemaAccepts(t, cmd, `{"type":"turn","turn_id":"t","session_id":`+string(q)+`,"model":"m"}`),
+			"abort turn_id":   schemaAccepts(t, cmd, `{"type":"abort","turn_id":`+string(q)+`}`),
+			"event turn_id":   schemaAccepts(t, ev, `{"type":"step_start","turn_id":`+string(q)+`,"step":1}`),
+		} {
+			if ok != ValidID(id) {
+				t.Errorf("%s %q: schema %v, ValidID %v", name, id, ok, ValidID(id))
+			}
+		}
 	}
 }

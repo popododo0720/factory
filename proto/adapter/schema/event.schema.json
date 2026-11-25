@@ -98,8 +98,7 @@
           "const": "step_start"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "step": {
           "type": "integer",
@@ -124,8 +123,7 @@
           "const": "delta"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "step": {
           "type": "integer",
@@ -160,8 +158,7 @@
           "const": "tool_start"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "step": {
           "type": "integer",
@@ -199,8 +196,7 @@
           "const": "tool_end"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "call_id": {
           "type": "string",
@@ -228,8 +224,7 @@
           "const": "step_end"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "step": {
           "type": "integer",
@@ -264,8 +259,7 @@
           "const": "context"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "system_prompt": {
           "type": "string"
@@ -293,8 +287,7 @@
           "const": "note"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "kind": {
           "enum": [
@@ -321,8 +314,7 @@
           "const": "turn_end"
         },
         "turn_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/id"
         },
         "outcome": {
           "enum": [
@@ -381,6 +373,14 @@
           }
         }
       ]
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "not": {
+        "pattern": "[^A-Za-z0-9._-]"
+      },
+      "description": "1 to 128 characters: ASCII letters, digits, '.', '_' and '-', starting with a letter or digit. Set by the runner; see SPEC.md section 3. The 'not' clause keeps readers whose $ also matches before a final newline (Python re) from accepting \"a\\n\"."
     }
   }
 }

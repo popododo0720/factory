@@ -122,6 +122,7 @@ func TestBrokenAdaptersFail(t *testing.T) {
 		"fresh-each-turn":        adapter.RuleSessionResume,
 		"session-elsewhere":      adapter.RuleSessionResume,
 		"leak-session":           adapter.RuleSessionIsolated,
+		"hex-session-file":       adapter.RuleTurnCompleted,
 		"no-exit":                adapter.RuleProcessExit,
 		"close-stdout":           adapter.RuleProcessExit,
 	}
