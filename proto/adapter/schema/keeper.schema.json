@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/popododo0720/factory/proto/adapter/schema/keeper.schema.json",
+  "title": "factory keeper line, protocol 1",
+  "description": "One line a keeper writes to stdout. See SPEC.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/credential"
+    },
+    {
+      "$ref": "#/$defs/needs_login"
+    }
+  ],
+  "$defs": {
+    "credential": {
+      "description": "A short-lived credential. Must not contain a refresh token or anything that outlives valid_until.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "credential",
+        "valid_until"
+      ],
+      "properties": {
+        "type": {
+          "const": "credential"
+        },
+        "credential": {
+          "description": "Opaque to the core; whatever the adapter needs to call the model until valid_until."
+        },
+        "valid_until": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "needs_login": {
+      "description": "No login yet, or the login can no longer be refreshed.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "const": "needs_login"
+        },
+        "why": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
