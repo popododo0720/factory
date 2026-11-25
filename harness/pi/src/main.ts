@@ -35,17 +35,21 @@ if (!sessionRoot) {
 	process.exit(2);
 }
 
-function emit(ev: Record<string, unknown>): void {
+const fits = (line: string) => Buffer.byteLength(line, "utf8") + 1 <= MAX_LINE;
+
+// Write one event. A tool payload that would break the 16 MiB line limit (SPEC §2) moves
+// to a blob. Returns false, writing nothing, when the line still does not fit.
+function emit(ev: Record<string, unknown>): boolean {
 	let line = JSON.stringify(ev);
-	if (line.length > MAX_LINE && blobDir) {
-		// A huge tool payload goes to a blob instead of breaking the 16 MiB line limit.
-		const big = ev as { args?: unknown; result?: unknown };
-		for (const k of ["args", "result"] as const) {
-			if (big[k] !== undefined) big[k] = writeBlob(blobDir, Buffer.from(JSON.stringify(big[k])), "application/json");
+	if (!fits(line) && blobDir) {
+		for (const k of ["args", "result"]) {
+			if (ev[k] !== undefined) ev[k] = writeBlob(blobDir, Buffer.from(JSON.stringify(ev[k])), "application/json");
 		}
-		line = JSON.stringify(big);
+		line = JSON.stringify(ev);
 	}
+	if (!fits(line)) return false;
 	out(`${line}\n`);
+	return true;
 }
 
 function wire(v: unknown): unknown {
@@ -70,9 +74,12 @@ function readCredential(): string | undefined {
 	}
 }
 
+let lastServed: string | undefined; // the token handed to the latest request
+
 const credentialStore = {
 	async read(_provider: string) {
 		const key = readCredential();
+		lastServed = key;
 		return key ? { type: "api_key" as const, key } : undefined;
 	},
 	async list() {
@@ -149,6 +156,24 @@ async function runTurn(cmd: Turn): Promise<void> {
 		return end("failed", { error: `pi setup: ${(e as Error).message || e}` });
 	}
 	state.session = session;
+
+	// A request rejected for auth while the keeper rotated the credential file used the old
+	// token. Retry it with the new one through pi's own retry (the failed request only; tools
+	// that ran are not repeated) instead of reporting auth_required (SPEC §4). pi has no public
+	// hook for this; the guard fails the turn loudly if a pi upgrade renames the method.
+	const internals = session as unknown as { _isRetryableError?: (m: any) => boolean };
+	const isRetryable = internals._isRetryableError?.bind(session);
+	if (!isRetryable) {
+		session.dispose();
+		return end("failed", { error: "pi internals changed: AgentSession._isRetryableError is missing" });
+	}
+	internals._isRetryableError = (m: any) =>
+		isRetryable(m) ||
+		(!!credentialFile &&
+			m?.stopReason === "error" &&
+			classifyError(m.errorMessage ?? "").outcome === "auth_required" &&
+			readCredential() !== undefined &&
+			readCredential() !== lastServed);
 	if (state.aborted) {
 		session.dispose();
 		return end("aborted");
@@ -174,21 +199,38 @@ async function runTurn(cmd: Turn): Promise<void> {
 	let open = false;
 	let finalText = "";
 	let lastError: string | undefined;
-	const openCalls = new Set<string>();
+	// A line that cannot fit in 16 MiB ends the turn failed; nothing after it is reported.
+	let tooBig: string | undefined;
+	// pi's tool call ids come from the model and may repeat across steps; call_id must be
+	// unique in a turn (tool.pair), so the adapter numbers calls itself.
+	const callIds = new Map<string, string>();
+	let calls = 0;
 
 	const closeCalls = () => {
-		for (const id of openCalls) emit({ type: "tool_end", turn_id: turnId, call_id: id, is_error: true });
-		openCalls.clear();
+		for (const id of callIds.values()) emit({ type: "tool_end", turn_id: turnId, call_id: id, is_error: true });
+		callIds.clear();
+	};
+	const closeStep = () => {
+		if (!open) return;
+		closeCalls();
+		emit({ type: "step_end", turn_id: turnId, step });
+		open = false;
+	};
+	const fail = (what: string) => {
+		tooBig = `${what} does not fit in a 16 MiB line`;
+		closeStep();
+		void session.abort();
 	};
 	const onEvent = (ev: AgentSessionEvent) => {
+		if (tooBig) return;
 		switch (ev.type) {
 			case "message_start": {
 				if ((ev.message as any).role !== "assistant" || open) return;
 				const ctx = snapshot();
 				const key = JSON.stringify(ctx);
 				if (key !== lastContext) {
+					if (!emit({ type: "context", turn_id: turnId, ...ctx })) return fail("context");
 					lastContext = key;
-					emit({ type: "context", turn_id: turnId, ...ctx });
 				}
 				step++;
 				open = true;
@@ -205,19 +247,23 @@ async function runTurn(cmd: Turn): Promise<void> {
 				return;
 			}
 			case "tool_execution_start": {
-				if (!open) return;
-				openCalls.add(ev.toolCallId);
-				const e: Record<string, unknown> = { type: "tool_start", turn_id: turnId, step, call_id: ev.toolCallId, name: ev.toolName };
-				if (ev.parentToolCallId && openCalls.has(ev.parentToolCallId)) e.parent_call_id = ev.parentToolCallId;
+				if (!open || callIds.has(ev.toolCallId)) return;
+				const id = `c${++calls}`;
+				const e: Record<string, unknown> = { type: "tool_start", turn_id: turnId, step, call_id: id, name: ev.toolName };
+				const parent = ev.parentToolCallId && callIds.get(ev.parentToolCallId);
+				if (parent) e.parent_call_id = parent;
 				if (ev.args !== undefined) e.args = wire(ev.args);
-				emit(e);
+				if (!emit(e)) return fail("tool_start");
+				callIds.set(ev.toolCallId, id);
 				return;
 			}
 			case "tool_execution_end": {
-				if (!openCalls.delete(ev.toolCallId)) return;
-				const e: Record<string, unknown> = { type: "tool_end", turn_id: turnId, call_id: ev.toolCallId, is_error: !!ev.isError };
+				const id = callIds.get(ev.toolCallId);
+				if (!id) return;
+				const e: Record<string, unknown> = { type: "tool_end", turn_id: turnId, call_id: id, is_error: !!ev.isError };
 				if (ev.result !== undefined) e.result = wire(ev.result);
-				emit(e);
+				if (!emit(e)) return fail("tool_end"); // fail() closes the call with a bare tool_end
+				callIds.delete(ev.toolCallId);
 				return;
 			}
 			case "turn_end": {
@@ -229,7 +275,7 @@ async function runTurn(cmd: Turn): Promise<void> {
 				if (reasoning) e.reasoning = reasoning;
 				const usage = toUsage(msg?.usage);
 				if (usage) e.usage = usage;
-				emit(e);
+				if (!emit(e)) return fail("step_end");
 				open = false;
 				if (msg?.stopReason === "error") lastError = msg.errorMessage || "model request failed";
 				else if (msg?.stopReason !== "aborted") {
@@ -263,14 +309,10 @@ async function runTurn(cmd: Turn): Promise<void> {
 	} catch (e) {
 		thrown = (e as Error).message || String(e);
 	}
-	if (open) {
-		// pi ended without its turn_end (it threw mid-step). Close the step.
-		closeCalls();
-		emit({ type: "step_end", turn_id: turnId, step });
-		open = false;
-	}
+	closeStep(); // pi ended without its turn_end (it threw mid-step)
 	session.dispose();
 
+	if (tooBig) return end("failed", { error: tooBig });
 	if (state.aborted) return end("aborted");
 	const err = thrown ?? lastError;
 	if (err !== undefined) {
@@ -278,11 +320,14 @@ async function runTurn(cmd: Turn): Promise<void> {
 		// The credential store re-reads FACTORY_CREDENTIAL_FILE on every request, so an auth
 		// error here already comes after a fresh read (SPEC §4, auth_required).
 		const c = classifyError(err);
-		if (c.outcome === "limited") return end("limited", c.retryAfterS === undefined ? {} : { retry_after_s: c.retryAfterS });
+		if (c.outcome === "limited") return end("limited");
 		if (c.outcome === "auth_required") return end("auth_required");
 		return end("failed", { error: err });
 	}
 	if (step === 0) return end("failed", { error: "pi ran no model step" });
+	if (!fits(JSON.stringify({ type: "turn_end", turn_id: turnId, outcome: "completed", final_text: finalText }))) {
+		return end("failed", { error: "final_text does not fit in a 16 MiB line" });
+	}
 	return end("completed", { final_text: finalText });
 }
 

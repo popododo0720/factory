@@ -56,22 +56,30 @@ export function messageText(msg: any): { text: string; reasoning: string } {
 	return { text, reasoning };
 }
 
-// Classify a failed request. pi has no typed error for limits or auth (rationale §8.6),
-// so this matches provider error text. Order matters: auth before limit, because some
-// providers say "quota" in auth errors only rarely, while 401/403 are unambiguous.
-export function classifyError(message: string): { outcome: Outcome; retryAfterS?: number } {
-	const m = message.toLowerCase();
-	if (
-		/\b(401|403)\b/.test(m) ||
-		/no api key found|invalid (x-)?api[ -]key|authentication[_ ]error|unauthori[sz]ed|oauth token (has )?expired|token (has )?expired|invalid bearer|permission[_ ]denied|invalid_grant/.test(m)
-	) {
+// Classify a failed request. pi has no typed errors for limits or auth (rationale §8.6),
+// but its providers write HTTP errors as "<status> <body>" or "<status>: <body>", for
+// example `401 {"type":"error","error":{"type":"authentication_error",...}}` (Anthropic)
+// or `400: {"type":"invalid_request_error",...}` (OpenAI-compatible). Only that leading
+// status, the provider's error type in the body, and pi's own missing-key error count;
+// a number elsewhere in the text (a request id, a byte count) does not. Anything that
+// cannot be pinned down is "failed", since the server treats the other two as signals
+// to switch logins.
+export function classifyError(message: string): { outcome: Outcome } {
+	if (message.startsWith("No API key found for ")) return { outcome: "auth_required" };
+	const m = /^(\d{3}):? ([\s\S]*)$/.exec(message);
+	if (!m) return { outcome: "failed" };
+	const status = Number(m[1]);
+	let type = "";
+	try {
+		const body = JSON.parse(m[2]!);
+		const e = body?.error ?? body;
+		const t = typeof e === "object" ? (e?.type ?? e?.code ?? e?.status) : undefined;
+		if (typeof t === "string") type = t.toLowerCase();
+	} catch {}
+	if (status === 401 || /authentication|invalid_api_key|unauthenticated|invalid_token|token_expired/.test(type)) {
 		return { outcome: "auth_required" };
 	}
-	if (/\b429\b/.test(m) || /rate[_ ]limit|usage limit|quota|too many requests|overloaded_error|resource[_ ]exhausted/.test(m)) {
-		const r = /retry[- ]after[^0-9]{0,8}(\d+)/.exec(m) ?? /try again in (\d+) ?s/.exec(m);
-		const s = r ? count(Number(r[1])) : undefined;
-		return s === undefined ? { outcome: "limited" } : { outcome: "limited", retryAfterS: s };
-	}
+	if (status === 429 || /rate_limit|quota|usage_limit|resource_exhausted/.test(type)) return { outcome: "limited" };
 	return { outcome: "failed" };
 }
 
@@ -97,12 +105,14 @@ function isBlobShape(v: any): boolean {
 }
 
 // Rewrite tool data for an event (SPEC §5): base64 images go to FACTORY_BLOB_DIR and are
-// replaced by blob references; an object that only looks like a reference is wrapped so it
-// passes through as data. undefined becomes absent, as JSON.stringify would do.
+// replaced by blob references; an object that only looks like a reference is rewritten so
+// it passes through as data. undefined becomes absent, as JSON.stringify would do.
 export function toWire(v: any, blobDir: string): any {
 	if (Array.isArray(v)) return v.map((x) => (x === undefined ? null : toWire(x, blobDir)));
 	if (!v || typeof v !== "object") return v;
-	if (isBlobShape(v)) return { data: v };
+	// Tool data shaped like a blob reference would be read as one, at any depth. Send its
+	// entries as [key, value] pairs, which no reader takes for a reference.
+	if (isBlobShape(v)) return { entries: Object.entries(v).map(([k, x]) => [k, toWire(x, blobDir)]) };
 	if (v.type === "image" && typeof v.data === "string" && typeof v.mimeType === "string" && v.mimeType !== "") {
 		const ref = writeBlob(blobDir, Buffer.from(v.data, "base64"), v.mimeType);
 		const rest: Record<string, any> = {};

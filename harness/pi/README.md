@@ -22,7 +22,7 @@ factory adapter-test -- harness/pi/adapter
 | `context` | `session.systemPrompt`, the active tools (name, description, parameters) and the model, before a step whenever they changed |
 | step | one assistant message: `step_start` on its `message_start`, `step_end` on pi's `turn_end` (after its tool calls) |
 | `delta` | `text_delta` → `text`, `thinking_delta` → `reasoning` |
-| `tool_start` / `tool_end` | `tool_execution_start` / `_end`; images in results become blob files |
+| `tool_start` / `tool_end` | `tool_execution_start` / `_end`, with call ids numbered by the adapter (`c1`, `c2`, ...; model ids can repeat); images in results become blob files; tool data shaped like a blob reference is sent as `{"entries": [[key, value], ...]}` |
 | `note` | `compaction_*` → `compaction`, `auto_retry_start` → `retry` |
 | `abort` | `session.abort()` |
 
@@ -39,13 +39,25 @@ may contain more slashes (`openrouter/anthropic/...`).
   (granted secrets such as `ANTHROPIC_API_KEY`) or `auth.json` in the pi
   agent dir (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`).
 
-`limited` and `auth_required` are recognised from the provider error text
+A request rejected for auth while the file changed (the keeper rotated the
+token mid-request) is retried once per change with the new token through pi's
+auto-retry. This overrides pi's private `AgentSession._isRetryableError`; the
+adapter fails every turn loudly if a pi upgrade removes it.
+
+`limited` and `auth_required` are recognised from the HTTP status at the start
+of pi's error text and the provider's error type in the body
 (`src/translate.ts`, `classifyError`); pi has no typed errors for them.
+Anything else is `failed`.
+
+A line that would exceed 16 MiB is never written: tool payloads move to a
+blob, and anything else ends the turn `failed`.
 
 ## Tests
 
 - `npm run check`: typecheck.
-- `npm test`: unit tests of the pure mapping.
+- `npm test`: unit tests of the pure mapping, and `test/adapter.test.ts`,
+  which runs the adapter against the fake endpoint for what `adapter-test`
+  does not script (oversized lines, error classification, token rotation).
 - `npm run conformance -- <factory binary>` (`test/offline.sh`): the full
   `adapter-test` against real pi and a scripted OpenAI-compatible endpoint
   (`test/fake-llm.mjs`), no login needed. The endpoint answers from the

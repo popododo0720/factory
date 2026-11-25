@@ -1,0 +1,91 @@
+// The real adapter and real pi against test/fake-llm.mjs, for cases adapter-test does not script.
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const tmp = mkdtempSync(join(tmpdir(), "pi-adapter-test-"));
+const credFile = join(tmp, "credential.json");
+let llm: ChildProcess;
+let port = "";
+
+before(async () => {
+	llm = spawn(process.execPath, [join(here, "fake-llm.mjs")], {
+		env: { ...process.env, FAKE_CRED_FILE: credFile },
+		stdio: ["ignore", "pipe", "ignore"],
+	});
+	port = await new Promise((ok) => llm.stdout!.once("data", (d) => ok(String(d).trim())));
+});
+after(() => llm.kill());
+
+// Run one turn in a fresh adapter; return every stdout line as raw text.
+async function turn(input: string, opts: { instructions?: string; credential?: string } = {}): Promise<string[]> {
+	const dir = mkdtempSync(join(tmp, "run-"));
+	for (const d of ["agent", "session", "blob", "work"]) mkdirSync(join(dir, d));
+	const provider: Record<string, unknown> = { baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", models: [{ id: "fake-a" }] };
+	if (opts.credential === undefined) provider.apiKey = "fake";
+	writeFileSync(join(dir, "agent", "models.json"), JSON.stringify({ providers: { fake: provider } }));
+	const env: Record<string, string | undefined> = {
+		...process.env,
+		PI_CODING_AGENT_DIR: join(dir, "agent"),
+		FACTORY_SESSION_DIR: join(dir, "session"),
+		FACTORY_BLOB_DIR: join(dir, "blob"),
+		FACTORY_WORKSPACE: join(dir, "work"),
+	};
+	if (opts.credential !== undefined) {
+		writeFileSync(credFile, JSON.stringify({ access_token: opts.credential }));
+		env.FACTORY_CREDENTIAL_FILE = credFile;
+	}
+	const child = spawn(join(here, "..", "adapter"), [], { cwd: join(dir, "work"), env, stdio: ["pipe", "pipe", "ignore"] });
+	const lines: string[] = [];
+	const rl = createInterface({ input: child.stdout! });
+	const ended = new Promise<void>((ok) =>
+		rl.on("line", (l) => {
+			lines.push(l);
+			if (JSON.parse(l).type === "turn_end") ok();
+		}),
+	);
+	const cmd = { type: "turn", turn_id: "t1", session_id: "s1", input, model: "fake/fake-a", instructions: opts.instructions };
+	child.stdin!.write(`${JSON.stringify(cmd)}\n`);
+	await ended;
+	child.stdin!.end();
+	const code = await new Promise((ok) => child.on("exit", ok));
+	assert.equal(code, 0);
+	return lines;
+}
+
+const events = (lines: string[]) => lines.map((l) => JSON.parse(l));
+const turnEnd = (lines: string[]) => events(lines).find((e) => e.type === "turn_end");
+
+test("a line over 16 MiB is never written; the turn fails and closes its step", async () => {
+	const lines = await turn("SCENARIO:plain", { instructions: "가".repeat(6 * 1024 * 1024) }); // 18 MiB in UTF-8
+	for (const l of lines) assert.ok(Buffer.byteLength(l) + 1 <= 16 * 1024 * 1024, "line too long");
+	const end = turnEnd(lines);
+	assert.equal(end.outcome, "failed");
+	assert.match(end.error, /16 MiB/);
+	assert.equal(events(lines).filter((e) => e.type === "step_start").length, 0);
+});
+
+test("an HTTP 400 that mentions 403 is failed, not auth_required", async () => {
+	const end = turnEnd(await turn("SCENARIO:status400"));
+	assert.equal(end.outcome, "failed");
+	assert.match(end.error, /^400:? /);
+});
+
+test("a token rotated during a request is retried with the new token", async () => {
+	const lines = await turn("SCENARIO:rotate", { credential: "first" });
+	const end = turnEnd(lines);
+	assert.equal(end.outcome, "completed", JSON.stringify(end));
+	assert.equal(end.final_text, "scenario rotate ok");
+	assert.ok(events(lines).some((e) => e.type === "note" && e.kind === "retry"));
+});
+
+test("a rejected token that was not rotated is auth_required", async () => {
+	const end = turnEnd(await turn("SCENARIO:reject401", { credential: "first" }));
+	assert.equal(end.outcome, "auth_required", JSON.stringify(end));
+});
