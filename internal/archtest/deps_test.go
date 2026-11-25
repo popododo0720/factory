@@ -46,7 +46,7 @@ const module = "github.com/popododo0720/factory"
 
 // stdlibOnly: packages under these directories import only the standard
 // library and their own subtree.
-var stdlibOnly = []string{"internal/domain", "proto/adapter"}
+var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api"}
 
 // kubernetesOnlyIn is the one directory that may import a Kubernetes client.
 const kubernetesOnlyIn = "internal/compute"
