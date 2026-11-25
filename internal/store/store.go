@@ -44,22 +44,37 @@ CREATE TABLE IF NOT EXISTS events (
 	            ELSE pod_run IS NULL AND seq IS NULL END)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS events_replay ON events (agent, pod_run, seq) WHERE source = 'adapter';
+-- INSERT OR REPLACE and UPSERT would remove or change a stored row without
+-- an UPDATE or DELETE trigger firing (recursive_triggers is per connection):
+-- refuse any insert that collides with a stored id or replay key.
+CREATE TRIGGER IF NOT EXISTS events_no_replace BEFORE INSERT ON events
+	WHEN EXISTS (SELECT 1 FROM events WHERE id = NEW.id)
+	  OR (NEW.source = 'adapter' AND EXISTS (SELECT 1 FROM events
+	        WHERE source = 'adapter' AND agent = NEW.agent AND pod_run = NEW.pod_run AND seq = NEW.seq))
+	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
 	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 `
 
-// pragmas apply to every connection. recursive_triggers makes the rows a
-// REPLACE conflict removes fire the delete trigger, so INSERT OR REPLACE
-// cannot swap a stored record either.
-const pragmas = "_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)" +
-	"&_pragma=recursive_triggers(1)&_txlock=immediate"
+// pragmas apply to every connection.
+const pragmas = "_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_txlock=immediate"
 
 // fileURI makes path an SQLite file URI, with '#', '?' and '%' escaped so they
-// stay part of the file name.
+// stay part of the file name. The directory is resolved the way the OS
+// resolves it, symlinks first, so "link/../f.db" names the file the OS would
+// open; the directory must exist.
 func fileURI(path string) (string, error) {
-	abs, err := filepath.Abs(path)
+	dir, file := filepath.Split(path) // not filepath.Dir: that drops "link/.." before the OS sees it
+	if dir == "" {
+		dir = "."
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(filepath.Join(dir, file))
 	if err != nil {
 		return "", err
 	}
