@@ -96,6 +96,7 @@ type DeviceList struct {
 const (
 	RecordDevicePaired  = "device_paired"
 	RecordDeviceRevoked = "device_revoked"
+	RecordPodStarted    = "pod_started"
 )
 
 // DevicePairedPayload is the payload of device_paired. The record has no
@@ -111,6 +112,14 @@ type DevicePairedPayload struct {
 type DeviceRevokedPayload struct {
 	Device string    `json:"device"`
 	By     Principal `json:"by"`
+}
+
+// PodStartedPayload is the payload of pod_started. The record's agent is the
+// pod's agent. Never the pod token.
+type PodStartedPayload struct {
+	PodRun  string `json:"pod_run"`
+	Harness string `json:"harness"`
+	Image   string `json:"image"` // "" for a runner started by hand
 }
 
 // ---- Errors ------------------------------------------------------------------------

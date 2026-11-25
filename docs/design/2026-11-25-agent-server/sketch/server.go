@@ -123,7 +123,9 @@ const (
 )
 
 // Authenticate is the one place a bearer token becomes a Principal:
-// a device token -> UserPrincipal(device), a pod token -> AgentPrincipal.
+// a device token -> UserPrincipal(device), a pod token -> AgentPrincipal:
+// the token of the agent's live pod run; the runner port reads the same token
+// as (agent, pod run).
 // Unknown or revoked -> error. Tokens are stored hashed.
 func Authenticate(ctx context.Context, st Store, bearer string) (domain.Principal, error) {
 	panic("not implemented")
