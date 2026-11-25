@@ -80,12 +80,25 @@ export function classifyError(message: string): { outcome: Outcome } {
 	// pi writes an error event of a 200 stream that carries a code as "<code>: <message>",
 	// for example OpenAI Responses `rate_limit_exceeded: Rate limited`.
 	if (!type && !m) type = /^([a-z][a-z0-9_]*): /.exec(message)?.[1] ?? "";
-	if (status === 401 || /authentication|invalid_api_key|unauthenticated|invalid_token|token_expired/.test(type)) {
-		return { outcome: "auth_required" };
-	}
-	if (status === 429 || /rate_limit|quota|usage_limit|resource_exhausted/.test(type)) return { outcome: "limited" };
+	if (status === 401 || AUTH_TYPES.has(type)) return { outcome: "auth_required" };
+	if (status === 429 || LIMIT_TYPES.has(type)) return { outcome: "limited" };
 	return { outcome: "failed" };
 }
+
+// Provider error types and codes, matched exactly; an unknown one is "failed".
+const AUTH_TYPES = new Set([
+	"authentication_error", // Anthropic
+	"invalid_api_key", // OpenAI
+	"unauthenticated", // Google (status UNAUTHENTICATED)
+]);
+const LIMIT_TYPES = new Set([
+	"rate_limit_error", // Anthropic
+	"rate_limit_exceeded", // OpenAI
+	"insufficient_quota", // OpenAI
+	"usage_limit_reached", // ChatGPT subscription
+	"subscription_sharing_usage_limit_exceeded", // ChatGPT subscription (pi-ai utils/retry.js)
+	"resource_exhausted", // Google (status RESOURCE_EXHAUSTED)
+]);
 
 const EXT: Record<string, string> = {
 	"image/png": "png",
