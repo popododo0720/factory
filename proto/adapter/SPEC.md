@@ -80,8 +80,13 @@ Numbers:
   in `usage`) are written as plain digits: `^(0|[1-9][0-9]*)$`, at most
   9007199254740991 (2^53-1). No sign, decimal point or exponent: `1.0` and
   `1e0` are invalid.
-- **`cost_usd`** is a JSON number that is not negative and fits in a double
-  (a standard JSON decoder reads it into a 64-bit float without error).
+- **`cost_usd`** is a JSON number that is not negative (`-0` is zero) and
+  that Go's `encoding/json` reads into a `float64` without error; that is the
+  reference reader of `adapter-test` and the server. Write it the way a JSON
+  encoder writes a double (shortest round-trip form, like `0.0123`) and every
+  reader agrees; padded literals such as `1` followed by thousands of zeros
+  and a matching negative exponent can be rejected even when their value is
+  small.
 
 [`schema/event.schema.json`](schema/event.schema.json) states the shape of
 every line: fields, JSON types, enums, required fields. It cannot state the
