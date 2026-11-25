@@ -53,6 +53,43 @@ type Device struct {
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 }
 
+// ---- Pairing and devices: requests and responses ------------------------------------
+//
+//	POST   /api/v1/pairings       Pairing           a code for the next device; a paired human only
+//	POST   /api/v1/pair           PairRequest -> Paired   no token
+//	GET    /api/v1/devices        DeviceList
+//	DELETE /api/v1/devices/{id}   204               a device may revoke itself
+//
+// Every call but /pair sends "Authorization: Bearer <device token>". The token
+// travels in that header only: never in a URL or a cookie.
+
+// Pairing is shown once to the human who asked for it.
+type Pairing struct {
+	Code      string    `json:"code"` // "K7QD-2M9X"; case, dashes and spaces do not matter when typed
+	ExpiresAt time.Time `json:"expires_at"`
+	// Link is the server address and the code in one string, for a QR code:
+	// "<public url>/#pair=K7QD-2M9X". Absent when the server has no public URL.
+	Link string `json:"link,omitempty"`
+}
+
+// PairRequest trades a code for a device.
+type PairRequest struct {
+	Code string `json:"code"`
+	Name string `json:"name"` // 1 to 64 characters: "laptop cli", "phone"
+}
+
+// Paired answers PairRequest. Token is shown here once and never again.
+type Paired struct {
+	Device Device `json:"device"`
+	Token  string `json:"token"`
+}
+
+// DeviceList answers GET /api/v1/devices: every device, revoked ones too,
+// oldest first.
+type DeviceList struct {
+	Devices []Device `json:"devices"`
+}
+
 // ---- Record payloads ---------------------------------------------------------------
 
 // Server record types this part writes. Their payloads follow.
