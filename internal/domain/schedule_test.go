@@ -400,3 +400,78 @@ func TestSchedulePointerStates(t *testing.T) {
 		t.Fatalf("*LoginReady not ready: %+v", got)
 	}
 }
+
+// Review r2: a limit lowered below the pods already running is not exceeded
+// further: eviction goes on until there is room, or nothing starts.
+func TestScheduleOverLimit(t *testing.T) {
+	s := snap()
+	s.Limits.MaxRunningPods = 2
+	s.Pods = map[AgentID]PodInfo{
+		"bot":   {Run: "pr_b", Connected: true},
+		"other": {Run: "pr_o", Connected: true},
+		"oc":    {Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-time.Minute)},
+	}
+	s.Turns = []Turn{
+		{ID: "tu_b", Agent: "bot", From: human, State: Running{}},
+		{ID: "tu_o", Agent: "other", From: human, State: Running{}},
+	}
+	got := Schedule(s)
+	if len(got.StartPods) != 0 {
+		t.Fatalf("started over the limit: %+v", got)
+	}
+	// With two idle pods, both go and the always-on pod starts.
+	s.Turns = s.Turns[:1]
+	s.Pods["other"] = PodInfo{Run: "pr_o", Connected: true, LastBusy: s.Now.Add(-2 * time.Minute)}
+	got = Schedule(s)
+	if !reflect.DeepEqual(got.StopPods, []AgentID{"other", "oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
+		t.Fatalf("evict down to the limit: %+v", got)
+	}
+}
+
+// Review r2: a pod whose turns only wait for a login gives up its slot, and
+// no pod is started for such a turn, so the two do not chase each other.
+func TestScheduleLoginWaitingPodGivesWay(t *testing.T) {
+	s := snap()
+	s.Limits.MaxRunningPods = 2
+	for i := range s.Logins {
+		s.Logins[i].State = LoginNeedsHuman{Why: "logged out"}
+	}
+	s.Pods["bot"] = PodInfo{Run: "pr_bot", Connected: true}
+	s.Turns = []Turn{
+		queued("tu_bot", "bot", human, 1, WaitLogin),
+		queued("tu_oc", "oc", AgentPrincipal("other"), 2, WaitPod),
+	}
+	got := Schedule(s)
+	if !reflect.DeepEqual(got.StopPods, []AgentID{"bot"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"oc"}) || len(got.FailTurns) != 0 {
+		t.Fatalf("%+v", got)
+	}
+	// Next tick: bot has no pod, its login is still not ready: no pod for it.
+	delete(s.Pods, "bot")
+	s.Pods["oc"] = PodInfo{Run: "pr_oc"}
+	s.Turns[1] = queued("tu_oc", "oc", AgentPrincipal("other"), 2, WaitPod)
+	if got := Schedule(s); len(got.StartPods) != 0 || len(got.Requeue) != 0 {
+		t.Fatalf("restarted a pod that cannot run its turn: %+v", got)
+	}
+}
+
+// Review r2: rule 7 uses Live, so a ByTurn of another agent does not keep an
+// approval alive.
+func TestScheduleCancelsApprovalOnForeignTurn(t *testing.T) {
+	s := snap()
+	s.Turns = []Turn{{ID: "tu_x", Agent: "lead", From: human, State: Running{}}}
+	s.Approvals = []Approval{{ID: "ap_1", By: "bot", ByTurn: "tu_x", State: ApprovalPending}}
+	if got := Schedule(s); !reflect.DeepEqual(got.CancelApprovals, []ApprovalID{"ap_1"}) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// Kiln 6th ed.: an always-on agent waiting for room is "starting", never "asleep".
+func TestStatusAlwaysOnWithoutPod(t *testing.T) {
+	if st, _ := StatusOf(world().Agents["lead"], nil, nil); st != Starting {
+		t.Fatalf("always-on without pod: %s", st)
+	}
+	tmp := Agent{ID: "tmp", Lifetime: OneTask{"t"}}
+	if st, _ := StatusOf(tmp, nil, nil); st != Asleep {
+		t.Fatalf("one-task without pod: %s", st)
+	}
+}

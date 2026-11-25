@@ -77,9 +77,12 @@ type Plan struct {
 //  2. Every Standing{AlwaysOn} agent without a pod -> StartPods, when there is
 //     room (evicting the longest-idle OnDemand pod if needed); else it waits
 //     for the next tick. Always-on agents are started before queued turns.
-//  3. A queued turn whose agent has no pod: start one if there is room; else
-//     evict the longest-idle OnDemand pod and start; else the turn waits
-//     (human, system) or fails (agent) with WaitCapacity.
+//  3. A queued turn whose agent has no pod: if it needs a login and none of
+//     its group is ready, it waits or fails with WaitLogin and no pod is
+//     started. Else start one if there is room; else evict OnDemand pods
+//     (idle ones, or ones whose turns only wait for a login), longest idle
+//     first, until there is room; else the turn waits (human, system) or
+//     fails (agent) with WaitCapacity.
 //  4. A queued turn whose pod is connected: if the agent has a LoginGroup,
 //     pick a LoginReady login of the group and harness whose credential is
 //     still valid (keep the current one when it is ready, else Deliver
@@ -91,7 +94,8 @@ type Plan struct {
 //     open turns only, and a OneTask agent is created together with its turn,
 //     so no open turn means its turn is Done.) Its subtree goes with it, so
 //     no pod is started and no turn dispatched for any agent in it.
-//  7. A pending Approval whose ByTurn is not Running -> CancelApprovals.
+//  7. A pending Approval that is no longer Live (its ByTurn is not the
+//     requester's running turn) -> CancelApprovals.
 //
 // An agent runs one turn at a time, oldest first. A turn behind one that is
 // running, dispatched or waiting for its pod keeps its state. A turn behind
@@ -192,30 +196,53 @@ func Schedule(s Snapshot) Plan {
 		starting[id] = true
 		hasPod[id] = true
 	}
-	idleOnDemand := func(id AgentID) bool {
+	// loginReady: the agent needs no login, or one of its group is ready.
+	loginReady := func(a Agent) bool {
+		if a.Grants.LoginGroup == "" {
+			return true
+		}
+		for _, l := range logins {
+			if l.Group == a.Grants.LoginGroup && l.Harness == a.Harness && l.readyAt(s.Now) {
+				return true
+			}
+		}
+		return false
+	}
+	onDemand := func(id AgentID) bool {
 		a, ok := agents[id]
-		if !ok || stopped[id] || starting[id] || open[id] > 0 {
+		if !ok || stopped[id] || starting[id] {
 			return false
 		}
 		m, standing := podMode(a.Lifetime)
-		return standing && m == OnDemand && !s.Pods[id].LastBusy.IsZero()
+		return standing && m == OnDemand
 	}
-	// room makes room for one more pod, evicting the longest-idle OnDemand
-	// pod when the limit is reached. False when nothing can go.
+	// idleOnDemand: an OnDemand pod with no open turn since its last one.
+	idleOnDemand := func(id AgentID) bool {
+		return onDemand(id) && open[id] == 0 && !s.Pods[id].LastBusy.IsZero()
+	}
+	// evictable: idle, or holding a slot only for turns that wait for a login
+	// (no turn running, none of its group's logins ready). Such a pod is not
+	// started again while it waits (rule 3), so evicting it cannot thrash.
+	evictable := func(id AgentID) bool {
+		return idleOnDemand(id) || (onDemand(id) && !busy[id] && !loginReady(agents[id]))
+	}
+	// room makes room for one more pod, evicting the longest-idle evictable
+	// pods while the limit is reached (several, if a lowered limit is already
+	// exceeded). False when there is still no room.
 	room := func() bool {
-		if len(hasPod) < s.Limits.MaxRunningPods {
-			return true
-		}
-		victim, found := AgentID(""), false
-		for _, id := range podIDs {
-			if idleOnDemand(id) && (!found || s.Pods[id].LastBusy.Before(s.Pods[victim].LastBusy)) {
-				victim, found = id, true
+		for len(hasPod) >= s.Limits.MaxRunningPods {
+			victim, found := AgentID(""), false
+			for _, id := range podIDs {
+				if evictable(id) && (!found || s.Pods[id].LastBusy.Before(s.Pods[victim].LastBusy)) {
+					victim, found = id, true
+				}
 			}
-		}
-		if found {
+			if !found {
+				return false
+			}
 			stop(victim)
 		}
-		return found
+		return true
 	}
 
 	// 5. Sleep idle OnDemand pods.
@@ -260,6 +287,12 @@ func Schedule(s Snapshot) Plan {
 		}
 		seen[t.Agent] = true
 		if !hasPod[t.Agent] {
+			if !loginReady(a) {
+				// No pod is started for a turn that could not run on it.
+				wait(t, WaitLogin)
+				ahead[t.Agent] = WaitLogin
+				continue
+			}
 			if room() {
 				start(t.Agent)
 				wait(t, WaitPod)
@@ -304,7 +337,7 @@ func Schedule(s Snapshot) Plan {
 		if ap.State != ApprovalPending {
 			continue
 		}
-		if t, ok := turns[ap.ByTurn]; !ok || !isRunning(t.State) {
+		if !ap.Live(turns[ap.ByTurn]) {
 			p.CancelApprovals = append(p.CancelApprovals, ap.ID)
 		}
 	}
@@ -315,9 +348,9 @@ func isRunning(s TurnState) bool { _, ok := stateValue(s).(Running); return ok }
 func isDone(s TurnState) bool    { _, ok := stateValue(s).(Done); return ok }
 
 // DefaultCooling is how long a login cools after "limited" when the adapter
-// gave no retry_after_s. A retry_after_s of 0 counts as not given: the wire
-// field is omitted when zero, so the two cannot be told apart, and cooling for
-// no time would send the next turn straight back to the same limit.
+// gave no retry_after_s. A retry_after_s of 0 counts as not given
+// (proto/adapter/SPEC.md says so): cooling for no time would send the next
+// turn straight back to the same limit.
 const DefaultCooling = 5 * time.Minute
 
 type TurnEndDetail struct {

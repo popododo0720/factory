@@ -5,8 +5,8 @@ package domain
 type AgentStatus string
 
 const (
-	Asleep   AgentStatus = "asleep"   // no pod (OnDemand only), or deleted
-	Starting AgentStatus = "starting" // pod created, runner not connected
+	Asleep   AgentStatus = "asleep"   // OnDemand with no pod, or deleted
+	Starting AgentStatus = "starting" // pod created but runner not connected, or AlwaysOn waiting for its pod
 	Idle     AgentStatus = "idle"     // pod up, no turn
 	Working  AgentStatus = "working"  // turn running
 	Waiting  AgentStatus = "waiting"  // turn queued; see the turn's WaitReason
@@ -43,6 +43,9 @@ func StatusOf(a Agent, pod *PodInfo, turns []Turn) (AgentStatus, *Turn) {
 		c := *oldest
 		return Waiting, &c
 	case pod == nil:
+		if m, ok := podMode(a.Lifetime); ok && m == AlwaysOn {
+			return Starting, nil // waiting for room; never "asleep"
+		}
 		return Asleep, nil
 	case !pod.Connected:
 		return Starting, nil
