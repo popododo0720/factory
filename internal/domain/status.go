@@ -25,7 +25,7 @@ func StatusOf(a Agent, pod *PodInfo, turns []Turn) (AgentStatus, *Turn) {
 		if t.Agent != a.ID {
 			continue
 		}
-		switch t.State.(type) {
+		switch stateValue(t.State).(type) {
 		case Running:
 			running = t
 		case Queued:

@@ -143,10 +143,6 @@ func TestDiffContext(t *testing.T) {
 	if c := DiffContext(json.RawMessage(base), json.RawMessage(`oops`)); c != nil {
 		t.Fatalf("bad payload: %+v", c)
 	}
-	b, _ := json.Marshal(ContextChange{ModelFrom: "a", ModelTo: "b"})
-	if string(b) != `{"system_prompt_changed":false,"model_from":"a","model_to":"b"}` {
-		t.Fatalf("wire: %s", b)
-	}
 }
 
 // Review 4-5 #10 and §10 stage 2: durations come from Event.At, the runner's

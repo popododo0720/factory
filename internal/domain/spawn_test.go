@@ -86,9 +86,6 @@ func TestSpawnPolicyWithinParent(t *testing.T) {
 		req.Spawn = &SpawnPolicy{Disposable: Freely, Standing: Never}
 		mustRefuse(t, DecideSpawn(by, req, w), RefuseSpawnExceeds)
 	}
-	req := standing("lead", OnDemand)
-	req.Spawn = &SpawnPolicy{Disposable: "maybe", Standing: Never}
-	mustRefuse(t, DecideSpawn(human, req, w), RefuseInvalid)
 }
 
 // Review 4-5 #3: Standing <= Disposable, or "create, ask, delete" skips approval.
@@ -148,20 +145,42 @@ func TestDefaultsFromParent(t *testing.T) {
 	}
 
 	other := standing("lead", OnDemand)
-	other.Harness = "claude-code"
-	mustRefuse(t, DecideSpawn(human, other, w), RefuseInvalid)
+	other.Harness, other.Model = "claude-code", "sonnet"
+	if a := mustAllow(t, DecideSpawn(human, other, w)); a.Harness != "claude-code" || a.Model != "sonnet" {
+		t.Fatalf("child naming harness and model: %+v", a)
+	}
 }
 
-func TestRootMustNameWhatItCannotInherit(t *testing.T) {
+// The wire conversion checks a request's shape (internal/api); what is left
+// for DecideSpawn is what needs the World.
+func TestRootDefaults(t *testing.T) {
 	w := world()
-	g := &Grants{}
-	mustRefuse(t, DecideSpawn(human, SpawnRequest{Name: "r", Model: "m", Lifetime: Standing{OnDemand}, Grants: g}, w), RefuseInvalid)
-	mustRefuse(t, DecideSpawn(human, SpawnRequest{Name: "r", Harness: "pi", Lifetime: Standing{OnDemand}, Grants: g}, w), RefuseInvalid)
-	mustRefuse(t, DecideSpawn(human, SpawnRequest{Name: "r", Harness: "pi", Model: "m", Lifetime: Standing{OnDemand}}, w), RefuseInvalid)
-	mustRefuse(t, DecideSpawn(human, SpawnRequest{Name: "r", Harness: "pi", Model: "m", Grants: g}, w), RefuseInvalid)
-	mustRefuse(t, DecideSpawn(human, SpawnRequest{Harness: "pi", Model: "m", Lifetime: Standing{OnDemand}, Grants: g}, w), RefuseInvalid)
-	mustRefuse(t, DecideSpawn(human, SpawnRequest{Name: "r", Harness: "pi", Model: "m", Lifetime: Standing{"sometimes"}, Grants: g}, w), RefuseInvalid)
-	mustRefuse(t, DecideSpawn(human, SpawnRequest{Name: "r", Harness: "pi", Model: "m", Lifetime: OneTask{}, Grants: g}, w), RefuseInvalid)
+	a := mustAllow(t, DecideSpawn(human, SpawnRequest{Name: "r", Harness: "pi", Model: "m", Lifetime: Standing{OnDemand}}, w))
+	if a.Grants.SecretRefs != nil || a.Grants.LoginGroup != "" || a.Spawn != (SpawnPolicy{Never, Never}) {
+		t.Fatalf("root without grants and spawn: %+v", a)
+	}
+	mustRefuse(t, DecideSpawn(human, SpawnRequest{Name: "r", Model: "m", Lifetime: Standing{OnDemand}}, w), RefuseUnknownHarness)
+}
+
+// A pointer to a variant is the same lifetime as the value (review r1).
+func TestPointerLifetimes(t *testing.T) {
+	w := world()
+	req := oneTask("lead")
+	req.Lifetime = &OneTask{Task: "x"}
+	a := mustAllow(t, DecideSpawn(human, req, w))
+	if a.Lifetime != (OneTask{Task: "x"}) || a.Spawn.Standing != Never {
+		t.Fatalf("resolved %+v; want the value form and Standing no", a)
+	}
+	tmp := Agent{ID: "tmp", Parent: idp("lead"), Harness: "pi", Model: "m1", Lifetime: &OneTask{"t"}}
+	w = with(w, tmp)
+	if CanAct(human, tmp, ActSend, w.Tree) {
+		t.Fatal("a second turn to a *OneTask agent")
+	}
+	mustRefuse(t, DecideSpawn(human, standing("tmp", OnDemand), w), RefuseParentIsOneTask)
+	ao := standing("lead", AlwaysOn)
+	ao.Lifetime = &Standing{AlwaysOn}
+	w.AlwaysOnPods = w.Limits.MaxAlwaysOnPods
+	mustRefuse(t, DecideSpawn(human, ao, w), RefuseAlwaysOnLimit)
 }
 
 // Review 4-5 #6: always-on agents never outnumber MaxAlwaysOnPods.
@@ -279,18 +298,30 @@ func TestApproveSpawnRechecks(t *testing.T) {
 	mustAllow(t, ApproveSpawn(human, a, w))
 	mustRefuse(t, ApproveSpawn(AgentPrincipal("bot"), a, w), RefuseNotPermitted)
 
-	if !a.Live(Running{StartedAt: t0}) {
+	byTurn := Turn{ID: "tu_b", Agent: "bot", State: Running{StartedAt: t0}}
+	if !a.Live(byTurn) {
 		t.Fatal("pending approval with a running turn is not live")
 	}
-	for _, s := range []TurnState{Done{Outcome: Aborted}, Queued{}, nil} {
-		if a.Live(s) {
+	ptr := byTurn
+	ptr.State = &Running{StartedAt: t0}
+	if !a.Live(ptr) {
+		t.Fatal("*Running is not running")
+	}
+	for _, s := range []TurnState{Done{Outcome: Aborted}, Queued{}, &Done{}, nil} {
+		dead := byTurn
+		dead.State = s
+		if a.Live(dead) {
 			t.Fatalf("approval live while its turn is %#v", s)
 		}
 	}
+	other := byTurn
+	other.ID = "tu_other"
+	notMine := byTurn
+	notMine.Agent = "lead"
 	decided := a
 	decided.State = ApprovalDenied
-	if decided.Live(Running{}) {
-		t.Fatal("a denied approval is live")
+	if a.Live(other) || a.Live(notMine) || decided.Live(byTurn) {
+		t.Fatal("live with another turn, another agent's turn, or after a decision")
 	}
 
 	gone := w.Agents["bot"]

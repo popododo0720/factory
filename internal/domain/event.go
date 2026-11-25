@@ -74,7 +74,7 @@ const (
 	ServerLoginDeleted  = "login_deleted"
 )
 
-// The payload of every type above is fixed in records.go.
+// The payload of every type above is fixed in proto/api (wire types).
 
 // Derived record types (SourceDerived).
 const (

@@ -283,3 +283,120 @@ func TestStatusOf(t *testing.T) {
 		}
 	}
 }
+
+// Review r1: always-on pods respect MaxRunningPods too. With no room and
+// nothing idle, the start waits for the next tick; an idle pod is evicted.
+func TestScheduleAlwaysOnRespectsCapacity(t *testing.T) {
+	s := snap()
+	s.Limits.MaxRunningPods = 2
+	s.Pods = map[AgentID]PodInfo{
+		"bot": {Run: "pr_b", Connected: true},
+		"oc":  {Run: "pr_oc", Connected: true},
+	}
+	s.Turns = []Turn{
+		{ID: "tu_b", Agent: "bot", From: human, State: Running{}},
+		{ID: "tu_oc", Agent: "oc", From: human, State: Running{}},
+	}
+	if got := Schedule(s); len(got.StartPods) != 0 || len(got.StopPods) != 0 {
+		t.Fatalf("over the limit: %+v", got)
+	}
+	s.Turns = s.Turns[:1]
+	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-time.Minute)}
+	got := Schedule(s)
+	if !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
+		t.Fatalf("evict for always-on: %+v", got)
+	}
+}
+
+// Review r1 and 4-5 #5: an agent's turn queued behind a human turn that waits
+// for a login or for capacity fails at once; it does not wait behind it.
+func TestScheduleAgentTurnBehindWaitingTurnFails(t *testing.T) {
+	s := snap()
+	s.Pods["bot"] = PodInfo{Run: "pr_bot", Connected: true}
+	for i := range s.Logins {
+		s.Logins[i].State = LoginNeedsHuman{Why: "logged out"}
+	}
+	s.Turns = []Turn{
+		queued("tu_human", "bot", human, 1, WaitLogin),
+		queued("tu_agent", "bot", AgentPrincipal("lead"), 2, WaitPod),
+		queued("tu_human2", "bot", human, 3, WaitPod),
+	}
+	got := Schedule(s)
+	if got.FailTurns["tu_agent"] != string(WaitLogin) || got.Requeue["tu_human2"] != WaitLogin || len(got.Requeue) != 1 {
+		t.Fatalf("login: %+v", got)
+	}
+
+	s = snap()
+	s.Limits.MaxRunningPods = 1 // lead's pod fills it
+	s.Turns = []Turn{
+		queued("tu_human", "oc", human, 1, WaitCapacity),
+		queued("tu_agent", "oc", AgentPrincipal("other"), 2, WaitPod),
+	}
+	got = Schedule(s)
+	if got.FailTurns["tu_agent"] != string(WaitCapacity) || len(got.Requeue) != 0 {
+		t.Fatalf("capacity: %+v", got)
+	}
+
+	// Behind a running turn, or one waiting for its pod, nothing changes.
+	s = snap()
+	s.Turns = []Turn{
+		{ID: "tu_run", Agent: "oc", From: human, State: Running{}},
+		queued("tu_agent", "oc", AgentPrincipal("other"), 2, WaitPod),
+	}
+	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true}
+	if got := Schedule(s); len(got.FailTurns) != 0 || len(got.Requeue) != 0 || len(got.Dispatch) != 0 {
+		t.Fatalf("behind a running turn: %+v", got)
+	}
+}
+
+// Review r1 and rule 6: the subtree of a finished one-task agent gets no pod
+// and no turn in the tick that deletes it.
+func TestScheduleSkipsDoomedSubtree(t *testing.T) {
+	s := snap()
+	s.Agents = append(s.Agents,
+		Agent{ID: "tmp_parent", Parent: idp("bot"), Lifetime: OneTask{"t"}},
+		Agent{ID: "tmp_child", Parent: idp("tmp_parent"), Lifetime: OneTask{"c"}})
+	s.Turns = []Turn{queued("tu_child", "tmp_child", AgentPrincipal("tmp_parent"), 1, WaitPod)}
+	got := Schedule(s)
+	if !reflect.DeepEqual(got.DeleteDone, []AgentID{"tmp_parent"}) || len(got.StartPods) != 0 || len(got.Requeue)+len(got.FailTurns)+len(got.Dispatch) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// Review r1: a login whose cooling is over is handed back to the server to
+// set its state again; it is not used before that.
+func TestScheduleEndsCooling(t *testing.T) {
+	s := snap()
+	s.Logins[0].State = LoginCooling{Until: s.Now}
+	s.Logins[1].State = LoginCooling{Until: s.Now.Add(time.Second)}
+	s.Pods["bot"] = PodInfo{Run: "pr_bot", Connected: true}
+	s.Turns = []Turn{queued("tu_1", "bot", human, 1, WaitLogin)}
+	got := Schedule(s)
+	if !reflect.DeepEqual(got.EndCooling, []LoginID{"lg_a"}) || len(got.Dispatch) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// Review r1: pointer forms of the closed types behave as the values.
+func TestSchedulePointerStates(t *testing.T) {
+	s := snap()
+	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true}
+	s.Turns = []Turn{
+		{ID: "tu_run", Agent: "oc", From: human, State: &Running{}},
+		{ID: "tu_q", Agent: "oc", From: human, State: &Queued{Reason: WaitPod}, CreatedAt: t0},
+	}
+	if got := Schedule(s); len(got.Dispatch) != 0 || len(got.Requeue) != 0 {
+		t.Fatalf("*Running ignored: %+v", got)
+	}
+	st, cur := StatusOf(s.Agents[3], &PodInfo{Connected: true}, s.Turns)
+	if st != Working || cur.ID != "tu_run" {
+		t.Fatalf("StatusOf with *Running: %s %+v", st, cur)
+	}
+	s.Logins[0].State = &LoginReady{ValidUntil: s.Now.Add(time.Hour)}
+	s.Logins = s.Logins[:1]
+	s.Pods["bot"] = PodInfo{Run: "pr_bot", Connected: true}
+	s.Turns = []Turn{queued("tu_b", "bot", human, 1, WaitPod)}
+	if got := Schedule(s); got.Deliver["bot"] != "lg_a" {
+		t.Fatalf("*LoginReady not ready: %+v", got)
+	}
+}

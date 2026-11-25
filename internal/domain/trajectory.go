@@ -163,13 +163,12 @@ func ProjectTurn(turn TurnID, events []Event) []TurnItem {
 	return items
 }
 
-// ContextChange is the payload of a context_change record.
+// ContextChange is the content of a context_change record.
 type ContextChange struct {
-	SystemPromptChanged bool     `json:"system_prompt_changed"`
-	ToolsAdded          []string `json:"tools_added,omitempty"`   // sorted
-	ToolsRemoved        []string `json:"tools_removed,omitempty"` // sorted
-	ModelFrom           string   `json:"model_from,omitempty"`    // both absent when the model is unchanged
-	ModelTo             string   `json:"model_to,omitempty"`
+	SystemPromptChanged bool
+	ToolsAdded          []string // sorted
+	ToolsRemoved        []string // sorted
+	ModelFrom, ModelTo  string   // both "" when the model is unchanged
 }
 
 // DiffContext compares two consecutive adapter "context" snapshots of a session

@@ -30,7 +30,7 @@ func (LoginNeedsHuman) isLoginState() {}
 func (LoginCooling) isLoginState()    {}
 
 func (l Login) readyAt(now time.Time) bool {
-	r, ok := l.State.(LoginReady)
+	r, ok := loginStateValue(l.State).(LoginReady)
 	return ok && r.ValidUntil.After(now)
 }
 
@@ -60,6 +60,7 @@ type Plan struct {
 	StartPods       []AgentID
 	StopPods        []AgentID // idle OnDemand pods: past SleepAfterIdle, or evicted to make room
 	StartKeepers    []LoginID // every Login has a keeper pod
+	EndCooling      []LoginID // cooling is over: the server sets Ready (with the credential it holds) or NeedsHuman, with a login_state record
 	Deliver         map[AgentID]LoginID
 	Dispatch        []TurnID
 	Requeue         map[TurnID]WaitReason
@@ -70,26 +71,33 @@ type Plan struct {
 
 // Schedule is the whole dispatch policy as one pure function. Its rules:
 //
-//  1. Every Login without a keeper pod -> StartKeepers.
-//  2. Every Standing{AlwaysOn} agent without a pod -> StartPods. They always
-//     fit: DecideSpawn keeps their number <= MaxAlwaysOnPods < MaxRunningPods.
+//  1. Every Login without a keeper pod -> StartKeepers. Every LoginCooling
+//     whose Until has passed -> EndCooling (it becomes a candidate next tick,
+//     once the server has written its new state).
+//  2. Every Standing{AlwaysOn} agent without a pod -> StartPods, when there is
+//     room (evicting the longest-idle OnDemand pod if needed); else it waits
+//     for the next tick. Always-on agents are started before queued turns.
 //  3. A queued turn whose agent has no pod: start one if there is room; else
 //     evict the longest-idle OnDemand pod and start; else the turn waits
 //     (human, system) or fails (agent) with WaitCapacity.
 //  4. A queued turn whose pod is connected: if the agent has a LoginGroup,
-//     pick a LoginReady login of the group and harness (keep the current one
-//     when it is ready, else Deliver another); none ready -> wait (human,
-//     system) or fail (agent) with WaitLogin. Then Dispatch.
-//  5. An OnDemand pod idle past SleepAfterIdle -> StopPods.
+//     pick a LoginReady login of the group and harness whose credential is
+//     still valid (keep the current one when it is ready, else Deliver
+//     another); none ready -> wait (human, system) or fail (agent) with
+//     WaitLogin. Then Dispatch.
+//  5. An OnDemand pod idle past SleepAfterIdle -> StopPods. Runs before 2 and
+//     3, so expired pods free their room before anything is evicted.
 //  6. A OneTask agent with no open turn -> DeleteDone. (Snapshot.Turns holds
 //     open turns only, and a OneTask agent is created together with its turn,
-//     so no open turn means its turn is Done.)
+//     so no open turn means its turn is Done.) Its subtree goes with it, so
+//     no pod is started and no turn dispatched for any agent in it.
 //  7. A pending Approval whose ByTurn is not Running -> CancelApprovals.
 //
-// An agent runs one turn at a time: a queued turn behind a running or just
-// dispatched one keeps waiting with its reason unchanged. Queued turns are
-// taken oldest first. Rule 5 runs before rule 3, so expired pods free their
-// room before anything is evicted.
+// An agent runs one turn at a time, oldest first. A turn behind one that is
+// running, dispatched or waiting for its pod keeps its state. A turn behind
+// one that waits for capacity or a login needs the same thing, so the
+// wait-or-fail rule applies to it too: an agent's turn fails at once instead
+// of waiting behind a human's.
 func Schedule(s Snapshot) Plan {
 	p := Plan{
 		Deliver:   map[AgentID]LoginID{},
@@ -98,6 +106,7 @@ func Schedule(s Snapshot) Plan {
 	}
 
 	agents := map[AgentID]Agent{}
+	children := map[AgentID][]AgentID{}
 	var ids []AgentID
 	for _, a := range s.Agents {
 		if a.deleted() {
@@ -105,16 +114,19 @@ func Schedule(s Snapshot) Plan {
 		}
 		agents[a.ID] = a
 		ids = append(ids, a.ID)
+		if a.Parent != nil {
+			children[*a.Parent] = append(children[*a.Parent], a.ID)
+		}
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
 	turns := map[TurnID]Turn{}
 	open := map[AgentID]int{}
-	busy := map[AgentID]bool{} // running, or dispatched by this plan
+	busy := map[AgentID]bool{} // a turn is running
 	var queued []Turn
 	for _, t := range s.Turns {
 		turns[t.ID] = t
-		switch t.State.(type) {
+		switch stateValue(t.State).(type) {
 		case Running:
 			open[t.Agent]++
 			busy[t.Agent] = true
@@ -130,26 +142,51 @@ func Schedule(s Snapshot) Plan {
 		return queued[i].ID < queued[j].ID
 	})
 
-	// 1. Keepers.
+	// 6. Finished one-task agents, and the subtrees that go with them.
+	doomed := map[AgentID]bool{}
+	var doom func(AgentID)
+	doom = func(id AgentID) {
+		if doomed[id] {
+			return
+		}
+		doomed[id] = true
+		for _, c := range children[id] {
+			doom(c)
+		}
+	}
+	for _, id := range ids {
+		if isOneTask(agents[id].Lifetime) && open[id] == 0 {
+			p.DeleteDone = append(p.DeleteDone, id)
+			doom(id)
+		}
+	}
+
+	// 1. Keepers, and logins whose cooling is over.
 	logins := append([]Login(nil), s.Logins...)
 	sort.Slice(logins, func(i, j int) bool { return logins[i].ID < logins[j].ID })
 	for _, l := range logins {
 		if !s.Keepers[l.ID] {
 			p.StartKeepers = append(p.StartKeepers, l.ID)
 		}
+		if c, ok := loginStateValue(l.State).(LoginCooling); ok && !c.Until.After(s.Now) {
+			p.EndCooling = append(p.EndCooling, l.ID)
+		}
 	}
 
+	var podIDs []AgentID
 	hasPod := map[AgentID]bool{}
 	for id := range s.Pods {
+		podIDs = append(podIDs, id)
 		hasPod[id] = true
 	}
+	sort.Slice(podIDs, func(i, j int) bool { return podIDs[i] < podIDs[j] })
 	stopped := map[AgentID]bool{}
+	starting := map[AgentID]bool{}
 	stop := func(id AgentID) {
 		p.StopPods = append(p.StopPods, id)
 		stopped[id] = true
 		delete(hasPod, id)
 	}
-	starting := map[AgentID]bool{}
 	start := func(id AgentID) {
 		p.StartPods = append(p.StartPods, id)
 		starting[id] = true
@@ -157,20 +194,31 @@ func Schedule(s Snapshot) Plan {
 	}
 	idleOnDemand := func(id AgentID) bool {
 		a, ok := agents[id]
-		if !ok || stopped[id] || open[id] > 0 {
+		if !ok || stopped[id] || starting[id] || open[id] > 0 {
 			return false
 		}
 		m, standing := podMode(a.Lifetime)
-		pod := s.Pods[id]
-		return standing && m == OnDemand && !pod.LastBusy.IsZero()
+		return standing && m == OnDemand && !s.Pods[id].LastBusy.IsZero()
+	}
+	// room makes room for one more pod, evicting the longest-idle OnDemand
+	// pod when the limit is reached. False when nothing can go.
+	room := func() bool {
+		if len(hasPod) < s.Limits.MaxRunningPods {
+			return true
+		}
+		victim, found := AgentID(""), false
+		for _, id := range podIDs {
+			if idleOnDemand(id) && (!found || s.Pods[id].LastBusy.Before(s.Pods[victim].LastBusy)) {
+				victim, found = id, true
+			}
+		}
+		if found {
+			stop(victim)
+		}
+		return found
 	}
 
 	// 5. Sleep idle OnDemand pods.
-	var podIDs []AgentID
-	for id := range s.Pods {
-		podIDs = append(podIDs, id)
-	}
-	sort.Slice(podIDs, func(i, j int) bool { return podIDs[i] < podIDs[j] })
 	for _, id := range podIDs {
 		if idleOnDemand(id) && s.Now.Sub(s.Pods[id].LastBusy) >= s.Limits.SleepAfterIdle {
 			stop(id)
@@ -179,7 +227,7 @@ func Schedule(s Snapshot) Plan {
 
 	// 2. Always-on pods.
 	for _, id := range ids {
-		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] {
+		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] && !doomed[id] && room() {
 			start(id)
 		}
 	}
@@ -191,82 +239,64 @@ func Schedule(s Snapshot) Plan {
 			p.FailTurns[t.ID] = string(r)
 			return
 		}
-		if q, ok := t.State.(Queued); !ok || q.Reason != r {
+		if q, ok := stateValue(t.State).(Queued); !ok || q.Reason != r {
 			p.Requeue[t.ID] = r
 		}
 	}
 
 	// 3 and 4. Queued turns.
+	seen := map[AgentID]bool{}        // the agent's first queued turn was handled
+	ahead := map[AgentID]WaitReason{} // what that turn waits for: capacity, a login, or nothing that blocks the next
 	for _, t := range queued {
 		a, ok := agents[t.Agent]
-		if !ok || busy[t.Agent] {
+		if !ok || doomed[t.Agent] {
 			continue
 		}
+		if busy[t.Agent] || seen[t.Agent] {
+			if r := ahead[t.Agent]; r != "" {
+				wait(t, r)
+			}
+			continue
+		}
+		seen[t.Agent] = true
 		if !hasPod[t.Agent] {
-			switch {
-			case len(hasPod) < s.Limits.MaxRunningPods:
+			if room() {
 				start(t.Agent)
 				wait(t, WaitPod)
-			default:
-				victim, found := AgentID(""), false
-				for _, id := range podIDs {
-					if !idleOnDemand(id) || starting[id] {
-						continue
-					}
-					if !found || s.Pods[id].LastBusy.Before(s.Pods[victim].LastBusy) {
-						victim, found = id, true
-					}
-				}
-				if found {
-					stop(victim)
-					start(t.Agent)
-					wait(t, WaitPod)
-				} else {
-					wait(t, WaitCapacity)
-				}
+			} else {
+				wait(t, WaitCapacity)
+				ahead[t.Agent] = WaitCapacity
 			}
-			busy[t.Agent] = true // its later turns wait behind this one
 			continue
 		}
 		pod := s.Pods[t.Agent]
 		if starting[t.Agent] || !pod.Connected {
 			wait(t, WaitPod)
-			busy[t.Agent] = true
 			continue
 		}
 		if a.Grants.LoginGroup != "" {
-			use, found := LoginID(""), false
-			if pod.Login != nil {
-				for _, l := range logins {
-					if l.ID == *pod.Login && l.Group == a.Grants.LoginGroup && l.Harness == a.Harness && l.readyAt(s.Now) {
-						use, found = l.ID, true
-					}
+			fits := func(l Login) bool {
+				return l.Group == a.Grants.LoginGroup && l.Harness == a.Harness && l.readyAt(s.Now)
+			}
+			found := false
+			for _, l := range logins {
+				if pod.Login != nil && l.ID == *pod.Login && fits(l) {
+					found = true
 				}
 			}
-			if !found {
-				for _, l := range logins {
-					if l.Group == a.Grants.LoginGroup && l.Harness == a.Harness && l.readyAt(s.Now) {
-						use, found = l.ID, true
-						p.Deliver[t.Agent] = use
-						break
-					}
+			for _, l := range logins {
+				if !found && fits(l) {
+					p.Deliver[t.Agent] = l.ID
+					found = true
 				}
 			}
 			if !found {
 				wait(t, WaitLogin)
-				busy[t.Agent] = true
+				ahead[t.Agent] = WaitLogin
 				continue
 			}
 		}
 		p.Dispatch = append(p.Dispatch, t.ID)
-		busy[t.Agent] = true
-	}
-
-	// 6. Finished one-task agents.
-	for _, id := range ids {
-		if isOneTask(agents[id].Lifetime) && open[id] == 0 {
-			p.DeleteDone = append(p.DeleteDone, id)
-		}
 	}
 
 	// 7. Approvals whose requesting turn ended.
@@ -281,10 +311,13 @@ func Schedule(s Snapshot) Plan {
 	return p
 }
 
-func isRunning(s TurnState) bool { _, ok := s.(Running); return ok }
+func isRunning(s TurnState) bool { _, ok := stateValue(s).(Running); return ok }
+func isDone(s TurnState) bool    { _, ok := stateValue(s).(Done); return ok }
 
 // DefaultCooling is how long a login cools after "limited" when the adapter
-// gave no retry_after_s.
+// gave no retry_after_s. A retry_after_s of 0 counts as not given: the wire
+// field is omitted when zero, so the two cannot be told apart, and cooling for
+// no time would send the next turn straight back to the same limit.
 const DefaultCooling = 5 * time.Minute
 
 type TurnEndDetail struct {

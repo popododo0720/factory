@@ -91,7 +91,7 @@ func OnDelete(root AgentID, w World, turns []Turn, approvals []Approval) DeleteE
 		if !gone[t.Agent] {
 			continue
 		}
-		if _, done := t.State.(Done); !done && t.State != nil {
+		if st := stateValue(t.State); st != nil && !isDone(st) {
 			fx.EndTurns = append(fx.EndTurns, t.ID)
 		}
 	}

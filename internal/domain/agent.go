@@ -54,10 +54,10 @@ const (
 	OnDemand PodMode = "on_demand" // the pod starts for a turn and is removed when idle
 )
 
-func isOneTask(l Lifetime) bool { _, ok := l.(OneTask); return ok }
+func isOneTask(l Lifetime) bool { _, ok := lifetimeValue(l).(OneTask); return ok }
 
 func podMode(l Lifetime) (PodMode, bool) {
-	s, ok := l.(Standing)
+	s, ok := lifetimeValue(l).(Standing)
 	return s.Pod, ok
 }
 

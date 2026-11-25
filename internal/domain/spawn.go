@@ -59,10 +59,6 @@ const (
 	RefuseDepthLimit      RefuseReason = "depth_limit"
 	RefuseChildrenLimit   RefuseReason = "children_limit"
 	RefuseNameTaken       RefuseReason = "name_taken" // among the same parent's live children (or among roots)
-	// RefuseInvalid: the request itself is malformed (no name, no lifetime, a
-	// root without harness, model or grants, …); Detail names the field. The
-	// API answers it as ErrInvalid.
-	RefuseInvalid RefuseReason = "invalid"
 )
 
 func refuse(why RefuseReason, detail string) SpawnDecision {
@@ -80,9 +76,16 @@ func refuse(why RefuseReason, detail string) SpawnDecision {
 //   - depth and child-count limits;
 //   - the name is unique among the parent's live children (or among roots).
 //
-// Every validity rule is checked before the permission, so a request that
-// would be refused is refused at once and never sent for approval. It is
-// called again at approval time, against the tree as it is then (ApproveSpawn).
+// There is no "invalid" reason: a malformed request never gets here.
+// internal/api rejects it with ErrInvalid while converting the wire request,
+// and checks what needs no World: a name; a lifetime of a known kind (a task
+// for one_task, a known pod mode for standing); permissions no, approval or
+// yes; a root names its harness and its model; a child names both or neither.
+// A root without grants gets none; a root without spawn gets no/no.
+//
+// Every rule is checked before the permission, so a request that would be
+// refused is refused at once and never sent for approval. It is called again
+// at approval time, against the tree as it is then (ApproveSpawn).
 func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 	var creator AgentID
 	switch {
@@ -99,30 +102,12 @@ func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 		return refuse(RefuseNotPermitted, "only the human or an agent may create agents")
 	}
 
-	if req.Name == "" {
-		return refuse(RefuseInvalid, "name: required")
-	}
-	if req.Lifetime == nil {
-		return refuse(RefuseInvalid, "lifetime: required")
-	}
-	switch l := req.Lifetime.(type) {
-	case Standing:
-		if l.Pod != AlwaysOn && l.Pod != OnDemand {
-			return refuse(RefuseInvalid, "lifetime.pod: must be always or on_demand")
-		}
-	case OneTask:
-		if l.Task == "" {
-			return refuse(RefuseInvalid, "lifetime.task: required")
-		}
-	}
-
 	res := Agent{
-		Parent:       req.Parent,
 		Name:         req.Name,
 		Harness:      req.Harness,
 		Model:        req.Model,
 		Instructions: req.Instructions,
-		Lifetime:     req.Lifetime,
+		Lifetime:     lifetimeValue(req.Lifetime),
 	}
 	var parent *Agent
 	if req.Parent != nil {
@@ -135,21 +120,12 @@ func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 		res.Parent = &pid
 	}
 
-	// Harness and model.
-	if res.Harness == "" {
-		if parent == nil {
-			return refuse(RefuseInvalid, "harness: required for a root")
-		}
-		res.Harness = parent.Harness
+	// Harness and model: a child that names neither runs the parent's.
+	if parent != nil && res.Harness == "" {
+		res.Harness, res.Model = parent.Harness, parent.Model
 	}
 	if !w.Registered[res.Harness] {
 		return refuse(RefuseUnknownHarness, "harness "+string(res.Harness)+" is not registered")
-	}
-	if res.Model == "" {
-		if parent == nil || parent.Harness != res.Harness {
-			return refuse(RefuseInvalid, "model: required for a root or for a harness other than the parent's")
-		}
-		res.Model = parent.Model
 	}
 
 	// Grants.
@@ -159,18 +135,13 @@ func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 		if parent != nil && !res.Grants.within(parent.Grants) {
 			return refuse(RefuseGrantsExceed, "grants exceed the parent's")
 		}
-	case parent == nil:
-		return refuse(RefuseInvalid, "grants: required for a root")
-	default:
+	case parent != nil:
 		res.Grants = parent.Grants.clone()
 	}
 
 	// Spawn policy.
 	if req.Spawn != nil {
 		res.Spawn = *req.Spawn
-		if res.Spawn.Disposable.rank() < 0 || res.Spawn.Standing.rank() < 0 {
-			return refuse(RefuseInvalid, "spawn: permissions must be no, approval or yes")
-		}
 		if parent != nil && (res.Spawn.Disposable.rank() > parent.Spawn.Disposable.rank() ||
 			res.Spawn.Standing.rank() > parent.Spawn.Standing.rank()) {
 			return refuse(RefuseSpawnExceeds, "spawn permissions exceed the parent's")
@@ -294,12 +265,11 @@ func CanDecide(by Principal, a Approval) bool {
 	return by.kind == principalAgent && a.Approver.kind == principalAgent && by.agent == a.Approver.agent
 }
 
-// Live reports whether a pending approval may still be decided: it lives only
-// while the requester's turn runs. A dead one is cancelled (Schedule rule 7),
-// not approved.
-func (a Approval) Live(byTurn TurnState) bool {
-	_, running := byTurn.(Running)
-	return a.State == ApprovalPending && running
+// Live reports whether a pending approval may still be decided. byTurn is the
+// turn the server loaded for a.ByTurn: it must be that turn, of the requester,
+// and still running. A dead approval is cancelled (Schedule rule 7), not approved.
+func (a Approval) Live(byTurn Turn) bool {
+	return a.State == ApprovalPending && byTurn.ID == a.ByTurn && byTurn.Agent == a.By && isRunning(byTurn.State)
 }
 
 // ApproveSpawn is what approving `a` by `decider` does now. The server first
