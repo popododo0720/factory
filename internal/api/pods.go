@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/store"
@@ -14,6 +15,14 @@ import (
 // its hash is stored, and only the agent's live run has one that works. The
 // API reads it as the agent (Authenticate); the runner port reads the same
 // token as (agent, pod run) (PodOf).
+
+// podTokenPrefix marks a pod token. A device token is base64url, which has no
+// '.', so no device token starts with it: the kind of a token is read from
+// the token, and each kind is looked up in its own table only. A device token
+// and a pod token can never be the same string, so never the same hash.
+const podTokenPrefix = "pod."
+
+func isPodToken(bearer string) bool { return strings.HasPrefix(bearer, podTokenPrefix) }
 
 // NewPodRun mints a run id and a pod token for the agent, stores the hash
 // with the pod_started record, and returns the token once. Not an HTTP call:
@@ -32,10 +41,11 @@ func (s *Service) NewPodRun(ctx context.Context, agent domain.AgentID, image str
 	if err != nil {
 		return "", "", err
 	}
-	token, err := s.randomText(32)
+	secret, err := s.randomText(32)
 	if err != nil {
 		return "", "", err
 	}
+	token := podTokenPrefix + secret
 	run := domain.PodRunID("pr_" + id)
 	payload, err := json.Marshal(wire.PodStartedPayload{PodRun: string(run), Harness: string(a.Harness), Image: image})
 	if err != nil {
@@ -55,7 +65,7 @@ func (s *Service) NewPodRun(ctx context.Context, agent domain.AgentID, image str
 // one of a deleted agent is ErrUnauthenticated. cmd/factoryd wraps it into a
 // gateway.PodAuth, so this package and the gateway do not import each other.
 func (s *Service) PodOf(ctx context.Context, bearer string) (domain.AgentID, domain.PodRunID, error) {
-	if bearer == "" {
+	if !isPodToken(bearer) {
 		return "", "", refuse(wire.ErrUnauthenticated, "no valid pod token")
 	}
 	agent, run, err := s.st.PodRunByTokenHash(ctx, hashOf(bearer))

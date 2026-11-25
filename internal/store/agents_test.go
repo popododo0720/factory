@@ -214,20 +214,24 @@ func TestSchemaRules(t *testing.T) {
 	agentRow := func(r string) string { return agentCols + r }
 	turnRow := func(r string) string { return turnCols + r }
 	for name, q := range map[string]string{
-		"agent: empty id":           agentRow(`('', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
-		"agent: unknown parent":     agentRow(`('ag_9', 'ag_x', 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
-		"agent: empty harness":      agentRow(`('ag_9', NULL, 'a', '', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
-		"agent: bad lifetime":       agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'forever', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
-		"agent: standing, no mode":  agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', NULL, NULL, '[]', '', 'yes', 'no', 1)`),
-		"agent: standing, bad mode": agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'often', NULL, '[]', '', 'yes', 'no', 1)`),
-		"agent: standing + task":    agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', 'x', '[]', '', 'yes', 'no', 1)`),
-		"agent: one task, no task":  agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'one_task', NULL, NULL, '[]', '', 'yes', 'no', 1)`),
-		"agent: one task + mode":    agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'one_task', 'always', 'x', '[]', '', 'yes', 'no', 1)`),
-		"agent: refs not json":      agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, 'gh', '', 'yes', 'no', 1)`),
-		"agent: refs an object":     agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '{}', '', 'yes', 'no', 1)`),
-		"agent: bad permission":     agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'maybe', 'no', 1)`),
-		"agent: NULL permission":    agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', NULL, 1)`),
-		"agent: time as text":       agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 'now')`),
+		"agent: empty id":            agentRow(`('', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
+		"agent: unknown parent":      agentRow(`('ag_9', 'ag_x', 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
+		"agent: empty harness":       agentRow(`('ag_9', NULL, 'a', '', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
+		"agent: bad lifetime":        agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'forever', 'always', NULL, '[]', '', 'yes', 'no', 1)`),
+		"agent: standing, no mode":   agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', NULL, NULL, '[]', '', 'yes', 'no', 1)`),
+		"agent: standing, bad mode":  agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'often', NULL, '[]', '', 'yes', 'no', 1)`),
+		"agent: standing + task":     agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', 'x', '[]', '', 'yes', 'no', 1)`),
+		"agent: one task, no task":   agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'one_task', NULL, NULL, '[]', '', 'yes', 'no', 1)`),
+		"agent: one task + mode":     agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'one_task', 'always', 'x', '[]', '', 'yes', 'no', 1)`),
+		"agent: refs not json":       agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, 'gh', '', 'yes', 'no', 1)`),
+		"agent: refs hold a number":  agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '["gh", 1]', '', 'yes', 'no', 1)`),
+		"agent: refs hold an object": agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[{}]', '', 'yes', 'no', 1)`),
+		"agent: refs hold null":      agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[null]', '', 'yes', 'no', 1)`),
+		"agent: refs hold an array":  agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[["gh"]]', '', 'yes', 'no', 1)`),
+		"agent: refs an object":      agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '{}', '', 'yes', 'no', 1)`),
+		"agent: bad permission":      agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'maybe', 'no', 1)`),
+		"agent: NULL permission":     agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', NULL, 1)`),
+		"agent: time as text":        agentRow(`('ag_9', NULL, 'a', 'pi', 'm', '', 'standing', 'always', NULL, '[]', '', 'yes', 'no', 'now')`),
 
 		"run: unknown agent":     `INSERT INTO pod_runs (id, agent, token_hash, started_at) VALUES ('pr_9', 'ag_x', randomblob(32), 1)`,
 		"run: second live":       `INSERT INTO pod_runs (id, agent, token_hash, started_at) VALUES ('pr_9', 'ag_1', randomblob(32), 1)`,
@@ -261,6 +265,7 @@ func TestSchemaRules(t *testing.T) {
 		"turn: done + reason":            turnRow(`('tu_9', 'se_1', 'ag_1', 'user', 'dv_1', NULL, '', 'x', 'done', '', NULL, 'completed', 'ok', '', 9, 1)`),
 
 		"delete an agent with a run": `DELETE FROM agents WHERE id = 'ag_2'`,
+		"update refs to a number":    `UPDATE agents SET secret_refs = '[1]' WHERE id = 'ag_1'`,
 	} {
 		if err := exec(q); err == nil {
 			t.Errorf("%s: stored", name)
@@ -271,5 +276,34 @@ func TestSchemaRules(t *testing.T) {
 	var fk int
 	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
 		t.Errorf("foreign_keys = %d, %v", fk, err)
+	}
+}
+
+// A pod_stopped record that cannot be written leaves the run live: the token
+// still works, and a retry ends it with one record.
+func TestEndPodRunIsOneTransaction(t *testing.T) {
+	s := newStore(t)
+	s.CreateAgent(ctx, agent("ag_1"), created)
+	s.StartPodRun(ctx, "ag_1", "pr_1", hash("pod-1"), t0, json.RawMessage(`{}`))
+	for _, bad := range []string{`[]`, `null`, `"x"`, ``} {
+		if err := s.EndPodRun(ctx, "pr_1", t0, json.RawMessage(bad)); err == nil {
+			t.Fatalf("payload %q: ended", bad)
+		}
+	}
+	if _, _, err := s.PodRunByTokenHash(ctx, hash("pod-1")); err != nil {
+		t.Fatalf("after failed ends the token no longer works: %v", err)
+	}
+	if err := s.EndPodRun(ctx, "pr_1", t0, json.RawMessage(`{"reason":"idle"}`)); err != nil {
+		t.Fatal(err)
+	}
+	s.EndPodRun(ctx, "pr_1", t0, json.RawMessage(`{"reason":"idle"}`))
+	stopped := 0
+	for _, e := range all(t, s) {
+		if e.Type == domain.ServerPodStopped {
+			stopped++
+		}
+	}
+	if _, _, err := s.PodRunByTokenHash(ctx, hash("pod-1")); !errors.Is(err, ErrNotFound) || stopped != 1 {
+		t.Errorf("after the retry: %v, %d pod_stopped records", err, stopped)
 	}
 }

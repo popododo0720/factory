@@ -164,3 +164,60 @@ func deleteAgent(t *testing.T, path string, id domain.AgentID) {
 		t.Fatal(err)
 	}
 }
+
+// zeros is a random source that always gives the same bytes, so a device
+// token and a pod token come from the same random output.
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }
+
+// The kind of a token is in the token: even from the same random bytes, a
+// device token is no pod token and a pod token is no device token.
+func TestTokenKindsNeverMeet(t *testing.T) {
+	f := newFixture(t)
+	f.svc = New(f.st, f.clk.now, zeros{})
+	f.agent(t, "ag_1")
+	_, devToken, _ := f.first(t, "laptop")
+	_, podToken, err := f.svc.NewPodRun(ctx, "ag_1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if podToken != podTokenPrefix+devToken || bytes.Equal(hashOf(podToken), hashOf(devToken)) {
+		t.Fatalf("device %q, pod %q: not the same random output", devToken, podToken)
+	}
+	if p, err := f.svc.Authenticate(ctx, devToken); err != nil || !p.IsUser() {
+		t.Errorf("device token: %+v %v", p, err)
+	}
+	if p, err := f.svc.Authenticate(ctx, podToken); err != nil || p != domain.AgentPrincipal("ag_1") {
+		t.Errorf("pod token: %+v %v", p, err)
+	}
+	if _, _, err := f.svc.PodOf(ctx, devToken); code(t, err) != wire.ErrUnauthenticated {
+		t.Errorf("device token on the runner port: %v", err)
+	}
+	// A pod token's hash put in the devices table is still read as a pod
+	// token, and a device token's hash in pod_runs as a device token: each
+	// kind is looked up in its own table only.
+	db, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO devices (id, name, token_hash, created_at, last_seen) VALUES ('dv_x', 'x', ?, 1, 1)`, hashOf(podTokenPrefix+"forged")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Authenticate(ctx, podTokenPrefix+"forged"); code(t, err) != wire.ErrUnauthenticated {
+		t.Errorf("pod-shaped token found in devices: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE pod_runs SET ended_at = 1`); err != nil { // room for a live run
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO pod_runs (id, agent, token_hash, started_at) VALUES ('pr_y', 'ag_1', ?, 1)`, hashOf("forged")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.svc.PodOf(ctx, "forged"); code(t, err) != wire.ErrUnauthenticated {
+		t.Errorf("device-shaped token found in pod_runs, runner port: %v", err)
+	}
+	if _, err := f.svc.Authenticate(ctx, "forged"); code(t, err) != wire.ErrUnauthenticated {
+		t.Errorf("device-shaped token found in pod_runs, api: %v", err)
+	}
+}

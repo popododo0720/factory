@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS agents (
 		ELSE task IS NOT NULL AND pod_mode IS NULL END)
 ) STRICT;
 
+-- A CHECK cannot hold a subquery: every element of secret_refs is a string,
+-- on every write.
+CREATE TRIGGER IF NOT EXISTS agents_secret_refs_insert BEFORE INSERT ON agents
+	WHEN EXISTS (SELECT 1 FROM json_each(NEW.secret_refs) WHERE type <> 'text')
+	BEGIN SELECT RAISE(ABORT, 'secret_refs: every element must be a string'); END;
+CREATE TRIGGER IF NOT EXISTS agents_secret_refs_update BEFORE UPDATE OF secret_refs ON agents
+	WHEN EXISTS (SELECT 1 FROM json_each(NEW.secret_refs) WHERE type <> 'text')
+	BEGIN SELECT RAISE(ABORT, 'secret_refs: every element must be a string'); END;
+
 CREATE TABLE IF NOT EXISTS pod_runs (
 	id         TEXT    PRIMARY KEY CHECK (id <> ''),
 	agent      TEXT    NOT NULL REFERENCES agents (id),

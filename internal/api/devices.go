@@ -106,19 +106,17 @@ type Pairing struct {
 
 // Authenticate is the one place a bearer token becomes a Principal: a device
 // token -> domain.UserPrincipal(device), the token of an agent's live pod run
-// -> domain.AgentPrincipal(agent) (pods.go). Both are 32 random bytes; the
-// table that holds the hash tells them apart. An empty, unknown, revoked or
-// ended token is ErrUnauthenticated. bearer is the token alone, without
-// "Bearer ".
+// -> domain.AgentPrincipal(agent) (pods.go). The token says its kind (a pod
+// token starts with podTokenPrefix) and only that kind's table is asked. An
+// empty, unknown, revoked or ended token is ErrUnauthenticated. bearer is the
+// token alone, without "Bearer ".
 func (s *Service) Authenticate(ctx context.Context, bearer string) (domain.Principal, error) {
 	unauth := refuse(wire.ErrUnauthenticated, "no valid token")
 	if bearer == "" {
 		return domain.Principal{}, unauth
 	}
-	h := hashOf(bearer)
-	d, err := s.st.DeviceByTokenHash(ctx, h)
-	if errors.Is(err, store.ErrNotFound) {
-		agent, _, err := s.st.PodRunByTokenHash(ctx, h)
+	if isPodToken(bearer) {
+		agent, _, err := s.st.PodRunByTokenHash(ctx, hashOf(bearer))
 		if errors.Is(err, store.ErrNotFound) {
 			return domain.Principal{}, unauth
 		}
@@ -126,6 +124,10 @@ func (s *Service) Authenticate(ctx context.Context, bearer string) (domain.Princ
 			return domain.Principal{}, err
 		}
 		return domain.AgentPrincipal(agent), nil
+	}
+	d, err := s.st.DeviceByTokenHash(ctx, hashOf(bearer))
+	if errors.Is(err, store.ErrNotFound) {
+		return domain.Principal{}, unauth
 	}
 	if err != nil {
 		return domain.Principal{}, err
