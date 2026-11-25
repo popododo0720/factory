@@ -161,6 +161,16 @@ components:
             "<public url>/#pair=K7QD-2M9X", for a QR code. Absent when the
             server has no public URL.
 
+            The public URL (factoryd --public-url) is in a small closed set
+            that any WHATWG URL parser reads as written: http or https; a
+            host that is an IPv4 address, an IPv6 literal in canonical form,
+            or a lower-case name of letters, digits and "-" whose last label
+            starts with a letter; internationalized names are not supported;
+            a port, if any, 1-65535; a path, if any, of letters, digits,
+            "-._~" and "/" without "//", "." or ".." segments; nothing else.
+            With a path, the proxy in front of factoryd removes it: factoryd
+            serves /api/v1 at its root.
+
             Reading it: the server address is the part before "#" with any
             trailing "/" removed; calls go to that address + "/api/v1/...".
             The part after "#" is key=value pairs joined by "&". A client reads

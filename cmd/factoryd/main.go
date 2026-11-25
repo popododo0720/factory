@@ -48,7 +48,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("factoryd "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	db := fs.String("db", "", "SQLite database file")
-	publicURL := fs.String("public-url", "", "the https address clients type in, for pairing links")
+	publicURL := fs.String("public-url", "", "the address clients type in, for pairing links (api.CheckPublicURL says which)")
 	var addr *string
 	switch args[0] {
 	case "serve":
@@ -66,6 +66,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *db == "" || fs.NArg() > 0 || addr != nil && *addr == "" {
 		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	if err := api.CheckPublicURL(*publicURL); err != nil {
+		fmt.Fprintf(stderr, "factoryd: --public-url: %v\n", err) // not the value: it may hold a password
 		return 2
 	}
 	st, err := store.Open(ctx, *db)
