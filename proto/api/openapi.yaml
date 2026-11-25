@@ -159,13 +159,7 @@ components:
           type: string
           description: |
             "<public url>/#pair=K7QD-2M9X", for a QR code. Absent when the
-            server has no public URL (factoryd --public-url: an absolute http
-            or https address; a port, if any, in 1-65535; a path, if any, in
-            canonical form, without "//", "." or ".." segments or a
-            non-canonical escape ("/a%20b/" is fine, "/a%2Fb" is not);
-            a host that reads as an IPv4 address is four numbers 0-255;
-            no user, query or fragment). With a path, the proxy in front of
-            factoryd removes it: factoryd serves /api/v1 at its root.
+            server has no public URL.
 
             Reading it: the server address is the part before "#" with any
             trailing "/" removed; calls go to that address + "/api/v1/...".

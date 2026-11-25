@@ -11,8 +11,6 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -122,87 +120,6 @@ func PairingLink(publicURL, code string) string {
 		return ""
 	}
 	return publicURL + "/#pair=" + code
-}
-
-// CheckPublicURL says whether s can start a pairing link: "" (no link), or an
-// absolute http or https address with a host (a name, an IPv4 address or an
-// IPv6 literal; see checkHost), a port (if any) in 1-65535, a
-// path (if any) in canonical form (no "//", "." or ".." segments, so a URL
-// parser leaves it as written), and no user, query or fragment, in printable
-// ASCII without spaces. Anything else would make a link a client cannot read,
-// or reads differently, so factoryd refuses to start with it. The error never
-// repeats s: a user part may hold a password.
-func CheckPublicURL(s string) error {
-	if s == "" {
-		return nil
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] <= ' ' || s[i] >= 0x7f {
-			return errors.New("spaces, control or non-ASCII characters")
-		}
-	}
-	if strings.ContainsAny(s, "?#") {
-		return errors.New("no query or fragment")
-	}
-	u, err := url.Parse(s)
-	switch {
-	case err != nil:
-		return errors.New("not a URL")
-	case u.Scheme != "http" && u.Scheme != "https":
-		return errors.New("want http:// or https://")
-	case u.Hostname() == "":
-		return errors.New("no host")
-	case u.User != nil:
-		return errors.New("no user")
-	}
-	if err := checkHost(u); err != nil {
-		return err
-	}
-	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
-			return errors.New("port out of 1-65535")
-		}
-	}
-	if p, c := u.Path, path.Clean(u.Path); u.RawPath != "" || p != "" && p != c && (c == "/" || p != c+"/") {
-		return errors.New(`path not in canonical form ("//", "." or "..", or a non-canonical escape)`)
-	}
-	return nil
-}
-
-// checkHost refuses a host a WHATWG URL parser (browsers, Node) would refuse
-// where Go's parser does not: an IPv6 literal that is no address or has a
-// zone, and a host whose last label is a number, which such a parser reads as
-// an IPv4 address, that is not four numbers 0-255 ("999.999.999.999",
-// "1.2.3", "0x7f.1"). Other names are left to DNS.
-func checkHost(u *url.URL) error {
-	h := u.Hostname()
-	if strings.HasPrefix(u.Host, "[") {
-		if a, err := netip.ParseAddr(h); err != nil || a.Zone() != "" {
-			return errors.New("not an IPv6 address, or one with a zone")
-		}
-		return nil
-	}
-	name := strings.TrimSuffix(h, ".")
-	last := name[strings.LastIndexByte(name, '.')+1:]
-	if !isNumber(last) {
-		return nil
-	}
-	if a, err := netip.ParseAddr(name); err != nil || !a.Is4() {
-		return errors.New("host reads as an IPv4 address but is not four numbers 0-255")
-	}
-	return nil
-}
-
-// isNumber: digits, or 0x and hex digits: a label WHATWG parses as a number.
-func isNumber(label string) bool {
-	digits := "0123456789"
-	if len(label) >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
-		label, digits = label[2:], "0123456789abcdefABCDEF"
-		if label == "" {
-			return true
-		}
-	}
-	return label != "" && strings.Trim(label, digits) == ""
 }
 
 func (h *handler) pair(w http.ResponseWriter, r *http.Request) {

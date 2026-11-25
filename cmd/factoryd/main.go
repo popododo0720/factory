@@ -68,10 +68,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	if err := api.CheckPublicURL(*publicURL); err != nil {
-		fmt.Fprintf(stderr, "factoryd: --public-url: %v\n", err) // not the value: it may hold a password
-		return 2
-	}
 	st, err := store.Open(ctx, *db)
 	if err != nil {
 		fmt.Fprintf(stderr, "factoryd: %v\n", err)
