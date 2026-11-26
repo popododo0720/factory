@@ -37,15 +37,20 @@ func schemaBlocks(t *testing.T) map[string][]string {
 // wire type is a property of its schema, and nothing else is.
 func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 	blocks := schemaBlocks(t)
-	for _, v := range []any{Pairing{}, PairRequest{}, Paired{}, DeviceList{}, Device{}, ErrorResponse{}, Error{}} {
+	for _, v := range []any{Pairing{}, PairRequest{}, Paired{}, DeviceList{}, Device{}, ErrorResponse{}, Error{},
+		SpawnRequest{}, AgentList{}, Agent{}, Lifetime{}, Grants{}, SpawnPolicy{}} {
 		typ := reflect.TypeOf(v)
 		var want []string
 		for f := range typ.Fields() {
 			want = append(want, strings.Split(f.Tag.Get("json"), ",")[0])
 		}
 		var got []string
+		inProps := false // the keys at eight spaces under "properties:", not under dependentRequired
 		for _, l := range blocks[typ.Name()] {
-			if strings.HasPrefix(l, "        ") && !strings.HasPrefix(l, "         ") {
+			if strings.HasPrefix(l, "      ") && !strings.HasPrefix(l, "       ") {
+				inProps = strings.TrimSpace(l) == "properties:"
+			}
+			if inProps && strings.HasPrefix(l, "        ") && !strings.HasPrefix(l, "         ") {
 				got = append(got, strings.SplitN(strings.TrimSpace(l), ":", 2)[0])
 			}
 		}

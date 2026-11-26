@@ -52,6 +52,9 @@ type Store interface {
 	ListDevices(ctx context.Context) ([]domain.Device, error)
 	RevokeDevice(ctx context.Context, id domain.DeviceID, now time.Time, payload json.RawMessage) error
 
+	Spawn(ctx context.Context, now time.Time, on domain.AgentID,
+		decide func(domain.World) (domain.SpawnDecision, json.RawMessage, error)) (domain.SpawnDecision, error)
+	Agents(ctx context.Context) ([]domain.Agent, error)
 	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
 	StartPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage) error
 	PodRunByTokenHash(ctx context.Context, tokenHash []byte) (domain.AgentID, domain.PodRunID, error)
@@ -64,6 +67,8 @@ var _ Store = (*store.Store)(nil)
 type Error struct {
 	Code    wire.ErrorCode
 	Message string
+	// Reason is set with ErrRefused: why.
+	Reason string
 	// RetryAfter is set with ErrPairingLocked: the time left on the lock.
 	RetryAfter time.Duration
 }
@@ -75,6 +80,7 @@ func refuse(code wire.ErrorCode, msg string) error { return &Error{Code: code, M
 // Service holds the rules. Safe for concurrent use.
 type Service struct {
 	st     Store
+	rules  Rules
 	now    func() time.Time
 	randMu sync.Mutex // the injected reader need not be safe for concurrent use
 	rand   io.Reader
@@ -84,18 +90,18 @@ type Service struct {
 	lockedUntil time.Time
 }
 
-// New returns a Service. now and rnd are the clock and the randomness; nil
-// means time.Now and crypto/rand. now is called from many goroutines at once
+// New returns a Service with the creation rules. now and rnd are the clock
+// and the randomness; nil means time.Now and crypto/rand. now is called from many goroutines at once
 // and must be safe for that, as time.Now is; reads from rnd are serialized
 // here.
-func New(st Store, now func() time.Time, rnd io.Reader) *Service {
+func New(st Store, rules Rules, now func() time.Time, rnd io.Reader) *Service {
 	if now == nil {
 		now = time.Now
 	}
 	if rnd == nil {
 		rnd = rand.Reader
 	}
-	return &Service{st: st, now: func() time.Time { return now().UTC().Round(0) }, rand: rnd}
+	return &Service{st: st, rules: rules, now: func() time.Time { return now().UTC().Round(0) }, rand: rnd}
 }
 
 // Pairing is shown once to the human who asked for it.

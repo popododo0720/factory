@@ -36,6 +36,14 @@ func TestWireShapes(t *testing.T) {
 			`{"device":"dv_02","by":{"type":"user","device":"dv_02"}}`},
 		{ErrorResponse{Error{Code: ErrPairingLocked, Message: "too many wrong codes", RetryAfterS: 30}},
 			`{"error":{"code":"pairing_locked","message":"too many wrong codes","retry_after_s":30}}`},
+		{Agent{ID: "ag_1", Name: "lead", Harness: "pi", Model: "m1", Lifetime: Lifetime{Type: LifetimeStanding, Pod: PodAlways},
+			Grants: Grants{SecretRefs: []string{}}, Spawn: SpawnPolicy{Disposable: "no", Standing: "no"}, CreatedAt: t0},
+			`{"id":"ag_1","name":"lead","harness":"pi","model":"m1","instructions":"","lifetime":{"type":"standing","pod":"always"},` +
+				`"grants":{"secret_refs":[]},"spawn":{"disposable":"no","standing":"no"},"created_at":"2026-11-25T08:03:11.201Z"}`},
+		{SpawnRequest{Parent: new(string), Name: "sub", Lifetime: Lifetime{Type: LifetimeStanding, Pod: PodOnDemand}},
+			`{"parent":"","name":"sub","instructions":"","lifetime":{"type":"standing","pod":"on_demand"}}`},
+		{ErrorResponse{Error{Code: ErrRefused, Message: "no", Reason: "name_taken"}},
+			`{"error":{"code":"refused","message":"no","reason":"name_taken"}}`},
 		{ErrorResponse{Error{Code: ErrRefused, Message: "no", Reason: "one_task_target"}},
 			`{"error":{"code":"refused","message":"no","reason":"one_task_target"}}`},
 	} {

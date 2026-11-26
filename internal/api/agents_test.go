@@ -1,0 +1,356 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/popododo0720/factory/internal/domain"
+	wire "github.com/popododo0720/factory/proto/api"
+)
+
+var testRules = Rules{
+	Harnesses: map[domain.HarnessName]bool{"pi": true},
+	Limits:    domain.Limits{MaxDepth: 1, MaxChildren: 2, MaxRunningPods: 3, MaxAlwaysOnPods: 1},
+}
+
+const rootBody = `{"name":"lead","harness":"pi","model":"m1","instructions":"be brief","lifetime":{"type":"standing","pod":"on_demand"}}`
+
+func spawnReq(t *testing.T, body string) domain.SpawnRequest {
+	t.Helper()
+	req, err := spawnRequestFrom([]byte(body))
+	if err != nil {
+		t.Fatalf("%s: %v", body, err)
+	}
+	return req
+}
+
+func reason(t *testing.T, err error) string {
+	t.Helper()
+	var e *Error
+	if !errors.As(err, &e) || e.Code != wire.ErrRefused {
+		t.Fatalf("want refused, got %v", err)
+	}
+	return e.Reason
+}
+
+// The human creates a root: defaults filled in, a new id, and agent_created
+// on the new agent with the agent as the records carry it.
+func TestSpawnARoot(t *testing.T) {
+	f := newFixture(t)
+	_, _, by := f.first(t, "laptop")
+	a, err := f.svc.Spawn(ctx, by, spawnReq(t, rootBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(a.ID), "ag_") || a.Parent != nil || a.Name != "lead" || a.Harness != "pi" || a.Model != "m1" ||
+		a.Spawn != (domain.SpawnPolicy{Disposable: domain.Never, Standing: domain.Never}) || a.Grants.SecretRefs != nil || !a.CreatedAt.Equal(t0) {
+		t.Errorf("agent %+v", a)
+	}
+	if got, err := f.svc.GetAgent(ctx, by, a.ID); err != nil || got.ID != a.ID || got.Name != "lead" {
+		t.Errorf("get %+v, %v", got, err)
+	}
+	evs := f.records(t)
+	last := evs[len(evs)-1]
+	want := fmt.Sprintf(`{"by":{"type":"user","device":"%s"},"agent":{"id":"%s","name":"lead","harness":"pi","model":"m1","instructions":"be brief",`+
+		`"lifetime":{"type":"standing","pod":"on_demand"},"grants":{"secret_refs":[]},"spawn":{"disposable":"no","standing":"no"}}}`, mustDevice(t, by), a.ID)
+	if last.Type != domain.ServerAgentCreated || last.Agent != a.ID || !last.At.Equal(t0) || string(last.Payload) != want {
+		t.Errorf("record %+v\n%s\nwant\n%s", last, last.Payload, want)
+	}
+}
+
+func mustDevice(t *testing.T, by domain.Principal) domain.DeviceID {
+	d, ok := by.Device()
+	if !ok {
+		t.Fatal("not a device")
+	}
+	return d
+}
+
+// A child takes its parent's harness, model, grants and spawn when it names
+// none.
+func TestSpawnAChild(t *testing.T) {
+	f := newFixture(t)
+	_, _, by := f.first(t, "laptop")
+	lead, err := f.svc.Spawn(ctx, by, spawnReq(t, `{"name":"lead","harness":"pi","model":"m1","lifetime":{"type":"standing","pod":"always"},
+		"grants":{"secret_refs":["gh"],"login_group":"claude"},"spawn":{"disposable":"yes","standing":"approval"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clk.add(time.Second)
+	sub, err := f.svc.Spawn(ctx, by, spawnReq(t, `{"parent":"`+string(lead.ID)+`","name":"sub","lifetime":{"type":"standing","pod":"on_demand"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *sub.Parent != lead.ID || sub.Harness != "pi" || sub.Model != "m1" || sub.Grants.LoginGroup != "claude" ||
+		len(sub.Grants.SecretRefs) != 1 || sub.Spawn != lead.Spawn {
+		t.Errorf("child %+v", sub)
+	}
+	list, err := f.svc.ListAgents(ctx, by)
+	if err != nil || len(list) != 2 || list[0].ID != lead.ID || list[1].ID != sub.ID {
+		t.Errorf("list %+v, %v", list, err)
+	}
+}
+
+// Each rule's refusal is refused with its reason, and recorded as
+// spawn_refused on the parent named (none for a root); no agent is made.
+func TestSpawnRefusals(t *testing.T) {
+	f := newFixture(t)
+	_, _, by := f.first(t, "laptop")
+	lead, err := f.svc.Spawn(ctx, by, spawnReq(t, `{"name":"lead","harness":"pi","model":"m1","lifetime":{"type":"standing","pod":"always"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := func(name, extra string) string {
+		return `{"parent":"` + string(lead.ID) + `","name":"` + name + `","lifetime":{"type":"standing","pod":"on_demand"}` + extra + `}`
+	}
+	sub, err := f.svc.Spawn(ctx, by, spawnReq(t, child("sub", "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		body string
+		why  domain.RefuseReason
+		on   domain.AgentID
+	}{
+		{rootBody, domain.RefuseNameTaken, ""},
+		{`{"name":"x","harness":"claude","model":"m","lifetime":{"type":"standing","pod":"on_demand"}}`, domain.RefuseUnknownHarness, ""},
+		{`{"name":"x","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"always"}}`, domain.RefuseAlwaysOnLimit, ""},
+		{`{"parent":"ag_nope","name":"x","lifetime":{"type":"standing","pod":"on_demand"}}`, domain.RefuseParentGone, ""},
+		{child("sub", ""), domain.RefuseNameTaken, lead.ID},
+		{child("x", `,"grants":{"secret_refs":["aws"]}`), domain.RefuseGrantsExceed, lead.ID},
+		{child("x", `,"spawn":{"disposable":"yes","standing":"no"}`), domain.RefuseSpawnExceeds, lead.ID},
+		{`{"parent":"` + string(sub.ID) + `","name":"x","lifetime":{"type":"standing","pod":"on_demand"}}`, domain.RefuseDepthLimit, sub.ID},
+	} {
+		before := len(f.records(t))
+		_, err := f.svc.Spawn(ctx, by, spawnReq(t, c.body))
+		if err == nil {
+			t.Fatalf("%s: created", c.body)
+		}
+		if got := reason(t, err); got != string(c.why) {
+			t.Errorf("%s: reason %s, want %s", c.body, got, c.why)
+			continue
+		}
+		evs := f.records(t)
+		var p wire.SpawnRefusedPayload
+		if len(evs) != before+1 || evs[len(evs)-1].Type != domain.ServerSpawnRefused || evs[len(evs)-1].Agent != c.on ||
+			json.Unmarshal(evs[len(evs)-1].Payload, &p) != nil || p.Why != string(c.why) || p.By.Device == "" {
+			t.Errorf("%s: records %+v", c.body, evs[before:])
+		}
+	}
+	// children_limit: lead has sub; one more fills it.
+	if _, err := f.svc.Spawn(ctx, by, spawnReq(t, child("sub2", ""))); err != nil {
+		t.Fatal(err)
+	}
+	if got := reason(t, mustErr(f.svc.Spawn(ctx, by, spawnReq(t, child("sub3", ""))))); got != string(domain.RefuseChildrenLimit) {
+		t.Errorf("children: %s", got)
+	}
+	if list, _ := f.svc.ListAgents(ctx, by); len(list) != 3 {
+		t.Errorf("%d agents", len(list))
+	}
+}
+
+func mustErr(_ domain.Agent, err error) error { return err }
+
+// An agent may not create or read agents yet; nothing is read or recorded.
+func TestOnlyTheHumanSpawns(t *testing.T) {
+	f := newFixture(t)
+	before := len(f.records(t))
+	for _, by := range []domain.Principal{domain.AgentPrincipal("ag_1"), domain.SystemPrincipal(), {}} {
+		if _, err := f.svc.Spawn(ctx, by, spawnReq(t, rootBody)); code(t, err) != wire.ErrForbidden {
+			t.Errorf("%+v spawn: %v", by, err)
+		}
+		if _, err := f.svc.ListAgents(ctx, by); code(t, err) != wire.ErrForbidden {
+			t.Errorf("%+v list: %v", by, err)
+		}
+		if _, err := f.svc.GetAgent(ctx, by, "ag_1"); code(t, err) != wire.ErrForbidden {
+			t.Errorf("%+v get: %v", by, err)
+		}
+	}
+	if len(f.records(t)) != before {
+		t.Error("a refused principal left a record")
+	}
+}
+
+// Many Spawns at once of the same name make one agent.
+func TestSameNameAtOnceMakesOne(t *testing.T) {
+	f := newFixture(t)
+	_, _, by := f.first(t, "laptop")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	made := 0
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := f.svc.Spawn(ctx, by, spawnReq(t, rootBody))
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				made++
+			} else if r := reason(t, err); r != string(domain.RefuseNameTaken) {
+				t.Error(r)
+			}
+		}()
+	}
+	wg.Wait()
+	if list, _ := f.svc.ListAgents(ctx, by); made != 1 || len(list) != 1 {
+		t.Errorf("%d made, %d listed", made, len(list))
+	}
+}
+
+// What needs no World is checked while reading the request: invalid, naming
+// the field and never its value.
+func TestSpawnRequestShape(t *testing.T) {
+	ok := map[string]func(domain.SpawnRequest) bool{
+		rootBody: func(r domain.SpawnRequest) bool {
+			return r.Parent == nil && r.Name == "lead" && r.Lifetime == domain.Standing{Pod: domain.OnDemand} && r.Grants == nil && r.Spawn == nil
+		},
+		`{"name":"le ad ü","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"always"},"unknown":{"a":[1]}}`: func(r domain.SpawnRequest) bool {
+			return r.Name == "le ad ü" && r.Instructions == ""
+		},
+		`{"parent":"ag_1","name":"x","lifetime":{"type":"standing","pod":"on_demand"}}`: func(r domain.SpawnRequest) bool {
+			return *r.Parent == "ag_1" && r.Harness == "" && r.Model == ""
+		},
+		`{"parent":"ag_1","name":"x","harness":"pi","model":"m2","lifetime":{"type":"standing","pod":"on_demand"},
+			"grants":{"secret_refs":[]},"spawn":{"disposable":"approval","standing":"no"}}`: func(r domain.SpawnRequest) bool {
+			return r.Grants != nil && len(r.Grants.SecretRefs) == 0 && r.Spawn.Disposable == domain.WithApproval
+		},
+	}
+	for body, check := range ok {
+		r, err := spawnRequestFrom([]byte(body))
+		if err != nil || !check(r) {
+			t.Errorf("%s: %+v, %v", body, r, err)
+		}
+	}
+	lt := `"lifetime":{"type":"standing","pod":"on_demand"}`
+	for body, field := range map[string]string{
+		`[]`:                      "body",
+		`{"name":"a"} x`:          "body",
+		`{"name":"a","name":"b"}`: "body",
+		`{"harness":"pi","model":"m",` + lt + `}`:                                                                 "name",
+		`{"name":"","harness":"pi","model":"m",` + lt + `}`:                                                       "name",
+		`{"name":"  ","harness":"pi","model":"m",` + lt + `}`:                                                     "name",
+		`{"name":" lead","harness":"pi","model":"m",` + lt + `}`:                                                  "name",
+		`{"name":"lead\u00a0","harness":"pi","model":"m",` + lt + `}`:                                             "name",
+		`{"name":"\ufefflead","harness":"pi","model":"m",` + lt + `}`:                                             "name",
+		"{\"name\":\"a\xffb\",\"harness\":\"pi\",\"model\":\"m\"," + lt + `}`:                                     "body",
+		`{"name":"a\ud800b","harness":"pi","model":"m",` + lt + `}`:                                               "body",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"x":{"k":1,"k":2}}`:                                    "body",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"always","pod":"on_demand"}}`: "body",
+		`{"name":"a\u0007b","harness":"pi","model":"m",` + lt + `}`:                                               "name",
+		`{"name":"` + strings.Repeat("é", 65) + `","harness":"pi","model":"m",` + lt + `}`:                        "name",
+		`{"name":null,"harness":"pi","model":"m",` + lt + `}`:                                                     "name",
+		`{"name":"a","model":"m",` + lt + `}`:                                                                     "harness",
+		`{"name":"a",` + lt + `}`:                                                                                 "harness",
+		`{"name":"a","harness":"pi",` + lt + `}`:                                                                  "harness",
+		`{"parent":"ag_1","name":"a","harness":"pi",` + lt + `}`:                                                  "harness",
+		`{"parent":"ag_1","name":"a","harness":"","model":"",` + lt + `}`:                                         "harness",
+		`{"parent":"ag_1","name":"a","harness":"pi","model":"",` + lt + `}`:                                       "model",
+		`{"parent":"","name":"a","harness":"pi","model":"m",` + lt + `}`:                                          "parent",
+		`{"parent":7,"name":"a","harness":"pi","model":"m",` + lt + `}`:                                           "parent",
+		`{"name":"a","harness":"pi","model":"m","instructions":null,` + lt + `}`:                                  "instructions",
+		`{"name":"a","harness":"pi","model":"m"}`:                                                                 "lifetime",
+		`{"name":"a","harness":"pi","model":"m","lifetime":"standing"}`:                                           "lifetime",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"forever"}}`:                                   "lifetime.type",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing"}}`:                                  "lifetime.pod",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"sometimes"}}`:                "lifetime.pod",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"one_task","task":"x"}}`:                       "lifetime",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{}}`:                                          "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":null}}`:                        "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[1]}}`:                         "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[""]}}`:                        "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[],"login_group":1}}`:          "login_group",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":{"disposable":"yes"}}`:                         "spawn.standing",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":{"disposable":"maybe","standing":"no"}}`:       "spawn.disposable",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":null}`:                                         "spawn",
+	} {
+		_, err := spawnRequestFrom([]byte(body))
+		var e *Error
+		if !errors.As(err, &e) || e.Code != wire.ErrInvalid || !strings.HasPrefix(e.Message, field) {
+			t.Errorf("%s: %v, want invalid on %s", body, err, field)
+		}
+	}
+}
+
+// Over HTTP: 201 with the agent, 409 with the reason, 400, 403 for a pod
+// token, and the two reads.
+func TestAgentsOverHTTP(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	first, _ := f.svc.NewLocalPairing(ctx)
+	tok := c.pair(first.Code, "laptop").Token
+	var a wire.Agent
+	read(t, c.do("POST", "/api/v1/agents", rootBody, bearer(tok)...), http.StatusCreated, &a)
+	if a.Name != "lead" || a.Lifetime.Pod != "on_demand" || a.Grants.SecretRefs == nil || a.Spawn.Standing != "no" || a.DeletedAt != nil {
+		t.Errorf("created %+v", a)
+	}
+	e := failure(t, c.do("POST", "/api/v1/agents", rootBody, bearer(tok)...), http.StatusConflict, wire.ErrRefused)
+	if e.Reason != "name_taken" || strings.Contains(e.Message, "lead") {
+		t.Errorf("refusal %+v", e)
+	}
+	failure(t, c.do("POST", "/api/v1/agents", `{"name":"x"}`, bearer(tok)...), http.StatusBadRequest, wire.ErrInvalid)
+	failure(t, c.do("POST", "/api/v1/agents", rootBody), http.StatusUnauthorized, wire.ErrUnauthenticated)
+
+	var list wire.AgentList
+	read(t, c.do("GET", "/api/v1/agents", "", bearer(tok)...), http.StatusOK, &list)
+	if len(list.Agents) != 1 || list.Agents[0].ID != a.ID {
+		t.Errorf("list %+v", list)
+	}
+	var one wire.Agent
+	read(t, c.do("GET", "/api/v1/agents/"+a.ID, "", bearer(tok)...), http.StatusOK, &one)
+	if one.ID != a.ID || !one.CreatedAt.Equal(a.CreatedAt) {
+		t.Errorf("one %+v", one)
+	}
+	failure(t, c.do("GET", "/api/v1/agents/ag_nope", "", bearer(tok)...), http.StatusNotFound, wire.ErrNotFound)
+	resp := c.do("DELETE", "/api/v1/agents", "", bearer(tok)...)
+	if resp.Header.Get("Allow") != "GET, POST" {
+		t.Errorf("Allow %q", resp.Header.Get("Allow"))
+	}
+	failure(t, resp, http.StatusMethodNotAllowed, wire.ErrInvalid)
+
+	_, pod, err := f.svc.NewPodRun(ctx, domain.AgentID(a.ID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "other", 1), bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	failure(t, c.do("GET", "/api/v1/agents", "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	failure(t, c.do("GET", "/api/v1/agents/"+a.ID, "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	// Who may comes before what: any body from a pod token is forbidden.
+	for _, body := range []string{``, `{}`, `nope`, strings.Repeat("x", maxBody+1)} {
+		failure(t, c.do("POST", "/api/v1/agents", body, bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	}
+}
+
+// The name pattern in openapi.yaml (ECMAScript) and checkAgentName agree.
+// The pattern uses only escapes Go reads the same once \uXXXX is \x{XXXX}.
+func TestNamePatternIsTheServers(t *testing.T) {
+	b, err := os.ReadFile("../../proto/api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^          pattern: '(.*)'$`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("no name pattern")
+	}
+	re := regexp.MustCompile(regexp.MustCompile(`\\u([0-9a-f]{4})`).ReplaceAllString(string(m[1]), `\x{$1}`))
+	names := []string{"lead", "a", "le ad", "ü", "日本", strings.Repeat("a", 64), "a\u2028b", "a\ufeffb", "a\u00a0b"}
+	for _, r := range []rune{' ', '\t', '\n', '\v', '\f', '\r', 0x85, 0xa0, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff, 0x200b, 0x180e, 0, 0x1f, 0x7f, 0x9f} {
+		c := string(r)
+		names = append(names, c, c+"a", "a"+c, "a"+c+"b")
+	}
+	for _, n := range names {
+		_, err := checkAgentName(n)
+		if (err == nil) != (re.MatchString(n) && utf8.RuneCountInString(n) <= 64) {
+			t.Errorf("%q: server ok %v, pattern %v", n, err == nil, re.MatchString(n))
+		}
+	}
+}

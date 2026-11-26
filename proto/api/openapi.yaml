@@ -31,12 +31,13 @@ info:
     (OPTIONS with Access-Control-Request-Method) is answered 204, allowing
     GET, POST, DELETE and the headers Authorization and Content-Type.
 
-    A request body is one JSON object, at most 64 KiB, no key twice; each
-    required field spelled exactly, with a value of its type (not null).
-    Unknown fields are ignored. A body of the wrong shape is invalid and, for
+    A request body is one JSON object, at most 64 KiB, in valid UTF-8, with
+    no key twice in any object at any depth and no \u escape of half a
+    surrogate pair; each field spelled exactly (case counts), with a value
+    of its type (not null). Unknown fields are ignored. A body of the wrong shape is invalid and, for
     /pair, does not use up or count as a wrong code.
 
-    This part covers pairing and devices (rationale 4-7); the rest of the
+    This part covers pairing, devices and creating agents; the rest of the
     API follows.
 servers:
   - url: "{publicURL}"
@@ -127,6 +128,71 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/agents:
+    post:
+      operationId: spawn
+      summary: Create an agent. The human only, for now.
+      description: |
+        Without parent the agent is a root, which names its harness and its
+        model. A refusal by the creation rules is 409 refused, its reason
+        one of: not_your_subtree, parent_gone, parent_is_one_task,
+        unknown_harness, grants_exceed, spawn_exceeds, not_permitted,
+        always_on_limit, depth_limit, children_limit, name_taken (reasons
+        are only ever added). Agent tokens are refused (403), whatever the
+        body.
+
+        No idempotency key: one parent never has two live agents of one
+        name, so a request sent again never makes a second agent. It is
+        refused, but not always with name_taken (the first one may have
+        filled children_limit, for one). A client that lost an answer looks
+        for the parent and name in GET /api/v1/agents, whatever the refusal.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SpawnRequest" }
+      responses:
+        "201":
+          description: The agent, with every default filled in.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Agent" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+    get:
+      operationId: listAgents
+      summary: The live agents, oldest first. Human only.
+      responses:
+        "200":
+          description: The agents.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentList" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/agents/{id}:
+    get:
+      operationId: getAgent
+      summary: One agent, a deleted one too (deleted_at set). Human only.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The agent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Agent" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     deviceToken:
@@ -209,6 +275,88 @@ components:
         created_at: { type: string, format: date-time }
         last_seen: { type: string, format: date-time }
         revoked_at: { type: string, format: date-time, description: Absent while the device is paired. }
+    SpawnRequest:
+      type: object
+      required: [name, lifetime]
+      properties:
+        parent: { type: string, minLength: 1, description: The parent agent's id. Absent for a root. }
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff\x00-\x1f\x7f-\x9f]([^\x00-\x1f\x7f-\x9f]*[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff\x00-\x1f\x7f-\x9f])?$'
+          description: 'No control characters and no space at either end (refused, not trimmed). Unique among live siblings, compared byte for byte.'
+        harness: { type: string, minLength: 1, description: 'A registered harness. A root names it; a child names harness and model both, or neither to run its parent''s.' }
+        model: { type: string, minLength: 1, description: Opaque to the server. Named with harness. }
+        instructions: { type: string, description: Absent is empty. }
+        lifetime: { $ref: "#/components/schemas/SpawnLifetime" }
+        grants:
+          description: Absent = none for a root, the parent's for a child. Never more than the parent's.
+          allOf: [{ $ref: "#/components/schemas/Grants" }]
+        spawn:
+          description: Absent = no/no for a root, the parent's for a child. Never more than the parent's; standing never above disposable.
+          allOf: [{ $ref: "#/components/schemas/SpawnPolicy" }]
+      dependentRequired:
+        harness: [model]
+        model: [harness]
+      if: { not: { required: [parent] } }
+      then: { required: [harness, model] }
+    SpawnLifetime:
+      type: object
+      required: [type, pod]
+      description: What a request may ask for yet. one_task is added when disposable agents exist; until then it is invalid.
+      properties:
+        type: { type: string, const: standing }
+        pod: { type: string, enum: [always, on_demand] }
+    AgentList:
+      type: object
+      required: [agents]
+      properties:
+        agents:
+          type: array
+          items: { $ref: "#/components/schemas/Agent" }
+    Agent:
+      type: object
+      required: [id, name, harness, model, instructions, lifetime, grants, spawn, created_at]
+      description: The agent's state (status, children, current turn) is added to this object later.
+      properties:
+        id: { type: string, description: '"ag_…"' }
+        parent: { type: string, description: Absent for a root. }
+        name: { type: string }
+        harness: { type: string }
+        model: { type: string }
+        instructions: { type: string }
+        lifetime: { $ref: "#/components/schemas/Lifetime" }
+        grants: { $ref: "#/components/schemas/Grants" }
+        spawn: { $ref: "#/components/schemas/SpawnPolicy" }
+        created_at: { type: string, format: date-time }
+        deleted_at: { type: string, format: date-time, description: Absent while the agent exists. }
+    Lifetime:
+      type: object
+      required: [type]
+      description: 'standing: pod is "always" or "on_demand". one_task: task is its one turn.'
+      properties:
+        type: { type: string, enum: [standing, one_task] }
+        pod: { type: string, enum: [always, on_demand] }
+        task: { type: string }
+    Grants:
+      type: object
+      required: [secret_refs]
+      properties:
+        secret_refs:
+          type: array
+          items: { type: string, minLength: 1 }
+          description: Names of Secrets the pod gets as env. [] for none.
+        login_group: { type: string, description: Absent for no login. }
+    SpawnPolicy:
+      type: object
+      required: [disposable, standing]
+      properties:
+        disposable: { $ref: "#/components/schemas/Permission" }
+        standing: { $ref: "#/components/schemas/Permission" }
+    Permission:
+      type: string
+      enum: ["no", approval, "yes"]
     ErrorResponse:
       type: object
       required: [error]
@@ -225,7 +373,7 @@ components:
             server may send a code this client does not know, and the
             response must still decode (see "Reading failures").
         message: { type: string, description: English, for logs. }
-        reason: { type: string, description: With refused. }
+        reason: { type: string, description: 'With refused: why (for POST /agents, a creation rule such as name_taken).' }
         retry_after_s:
           type: integer
           minimum: 1

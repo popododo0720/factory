@@ -1,7 +1,7 @@
 // Package archtest checks the dependency rules of module-map.md ("의존 방향")
 // on the code the go tool actually builds, so a reviewer never has to:
 //
-//   - internal/domain, proto/adapter, proto/api and internal/runnerwire import
+//   - internal/domain, proto/adapter, proto/api, internal/runnerwire and internal/jsonin import
 //     only the standard library (and their own subtree);
 //   - only internal/compute imports a Kubernetes client;
 //   - only internal/gateway imports the WebSocket library;
@@ -47,7 +47,7 @@ const module = "github.com/popododo0720/factory"
 
 // stdlibOnly: packages under these directories import only the standard
 // library and their own subtree.
-var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire"}
+var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin"}
 
 // kubernetesOnlyIn is the one directory that may import a Kubernetes client.
 const kubernetesOnlyIn = "internal/compute"

@@ -96,7 +96,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { st.Close() })
 	f := &fixture{st: &recorder{Store: st}, clk: &clock{t: t0}, path: path}
-	f.svc = New(f.st, f.clk.now, nil)
+	f.svc = New(f.st, testRules, f.clk.now, nil)
 	return f
 }
 
@@ -477,7 +477,7 @@ func (r *onlyOne) Read(b []byte) (int, error) {
 // The injected reader is never read from two goroutines at once.
 func TestRandomnessReadsAreSerialized(t *testing.T) {
 	f := newFixture(t)
-	f.svc = New(f.st, f.clk.now, &onlyOne{})
+	f.svc = New(f.st, testRules, f.clk.now, &onlyOne{})
 	_, _, me := f.first(t, "laptop")
 	var wg sync.WaitGroup
 	errs := make(chan error, 40)

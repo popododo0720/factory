@@ -162,6 +162,15 @@ func setWAL(ctx context.Context, db *sql.DB) error {
 // again. None exists yet; add it with the first such rebuild.
 var migrations = []string{
 	schema + devicesSchema + agentsSchema,
+	agentNamesSchema,
+}
+
+// migrationHints[v] is added to the error when the migration to version v
+// fails on a unique constraint, that is on what the database holds: what the
+// operator fixes before starting again. Any other failure gets no hint. The
+// database stays at the version before.
+var migrationHints = map[int]string{
+	2: agentNamesHint,
 }
 
 // migrate runs the migrations the database lacks, each in one transaction
@@ -212,7 +221,11 @@ func migrateOne(ctx context.Context, db *sql.DB) (done bool, err error) {
 		return true, nil
 	}
 	if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
-		return false, fmt.Errorf("store: migrate to schema version %d: %w", v+1, err)
+		hint := ""
+		if se := (*sqlite.Error)(nil); errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+			hint = migrationHints[v+1]
+		}
+		return false, fmt.Errorf("store: migrate to schema version %d: %w%s", v+1, err, hint)
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, v+1)); err != nil {
 		return false, err

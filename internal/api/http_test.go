@@ -234,7 +234,7 @@ func TestInternalErrorsSayNothing(t *testing.T) {
 	log.SetOutput(&logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	f := newFixture(t)
-	svc := New(brokenStore{f.st}, f.clk.now, nil)
+	svc := New(brokenStore{f.st}, testRules, f.clk.now, nil)
 	srv := httptest.NewServer(NewHandler(svc, ""))
 	defer srv.Close()
 	c := &client{t, srv}
@@ -285,11 +285,21 @@ func TestRoutesAreInOpenAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for route, method := range map[string]string{
-		"/api/v1/pairings": "post", "/api/v1/pair": "post", "/api/v1/devices": "get", "/api/v1/devices/{id}": "delete",
+	for route, methods := range map[string][]string{
+		"/api/v1/pairings": {"post"}, "/api/v1/pair": {"post"}, "/api/v1/devices": {"get"}, "/api/v1/devices/{id}": {"delete"},
+		"/api/v1/agents": {"post", "get"}, "/api/v1/agents/{id}": {"get"},
 	} {
-		if !strings.Contains(string(b), "\n  "+route+":\n    "+method+":\n") {
-			t.Errorf("openapi.yaml has no %s %s", method, route)
+		_, block, ok := strings.Cut(string(b), "\n  "+route+":\n")
+		if i := strings.Index(block, "\n  /"); i >= 0 {
+			block = block[:i]
+		}
+		if i := strings.Index(block, "\ncomponents:"); i >= 0 {
+			block = block[:i]
+		}
+		for _, m := range methods {
+			if !ok || !strings.HasPrefix(block, "    "+m+":\n") && !strings.Contains(block, "\n    "+m+":\n") {
+				t.Errorf("openapi.yaml has no %s %s", m, route)
+			}
 		}
 	}
 }
@@ -357,4 +367,15 @@ func TestBodyShapeIsNotAWrongCode(t *testing.T) {
 		t.Fatal("too few bodies to reach the lock")
 	}
 	c.pair(p.Code, "laptop") // not locked, and the code is still there
+}
+
+// Unknown fields are ignored whatever JSON they hold: a newer client may
+// send a number no float64 holds.
+func TestUnknownFieldsMayHoldAnyJSON(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	p, _ := f.svc.NewLocalPairing(ctx)
+	var out wire.Paired
+	read(t, c.do("POST", "/api/v1/pair", `{"code":"`+p.Code+`","name":"laptop","future":{"nested":[1e1000,-1e-1000,123456789012345678901234567890]}}`),
+		http.StatusCreated, &out)
 }
