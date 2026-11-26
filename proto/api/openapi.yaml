@@ -308,6 +308,8 @@ paths:
         it first, then read the lists, and treat each record as "this
         changed, read it again". With Last-Event-ID it goes on after that
         record. It does not end on its own. Revoking the device closes it.
+        As for a turn's stream: what fails after it opens closes it, and a
+        request that declares a body is 400, and the connection closes.
       parameters:
         - $ref: "#/components/parameters/LastEventID"
         - name: types
