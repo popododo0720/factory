@@ -190,6 +190,8 @@ var migrations = []string{
 	turnStatesSchema,
 	// 4: Stream reads one turn's records by turn and id.
 	`CREATE INDEX events_turn ON events (turn, id) WHERE turn <> '';`,
+	// 5: Schedule reads when an agent's last turn ended.
+	`CREATE INDEX turns_ended ON turns (agent, ended_at) WHERE state = 'done';`,
 }
 
 // migrationHints[v] is added to the error when the migration to version v
