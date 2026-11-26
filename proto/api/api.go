@@ -293,6 +293,7 @@ const (
 	RecordDevicePaired  = "device_paired"
 	RecordDeviceRevoked = "device_revoked"
 	RecordPodStarted    = "pod_started"
+	RecordPodStopped    = "pod_stopped"
 	RecordAgentCreated  = "agent_created"
 	RecordSpawnRefused  = "spawn_refused"
 	RecordTurnInput     = "turn_input"
@@ -355,6 +356,17 @@ type PodStartedPayload struct {
 	PodRun  string `json:"pod_run"`
 	Harness string `json:"harness"`
 	Image   string `json:"image"` // "" for a runner started by hand
+}
+
+// PodStoppedPayload is the payload of pod_stopped: a pod run ended. The
+// record's agent is the pod's agent. Reason is why: "crashed" (its runner
+// was gone too long), "abort_grace" (an aborted turn did not end in time),
+// "turn_mismatch" (its runner sent a record of a turn that is not running),
+// "replaced" (`factoryd pod-run` started the agent's next run), or one that
+// later parts add.
+type PodStoppedPayload struct {
+	PodRun string `json:"pod_run"`
+	Reason string `json:"reason"`
 }
 
 // ---- Errors ------------------------------------------------------------------------

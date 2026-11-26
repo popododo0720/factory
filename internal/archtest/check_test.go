@@ -155,7 +155,19 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/gateway/g.go":      "package gateway\n",
 			"cmd/factory-runner/main.go": "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n"},
 			"the runner imports none of the server's packages"},
+		{"control imports the gateway", map[string]string{
+			"internal/gateway/g.go": "package gateway\n",
+			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/gateway\"\n"},
+			"internal/control imports neither internal/gateway nor internal/api"},
+		{"control imports the api", map[string]string{
+			"internal/api/a.go":     "package api\n",
+			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/api\"\n"},
+			"internal/control imports neither internal/gateway nor internal/api"},
 		// allowed
+		{"control imports the store and the wire types", map[string]string{
+			"internal/store/s.go":      "package store\n",
+			"internal/runnerwire/w.go": "package runnerwire\n",
+			"internal/control/c.go":    "package control\n\nimport (\n\t_ \"" + module + "/internal/runnerwire\"\n\t_ \"" + module + "/internal/store\"\n)\n"}, ""},
 		{"runner imports the wire types", map[string]string{
 			"internal/runnerwire/w.go": "package runnerwire\n",
 			runner:                     "package runner\n\nimport _ \"" + module + "/internal/runnerwire\"\n", "cmd/factoryd/main.go": useRunner}, ""},

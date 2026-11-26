@@ -223,3 +223,33 @@ func TestTokenKindsNeverMeet(t *testing.T) {
 		t.Errorf("device-shaped token found in pod_runs, api: %v", err)
 	}
 }
+
+// EndPodRun ends the run with a pod_stopped saying why; again, nothing; an
+// unknown run is not found.
+func TestEndPodRun(t *testing.T) {
+	f := newFixture(t)
+	f.agent(t, "ag_lead")
+	run, token, err := f.svc.NewPodRun(ctx, "ag_lead", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.EndPodRun(ctx, run, "crashed"); err != nil {
+		t.Fatal(err)
+	}
+	evs := f.records(t)
+	last := evs[len(evs)-1]
+	var got wire.PodStoppedPayload
+	if json.Unmarshal(last.Payload, &got); last.Type != wire.RecordPodStopped || last.Agent != "ag_lead" || !last.At.Equal(t0) ||
+		got != (wire.PodStoppedPayload{PodRun: string(run), Reason: "crashed"}) {
+		t.Errorf("record %+v %s", last, last.Payload)
+	}
+	if _, _, err := f.svc.PodOf(ctx, token); code(t, err) != wire.ErrUnauthenticated {
+		t.Errorf("ended run's token: %v", err)
+	}
+	if err := f.svc.EndPodRun(ctx, run, "crashed"); err != nil || len(f.records(t)) != len(evs) {
+		t.Errorf("again: %v", err)
+	}
+	if err := f.svc.EndPodRun(ctx, "pr_nope", "crashed"); code(t, err) != wire.ErrNotFound {
+		t.Errorf("unknown run: %v", err)
+	}
+}

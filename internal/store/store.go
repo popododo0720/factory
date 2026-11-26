@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	wire "github.com/popododo0720/factory/proto/api"
 
 	"modernc.org/sqlite" // pure Go: no cgo, so the server cross-compiles
 	sqlite3 "modernc.org/sqlite/lib"
@@ -378,10 +379,7 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 		}
 		if running == nil || e.Turn != running.ID { // never storable: the run ends
 			why := fmt.Sprintf("the runner sent a record of turn %q, which is not running", e.Turn)
-			payload, err := json.Marshal(struct {
-				PodRun string `json:"pod_run"`
-				Reason string `json:"reason"`
-			}{string(run), podStoppedTurnMismatch})
+			payload, err := json.Marshal(wire.PodStoppedPayload{PodRun: string(run), Reason: podStoppedTurnMismatch})
 			if err != nil {
 				return 0, err
 			}

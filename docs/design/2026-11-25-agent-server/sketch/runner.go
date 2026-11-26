@@ -21,10 +21,22 @@ type Config struct {
 //  1. start the adapter, wait for Ready (protocol version must match);
 //  2. dial the server, replay spooled records that were never acked;
 //  3. loop:
-//     - server "turn"/"abort" -> adapter stdin;
+//     - server "turn"/"stop"  -> adapter stdin, by R1-R4 below;
 //     - server "credential"   -> write CredentialFile (0600, atomic rename);
 //     - adapter line          -> stamp the time now, number it, spool it, send it;
 //  4. if the adapter exits mid-turn, emit turn_end{outcome: failed} for it.
+//
+// R1-R4 (Shared 2026-11-25-control-loop/sketch/runnerwire.go):
+//
+//	R1. a "turn" this pod run has received before is ignored (the received
+//	    ids are on disk with the spool);
+//	R2. "stop" T: running -> abort, then kill the adapter after a grace
+//	    period; never received -> its own turn_end{outcome: aborted};
+//	    ended -> ignored;
+//	R3. every received turn gets exactly one turn_end in the spool (the
+//	    runner's own is aborted if it was told to stop the turn, else failed);
+//	R4. an adapter line of another turn_id is not spooled, and the turn ends
+//	    failed.
 //
 // The runner never interprets a harness. Records are numbered from 1 per pod
 // run and kept on disk, with their timestamps, until the server acks them. A
