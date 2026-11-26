@@ -9,6 +9,8 @@
 //   - only internal/gateway and internal/runner import the WebSocket library;
 //   - internal/runner and cmd/factory-runner import none of the server's
 //     packages (runnerNot), so the runner binary links no store or SQLite;
+//   - internal/control imports neither internal/gateway nor internal/api: it
+//     reaches them through the interfaces cmd/factoryd hands it;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
 //   - no code branches on a harness name (`if harness == "pi"`).
@@ -83,6 +85,13 @@ const websocketLib = "github.com/coder/websocket"
 var (
 	runnerIn  = []string{"internal/runner", "cmd/factory-runner"}
 	runnerNot = []string{"internal/store", "internal/gateway", "internal/api", "internal/control"}
+)
+
+// controlIn decides when turns start and runs end; controlNot are the
+// packages it reaches only through its own interfaces (module-map.md).
+var (
+	controlIn  = "internal/control"
+	controlNot = []string{"internal/gateway", "internal/api"}
 )
 
 // noGoIn holds plugins written against the spec, not against Go packages.
@@ -557,6 +566,11 @@ func checkImport(dir, path string, standard bool) string {
 			if under(dir, r) && under(path, module+"/"+n) {
 				return fmt.Sprintf("%s imports %s, but the runner imports none of the server's packages (module-map.md): it would link the store and SQLite into every pod. Talk to the server over internal/runnerwire.", dir, path)
 			}
+		}
+	}
+	for _, n := range controlNot {
+		if under(dir, controlIn) && under(path, module+"/"+n) {
+			return fmt.Sprintf("%s imports %s, but %s imports neither %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, " nor "), controlIn)
 		}
 	}
 	return ""

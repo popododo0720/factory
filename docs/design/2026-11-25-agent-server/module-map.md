@@ -45,6 +45,8 @@ proto/adapter/           [공개] 어댑터·키퍼 규격(SPEC.md, JSON Schema,
 internal/domain/         타입과 순수 규칙. I/O 없음                  ← sketch/domain.go
 internal/store/          SQLite. 유일한 원본
 proto/api/               [공개] HTTP API의 전송 타입(Go, 표준 라이브러리만) + 문서(OpenAPI). 클라이언트 앱과 CLI가 보는 유일한 것   ← sketch/records.go
+internal/towire/         domain → 전송 타입 변환 (순수)
+internal/control/        제어 루프: 일정 한 단계 → 러너에 알림 → 기한
 internal/api/            HTTP 핸들러, 토큰 → Principal (`Authenticate` 한 곳), SSE, 전송 타입 ↔ domain 변환(들어오는 요청은 여기서 검사)
 internal/runnerwire/     러너↔서버 메시지 타입 (비공개, 표준 라이브러리만)
 internal/gateway/        러너 WebSocket, 파드에서 온 메시지 검사, 이벤트 수신·중복 제거
@@ -63,6 +65,9 @@ charts/factory/          헬름 차트. 서버 설치, 한도, 하네스 등록 
 - `harness/pi` 는 어댑터 규격 문서(`proto/adapter/SPEC.md`, JSON Schema)만 본다. Go 패키지를 import 하지 않는다(Node로 짠다). `internal/*` 를 보면 "규격만으로 만들 수 있다"가 깨진다.
 - `cmd/factory`(CLI)는 `proto/api` 에 있는 것만 쓴다. `internal/*` 를 import 하면 문서와 실제 API가 어긋나도 모른다. 클라이언트 앱이 같은 문서로 만들어지므로 CLI가 그 문서의 첫 사용자다.
 - `proto/api` 는 아무것도 import 하지 않는다 (표준 라이브러리만). 닫힌 타입은 `"type"` 꼬리표가 붙은 납작한 구조체 하나로 적는다. `internal/domain` 에는 API용 JSON 태그와 `MarshalJSON` 이 없다. 둘 사이 변환은 `internal/api` 한 곳에만 있다. 이유: Go는 인터페이스 필드로 디코딩을 못 해서, domain 타입을 그대로 내보내면 그걸 담는 구조체마다 `UnmarshalJSON` 이 붙는다 (빌드 2단계에서 4번 반복됨).
+- `internal/towire` 는 표준 라이브러리, `internal/domain`, `proto/api` 만 import 한다.
+- `internal/control` 은 `internal/gateway` 와 `internal/api` 를 import 하지 않는다. 러너에 `turn`·`stop` 을 보내는 것은 `internal/control` 뿐이다.
+- Running 턴은 러너의 `turn_end` 나 pod run 종료로만 끝난다.
 - `internal/runnerwire` 는 아무것도 import 하지 않는다 (표준 라이브러리만). `internal/runner` 는 `internal/store`·`internal/gateway`·`internal/api` 를 import 하지 않는다.
 - WebSocket 라이브러리(`github.com/coder/websocket`)는 `internal/gateway` 만 import 한다. 러너가 접속하는 코드를 만들 때 `internal/runner` 까지 넓힌다.
 - `internal/compute` 만 Kubernetes 클라이언트를 import 한다.

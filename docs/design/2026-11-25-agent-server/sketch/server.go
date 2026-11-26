@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"factory/internal/domain"
+	"factory/internal/runnerwire"
 )
 
 // ---- Config: what the Helm chart values own ------------------------------------
@@ -384,12 +385,17 @@ type Store interface {
 // Gateway holds one outbound-from-pod WebSocket per running pod, agent pods
 // and keeper pods alike. The pod dials the server; the server never dials or
 // execs into pods.
+//
+// It decides nothing about turns: internal/control tells it what each runner
+// should be doing (Shared 2026-11-25-control-loop).
 type Gateway interface {
-	Connected(agent domain.AgentID) bool
-	// Dispatch sends the turn together with the agent's current model and
-	// instructions, read from the store at that moment.
-	Dispatch(ctx context.Context, agent domain.Agent, t domain.Turn) error
-	Abort(ctx context.Context, agent domain.AgentID, turn domain.TurnID) error
+	// Connected lists the pod runs whose runner is connected now. One
+	// connection per pod run; a new one replaces the old.
+	Connected() map[domain.PodRunID]domain.AgentID
+	// Tell makes want ("turn" or "stop") what that run's runner was last told.
+	// It sends only when that changes, a new connection has been told nothing,
+	// and it never waits for a slow runner.
+	Tell(run domain.PodRunID, want runnerwire.ToRunner)
 	// Deliver sends the login's current credential to an agent pod. Credentials
 	// are held in memory only: never in SQLite, never in a record. After a
 	// server restart the keepers publish again when their runners reconnect.
@@ -441,9 +447,9 @@ type Compute interface {
 
 // ---- The loop ------------------------------------------------------------------
 
-// Tick is the whole control loop: snapshot -> domain.Schedule -> apply.
-// It runs on a timer and on every wake-up (new turn, runner connect, turn end,
-// keeper publish, approval decided, config reload).
-func Tick(ctx context.Context, cfg Config, st Store, cp Compute, gw Gateway, now time.Time) error {
-	panic("not implemented")
-}
+// The loop is internal/control (Shared 2026-11-25-control-loop): Loop.Tick
+// runs Store.Schedule (domain.Schedule with the connections and limits filled
+// in), tells every connected runner its Running turn ("turn", or "stop" once
+// it is marked aborted), and ends the pod runs past a deadline. It runs on a
+// timer and on every wake-up (new turn, runner connect, turn end, keeper
+// publish, approval decided, config reload).
