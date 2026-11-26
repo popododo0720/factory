@@ -9,6 +9,7 @@ func TestObject(t *testing.T) {
 	for _, ok := range []string{
 		`{}`, ` {"a":1} `, `{"a":{"b":[{"c":1},{"c":2}]},"B":"x"}`, `{"a":"😀 é \\u0041"}`, `{"a":"é😀"}`,
 		`{"a":"\"\\"}`, `{"A":1,"a":2}`,
+		`{"a":{"b":[1e1000,-1e-1000,123456789012345678901234567890]}}`,
 	} {
 		if f, err := Object([]byte(ok)); err != nil || f == nil {
 			t.Errorf("%s: %v", ok, err)

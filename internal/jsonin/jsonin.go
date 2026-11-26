@@ -63,6 +63,7 @@ func Object(data []byte) (map[string]json.RawMessage, error) {
 // noDuplicateKeys walks a JSON value that is known to be well formed.
 func noDuplicateKeys(v json.RawMessage) error {
 	dec := json.NewDecoder(bytes.NewReader(v))
+	dec.UseNumber() // a number is not read as float64: 1e1000 is JSON, and fine here
 	var walk func() error
 	walk = func() error {
 		tok, err := dec.Token()

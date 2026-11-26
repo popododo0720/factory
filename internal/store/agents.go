@@ -131,9 +131,10 @@ var ErrRunLive = errors.New("store: the agent has a live pod run")
 // another one on the same file, waits at BEGIN):
 //
 //  1. load the world, as much of it as the rules read: every live agent
-//     with its id, parent and name only (for names, depth and children),
-//     and the agent on in full, deleted or not (the parent: what a child
-//     takes from it, or "parent_gone"); AlwaysOnPods = live agents that are
+//     with its id, parent and name only (for names, depth and children);
+//     the ancestors of on that are deleted, by id and parent (depth counts
+//     them); and the agent on in full, deleted or not (the parent: what a
+//     child takes from it, or "parent_gone"); AlwaysOnPods = live agents that are
 //     Standing{AlwaysOn}. Registered and Limits are left empty: decide fills
 //     them in. The rest of an agent (instructions above all) is not read
 //     under the write lock. When approvals come, Approver reads ancestors'
@@ -188,6 +189,38 @@ func (s *Store) Spawn(ctx context.Context, now time.Time, on domain.AgentID,
 	}
 	rows.Close()
 	if on != "" {
+		// The ancestors of on, deleted or not: a deleted one still counts
+		// for depth. Id and parent only, deleted_at marked: names and
+		// children count live agents alone.
+		rows, err := tx.QueryContext(ctx, `WITH RECURSIVE up(id) AS (
+				SELECT parent FROM agents WHERE id = ? AND parent IS NOT NULL
+				UNION SELECT a.parent FROM agents a JOIN up ON a.id = up.id WHERE a.parent IS NOT NULL)
+			SELECT a.id, a.parent, a.deleted_at FROM agents a JOIN up ON a.id = up.id WHERE a.deleted_at IS NOT NULL`, string(on))
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				a       domain.Agent
+				parent  sql.NullString
+				deleted int64
+			)
+			if err := rows.Scan(&a.ID, &parent, &deleted); err != nil {
+				return nil, err
+			}
+			if parent.Valid {
+				p := domain.AgentID(parent.String)
+				a.Parent = &p
+			}
+			at := time.Unix(0, deleted).UTC()
+			a.DeletedAt = &at
+			w.Agents[a.ID] = a
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		rows.Close()
 		a, err := scanAgent(tx.QueryRowContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE id = ?`, string(on)))
 		switch {
 		case err == nil:

@@ -78,6 +78,44 @@ func TestSpawnShowsTheWorld(t *testing.T) {
 	}
 }
 
+// Deleted ancestors still count for depth: root -> deleted mid -> deleted
+// mid2 -> live parent, and maxDepth 3 refuses a child of that parent.
+func TestDeletedAncestorCountsForDepth(t *testing.T) {
+	s := newStore(t)
+	var parent *domain.AgentID
+	for _, id := range []domain.AgentID{"ag_root", "ag_mid", "ag_mid2", "ag_p"} {
+		a := agent(id)
+		a.Name, a.Parent, a.Lifetime = string(id), parent, domain.Standing{Pod: domain.OnDemand}
+		if err := createAgent(s, a, created); err != nil {
+			t.Fatal(err)
+		}
+		parent = &a.ID
+	}
+	if _, err := s.db.Exec(`UPDATE agents SET deleted_at = 1 WHERE id IN ('ag_mid', 'ag_mid2')`); err != nil {
+		t.Fatal(err)
+	}
+	l := lim
+	l.MaxDepth = 3
+	p := domain.AgentID("ag_p")
+	req := domain.SpawnRequest{Parent: &p, Name: "x", Lifetime: domain.Standing{Pod: domain.OnDemand}}
+	d, err := s.Spawn(ctx, t0, p, decideWith(human, req, "ag_x", l))
+	if r, ok := d.(domain.SpawnRefused); err != nil || !ok || r.Why != domain.RefuseDepthLimit {
+		t.Errorf("%#v, %v", d, err)
+	}
+	// The deleted mid is in the world, marked deleted, and is no live name.
+	var seen domain.World
+	s.Spawn(ctx, t0, p, func(w domain.World) (domain.SpawnDecision, json.RawMessage, error) {
+		seen = w
+		return nil, nil, errors.New("stop")
+	})
+	if m, ok := seen.Agents["ag_mid"]; !ok || m.DeletedAt == nil || *m.Parent != "ag_root" || seen.Tree.Depth("ag_p") != 3 {
+		t.Errorf("world %+v", seen.Agents)
+	}
+	if n := count(t, s, "agents"); n != 4 {
+		t.Errorf("%d agents", n)
+	}
+}
+
 // A refusal stores its record and no agent; the record is on `on` only when
 // that agent exists.
 func TestSpawnRefusedRecordsOnly(t *testing.T) {

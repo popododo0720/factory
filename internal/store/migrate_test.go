@@ -196,6 +196,24 @@ func TestNameMigrationOnDuplicates(t *testing.T) {
 	}
 }
 
+// A migration that fails on anything but a unique constraint gets no hint:
+// here the index of migration 2 is already there, with no duplicate names.
+func TestNoHintForOtherFailures(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(migrations[0] + migrations[1] + `PRAGMA user_version = 1;`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	_, err = Open(ctx, path)
+	if err == nil || !strings.Contains(err.Error(), "schema version 2") || strings.Contains(err.Error(), "share a parent and a name") {
+		t.Errorf("open: %v", err)
+	}
+}
+
 // Processes that open a new database at once (serve, and pair beside it)
 // each open it, and it is migrated once. Repeated, as the race is narrow.
 func TestConcurrentOpens(t *testing.T) {

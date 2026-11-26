@@ -368,3 +368,14 @@ func TestBodyShapeIsNotAWrongCode(t *testing.T) {
 	}
 	c.pair(p.Code, "laptop") // not locked, and the code is still there
 }
+
+// Unknown fields are ignored whatever JSON they hold: a newer client may
+// send a number no float64 holds.
+func TestUnknownFieldsMayHoldAnyJSON(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	p, _ := f.svc.NewLocalPairing(ctx)
+	var out wire.Paired
+	read(t, c.do("POST", "/api/v1/pair", `{"code":"`+p.Code+`","name":"laptop","future":{"nested":[1e1000,-1e-1000,123456789012345678901234567890]}}`),
+		http.StatusCreated, &out)
+}
