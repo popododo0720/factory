@@ -439,6 +439,22 @@ func (s *Store) StartPodRun(ctx context.Context, agent domain.AgentID, run domai
 // stopped during the turn"}. The run's records stop at once (ErrRunEnded),
 // so none of that turn comes after its end.
 func (s *Store) EndPodRun(ctx context.Context, run domain.PodRunID, now time.Time, payload json.RawMessage) error {
+	return s.endPodRun(ctx, run, "", now, payload)
+}
+
+// EndAbortedPodRun is EndPodRun for the abort deadline: it ends the run only
+// while turn is its agent's Running turn and an abort of it was asked for,
+// checked in the same transaction. Otherwise (the turn has ended, say by a
+// turn_end that came first) it changes nothing and writes nothing.
+func (s *Store) EndAbortedPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, now time.Time, payload json.RawMessage) error {
+	if turn == "" {
+		return errors.New("store: no turn")
+	}
+	return s.endPodRun(ctx, run, turn, now, payload)
+}
+
+// endPodRun: turn "" ends the run whatever it runs.
+func (s *Store) endPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, now time.Time, payload json.RawMessage) error {
 	if !storable(now) {
 		return errTime
 	}
@@ -457,6 +473,12 @@ func (s *Store) EndPodRun(ctx context.Context, run domain.PodRunID, now time.Tim
 	}
 	if err != nil || ended.Valid {
 		return err
+	}
+	if turn != "" {
+		t, abort, err := runningTurn(ctx, tx, domain.AgentID(agent))
+		if err != nil || t == nil || t.ID != turn || !abort {
+			return err
+		}
 	}
 	if err := endRun(ctx, tx, domain.AgentID(agent), run, now, payload, "the pod stopped during the turn"); err != nil {
 		return err

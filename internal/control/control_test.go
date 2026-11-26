@@ -23,10 +23,12 @@ var (
 	limits = domain.Limits{MaxDepth: 3, MaxChildren: 5, MaxRunningPods: 4, MaxAlwaysOnPods: 1, SleepAfterIdle: time.Hour}
 )
 
-// runners is a gateway: the connected runs, and every Tell in order.
+// runners is a gateway: the connected runs, and every Tell in order. When
+// then is set, the runs change to it right after the next Connected.
 type runners struct {
 	mu    sync.Mutex
 	conn  map[domain.PodRunID]domain.AgentID
+	then  map[domain.PodRunID]domain.AgentID
 	told  []string
 	calls int
 }
@@ -38,6 +40,9 @@ func (r *runners) Connected() map[domain.PodRunID]domain.AgentID {
 	out := map[domain.PodRunID]domain.AgentID{}
 	for k, v := range r.conn {
 		out[k] = v
+	}
+	if r.then != nil {
+		r.conn, r.then = r.then, nil
 	}
 	return out
 }
@@ -64,9 +69,13 @@ type pods struct {
 	ended []string
 }
 
-func (p *pods) EndPodRun(ctx context.Context, run domain.PodRunID, reason string) error {
+func (p *pods) EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error {
 	p.ended = append(p.ended, string(run)+" "+reason)
-	return p.st.EndPodRun(ctx, run, *p.now, json.RawMessage(fmt.Sprintf(`{"pod_run":%q,"reason":%q}`, run, reason)))
+	payload := json.RawMessage(fmt.Sprintf(`{"pod_run":%q,"reason":%q}`, run, reason))
+	if turn != "" {
+		return p.st.EndAbortedPodRun(ctx, run, turn, *p.now, payload)
+	}
+	return p.st.EndPodRun(ctx, run, *p.now, payload)
 }
 
 // fixture: agent ag_1 (model m, instructions be brief) with live run pr_1
@@ -367,6 +376,82 @@ func TestRunningTurnsFail(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 	told(t, f.rn)
+}
+
+// A runner that comes back while the pass runs, after the loop read the
+// connections, is not ended as lost: the loop asks again before it ends one.
+func TestLostRunCameBack(t *testing.T) {
+	f := newFixture(t)
+	f.tick(t)
+	f.rn.take()
+	f.rn.conn = nil
+	f.now = f.now.Add(DefaultLostAfter)
+	f.rn.then = map[domain.PodRunID]domain.AgentID{"pr_1": "ag_1"}
+	f.tick(t)
+	if len(f.pods.ended) != 0 {
+		t.Fatalf("ended %v", f.pods.ended)
+	}
+	if !f.loop.lastSeen["pr_1"].Equal(f.now) {
+		t.Errorf("seen %v, want %v", f.loop.lastSeen["pr_1"], f.now)
+	}
+	f.tick(t)
+	told(t, f.rn, turn1)
+}
+
+// A connection seen in a pass counts even when that pass cannot read the
+// running turns.
+func TestSeenWhenRunningTurnsFail(t *testing.T) {
+	f := newFixture(t)
+	f.rn.conn = nil
+	f.tick(t) // first sight
+	f.now = f.now.Add(DefaultLostAfter - time.Second)
+	f.rn.conn = map[domain.PodRunID]domain.AgentID{"pr_1": "ag_1"}
+	f.loop.st = blind{f.st}
+	if err := f.loop.Tick(ctx); err == nil {
+		t.Fatal("no error")
+	}
+	f.loop.st = f.st
+	f.rn.conn = nil
+	f.now = f.now.Add(2 * time.Second)
+	f.tick(t)
+	if len(f.pods.ended) != 0 {
+		t.Errorf("ended %v", f.pods.ended)
+	}
+}
+
+// racing runs after right after RunningTurns has read.
+type racing struct {
+	*store.Store
+	after func()
+}
+
+func (r racing) RunningTurns(ctx context.Context) (map[domain.PodRunID]store.RunningTurn, error) {
+	m, err := r.Store.RunningTurns(ctx)
+	r.after()
+	return m, err
+}
+
+// The abort deadline loses to a turn_end that commits after the loop read
+// the turn as running: the run lives on.
+func TestAbortGraceLosesToTurnEnd(t *testing.T) {
+	f := newFixture(t)
+	f.tick(t)
+	if _, err := f.st.AbortTurn(ctx, "tu_1", f.now, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(DefaultAbortGrace)
+	f.loop.st = racing{f.st, func() { f.turnEnd(t, 1, "tu_1", "aborted") }}
+	f.tick(t)
+	if n := f.records(t, "pod_stopped"); n != 0 {
+		t.Errorf("%d pod_stopped", n)
+	}
+	if st, ok := f.state(t, "tu_1").(domain.Done); !ok || st.Outcome != domain.Aborted {
+		t.Errorf("tu_1 %+v", f.state(t, "tu_1"))
+	}
+	f.loop.st = f.st
+	f.rn.take()
+	f.tick(t)
+	told(t, f.rn, turn2) // the same run goes on
 }
 
 // Run passes on every Wake, and Wake never blocks.

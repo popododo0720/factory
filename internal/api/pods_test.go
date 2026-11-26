@@ -225,7 +225,7 @@ func TestTokenKindsNeverMeet(t *testing.T) {
 }
 
 // EndPodRun ends the run with a pod_stopped saying why; again, nothing; an
-// unknown run is not found.
+// unknown run is not found. With a turn that is not running, nothing.
 func TestEndPodRun(t *testing.T) {
 	f := newFixture(t)
 	f.agent(t, "ag_lead")
@@ -233,7 +233,14 @@ func TestEndPodRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.svc.EndPodRun(ctx, run, "crashed"); err != nil {
+	before := len(f.records(t))
+	if err := f.svc.EndPodRun(ctx, run, "tu_none", "abort_grace"); err != nil || len(f.records(t)) != before {
+		t.Errorf("for a turn that is not running: %v", err)
+	}
+	if _, _, err := f.svc.PodOf(ctx, token); err != nil {
+		t.Errorf("for a turn that is not running, the token: %v", err)
+	}
+	if err := f.svc.EndPodRun(ctx, run, "", "crashed"); err != nil {
 		t.Fatal(err)
 	}
 	evs := f.records(t)
@@ -246,10 +253,10 @@ func TestEndPodRun(t *testing.T) {
 	if _, _, err := f.svc.PodOf(ctx, token); code(t, err) != wire.ErrUnauthenticated {
 		t.Errorf("ended run's token: %v", err)
 	}
-	if err := f.svc.EndPodRun(ctx, run, "crashed"); err != nil || len(f.records(t)) != len(evs) {
+	if err := f.svc.EndPodRun(ctx, run, "", "crashed"); err != nil || len(f.records(t)) != len(evs) {
 		t.Errorf("again: %v", err)
 	}
-	if err := f.svc.EndPodRun(ctx, "pr_nope", "crashed"); code(t, err) != wire.ErrNotFound {
+	if err := f.svc.EndPodRun(ctx, "pr_nope", "", "crashed"); code(t, err) != wire.ErrNotFound {
 		t.Errorf("unknown run: %v", err)
 	}
 }

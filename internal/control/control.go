@@ -66,12 +66,20 @@ type Runners interface {
 	// Tell makes want the state the runner of that run was last told. It
 	// never blocks and sends nothing when that connection was already told
 	// the same. A new connection has been told nothing.
+	//
+	// What the loop read may be stale by the time it tells: another process
+	// (`factoryd pod-run`) can end the run in between. So Tell must never
+	// write to the connection of a run that has ended: the gateway checks
+	// the run's token right before each write and closes the connection
+	// instead.
 	Tell(run domain.PodRunID, want runnerwire.ToRunner)
 }
 
 // Pods ends a pod run, its Running turn with it (api.Service.EndPodRun).
+// With a turn, only while that turn is still the run's Running turn with an
+// abort asked for, checked in the ending transaction.
 type Pods interface {
-	EndPodRun(ctx context.Context, run domain.PodRunID, reason string) error
+	EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error
 }
 
 type Config struct {
@@ -170,10 +178,6 @@ func (l *Loop) Tick(ctx context.Context) error {
 			live[run] = true
 		}
 	}
-	running, err := l.st.RunningTurns(ctx)
-	if err != nil {
-		return errors.Join(schedErr, fmt.Errorf("control: running turns: %w", err))
-	}
 	for run := range l.lastSeen {
 		if !live[run] {
 			delete(l.lastSeen, run)
@@ -184,9 +188,30 @@ func (l *Loop) Tick(ctx context.Context) error {
 			l.lastSeen[run] = now
 		}
 	}
+	running, err := l.st.RunningTurns(ctx)
+	if err != nil {
+		return errors.Join(schedErr, fmt.Errorf("control: running turns: %w", err))
+	}
 	errs := []error{schedErr}
+	var fresh map[domain.PodRunID]domain.AgentID // read again only when a run is lost
 	for run, why := range overdue(now, l.lastSeen, running, l.cfg) {
-		if err := l.pods.EndPodRun(ctx, run, why); err != nil {
+		var turn domain.TurnID
+		switch why {
+		case ReasonLost:
+			// conn was read before Schedule; its runner may have come back
+			// since. A runner that comes back after this check finds its
+			// token dead (401) and stops.
+			if fresh == nil {
+				fresh = l.rn.Connected()
+			}
+			if _, ok := fresh[run]; ok {
+				l.lastSeen[run] = now
+				continue
+			}
+		case ReasonAbortGrace:
+			turn = running[run].Turn.ID // its turn_end may commit first
+		}
+		if err := l.pods.EndPodRun(ctx, run, turn, why); err != nil {
 			errs = append(errs, fmt.Errorf("control: end pod run %s (%s): %w", run, why, err))
 			continue
 		}

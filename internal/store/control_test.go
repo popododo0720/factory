@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -592,6 +593,52 @@ func TestEndPodRunEndsTheTurn(t *testing.T) {
 	s := world(t)
 	if err := s.EndPodRun(ctx, "pr_1", t0, started); err != nil || state(t, s, "tu_1") != domain.TurnState(domain.Queued{}) {
 		t.Errorf("%v", err)
+	}
+}
+
+// The abort deadline's end checks, in its transaction, that the turn it
+// was decided for is still running with an abort asked for: a turn_end that
+// commits first wins, and the run lives on.
+func TestEndAbortedPodRun(t *testing.T) {
+	s, t1, _ := running(t)
+	t2 := t1.Add(time.Minute)
+	untouched := func(name string, turn domain.TurnID, want domain.TurnState) {
+		t.Helper()
+		before := len(all(t, s))
+		if err := s.EndAbortedPodRun(ctx, "pr_1", turn, t2, started); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if n := len(all(t, s)) - before; n != 0 || state(t, s, "tu_1") != want {
+			t.Errorf("%s: %d records, tu_1 %+v", name, n, state(t, s, "tu_1"))
+		}
+	}
+	runningState := state(t, s, "tu_1")
+	untouched("no abort asked", "tu_1", runningState)
+	if _, err := s.AbortTurn(ctx, "tu_1", t1, asked); err != nil {
+		t.Fatal(err)
+	}
+	untouched("another turn", "tu_2", runningState)
+	if err := s.EndAbortedPodRun(ctx, "pr_1", "", t2, started); err == nil {
+		t.Error("no turn: ended")
+	}
+	if err := s.EndAbortedPodRun(ctx, "pr_1", "tu_1", t2, started); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Done{Outcome: domain.Aborted, EndedAt: t2}) {
+		t.Errorf("%+v", st)
+	}
+
+	// The turn_end came first.
+	s, t1, _ = running(t)
+	s.AbortTurn(ctx, "tu_1", t1, asked)
+	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{
+		adapterRec(1, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"aborted"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	untouched("after its turn_end", "tu_1", state(t, s, "tu_1"))
+	var ended sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT ended_at FROM pod_runs WHERE id = 'pr_1'`).Scan(&ended); err != nil || ended.Valid {
+		t.Errorf("pr_1 ended: %v %v", ended, err)
 	}
 }
 

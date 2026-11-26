@@ -77,15 +77,22 @@ func (s *Service) PodOf(ctx context.Context, bearer string) (domain.AgentID, dom
 }
 
 // EndPodRun ends a pod run and the agent's Running turn with it, writing
-// pod_stopped with the reason. Ending a run that has ended does nothing;
-// an unknown run is ErrNotFound. The control loop's deadlines call it, and
-// `factoryd pod-run` before it starts the agent's next run.
-func (s *Service) EndPodRun(ctx context.Context, run domain.PodRunID, reason string) error {
+// pod_stopped with the reason. With a turn, only while that turn is the
+// run's Running turn and its abort was asked for (the abort deadline: a
+// turn_end that commits first wins); otherwise nothing changes. Ending a run
+// that has ended does nothing; an unknown run is ErrNotFound. The control
+// loop's deadlines call it, and `factoryd pod-run` before it starts the
+// agent's next run.
+func (s *Service) EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error {
 	payload, err := json.Marshal(wire.PodStoppedPayload{PodRun: string(run), Reason: reason})
 	if err != nil {
 		return err
 	}
-	err = s.st.EndPodRun(ctx, run, s.now(), payload)
+	if turn == "" {
+		err = s.st.EndPodRun(ctx, run, s.now(), payload)
+	} else {
+		err = s.st.EndAbortedPodRun(ctx, run, turn, s.now(), payload)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return refuse(wire.ErrNotFound, "no such pod run")
 	}
