@@ -72,3 +72,9 @@ func optTurn(id *domain.TurnID) *string {
 	s := string(*id)
 	return &s
 }
+
+// Record is a stored record as Stream and Follow send it.
+func Record(e domain.Event) wire.Record {
+	return wire.Record{ID: e.ID, Agent: string(e.Agent), Turn: string(e.Turn), Source: string(e.Source), PodRun: string(e.PodRun),
+		Seq: e.Seq, At: e.At.UTC(), Type: e.Type, Payload: e.Payload}
+}
