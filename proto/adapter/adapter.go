@@ -180,6 +180,10 @@ type BlobFile struct {
 	MediaType string `json:"media_type"`
 }
 
+// MaxBlobBytes is the largest file a blob reference may name (SPEC.md
+// section 5). The server refuses a larger upload.
+const MaxBlobBytes = 64 << 20
+
 // ---- Keeper (only for a harness with a login block) ------------------------------
 
 // KeeperLine is one line a keeper prints to stdout. See SPEC.md.
