@@ -1,0 +1,74 @@
+// Package towire turns domain values into proto/api wire values. Pure, and
+// a leaf: it imports only the standard library, internal/domain and
+// proto/api (internal/archtest).
+//
+// It exists because the store writes records of its own (turn_input and
+// turn_state, inside transactions no code of internal/api takes part in),
+// and internal/api imports the store, so the conversion cannot live there.
+// Outbound conversion (domain -> wire) is here, once; inbound conversion,
+// with the request checks, stays in internal/api (Shared
+// 2026-11-25-control-loop, question 1).
+package towire
+
+import (
+	"fmt"
+
+	"github.com/popododo0720/factory/internal/domain"
+	wire "github.com/popododo0720/factory/proto/api"
+)
+
+// Principal: the zero Principal (nobody) becomes the zero wire Principal.
+func Principal(p domain.Principal) wire.Principal {
+	if dev, ok := p.Device(); ok {
+		return wire.Principal{Type: wire.PrincipalUser, Device: string(dev)}
+	}
+	if ag, ok := p.Agent(); ok {
+		return wire.Principal{Type: wire.PrincipalAgent, Agent: string(ag)}
+	}
+	if p.IsSystem() {
+		return wire.Principal{Type: wire.PrincipalSystem}
+	}
+	return wire.Principal{}
+}
+
+// TurnState fails only for a state that is not one of the three (nil, or a
+// pointer to one): a bug of the caller, never written.
+func TurnState(s domain.TurnState) (wire.TurnState, error) {
+	switch s := s.(type) {
+	case domain.Queued:
+		r := string(s.Reason)
+		return wire.TurnState{Type: wire.TurnQueued, Reason: &r}, nil
+	case domain.Running:
+		at := s.StartedAt.UTC()
+		return wire.TurnState{Type: wire.TurnRunning, StartedAt: &at}, nil
+	case domain.Done:
+		text, e, at := s.FinalText, s.Error, s.EndedAt.UTC()
+		return wire.TurnState{Type: wire.TurnDone, Outcome: string(s.Outcome), FinalText: &text, Error: &e, EndedAt: &at}, nil
+	}
+	return wire.TurnState{}, fmt.Errorf("towire: %T is not a turn state", s)
+}
+
+// Turn: see TurnState for the error.
+func Turn(t domain.Turn) (wire.Turn, error) {
+	st, err := TurnState(t.State)
+	if err != nil {
+		return wire.Turn{}, err
+	}
+	return wire.Turn{
+		ID: string(t.ID), Session: string(t.Session), Agent: string(t.Agent), From: Principal(t.From),
+		ParentTurn: optTurn(t.ParentTurn), Input: t.Input, State: st, CreatedAt: t.CreatedAt.UTC(),
+	}, nil
+}
+
+// TurnInput is the payload of the turn_input record of t.
+func TurnInput(t domain.Turn) wire.TurnInputPayload {
+	return wire.TurnInputPayload{From: Principal(t.From), ParentTurn: optTurn(t.ParentTurn), Session: string(t.Session), Input: t.Input}
+}
+
+func optTurn(id *domain.TurnID) *string {
+	if id == nil {
+		return nil
+	}
+	s := string(*id)
+	return &s
+}

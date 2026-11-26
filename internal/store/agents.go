@@ -117,6 +117,34 @@ const agentNamesSchema = `
 CREATE UNIQUE INDEX agents_live_name ON agents (COALESCE(parent, ''), name) WHERE deleted_at IS NULL;
 `
 
+// turnStatesSchema is migration 3 (Shared 2026-11-25-control-loop): what the
+// schema holds of "a turn's state changes only by the store's steps".
+//
+//   - an agent runs one turn at a time;
+//   - a done turn does not change, and no turn is ever deleted;
+//   - abort_at: an abort was asked for a running turn and its runner has
+//     not ended it yet. Only a running turn has one.
+//
+// These hold for the plain INSERT and UPDATE the store writes. INSERT OR
+// REPLACE and UPDATE OR REPLACE get around a unique index and the triggers;
+// the store never writes them. The state columns are written by setTurnState
+// alone.
+const turnStatesSchema = `
+CREATE UNIQUE INDEX turns_running ON turns (agent) WHERE state = 'running';
+CREATE INDEX sessions_newest ON sessions (agent, created_at);
+CREATE TRIGGER turns_done_final BEFORE UPDATE ON turns WHEN OLD.state = 'done'
+	BEGIN SELECT RAISE(ABORT, 'a done turn does not change'); END;
+CREATE TRIGGER turns_no_delete BEFORE DELETE ON turns
+	BEGIN SELECT RAISE(ABORT, 'turns are never deleted'); END;
+ALTER TABLE turns ADD COLUMN abort_at INTEGER CHECK (abort_at IS NULL OR state = 'running');
+`
+
+// turnStatesHint: a database from before migration 3 may hold two running
+// turns of one agent (no factoryd wrote a turn then, but SQL can).
+const turnStatesHint = `; an agent has two running turns. Find them with
+  SELECT agent, group_concat(id) FROM turns WHERE state = 'running' GROUP BY agent HAVING COUNT(*) > 1;
+end all but one (UPDATE turns SET state = 'done', started_at = NULL, outcome = 'failed', final_text = '', error = 'two running turns', ended_at = <unix ns> WHERE id = '<id>';) and start again`
+
 // agentNamesHint: a database from before migration 2 may hold two live agents
 // with one parent and one name (no factoryd wrote one, but SQL can).
 const agentNamesHint = `; two live agents share a parent and a name. Find them with

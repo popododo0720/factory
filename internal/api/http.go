@@ -19,6 +19,7 @@ import (
 
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/jsonin"
+	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -43,6 +44,8 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/devices/{id}", h.method(http.MethodDelete, h.revokeDevice))
 	mux.HandleFunc("/api/v1/agents", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.listAgents, http.MethodPost: h.spawn}))
 	mux.HandleFunc("/api/v1/agents/{id}", h.method(http.MethodGet, h.getAgent))
+	mux.HandleFunc("/api/v1/agents/{id}/turns", h.method(http.MethodPost, h.send))
+	mux.HandleFunc("/api/v1/turns/{id}", h.method(http.MethodGet, h.getTurn))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
 	})
@@ -231,6 +234,59 @@ func (h *handler) getAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, wireAgent(a))
+}
+
+func (h *handler) send(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	if err := humanOnly(by); err != nil { // a pod token is forbidden whatever its body
+		writeError(w, r, err)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
+		return
+	}
+	ref, input, key, err := sendRequestFrom(body)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	t, created, err := h.svc.Send(r.Context(), by, domain.AgentID(r.PathValue("id")), ref, input, key)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	status := http.StatusOK // a repeat of the key: the first turn
+	if created {
+		status = http.StatusCreated
+	}
+	writeTurn(w, r, status, t)
+}
+
+func (h *handler) getTurn(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	t, err := h.svc.Turn(r.Context(), by, domain.TurnID(r.PathValue("id")))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeTurn(w, r, http.StatusOK, t)
+}
+
+func writeTurn(w http.ResponseWriter, r *http.Request, status int, t domain.Turn) {
+	wt, err := towire.Turn(t)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, status, wt)
 }
 
 func wireDevice(d domain.Device) wire.Device {

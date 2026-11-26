@@ -23,6 +23,7 @@ import (
 
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/store"
+	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -58,6 +59,10 @@ type Store interface {
 	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
 	StartPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage) error
 	PodRunByTokenHash(ctx context.Context, tokenHash []byte) (domain.AgentID, domain.PodRunID, error)
+
+	CreateTurn(ctx context.Context, now time.Time, n store.NewTurn,
+		prepare func(target domain.Agent, t domain.Turn) (json.RawMessage, error)) (domain.Turn, bool, error)
+	Turn(ctx context.Context, id domain.TurnID) (domain.Turn, error)
 }
 
 var _ Store = (*store.Store)(nil)
@@ -209,7 +214,7 @@ func (s *Service) Pair(ctx context.Context, code, deviceName string) (domain.Dev
 	err = s.st.PairDevice(ctx, hashOf(norm), now, dev, hashOf(token), func(issuedBy domain.DeviceID) (json.RawMessage, error) {
 		p := wire.DevicePairedPayload{Device: string(dev.ID), Name: dev.Name}
 		if issuedBy != "" {
-			by := wirePrincipal(domain.UserPrincipal(issuedBy))
+			by := towire.Principal(domain.UserPrincipal(issuedBy))
 			p.By = &by
 		}
 		return json.Marshal(p)
@@ -248,7 +253,7 @@ func (s *Service) RevokeDevice(ctx context.Context, by domain.Principal, id doma
 	if _, err := human(by); err != nil {
 		return err
 	}
-	payload, err := json.Marshal(wire.DeviceRevokedPayload{Device: string(id), By: wirePrincipal(by)})
+	payload, err := json.Marshal(wire.DeviceRevokedPayload{Device: string(id), By: towire.Principal(by)})
 	if err != nil {
 		return err
 	}
@@ -278,20 +283,6 @@ func checkDeviceName(name string) (string, error) {
 		return "", refuse(wire.ErrInvalid, fmt.Sprintf("name: 1 to %d characters, no control characters", maxDeviceName))
 	}
 	return name, nil
-}
-
-// wirePrincipal converts for record payloads and responses.
-func wirePrincipal(p domain.Principal) wire.Principal {
-	if dev, ok := p.Device(); ok {
-		return wire.Principal{Type: wire.PrincipalUser, Device: string(dev)}
-	}
-	if ag, ok := p.Agent(); ok {
-		return wire.Principal{Type: wire.PrincipalAgent, Agent: string(ag)}
-	}
-	if p.IsSystem() {
-		return wire.Principal{Type: wire.PrincipalSystem}
-	}
-	return wire.Principal{}
 }
 
 // ---- Codes, tokens, hashes ---------------------------------------------------------

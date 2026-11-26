@@ -196,6 +196,50 @@ func TestNameMigrationOnDuplicates(t *testing.T) {
 	}
 }
 
+// Migration 3 on a database with two running turns of one agent fails with
+// what to do, and leaves the turns and version 2 as they were.
+func TestTurnMigrationOnTwoRunning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(migrations[0] + migrations[1] + `PRAGMA user_version = 2;
+		INSERT INTO agents (id, name, harness, model, instructions, lifetime, pod_mode, secret_refs, login_group, spawn_disposable, spawn_standing, created_at)
+			VALUES ('ag_1', 'lead', 'pi', 'm', '', 'standing', 'always', '[]', '', 'no', 'no', 1);
+		INSERT INTO sessions (id, agent, title, created_at) VALUES ('se_1', 'ag_1', '', 1);
+		INSERT INTO turns (id, session, agent, from_kind, from_id, send_key, input, state, started_at, created_at) VALUES
+			('tu_1', 'se_1', 'ag_1', 'system', '', '', 'x', 'running', 5, 1),
+			('tu_2', 'se_1', 'ag_1', 'system', '', '', 'x', 'running', 5, 1);`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if _, err := Open(ctx, path); err == nil || !strings.Contains(err.Error(), "schema version 3") || !strings.Contains(err.Error(), "two running turns") {
+		t.Fatalf("open: %v", err)
+	}
+	db, _ = sql.Open("sqlite", path)
+	var n int
+	db.QueryRow(`SELECT COUNT(*) FROM turns WHERE state = 'running'`).Scan(&n)
+	db.Close()
+	if n != 2 || userVersion(t, path) != 2 {
+		t.Errorf("%d running, version %d", n, userVersion(t, path))
+	}
+	// Ended as the error says, it migrates.
+	db, _ = sql.Open("sqlite", path)
+	if _, err := db.Exec(`UPDATE turns SET state = 'done', started_at = NULL, outcome = 'failed', final_text = '', error = 'two running turns', ended_at = 9 WHERE id = 'tu_2'`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if v := userVersion(t, path); v != len(migrations) {
+		t.Errorf("version %d", v)
+	}
+}
+
 // A migration that fails on anything but a unique constraint gets no hint:
 // here the index of migration 2 is already there, with no duplicate names.
 func TestNoHintForOtherFailures(t *testing.T) {

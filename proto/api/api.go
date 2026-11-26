@@ -179,6 +179,78 @@ type SpawnRequest struct {
 	Spawn        *SpawnPolicy `json:"spawn,omitempty"`
 }
 
+// ---- Turns -------------------------------------------------------------------------
+//
+//	POST /api/v1/agents/{id}/turns   SendRequest -> Turn   201 new, 200 a repeat of the key
+//	GET  /api/v1/turns/{id}          Turn
+//
+// The human only, for now. A Send returns at once; the turn waits queued
+// until the agent's pod runs it. Refusals: no such agent, or a session
+// that is not the agent's, 404; 409 refused with reason agent_deleted,
+// one_task_target, or key_reused (the key was used for another agent or
+// another input).
+
+// SessionRef is closed: {"type":"current"} (the agent's newest
+// conversation, a new one if it has none), {"type":"new"}, or
+// {"type":"this","id":"se_…"}.
+type SessionRef struct {
+	Type string `json:"type"` // SessionCurrent | SessionNew | SessionThis
+	ID   string `json:"id,omitempty"`
+}
+
+const (
+	SessionCurrent = "current"
+	SessionNew     = "new"
+	SessionThis    = "this"
+)
+
+// SendRequest is the body of POST /api/v1/agents/{id}/turns.
+type SendRequest struct {
+	Session *SessionRef `json:"session,omitempty"` // absent = current
+	Input   string      `json:"input"`             // not empty; taken as it is
+	// Key, when set, makes a resend safe: the same key from the same device
+	// answers with the turn it made, in its own session; Session is then not
+	// looked at. Like an id: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+	Key string `json:"key,omitempty"`
+}
+
+// TurnState is closed:
+//
+//	{"type":"queued","reason":""|"pod_starting"|"login_not_ready"|"capacity"}
+//	{"type":"running","started_at":"…"}
+//	{"type":"done","outcome":"completed"|"aborted"|"failed","final_text":"…","error":"…","ended_at":"…"}
+//
+// A queued turn always carries reason; "" is a reason (not looked at yet).
+// A done turn always carries final_text and error, "" when there is none.
+type TurnState struct {
+	Type      string     `json:"type"` // TurnQueued | TurnRunning | TurnDone
+	Reason    *string    `json:"reason,omitempty"`
+	StartedAt *time.Time `json:"started_at,omitempty"`
+	Outcome   string     `json:"outcome,omitempty"`
+	FinalText *string    `json:"final_text,omitempty"`
+	Error     *string    `json:"error,omitempty"`
+	EndedAt   *time.Time `json:"ended_at,omitempty"`
+}
+
+const (
+	TurnQueued  = "queued"
+	TurnRunning = "running"
+	TurnDone    = "done"
+)
+
+// Turn is one message to an agent and everything the agent does until it
+// stops.
+type Turn struct {
+	ID         string    `json:"id"` // "tu_…"
+	Session    string    `json:"session"`
+	Agent      string    `json:"agent"`
+	From       Principal `json:"from"`
+	ParentTurn *string   `json:"parent_turn,omitempty"` // when from is an agent: its running turn
+	Input      string    `json:"input"`
+	State      TurnState `json:"state"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
 // ---- Record payloads ---------------------------------------------------------------
 
 // Server record types this part writes. Their payloads follow.
@@ -188,7 +260,27 @@ const (
 	RecordPodStarted    = "pod_started"
 	RecordAgentCreated  = "agent_created"
 	RecordSpawnRefused  = "spawn_refused"
+	RecordTurnInput     = "turn_input"
+	RecordTurnState     = "turn_state"
 )
+
+// TurnInputPayload is the payload of turn_input, written when a turn is
+// made. The record's agent and turn are the turn's. The model and the
+// instructions the turn ran with are not here: they are read when the turn
+// is sent to the pod, and the adapter's context record has them.
+type TurnInputPayload struct {
+	From       Principal `json:"from"`
+	ParentTurn *string   `json:"parent_turn,omitempty"`
+	Session    string    `json:"session"`
+	Input      string    `json:"input"`
+}
+
+// TurnStatePayload is the payload of turn_state, written on every change of
+// a turn's state, the first one included. The record's agent and turn are
+// the turn's; its time is the server's clock.
+type TurnStatePayload struct {
+	State TurnState `json:"state"`
+}
 
 // AgentCreatedPayload is the payload of agent_created. The record's agent is
 // the new agent.

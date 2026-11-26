@@ -12,6 +12,7 @@ import (
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/jsonin"
 	"github.com/popododo0720/factory/internal/store"
+	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -52,10 +53,10 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 		switch d := domain.DecideSpawn(by, req, w).(type) {
 		case domain.SpawnAllowed:
 			d.Resolved.ID, d.Resolved.CreatedAt = id, now
-			p, err := json.Marshal(wire.AgentCreatedPayload{By: wirePrincipal(by), Agent: wireAgentConfig(d.Resolved)})
+			p, err := json.Marshal(wire.AgentCreatedPayload{By: towire.Principal(by), Agent: wireAgentConfig(d.Resolved)})
 			return d, p, err
 		case domain.SpawnRefused:
-			p, err := json.Marshal(wire.SpawnRefusedPayload{By: wirePrincipal(by), Request: wireSpawnRequest(req), Why: string(d.Why), Detail: d.Detail})
+			p, err := json.Marshal(wire.SpawnRefusedPayload{By: towire.Principal(by), Request: wireSpawnRequest(req), Why: string(d.Why), Detail: d.Detail})
 			return d, p, err
 		default:
 			return d, nil, nil // the store refuses it: approvals do not exist yet

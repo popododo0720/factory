@@ -3,6 +3,8 @@
 //
 //   - internal/domain, proto/adapter, proto/api, internal/runnerwire and internal/jsonin import
 //     only the standard library (and their own subtree);
+//   - internal/towire imports only the standard library, internal/domain and
+//     proto/api: a pure leaf the store can import;
 //   - only internal/compute imports a Kubernetes client;
 //   - only internal/gateway imports the WebSocket library;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
@@ -38,6 +40,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -48,6 +51,12 @@ const module = "github.com/popododo0720/factory"
 // stdlibOnly: packages under these directories import only the standard
 // library and their own subtree.
 var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin"}
+
+// leaves: packages under these directories import only the standard
+// library, their own subtree and the listed directories of this module.
+var leaves = map[string][]string{
+	"internal/towire": {"internal/domain", "proto/api"},
+}
 
 // kubernetesOnlyIn is the one directory that may import a Kubernetes client.
 const kubernetesOnlyIn = "internal/compute"
@@ -519,6 +528,12 @@ func checkImport(dir, path string, standard bool) string {
 			continue
 		}
 		return fmt.Sprintf("%s imports %s, but %s may import only the standard library (module-map.md). Move the code that needs it out of %s, or pass the value in from the caller.", dir, path, p, p)
+	}
+	for leaf, may := range leaves {
+		if !under(dir, leaf) || standard || under(path, module+"/"+leaf) || slices.ContainsFunc(may, func(m string) bool { return under(path, module+"/"+m) }) {
+			continue
+		}
+		return fmt.Sprintf("%s imports %s, but %s may import only the standard library and %s (module-map.md). Pass the value in from the caller.", dir, path, leaf, strings.Join(may, ", "))
 	}
 	for _, k := range kubernetesClients {
 		if under(path, k) && !under(dir, kubernetesOnlyIn) {
