@@ -458,30 +458,35 @@ func (s *Store) EndPodRun(ctx context.Context, run domain.PodRunID, now time.Tim
 	if err != nil || ended.Valid {
 		return err
 	}
+	if err := endRun(ctx, tx, domain.AgentID(agent), run, now, payload, "the pod stopped during the turn"); err != nil {
+		return err
+	}
+	return s.commit(tx)
+}
+
+// endRun ends a live pod run in the caller's transaction: ended_at, the
+// pod_stopped record (payload), and the agent's Running turn, if any:
+// Done{Aborted} when an abort was asked for, else Done{Failed, why}.
+func endRun(ctx context.Context, tx *sql.Tx, agent domain.AgentID, run domain.PodRunID, now time.Time, payload json.RawMessage, why string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE pod_runs SET ended_at = ? WHERE id = ?`, nanos(now), string(run)); err != nil {
 		return err
 	}
-	if err := insertServerRecord(ctx, tx, domain.AgentID(agent), domain.ServerPodStopped, now, payload); err != nil {
+	if err := insertServerRecord(ctx, tx, agent, domain.ServerPodStopped, now, payload); err != nil {
 		return err
 	}
-	t, abort, err := runningTurn(ctx, tx, domain.AgentID(agent))
-	if err != nil {
+	t, abort, err := runningTurn(ctx, tx, agent)
+	if err != nil || t == nil {
 		return err
 	}
-	if t != nil {
-		end := now // never before its start, whatever the clock says
-		if r, ok := t.State.(domain.Running); ok && end.Before(r.StartedAt) {
-			end = r.StartedAt
-		}
-		to := domain.Done{Outcome: domain.Failed, Error: "the pod stopped during the turn", EndedAt: end}
-		if abort {
-			to = domain.Done{Outcome: domain.Aborted, EndedAt: end}
-		}
-		if err := setTurnState(ctx, tx, *t, to, now); err != nil {
-			return err
-		}
+	end := now // never before its start, whatever the clock says
+	if r, ok := t.State.(domain.Running); ok && end.Before(r.StartedAt) {
+		end = r.StartedAt
 	}
-	return s.commit(tx)
+	to := domain.Done{Outcome: domain.Failed, Error: why, EndedAt: end}
+	if abort {
+		to = domain.Done{Outcome: domain.Aborted, EndedAt: end}
+	}
+	return setTurnState(ctx, tx, *t, to, now)
 }
 
 // PodRunByTokenHash finds the live run of a live agent that a pod token

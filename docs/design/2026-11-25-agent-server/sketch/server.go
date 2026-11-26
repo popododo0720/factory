@@ -358,9 +358,13 @@ type Store interface {
 	// RunningTurns: what the runner of each live pod run must be told.
 	RunningTurns(ctx context.Context) (map[domain.PodRunID]RunningTurn, error)
 	// AppendAdapterEvents stores records from one pod run. It is idempotent on
-	// (agent, pod run, seq), so a runner may replay after a reconnect. A run
-	// that ended (ErrRunEnded) or a turn of another agent (ErrForeignTurn)
-	// stores nothing; a turn_end of the Running turn ends it in the same
+	// (agent, pod run, seq), so a runner may replay after a reconnect: a
+	// replay is skipped unchecked. A batch is stored, or not now (an error,
+	// nothing stored, the runner sends it again), or never: a run that ended
+	// stores nothing (ErrRunEnded), and a new record that is not of the
+	// agent's Running turn ends the run in that transaction, the new records
+	// before it stored (ErrRunEnded too). A refusal that leaves the run live
+	// does not exist. A turn_end of the Running turn ends it in the same
 	// transaction. It will also write the SourceDerived records that follow
 	// from them (context_change).
 	AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error)

@@ -11,6 +11,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -281,27 +282,37 @@ var ErrSeqGap = errors.New("store: adapter records do not continue the stored se
 
 // ErrRunEnded: the pod run is over (or is not one of the agent's); it stores
 // nothing more. The end of a run ends its turn, so a record let in after it
-// would be a record of a finished turn.
+// would be a record of a finished turn. It is also the result when
+// AppendAdapterEvents ended the run itself.
 var ErrRunEnded = errors.New("store: the pod run has ended")
 
-// ErrForeignTurn: a new record names a turn that is not its agent's Running
-// turn. A pod cannot write into another agent's turn, nor into a turn that
-// has ended: after its turn_state done, no record of a turn comes.
-var ErrForeignTurn = errors.New("store: the turn is not a turn of this agent")
+// podStoppedTurnMismatch: the pod_stopped reason when AppendAdapterEvents
+// ends a run whose runner sent a record of a turn that is not running.
+const podStoppedTurnMismatch = "turn_mismatch"
 
 // AppendAdapterEvents stores records of one pod run of an agent. Each record
 // carries Seq, Turn, At, Type and Payload; Agent, PodRun and Source are set
 // here. Seqs within the batch count up by one. Records at or below the stored
 // ackedSeq are replays and are skipped; the rest must start at ackedSeq+1.
-// On any error nothing of the batch is stored and there is no ack. Otherwise
-// it returns the highest seq stored for the pod run, which the runner may
+// It returns the highest seq stored for the pod run, which the runner may
 // drop from its spool. A nil batch stores nothing and returns the stored seq.
 //
-// In the same transaction (Shared 2026-11-25-control-loop):
+// A batch is answered in one of three ways (Shared 2026-11-25-control-loop):
+// stored (the ack); not now (an error, nothing stored, the runner sends it
+// again); never (the run is ended in this transaction, ErrRunEnded). A
+// refusal that leaves the run live does not exist: the spool is one
+// sequence, and a record that is never stored would hold back every record
+// behind it, the Running turn's turn_end included.
+//
+// In the same transaction:
 //
 //   - the pod run must be the agent's and live, else ErrRunEnded;
 //   - every new record (a replay is skipped first, unchecked) must be of the
-//     agent's Running turn, else ErrForeignTurn;
+//     agent's Running turn. One that is not is a "never": the new records
+//     before it stay stored, it and the rest are not, and the run ends as in
+//     EndPodRun (pod_stopped "turn_mismatch", the Running turn Failed, or
+//     Aborted if an abort was asked for). That commits; the result is
+//     ErrRunEnded;
 //   - a turn_end ends that turn: domain.OnTurnEnd (no held login until
 //     logins exist) and setTurnState, the turn_state record at the server's
 //     time, read under the write lock. OnTurnEnd's time is the record's cut
@@ -365,8 +376,22 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 		if e.Seq != ackedSeq+1 {
 			return 0, fmt.Errorf("%w: got seq %d, stored up to %d", ErrSeqGap, e.Seq, ackedSeq)
 		}
-		if running == nil || e.Turn != running.ID {
-			return 0, fmt.Errorf("%w: seq %d names turn %q", ErrForeignTurn, e.Seq, e.Turn)
+		if running == nil || e.Turn != running.ID { // never storable: the run ends
+			why := fmt.Sprintf("the runner sent a record of turn %q, which is not running", e.Turn)
+			payload, err := json.Marshal(struct {
+				PodRun string `json:"pod_run"`
+				Reason string `json:"reason"`
+			}{string(run), podStoppedTurnMismatch})
+			if err != nil {
+				return 0, err
+			}
+			if err := endRun(ctx, tx, agent, run, now, payload, why); err != nil {
+				return 0, err
+			}
+			if err := s.commit(tx); err != nil {
+				return 0, err
+			}
+			return 0, fmt.Errorf("%w: seq %d: %s", ErrRunEnded, e.Seq, why)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES (?, ?, 'adapter', ?, ?, ?, ?, ?)`,

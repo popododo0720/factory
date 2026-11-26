@@ -327,53 +327,125 @@ func TestTurnEndEndsTheTurn(t *testing.T) {
 	}
 }
 
-// A new record must be of the running turn: not of a queued one, and not
-// of the running one once its turn_end is in (in the same batch or later),
-// so no record of a turn comes after its end. A replay is not checked. A
-// turn_end that does not read fails the turn.
-func TestRecordsOfTheRunningTurnOnly(t *testing.T) {
-	s, t1, _ := running(t)
-	step := func(seq int64, turn domain.TurnID) domain.Event {
-		return adapterRec(seq, turn, t1, `{"type":"step_start","turn_id":"`+string(turn)+`","step":1}`)
+// A new record of a turn that is not the agent's Running turn can never be
+// stored, so the run ends in that transaction (pod_stopped "turn_mismatch",
+// the Running turn Failed, or Aborted when asked): the new records before it
+// stay stored, it and the rest are not. A record of a turn after its end is
+// one of these, so no record of a turn comes after its end.
+func TestAMismatchEndsTheRun(t *testing.T) {
+	step := func(seq int64, turn domain.TurnID, at time.Time) domain.Event {
+		return adapterRec(seq, turn, at, `{"type":"step_start","turn_id":"`+string(turn)+`","step":1}`)
 	}
-	end := func(seq int64, turn domain.TurnID, outcome string) domain.Event {
-		return adapterRec(seq, turn, t1, `{"type":"turn_end","turn_id":"`+string(turn)+`","outcome":"`+outcome+`"}`)
+	end := func(seq int64, turn domain.TurnID, at time.Time, outcome string) domain.Event {
+		return adapterRec(seq, turn, at, `{"type":"turn_end","turn_id":"`+string(turn)+`","outcome":"`+outcome+`"}`)
 	}
-	before := len(all(t, s))
-	for name, evs := range map[string][]domain.Event{
-		"a queued turn":          {end(1, "tu_2", "completed")},
-		"after its end in batch": {step(1, "tu_1"), end(2, "tu_1", "completed"), step(3, "tu_1")},
+	why := func(turn string) string {
+		return `the runner sent a record of turn "` + turn + `", which is not running`
+	}
+	for name, c := range map[string]struct {
+		abort  bool
+		evs    func(t1 time.Time) []domain.Event
+		stored string // the adapter and turn records the batch leaves
+		tu1    func(t1, t9 time.Time) domain.TurnState
+	}{
+		"a queued turn": {
+			evs:    func(t1 time.Time) []domain.Event { return []domain.Event{end(1, "tu_2", t1, "failed")} },
+			stored: " pod_stopped, tu_1 turn_state",
+			tu1: func(t1, t9 time.Time) domain.TurnState {
+				return domain.Done{Outcome: domain.Failed, Error: why("tu_2"), EndedAt: t9}
+			},
+		},
+		"asked to abort": {
+			abort:  true,
+			evs:    func(t1 time.Time) []domain.Event { return []domain.Event{step(1, "tu_nope", t1)} },
+			stored: " pod_stopped, tu_1 turn_state",
+			tu1: func(t1, t9 time.Time) domain.TurnState {
+				return domain.Done{Outcome: domain.Aborted, EndedAt: t9}
+			},
+		},
+		"another agent's": {
+			evs:    func(t1 time.Time) []domain.Event { return []domain.Event{step(1, "tu_1", t1), step(2, "tu_3", t1)} },
+			stored: "tu_1 step_start,  pod_stopped, tu_1 turn_state",
+			tu1: func(t1, t9 time.Time) domain.TurnState {
+				return domain.Done{Outcome: domain.Failed, Error: why("tu_3"), EndedAt: t9}
+			},
+		},
+		"after its end, in the batch": {
+			evs: func(t1 time.Time) []domain.Event {
+				return []domain.Event{step(1, "tu_1", t1), end(2, "tu_1", t1, "completed"), step(3, "tu_1", t1)}
+			},
+			stored: "tu_1 step_start, tu_1 turn_end, tu_1 turn_state,  pod_stopped",
+			tu1: func(t1, t9 time.Time) domain.TurnState {
+				return domain.Done{Outcome: domain.Completed, EndedAt: t1}
+			},
+		},
+		"two turn_ends": { // the runner failed a second turn it was told of
+			evs: func(t1 time.Time) []domain.Event {
+				return []domain.Event{end(1, "tu_1", t1, "completed"), end(2, "tu_2", t1, "failed")}
+			},
+			stored: "tu_1 turn_end, tu_1 turn_state,  pod_stopped",
+			tu1: func(t1, t9 time.Time) domain.TurnState {
+				return domain.Done{Outcome: domain.Completed, EndedAt: t1}
+			},
+		},
 	} {
-		if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", evs); !errors.Is(err, ErrForeignTurn) {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-	if n := len(all(t, s)) - before; n != 0 || state(t, s, "tu_1") != domain.TurnState(domain.Running{StartedAt: t1}) {
-		t.Fatalf("%d stored", n)
-	}
-	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{step(1, "tu_1"), end(2, "tu_1", "sideways")}); err != nil {
-		t.Fatal(err)
-	}
-	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Done{Outcome: domain.Failed, Error: "unknown adapter outcome sideways", EndedAt: t1}) {
-		t.Errorf("%+v", st)
-	}
-	n := len(all(t, s))
-	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{step(3, "tu_1")}); !errors.Is(err, ErrForeignTurn) {
-		t.Errorf("after the end: %v", err)
-	}
-	// The resend of 1..2 with the next turn's 3: the replays pass unchecked.
-	s.Schedule(ctx, t1, real) // tu_2 runs
-	if acked, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{step(1, "tu_1"), end(2, "tu_1", "sideways"), step(3, "tu_2")}); err != nil || acked != 3 {
-		t.Errorf("resend: %d %v", acked, err)
-	}
-	if got := len(all(t, s)) - n; got != 2 { // tu_2's turn_state running, its step
-		t.Errorf("%d new records", got)
+		t.Run(name, func(t *testing.T) {
+			s, t1, t9 := running(t)
+			if c.abort {
+				if _, err := s.AbortTurn(ctx, "tu_1", t1, asked); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := len(all(t, s))
+			if acked, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", c.evs(t1)); !errors.Is(err, ErrRunEnded) || acked != 0 {
+				t.Fatalf("%d %v", acked, err)
+			}
+			got := all(t, s)[before:]
+			if types(got) != c.stored {
+				t.Errorf("stored %s, want %s", types(got), c.stored)
+			}
+			for _, e := range got {
+				if e.Type == domain.ServerPodStopped && string(e.Payload) != `{"pod_run":"pr_1","reason":"turn_mismatch"}` {
+					t.Errorf("pod_stopped %s", e.Payload)
+				}
+			}
+			if st := state(t, s, "tu_1"); st != c.tu1(t1, t9) {
+				t.Errorf("tu_1 %+v", st)
+			}
+			if st := state(t, s, "tu_2"); st != domain.TurnState(domain.Queued{}) {
+				t.Errorf("tu_2 %+v", st)
+			}
+			if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", nil); !errors.Is(err, ErrRunEnded) {
+				t.Errorf("the run lives on: %v", err)
+			}
+		})
 	}
 }
 
-// The run must be the agent's and live, and every record's turn the
-// agent's; else nothing of the batch is stored.
-func TestAdapterRecordsOfLiveRunsAndOwnTurns(t *testing.T) {
+// A replay is skipped before the turn check, so a resend after a lost ack
+// passes with the next turn's new records. A turn_end that does not read
+// fails the turn.
+func TestReplaysAreNotChecked(t *testing.T) {
+	s, t1, _ := running(t)
+	recs := []domain.Event{
+		adapterRec(1, "tu_1", t1, `{"type":"step_start","turn_id":"tu_1","step":1}`),
+		adapterRec(2, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"sideways"}`),
+	}
+	appendOK(t, s, "ag_1", "pr_1", recs, 2)
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Done{Outcome: domain.Failed, Error: "unknown adapter outcome sideways", EndedAt: t1}) {
+		t.Errorf("%+v", st)
+	}
+	s.Schedule(ctx, t1, real) // tu_2 runs
+	n := len(all(t, s))
+	appendOK(t, s, "ag_1", "pr_1", append(recs, adapterRec(3, "tu_2", t1, `{"type":"step_start","turn_id":"tu_2","step":1}`)), 3)
+	if got := types(all(t, s)[n:]); got != "tu_2 step_start" {
+		t.Errorf("new records %s", got)
+	}
+}
+
+// The run must be the agent's and live, else nothing of the batch is
+// stored, and the run that is live stays so.
+func TestAdapterRecordsOfLiveRunsOnly(t *testing.T) {
 	s, t1, _ := running(t)
 	if err := live(s, "ag_9", "pr_9", "tu_9"); err != nil {
 		t.Fatal(err)
@@ -383,18 +455,14 @@ func TestAdapterRecordsOfLiveRunsAndOwnTurns(t *testing.T) {
 		agent domain.AgentID
 		run   domain.PodRunID
 		evs   []domain.Event
-		want  error
 	}{
-		"unknown run":        {"ag_1", "pr_nope", []domain.Event{ok}, ErrRunEnded},
-		"another's run":      {"ag_1", "pr_9", []domain.Event{ok}, ErrRunEnded},
-		"no batch, no run":   {"ag_1", "pr_nope", nil, ErrRunEnded},
-		"unknown turn":       {"ag_1", "pr_1", []domain.Event{ok, adapterRec(2, "tu_nope", t1, `{"type":"note","turn_id":"tu_nope"}`)}, ErrForeignTurn},
-		"another agent's":    {"ag_1", "pr_1", []domain.Event{ok, adapterRec(2, "tu_9", t1, `{"type":"note","turn_id":"tu_9"}`)}, ErrForeignTurn},
-		"another's turn_end": {"ag_9", "pr_9", []domain.Event{adapterRec(1, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"completed"}`)}, ErrForeignTurn},
+		"unknown run":      {"ag_1", "pr_nope", []domain.Event{ok}},
+		"another's run":    {"ag_1", "pr_9", []domain.Event{ok}},
+		"no batch, no run": {"ag_1", "pr_nope", nil},
 	} {
 		before := len(all(t, s))
-		if _, err := s.AppendAdapterEvents(ctx, c.agent, c.run, c.evs); !errors.Is(err, c.want) {
-			t.Errorf("%s: %v, want %v", name, err, c.want)
+		if _, err := s.AppendAdapterEvents(ctx, c.agent, c.run, c.evs); !errors.Is(err, ErrRunEnded) {
+			t.Errorf("%s: %v", name, err)
 		}
 		if n := len(all(t, s)) - before; n != 0 {
 			t.Errorf("%s: %d stored", name, n)
@@ -403,7 +471,7 @@ func TestAdapterRecordsOfLiveRunsAndOwnTurns(t *testing.T) {
 	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Running{StartedAt: t1}) {
 		t.Errorf("%+v", st)
 	}
-	// An ended run stores nothing more.
+	appendOK(t, s, "ag_9", "pr_9", nil, 0) // still live
 	if err := s.EndPodRun(ctx, "pr_9", t1, started); err != nil {
 		t.Fatal(err)
 	}
