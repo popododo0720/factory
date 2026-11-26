@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -120,31 +121,54 @@ func TestOpenAPITurnStateIsWhatIsWritten(t *testing.T) {
 		}
 		return true
 	}
-	all := map[string]any{}
 	samples := []domain.TurnState{domain.Queued{}, domain.Running{StartedAt: t0}, domain.Done{Outcome: domain.Completed, EndedAt: t0}}
+	written := map[string]map[string]any{} // type -> the keys TurnState writes, type left out
+	fields := map[string]bool{}
 	for _, st := range samples {
 		w, _ := TurnState(st)
 		var keys map[string]any
 		json.Unmarshal([]byte(js(t, w)), &keys)
-		for k, v := range keys {
-			all[k] = v
-		}
 		if !valid(w.Type, keys) {
 			t.Errorf("%s as written %v is not valid by %v", w.Type, keys, rules[w.Type])
 		}
-		r := rules[w.Type]
-		if n := 1 + len(r[0]) + len(r[1]); n != 7 {
-			t.Errorf("%s: required %v and forbidden %v do not cover the 6 fields but type", w.Type, r[0], r[1])
+		delete(keys, "type")
+		written[w.Type] = keys
+		for k := range keys {
+			fields[k] = true
 		}
 	}
-	for typ := range rules {
-		// Every field of every state: valid for none, as each forbids some.
-		mixed := maps.Clone(all)
-		if valid(typ, mixed) {
-			t.Errorf("%s with every field is valid", typ)
+	for typ, keys := range written {
+		// Required is exactly what is written; forbidden is exactly every
+		// other state's field.
+		var want, other []string
+		for k := range fields {
+			if _, ok := keys[k]; ok {
+				want = append(want, k)
+			} else {
+				other = append(other, k)
+			}
+		}
+		r := rules[typ]
+		if !sameSet(r[0], want) || !sameSet(r[1], other) {
+			t.Errorf("%s: required %v forbidden %v; written %v, others %v", typ, r[0], r[1], want, other)
+		}
+		// Each field of another state, added alone, is refused.
+		for _, k := range other {
+			mixed := maps.Clone(keys)
+			mixed[k] = "x"
+			if valid(typ, mixed) {
+				t.Errorf("%s with %s is valid", typ, k)
+			}
 		}
 	}
 	if len(rules) != 3 {
 		t.Errorf("rules %v", rules)
 	}
+}
+
+func sameSet(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }

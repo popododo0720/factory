@@ -203,10 +203,11 @@ paths:
         answers 200 with the turn it made, whatever happened since (the agent
         deleted, for one). The same key with another agent or another input
         is 409 refused, key_reused. Without key every call makes a turn.
-        A matching key answers with the turn as it was made, in its own
-        session: the session asked for in the repeat is not looked at, so it
-        is never refused for it (404 for a session of another agent is for a
-        request that makes a turn).
+        A valid repeat of a key does not look up the session it names: it
+        answers with the first turn, in that turn's own session and in its
+        state now. The body is still checked first (a session of type this
+        with no id is 400), and 404 for a session of another agent is only
+        for a request that makes a turn.
 
         Other refusals: no such agent, or a session that is not the agent's,
         404; a deleted agent, 409 refused agent_deleted; a one-task agent,
