@@ -26,7 +26,10 @@ import (
 // the link reads and reports acks. Everything a method returns from is on
 // disk: file fsync, and directory fsync where a name was added or removed.
 //
+//	SpoolDir/
+//	    .factory-spool  the runner owns SpoolDir (ownRoot)
 //	SpoolDir/<pod run>/
+//	    spool         names the pod run: this is a spool (makeSpool, isSpool)
 //	    lock          flock, held for the life of the process
 //	    turns.log     JSON lines, appended:
 //	                    {"turn":"tu_1"}              received
@@ -67,6 +70,20 @@ type turnMark struct {
 	End  int64  `json:"end,omitempty"` // 0: none noted
 }
 
+// The marks of ownership. SpoolDir is the runner's alone: it holds rootMark,
+// or is empty or missing when the first runner opens it. Each spool holds
+// runMark, whose content names its pod run. Nothing without them is
+// written to, emptied or deleted, and no symlink is followed at or below
+// SpoolDir.
+const (
+	rootMark = ".factory-spool"
+	runMark  = "spool"
+)
+
+func runMarkText(podRun string) []byte {
+	return []byte("factory-runner spool of pod run " + podRun + "\n")
+}
+
 // openSpool creates or opens dir/<podRun>/ and takes its lock; a lock held by
 // another process is an error (two runners on one spool). A last line of
 // turns.log without its newline is cut off. It deletes nothing outside
@@ -75,13 +92,22 @@ func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	d := filepath.Join(dir, podRun)
-	for _, sub := range []string{"rec", "tmp"} {
-		if err := os.MkdirAll(filepath.Join(d, sub), 0o700); err != nil {
-			return nil, err
-		}
+	if err := ownRoot(dir); err != nil {
+		return nil, err
 	}
-	lock, err := takeLock(d, true)
+	d := filepath.Join(dir, podRun)
+	if _, err := os.Lstat(d); errors.Is(err, os.ErrNotExist) {
+		err = makeSpool(dir, podRun)
+		if err != nil {
+			return nil, fmt.Errorf("spool %s: %w", d, err)
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	if !isSpool(d, podRun) {
+		return nil, fmt.Errorf("spool %s is not a runner's spool (no %s for this pod run, or a symlink); delete or move it", d, runMark)
+	}
+	lock, err := takeLock(d)
 	if err != nil {
 		return nil, err
 	}
@@ -90,25 +116,87 @@ func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 		s.close()
 		return nil, fmt.Errorf("spool %s: %w", d, err)
 	}
-	// The names this open may have added: d in dir; lock, turns.log, rec/,
-	// tmp/ in d.
-	for _, p := range []string{dir, d} {
-		if err := syncDir(p); err != nil {
-			s.close()
-			return nil, fmt.Errorf("spool %s: %w", d, err)
-		}
-	}
 	return s, nil
 }
 
-// takeLock flocks d/lock. create is false for a spool that is not this
-// runner's: its lock must exist already.
-func takeLock(d string, create bool) (*os.File, error) {
-	flag := os.O_RDWR
-	if create {
-		flag |= os.O_CREATE
+// ownRoot makes sure dir is the runner's: a directory, not a symlink,
+// holding rootMark. A missing or empty one gets the mark; anything else is
+// refused.
+func ownRoot(dir string) error {
+	if err := mkdirSynced(dir); err != nil {
+		return err
 	}
-	f, err := os.OpenFile(filepath.Join(d, "lock"), flag|syscall.O_NOFOLLOW, 0o600)
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("SpoolDir %s is not a directory (symlinks are not followed): %v", dir, err)
+	}
+	mark := filepath.Join(dir, rootMark)
+	if fi, err := os.Lstat(mark); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("SpoolDir %s: %s is not a file", dir, rootMark)
+		}
+		return nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if len(ents) > 0 {
+		return fmt.Errorf("SpoolDir %s holds files and no %s: it is not the runner's; give the runner a directory of its own", dir, rootMark)
+	}
+	if err := writeSynced(mark, []byte("factory-runner spools; the runner deletes what it made here\n")); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// mkdirSynced makes p and any missing parent, and syncs each parent that got
+// a new name.
+func mkdirSynced(p string) error {
+	if _, err := os.Lstat(p); err == nil {
+		return nil
+	}
+	parent := filepath.Dir(p)
+	if parent != p {
+		if err := mkdirSynced(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(p, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncDir(parent)
+}
+
+// makeSpool makes dir/<podRun>/ whole or not at all: built under a name no
+// id has, synced, then renamed into place.
+func makeSpool(dir, podRun string) error {
+	tmp, err := os.MkdirTemp(dir, ".new-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp) // gone after the rename
+	for _, sub := range []string{"rec", "tmp"} {
+		if err := os.Mkdir(filepath.Join(tmp, sub), 0o700); err != nil {
+			return err
+		}
+	}
+	for name, b := range map[string][]byte{runMark: runMarkText(podRun), "lock": nil, "turns.log": nil} {
+		if err := writeSynced(filepath.Join(tmp, name), b); err != nil {
+			return err
+		}
+	}
+	if err := syncDir(tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, podRun)); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// takeLock flocks d/lock, which must exist and not be a symlink.
+func takeLock(d string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(d, "lock"), os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -122,9 +210,7 @@ func takeLock(d string, create bool) (*os.File, error) {
 // DropOthers deletes the spools of other pod runs in SpoolDir, except one a
 // live runner holds. A pod run that ended took its turns with it; records it
 // never sent would be records of ended turns (runner rationale, decision 6).
-// Only what openSpool makes counts as a spool: a directory named as an id
-// holding a regular lock, a regular turns.log and a rec/ directory. Anything
-// else in SpoolDir is left alone.
+// Only a spool counts (isSpool); anything else in SpoolDir is left alone.
 func (s *spool) DropOthers(logger *log.Logger) {
 	ents, err := os.ReadDir(s.root)
 	if err != nil {
@@ -140,10 +226,10 @@ func (s *spool) DropOthers(logger *log.Logger) {
 	dropped := false
 	for _, e := range ents {
 		d := filepath.Join(s.root, e.Name())
-		if e.Name() == s.podRun || !e.IsDir() || !adapter.ValidID(e.Name()) || !isSpool(d) {
+		if e.Name() == s.podRun || !adapter.ValidID(e.Name()) || !isSpool(d, e.Name()) {
 			continue
 		}
-		lock, err := takeLock(d, false)
+		lock, err := takeLock(d)
 		if err != nil {
 			logger.Printf("spool: leaving %s: %v", e.Name(), err)
 			continue
@@ -163,14 +249,19 @@ func (s *spool) DropOthers(logger *log.Logger) {
 	}
 }
 
-func isSpool(d string) bool {
-	for name, dir := range map[string]bool{"lock": false, "turns.log": false, "rec": true} {
+// isSpool: d is a directory, not a symlink, made by makeSpool for podRun.
+func isSpool(d, podRun string) bool {
+	if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
+		return false
+	}
+	for name, dir := range map[string]bool{runMark: false, "lock": false, "turns.log": false, "rec": true, "tmp": true} {
 		fi, err := os.Lstat(filepath.Join(d, name))
 		if err != nil || fi.IsDir() != dir || (!dir && !fi.Mode().IsRegular()) {
 			return false
 		}
 	}
-	return true
+	b, err := os.ReadFile(filepath.Join(d, runMark))
+	return err == nil && bytes.Equal(b, runMarkText(podRun))
 }
 
 // recRange counts the record files in dir and returns their seq range.
@@ -207,7 +298,7 @@ func (s *spool) load() error {
 	}
 	s.first, s.last = first, last
 
-	s.turns, err = os.OpenFile(filepath.Join(s.dir, "turns.log"), os.O_RDWR|os.O_CREATE, 0o600)
+	s.turns, err = os.OpenFile(filepath.Join(s.dir, "turns.log"), os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}

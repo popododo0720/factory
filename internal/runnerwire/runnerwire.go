@@ -19,9 +19,12 @@ type ToRunner struct {
 	// ack: every record of this connection's pod run up to AckSeq is stored;
 	// the runner may drop them from its spool. Cumulative, so acks may be
 	// skipped or repeated. The first message of every connection is an ack,
-	// sent before the server reads anything: AckSeq is then the seq stored
-	// for the pod run, 0 for none, and the runner sends nothing before it.
-	AckSeq int64 `json:"ack_seq,omitempty"`
+	// sent before the server reads anything: the hello. AckSeq is then the
+	// seq stored for the pod run, 0 for none, PodRun is the pod run the token
+	// belongs to, and the runner sends nothing before it. A runner set up
+	// for another pod run stops there, before it touches any spool.
+	AckSeq int64  `json:"ack_seq,omitempty"`
+	PodRun string `json:"pod_run,omitempty"` // the hello only
 
 	// turn: this pod run should be running this turn. stop: this turn should
 	// end now; only TurnID is set. Both state what should be the case, so the

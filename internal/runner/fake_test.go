@@ -188,7 +188,7 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.conns++
 	f.mu.Unlock()
-	b, _ := json.Marshal(runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored})
+	b, _ := json.Marshal(runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: "pr_9"}) // the token's
 	if c.Write(r.Context(), websocket.MessageText, b) != nil {
 		return
 	}

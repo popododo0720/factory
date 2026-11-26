@@ -69,6 +69,8 @@ func main() {
 	}
 	switch {
 	case err == nil:
+	case errors.Is(err, runner.ErrWrongPodRun):
+		os.Exit(2)
 	case errors.Is(err, runner.ErrRunEnded):
 		os.Exit(3)
 	case errors.Is(err, runner.ErrSpoolMismatch):

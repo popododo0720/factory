@@ -156,12 +156,27 @@ func TestSpoolLockAndOtherRuns(t *testing.T) {
 	}
 	dead.Append(time.Now(), []byte(stepLine))
 	dead.close()
-	notSpools := []string{"notes.txt", "work/src/main.go", "pr_6/rec/" + recName(1), "pr_5/lock", "pr_5/turns.log"}
+	// Not spools: no mark, a mark naming another run, the shape of a spool
+	// with project files and no mark, a symlink to a spool.
+	notSpools := []string{"notes.txt", "work/src/main.go", "pr_6/rec/" + recName(1), "pr_5/lock", "pr_5/turns.log",
+		"pr_3/lock", "pr_3/turns.log", "pr_3/rec/main.go", "pr_3/tmp/x", "pr_3/README"}
 	for _, f := range notSpools {
 		os.MkdirAll(filepath.Join(dir, filepath.Dir(f)), 0o700)
 		os.WriteFile(filepath.Join(dir, f), []byte("keep"), 0o600)
 	}
 	os.Symlink(filepath.Join(dir, "work"), filepath.Join(dir, "pr_4"))
+	other := t.TempDir()
+	o, _ := openSpool(other, "pr_2", nil)
+	o.close()
+	os.Rename(filepath.Join(other, "pr_2"), filepath.Join(dir, "pr_1")) // its mark names pr_2
+	o, _ = openSpool(other, "pr_0", nil)
+	o.close()
+	os.Symlink(filepath.Join(other, "pr_0"), filepath.Join(dir, "pr_0")) // a symlink to a spool of pr_0
+	o, _ = openSpool(other, "pr_z", nil)
+	o.close()
+	os.Rename(filepath.Join(other, "pr_z"), filepath.Join(dir, "pr_z"))
+	os.Rename(filepath.Join(dir, "pr_z", runMark), filepath.Join(other, "mark-z"))
+	os.Symlink(filepath.Join(other, "mark-z"), filepath.Join(dir, "pr_z", runMark)) // its mark a symlink
 	s.close()
 
 	s = mustOpen(t, dir)
@@ -176,9 +191,20 @@ func TestSpoolLockAndOtherRuns(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "pr_8")); err != nil {
 		t.Fatalf("pr_8, held by a runner, deleted: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "pr_1", runMark)); err != nil {
+		t.Errorf("pr_1, marked for pr_2, deleted: %v", err)
+	}
 	for _, f := range append(notSpools, "pr_4/src/main.go") {
 		if b, err := os.ReadFile(filepath.Join(dir, f)); err != nil || string(b) != "keep" {
 			t.Errorf("%s, not a spool, touched: %q %v", f, b, err)
+		}
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "pr_0")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("pr_0, a symlink, touched: %v", err)
+	}
+	for _, f := range []string{"pr_0/turns.log", "pr_z/turns.log"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Errorf("%s deleted: %v", f, err)
 		}
 	}
 	for _, f := range []string{"work/lock", "pr_6/lock"} {
@@ -187,6 +213,73 @@ func TestSpoolLockAndOtherRuns(t *testing.T) {
 		}
 	}
 	old.close()
+}
+
+// SpoolDir must be the runner's, and the spool of this run a spool: a
+// directory that holds other files, a symlink, or a directory of this run's
+// name without the mark is refused, and nothing in it changes.
+func TestSpoolDirMustBeTheRunners(t *testing.T) {
+	keep := func(t *testing.T, path string) {
+		t.Helper()
+		if b, err := os.ReadFile(path); err != nil || string(b) != "keep" {
+			t.Errorf("%s touched: %q %v", path, b, err)
+		}
+	}
+	t.Run("a work directory", func(t *testing.T) {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "main.go"), []byte("keep"), 0o600)
+		if _, err := openSpool(dir, "pr_9", nil); err == nil {
+			t.Fatal("opened")
+		}
+		keep(t, filepath.Join(dir, "main.go"))
+		if _, err := os.Stat(filepath.Join(dir, "pr_9")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pr_9 made: %v", err)
+		}
+	})
+	t.Run("SpoolDir a symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		mustOpen(t, filepath.Join(dir, "real")).close()
+		os.Symlink(filepath.Join(dir, "real"), filepath.Join(dir, "link"))
+		if _, err := openSpool(filepath.Join(dir, "link"), "pr_9", nil); err == nil {
+			t.Fatal("opened")
+		}
+	})
+	t.Run("this run a symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		mustOpen(t, dir).close()
+		elsewhere := t.TempDir() // a spool of pr_9 too, marks and all
+		mustOpen(t, elsewhere).close()
+		work := filepath.Join(elsewhere, "pr_9")
+		os.WriteFile(filepath.Join(work, "tmp", "x"), []byte("keep"), 0o600)
+		os.RemoveAll(filepath.Join(dir, "pr_9"))
+		os.Symlink(work, filepath.Join(dir, "pr_9"))
+		if _, err := openSpool(dir, "pr_9", nil); err == nil {
+			t.Fatal("opened")
+		}
+		keep(t, filepath.Join(work, "tmp", "x"))
+	})
+	t.Run("this run without the mark", func(t *testing.T) {
+		dir := t.TempDir()
+		mustOpen(t, dir).close()
+		os.Remove(filepath.Join(dir, "pr_9", runMark))
+		os.WriteFile(filepath.Join(dir, "pr_9", "tmp", "x"), []byte("keep"), 0o600)
+		if _, err := openSpool(dir, "pr_9", nil); err == nil {
+			t.Fatal("opened")
+		}
+		keep(t, filepath.Join(dir, "pr_9", "tmp", "x"))
+	})
+	t.Run("missing, deep", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "a", "b", "spool")
+		s := mustOpen(t, dir)
+		s.close()
+		if _, err := os.Stat(filepath.Join(dir, rootMark)); err != nil {
+			t.Fatal(err)
+		}
+		if ents, _ := os.ReadDir(dir); len(ents) != 2 {
+			t.Fatalf("SpoolDir holds %v, want the mark and pr_9", ents)
+		}
+		mustOpen(t, dir).close() // and opens again
+	})
 }
 
 // Stop of a turn not received is one mark: a crash right after it leaves
@@ -204,6 +297,41 @@ func TestSpoolStopIsAlsoReceived(t *testing.T) {
 	defer s.close()
 	if u := s.Unended(); len(u) != 1 || u[0].Turn != "tu_1" || !u[0].Stop {
 		t.Fatalf("unended %+v", u)
+	}
+}
+
+// With the real gateway: a token of pr_9 and a runner set up for pr_typo.
+// The hello names pr_9; the runner stops with both spools as they were.
+func TestGatewayWrongPodRun(t *testing.T) {
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "factory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	gw := gateway.New(st, func(_ context.Context, bearer string) (gateway.Pod, error) {
+		if bearer != "tok" {
+			return gateway.Pod{}, errors.New("unknown token")
+		}
+		return gateway.Pod{Agent: "ag_1", Run: "pr_9"}, nil
+	})
+	p := newPod(t, newServerFor(t, gw))
+	sp := mustOpen(t, p.spool)
+	sp.Append(time.Now(), []byte(stepLine))
+	sp.close()
+	cfg := p.config()
+	cfg.PodRun = "pr_typo"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := RunAgent(ctx, cfg); !errors.Is(err, ErrWrongPodRun) {
+		t.Fatalf("RunAgent: %v", err)
+	}
+	for _, f := range []string{"pr_9/rec/" + recName(1), "pr_typo/turns.log"} {
+		if _, err := os.Stat(filepath.Join(p.spool, f)); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
+	if got, _ := st.EventsAfter(context.Background(), 0, 10); len(got) != 0 {
+		t.Errorf("stored %d records", len(got))
 	}
 }
 

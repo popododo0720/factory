@@ -339,25 +339,68 @@ func TestHelloMismatchEndsTheRunner(t *testing.T) {
 
 // A 401 ends the runner, and the adapter with it; the runner deletes no
 // other spool for a server that does not know it.
+//
+// "ready first": the 401 comes once the adapter is up, which must then be
+// reaped. "no ready": the 401 cuts the wait for a ready short.
 func TestRefusedTokenEndsTheRunner(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unknown pod token", http.StatusUnauthorized)
-	}))
-	defer srv.Close()
-	p := newPod(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
-	other, err := openSpool(p.spool, "pr_7", nil)
+	for _, c := range []struct {
+		name, mode string
+		delay      time.Duration
+	}{{"ready first", "ok", 500 * time.Millisecond}, {"no ready", "no-ready", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				time.Sleep(c.delay)
+				http.Error(w, "unknown pod token", http.StatusUnauthorized)
+			}))
+			defer srv.Close()
+			p := newPod(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+			p.mode = c.mode
+			other, err := openSpool(p.spool, "pr_7", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other.close()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			at := time.Now()
+			if err := RunAgent(ctx, p.config()); !errors.Is(err, ErrRunEnded) {
+				t.Fatalf("RunAgent: %v", err)
+			}
+			if d := time.Since(at); d > p.cfg.ReadyTimeout/2 {
+				t.Fatalf("returned after %s", d)
+			}
+			if c.mode == "ok" || len(p.pids()) > 0 { // "no ready" may be cut before the adapter wrote its pid
+				p.noAdapterLeft()
+			}
+			if _, err := os.Stat(filepath.Join(p.spool, "pr_7")); err != nil {
+				t.Fatalf("pr_7 deleted before any hello: %v", err)
+			}
+		})
+	}
+}
+
+// A hello for another pod run (the token is not this pod run's) ends the
+// runner before it acks or deletes anything: both spools stay as they were.
+func TestWrongPodRunTouchesNoSpool(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	other.close()
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	sp.close()
+	cfg := p.config()
+	cfg.PodRun = "pr_typo"
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := RunAgent(ctx, p.config()); !errors.Is(err, ErrRunEnded) {
+	if err := RunAgent(ctx, cfg); !errors.Is(err, ErrWrongPodRun) {
 		t.Fatalf("RunAgent: %v", err)
 	}
-	p.noAdapterLeft()
-	if _, err := os.Stat(filepath.Join(p.spool, "pr_7")); err != nil {
-		t.Fatalf("pr_7 deleted before any hello: %v", err)
+	for _, f := range []string{"pr_9/rec/" + recName(1), "pr_typo/turns.log"} {
+		if _, err := os.Stat(filepath.Join(p.spool, f)); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
 	}
 }
 
@@ -507,19 +550,27 @@ func TestStaleDeltasAreDropped(t *testing.T) {
 		t.Fatal("a delta with no connection was queued")
 	}
 	msg, _ := encode(runnerwire.FromRunner{PodRun: "pr_9", At: time.Now(), Event: d})
-	l.deltas <- delta{after: 0, msg: msg} // left by a connection before
+	l.deltas <- delta{conn: 1, after: 0, msg: msg} // queued before the connection
 	ctx, cancel := context.WithCancel(context.Background())
 	go l.run(ctx)
 	defer func() { cancel(); <-l.done }()
 	<-l.in // the hello
 	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
 	eventually(t, "record 1", func() bool { return len(srv.events()) == 1 })
-	l.deltas <- delta{after: 0, msg: msg} // made before record 1
+	conn := l.conn.Load()
+	l.deltas <- delta{conn: conn + 1, after: 1, msg: msg} // made for another connection, same cursor
+	l.deltas <- delta{conn: conn, after: 0, msg: msg}     // made before record 1
+	l.deltas <- delta{conn: conn, after: 1, msg: msg}     // the one that goes
+	eventually(t, "the live delta", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.deltas) > 0
+	})
 	time.Sleep(50 * time.Millisecond)
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	if len(srv.deltas) != 0 {
-		t.Fatalf("stale delta sent: %v", srv.order)
+	if !slices.Equal(srv.order, []int64{1, 0}) {
+		t.Fatalf("received %v, want record 1 and one delta", srv.order)
 	}
 }
 

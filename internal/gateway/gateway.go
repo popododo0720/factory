@@ -101,15 +101,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	go g.keepAlive(ctx, c)
 	// Hello: the server speaks first, with the seq it has stored for this pod
-	// run (0 for none; a nil batch stores nothing). A runner sends nothing
-	// before it, and stops when its spool cannot continue from it, so a spool
-	// that is not this run's cannot be mistaken for a resend.
+	// run (0 for none; a nil batch stores nothing) and the pod run itself. A
+	// runner sends nothing before it, and stops when it is set up for another
+	// pod run or its spool cannot continue from it, so a spool that is not
+	// this run's cannot be mistaken for a resend.
 	stored, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, nil)
 	if err != nil {
 		c.Close(websocket.StatusInternalError, "stored seq unknown; dial again")
 		return
 	}
-	if !g.writeAck(ctx, c, stored) {
+	if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: string(pod.Run)}) {
 		return
 	}
 	for {
@@ -139,14 +140,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			c.Close(websocket.StatusInternalError, "not stored; resend from the last ack")
 			return
 		}
-		if !g.writeAck(ctx, c, acked) {
+		if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: acked}) {
 			return
 		}
 	}
 }
 
-func (g *Gateway) writeAck(ctx context.Context, c *websocket.Conn, seq int64) bool {
-	ack, _ := json.Marshal(runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: seq})
+func (g *Gateway) write(ctx context.Context, c *websocket.Conn, m runnerwire.ToRunner) bool {
+	ack, _ := json.Marshal(m)
 	wctx, done := context.WithTimeout(ctx, g.writeTimeout)
 	defer done()
 	return c.Write(wctx, websocket.MessageText, ack) == nil

@@ -28,6 +28,7 @@ import (
 //	          hammered.
 //	hello     the server speaks first: an ack of the seq S it has stored for
 //	          this pod run. With first, last = spool.Bounds():
+//	            pod run is not PodRun                   -> ErrWrongPodRun
 //	            S < 0                                   -> drop the connection
 //	            S > last, or first > 0 and S < first-1  -> ErrSpoolMismatch
 //	            else spool.Acked(S); cursor = S
@@ -36,9 +37,9 @@ import (
 //	          Otherwise wait for spool.Wait() or a delta, taking the Wait
 //	          channel before reading the spool. A delta carries the last seq
 //	          when it was made, and is written only when that is cursor and
-//	          last: right after the record it followed. Else it is dropped,
-//	          and so is a delta made with no connection, or queued for the
-//	          connection before.
+//	          last: right after the record it followed, on the connection it
+//	          was made for. Else it is dropped, and so is a delta made with
+//	          no connection.
 //	receive   ack N: spool.Acked(N); N > last -> ErrSpoolMismatch. turn and
 //	          stop go to the turn loop, in order. Others are logged.
 //	ping      the runner pings too: without it an idle runner behind a dead
@@ -61,10 +62,11 @@ const readLimit = adapter.MaxLineBytes + 4<<10
 // helloType marks the hello in link.in; it never crosses the wire.
 const helloType = "hello"
 
-// delta is a seq-0 message and the last seq when the adapter printed it.
+// delta is a seq-0 message, the connection it was made for and the last
+// seq when the adapter printed it.
 type delta struct {
-	after int64
-	msg   []byte
+	conn, after int64
+	msg         []byte
 }
 
 type link struct {
@@ -73,17 +75,20 @@ type link struct {
 	log *log.Logger
 
 	in     chan runnerwire.ToRunner // hello first, then turn and stop
-	fatal  chan error
+	failed chan struct{}            // closed when run ends on a fatal error; err is then set
+	err    error
 	deltas chan delta
 	done   chan struct{}
 	sent   atomic.Int64 // the cursor of the connection; -1 while none
+	conn   atomic.Int64 // the number of the connection that is caught up to send deltas; 0 while none
+	conns  int64        // connections so far
 
 	wait  time.Duration
 	acked int64 // highest ack seen, for the backoff
 }
 
 func newLink(cfg Config, sp *spool, logger *log.Logger) *link {
-	l := &link{cfg: cfg, sp: sp, log: logger, in: make(chan runnerwire.ToRunner, 16), fatal: make(chan error, 1),
+	l := &link{cfg: cfg, sp: sp, log: logger, in: make(chan runnerwire.ToRunner, 16), failed: make(chan struct{}),
 		deltas: make(chan delta, 64), done: make(chan struct{})}
 	l.sent.Store(-1)
 	return l
@@ -93,7 +98,8 @@ func (l *link) run(ctx context.Context) {
 	defer close(l.done)
 	for {
 		if err := l.connect(ctx); err != nil {
-			l.fatal <- err
+			l.err = err
+			close(l.failed)
 			return
 		}
 		l.wait = min(max(2*l.wait, dialMin), dialMax)
@@ -134,6 +140,9 @@ func (l *link) connect(ctx context.Context) error {
 	if err != nil {
 		l.log.Printf("runner port: no hello: %v", err)
 		return nil
+	}
+	if hello.PodRun != l.cfg.PodRun {
+		return fmt.Errorf("%w: the hello is for pod run %q, this runner is set up for %q", ErrWrongPodRun, hello.PodRun, l.cfg.PodRun)
 	}
 	s := hello.AckSeq
 	if first, last := l.sp.Bounds(); s > last || (first > 0 && s < first-1) {
@@ -234,8 +243,11 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 			drained = true
 		}
 	}
+	l.conns++
+	conn := l.conns
 	l.sent.Store(cursor)
-	defer l.sent.Store(-1)
+	l.conn.Store(conn)
+	defer func() { l.conn.Store(0); l.sent.Store(-1) }()
 	for ctx.Err() == nil {
 		grew := l.sp.Wait()
 		msg, ok, err := l.sp.Message(cursor + 1)
@@ -256,7 +268,7 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 		case <-poke:
 			l.progress(acked.Load())
 		case d := <-l.deltas:
-			if _, last := l.sp.Bounds(); d.after == cursor && cursor == last && !write(d.msg) {
+			if _, last := l.sp.Bounds(); d.conn == conn && d.after == cursor && cursor == last && !write(d.msg) {
 				cancel()
 			}
 		}
@@ -272,7 +284,8 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 // live hands a delta to the connection, or drops it (SPEC §4: deltas may be
 // dropped). With no connection it would only go stale.
 func (l *link) live(at time.Time, raw []byte) {
-	if l.sent.Load() < 0 {
+	conn := l.conn.Load()
+	if conn == 0 {
 		return
 	}
 	b, err := encode(runnerwire.FromRunner{PodRun: l.cfg.PodRun, Seq: 0, At: at, Event: raw})
@@ -281,7 +294,7 @@ func (l *link) live(at time.Time, raw []byte) {
 	}
 	_, last := l.sp.Bounds()
 	select {
-	case l.deltas <- delta{after: last, msg: b}:
+	case l.deltas <- delta{conn: conn, after: last, msg: b}:
 	default:
 	}
 }

@@ -58,11 +58,11 @@ func (f *fixture) dial(t *testing.T, header http.Header) (*websocket.Conn, *http
 }
 
 // runner is one connection, as a runner holds it. hello is the server's
-// first message: the seq stored when it connected.
+// first message: the seq stored when it connected, and the pod run.
 type runner struct {
 	t     *testing.T
 	c     *websocket.Conn
-	hello int64
+	hello runnerwire.ToRunner
 }
 
 func (f *fixture) connect(t *testing.T) *runner {
@@ -74,7 +74,11 @@ func (f *fixture) connect(t *testing.T) *runner {
 	c.SetReadLimit(1 << 20)
 	t.Cleanup(func() { c.CloseNow() })
 	r := &runner{t: t, c: c}
-	r.hello = r.ack()
+	m, err := r.next()
+	if err != nil || m.Type != runnerwire.TypeAck {
+		t.Fatalf("want the hello, got %+v %v", m, err)
+	}
+	r.hello = m
 	return r
 }
 
@@ -174,20 +178,23 @@ func TestResendAfterReconnectIsStoredOnce(t *testing.T) {
 }
 
 // The server speaks first on every connection: an ack of the seq stored for
-// the pod run, before the runner has sent anything.
+// the pod run, naming the pod run of the token, before the runner has sent
+// anything. Later acks name no pod run.
 func TestHelloIsTheStoredSeq(t *testing.T) {
 	f := newFixture(t)
 	r := f.connect(t)
-	if r.hello != 0 {
-		t.Fatalf("hello %d on an empty store, want 0", r.hello)
+	if r.hello.AckSeq != 0 || r.hello.PodRun != string(pod.Run) {
+		t.Fatalf("hello %+v on an empty store, want seq 0 of %s", r.hello, pod.Run)
 	}
 	for seq := int64(1); seq <= 3; seq++ {
 		r.send(msg(seq, line(seq, adapter.EvStepStart)))
-		r.ack()
+		if m, err := r.next(); err != nil || m.Type != runnerwire.TypeAck || m.AckSeq != seq || m.PodRun != "" {
+			t.Fatalf("ack %+v %v", m, err)
+		}
 	}
 	r.c.Close(websocket.StatusNormalClosure, "")
-	if r := f.connect(t); r.hello != 3 {
-		t.Fatalf("hello %d after storing 3, want 3", r.hello)
+	if r := f.connect(t); r.hello.AckSeq != 3 || r.hello.PodRun != string(pod.Run) {
+		t.Fatalf("hello %+v after storing 3, want seq 3 of %s", r.hello, pod.Run)
 	}
 }
 

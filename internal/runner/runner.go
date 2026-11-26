@@ -102,6 +102,10 @@ var (
 	// ErrSpoolMismatch: the server named a stored seq this spool cannot
 	// continue from: the spool is not the one this pod run has been writing.
 	ErrSpoolMismatch = errors.New("runner: the spool is not the one this pod run has been writing")
+	// ErrWrongPodRun: the hello names another pod run than PodRun, so the
+	// token and the pod run do not belong together. Nothing was acked or
+	// deleted.
+	ErrWrongPodRun = errors.New("runner: the token belongs to another pod run")
 )
 
 type agent struct {
@@ -176,7 +180,8 @@ func (a *agent) loop(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case err = <-a.link.fatal:
+		case <-a.link.failed:
+			err = a.link.err
 		case m := <-a.link.in:
 			err = a.fromServer(ctx, m)
 		case l, ok := <-lines:
@@ -374,6 +379,9 @@ func (a *agent) ensureAdapter(ctx context.Context) error {
 		ch.discard()
 		return fmt.Errorf("the adapter did not start: no ready within %s", a.cfg.ReadyTimeout)
 	case <-ctx.Done():
+		ch.discard()
+		return errors.New("the adapter did not start: the runner is stopping")
+	case <-a.link.failed:
 		ch.discard()
 		return errors.New("the adapter did not start: the runner is stopping")
 	}
