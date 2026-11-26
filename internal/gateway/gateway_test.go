@@ -131,7 +131,7 @@ func (r *runner) closed(code websocket.StatusCode) {
 
 func (f *fixture) records(t *testing.T) []domain.Event {
 	t.Helper()
-	evs, err := f.st.EventsAfter(context.Background(), 0, 1000)
+	evs, _, err := f.st.EventsAfter(context.Background(), 0, store.EventFilter{}, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}

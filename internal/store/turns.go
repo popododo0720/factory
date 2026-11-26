@@ -122,7 +122,7 @@ func (s *Store) CreateTurn(ctx context.Context, now time.Time, n NewTurn,
 	if err := setTurnState(ctx, tx, t, t.State, now); err != nil {
 		return domain.Turn{}, false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(tx); err != nil {
 		return domain.Turn{}, false, err
 	}
 	return t, true, nil

@@ -1,0 +1,131 @@
+package store
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/popododo0720/factory/internal/domain"
+)
+
+func ids(evs []domain.Event) []int64 {
+	var out []int64
+	for _, e := range evs {
+		out = append(out, e.ID)
+	}
+	return out
+}
+
+// EventsAfter filters by turn and type; next moves past what the filter left
+// out, so a reader never scans those rows again, and never past a record it
+// has not been given.
+func TestEventsAfterFilter(t *testing.T) {
+	s := newStore(t)
+	createAgent(s, agent("ag_1"), created) // 1 agent_created
+	for i := range 3 {                     // 2..7: turn_input, turn_state per turn
+		send(t, s, t0, turnOf(domain.TurnID(fmt.Sprint("tu_", i)), "ag_1", "x"), domain.CurrentSession{}, "se_1", "")
+	}
+	for _, c := range []struct {
+		after int64
+		f     EventFilter
+		limit int
+		want  []int64
+		next  int64
+	}{
+		{0, EventFilter{}, 100, []int64{1, 2, 3, 4, 5, 6, 7}, 7},
+		{0, EventFilter{}, 3, []int64{1, 2, 3}, 3},
+		{0, EventFilter{Turn: "tu_1"}, 100, []int64{4, 5}, 7},
+		{4, EventFilter{Turn: "tu_1"}, 100, []int64{5}, 7},
+		{0, EventFilter{Turn: "tu_1"}, 1, []int64{4}, 4},
+		{0, EventFilter{Types: []string{"turn_state"}}, 100, []int64{3, 5, 7}, 7},
+		{0, EventFilter{Types: []string{"turn_state", "agent_created"}}, 100, []int64{1, 3, 5, 7}, 7},
+		{0, EventFilter{Turn: "tu_2", Types: []string{"turn_input"}}, 100, []int64{6}, 7},
+		{0, EventFilter{Turn: "tu_nope"}, 100, nil, 7},
+		{0, EventFilter{Types: []string{"nope"}}, 100, nil, 7},
+		{7, EventFilter{}, 100, nil, 7},
+		{99, EventFilter{}, 100, nil, 99}, // ahead of the store: stays where it is
+	} {
+		evs, next, err := s.EventsAfter(ctx, c.after, c.f, c.limit)
+		if err != nil || !slices.Equal(ids(evs), c.want) || next != c.next {
+			t.Errorf("after %d %+v limit %d: %v next %d, %v; want %v next %d", c.after, c.f, c.limit, ids(evs), next, err, c.want, c.next)
+		}
+	}
+	if id, err := s.LastEventID(ctx); err != nil || id != 7 {
+		t.Errorf("last %d, %v", id, err)
+	}
+	if id, err := newStore(t).LastEventID(ctx); err != nil || id != 0 {
+		t.Errorf("last of none %d, %v", id, err)
+	}
+	// A turn's records are read through the index, not the whole log.
+	rows, _ := s.db.Query(`EXPLAIN QUERY PLAN `+qEventsAfter+` AND turn = ? AND turn <> '' ORDER BY id LIMIT ?`, 0, 7, "tu_1", 10)
+	var plan []string
+	for rows.Next() {
+		var a, b, c int
+		var d string
+		rows.Scan(&a, &b, &c, &d)
+		plan = append(plan, d)
+	}
+	rows.Close()
+	if p := strings.Join(plan, "; "); !strings.Contains(p, "events_turn") || strings.Contains(p, "TEMP B-TREE") {
+		t.Errorf("plan %s", p)
+	}
+}
+
+// The AfterCommit function runs once per commit of a write, after the data
+// is visible, and not for a step that wrote nothing.
+func TestAfterCommit(t *testing.T) {
+	s := newStore(t)
+	var n atomic.Int32
+	var seen int64
+	s.AfterCommit(func() { n.Add(1); s.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&seen) })
+	createAgent(s, agent("ag_1"), created)
+	if n.Load() != 1 {
+		t.Fatalf("after spawn: %d", n.Load())
+	}
+	send(t, s, t0, turnOf("tu_1", "ag_1", "x"), domain.CurrentSession{}, "se_1", "")
+	if n.Load() != 2 || seen != 3 {
+		t.Errorf("after send: %d, saw %d", n.Load(), seen)
+	}
+	// Refused steps commit nothing and call nothing.
+	createAgent(s, agent("ag_2"), created) // same name: the index refuses it
+	s.CreateTurn(ctx, t0, NewTurn{ID: "tu_2", NewSession: "se_2", Agent: "ag_x", From: me, Session: domain.NewSession{}, Input: "x"}, input)
+	if n.Load() != 2 {
+		t.Errorf("after refusals: %d", n.Load())
+	}
+	s.AfterCommit(nil)
+	send(t, s, t0, turnOf("tu_3", "ag_1", "x"), domain.CurrentSession{}, "se_1", "")
+	if n.Load() != 2 {
+		t.Errorf("after unset: %d", n.Load())
+	}
+}
+
+// Every write of the store commits through commit, so none can forget the
+// AfterCommit call: tx.Commit appears only there and in migrations, which
+// run before the Store exists.
+func TestEveryCommitWakes(t *testing.T) {
+	files, _ := filepath.Glob("*.go")
+	re := regexp.MustCompile(`tx\.Commit\(\)`)
+	n := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, _ := os.ReadFile(f)
+		for _, line := range strings.Split(string(b), "\n") {
+			if re.MatchString(line) {
+				n++
+				if f != "store.go" || !strings.Contains(line, "if err := tx.Commit(); err != nil {") && !strings.Contains(line, "return false, tx.Commit()") {
+					t.Errorf("%s: %s: commit through s.commit", f, strings.TrimSpace(line))
+				}
+			}
+		}
+	}
+	if n != 2 {
+		t.Errorf("%d tx.Commit calls, want commit's and migrateOne's", n)
+	}
+}

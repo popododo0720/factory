@@ -284,7 +284,7 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 	if _, m, err := c.Read(rctx); err != nil || json.Unmarshal(m, &ack) != nil || ack.AckSeq != 1 {
 		t.Fatalf("ack %s, %v", m, err)
 	}
-	evs, _ := st.EventsAfter(ctx, 0, 100)
+	evs, _, _ := st.EventsAfter(ctx, 0, store.EventFilter{}, 100)
 	if last := evs[len(evs)-1]; last.Source != domain.SourceAdapter || last.Agent != lead.ID || last.PodRun != run || last.Turn != "tu_1" {
 		t.Errorf("stored %+v", last)
 	}

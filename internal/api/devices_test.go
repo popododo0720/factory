@@ -125,7 +125,7 @@ func (f *fixture) pair(t *testing.T, code, name string) (domain.Device, string, 
 
 func (f *fixture) records(t *testing.T) []domain.Event {
 	t.Helper()
-	evs, err := f.st.EventsAfter(ctx, 0, 100)
+	evs, _, err := f.st.EventsAfter(ctx, 0, store.EventFilter{}, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
