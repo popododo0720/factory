@@ -227,13 +227,58 @@ func TestServe(t *testing.T) {
 	if st, got := call("GET", "/api/v1/turns/"+tu.ID, p.Token, ""); st != http.StatusOK || got != body {
 		t.Errorf("get turn: %d %s", st, got)
 	}
+	// Streams: the turn's records from the first, and Follow woken by the
+	// next commit of this process (AfterCommit is wired).
+	open := func(path string) *bufio.Reader {
+		req, _ := http.NewRequest("GET", "http://"+addr+path, nil)
+		req.Header.Set("Authorization", "Bearer "+p.Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %v %v", path, resp, err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return bufio.NewReader(resp.Body)
+	}
+	readUntil := func(r *bufio.Reader, want string) {
+		t.Helper()
+		got := make(chan bool, 1)
+		go func() {
+			for {
+				l, err := r.ReadString('\n')
+				if err != nil {
+					got <- false
+					return
+				}
+				if strings.Contains(l, want) {
+					got <- true
+					return
+				}
+			}
+		}()
+		select {
+		case ok := <-got:
+			if !ok {
+				t.Fatalf("stream ended before %s", want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no %s", want)
+		}
+	}
+	turnStream := open("/api/v1/turns/" + tu.ID + "/stream")
+	readUntil(turnStream, `"type":"turn_input"`)
+	follow := open("/api/v1/follow")
+	if st, _ := call("POST", "/api/v1/agents/"+lead.ID+"/turns", p.Token, `{"input":"again"}`); st != http.StatusCreated {
+		t.Errorf("send again: %d", st)
+	}
+	readUntil(follow, `"input":"again"`)
+	// Open streams do not hold shutdown up (it would wait 10 s and fail).
 	cancel()
 	select {
 	case code := <-done:
 		if code != 0 {
 			t.Errorf("exit %d", code)
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not stop")
 	}
 }

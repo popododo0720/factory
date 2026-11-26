@@ -163,11 +163,6 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 		}
 	}
 	rc := http.NewResponseController(w)
-	// The server's ReadTimeout would end the request's context mid-stream.
-	if err := rc.SetReadDeadline(time.Time{}); err != nil {
-		writeError(w, r, err)
-		return
-	}
 	hd := w.Header()
 	hd.Set("Content-Type", "text/event-stream")
 	hd.Set("Cache-Control", "no-store")

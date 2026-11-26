@@ -29,7 +29,8 @@ info:
     Any origin may call the API: answers carry
     "Access-Control-Allow-Origin: *" (no credentials) and a preflight
     (OPTIONS with Access-Control-Request-Method) is answered 204, allowing
-    GET, POST, DELETE and the headers Authorization and Content-Type.
+    GET, POST, DELETE and the headers Authorization, Content-Type and
+    Last-Event-ID.
 
     A request body is one JSON object, at most 64 KiB, in valid UTF-8, with
     no key twice in any object at any depth and no \u escape of half a
@@ -37,8 +38,8 @@ info:
     of its type (not null). Unknown fields are ignored. A body of the wrong shape is invalid and, for
     /pair, does not use up or count as a wrong code.
 
-    This part covers pairing, devices, creating agents and sending turns;
-    the rest of the API follows.
+    This part covers pairing, devices, creating agents, sending turns and
+    reading records as they come; the rest of the API follows.
 servers:
   - url: "{publicURL}"
     variables:
@@ -259,7 +260,76 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/turns/{id}/stream:
+    get:
+      operationId: streamTurn
+      summary: The records of one turn as they come (SSE). Human only.
+      description: |
+        text/event-stream. Each record is "event: record", "id: <record id>"
+        and "data: <Record>" on one line; a line starting ":" is a
+        keepalive, sent after 15 seconds of nothing. Other event names may be
+        added (deltas, without an id): skip the ones you do not know.
+
+        From the turn's first record, or after Last-Event-ID. The server
+        closes the stream once the turn is done and every record is sent; a
+        client that ended without turn_state done comes back with the id of
+        the last record it got. A stream that cannot be written for 10
+        seconds is closed. Revoking the device closes its streams.
+
+        Everything that can fail is answered before the stream opens, as an
+        ErrorResponse.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/LastEventID"
+      responses:
+        "200":
+          description: The stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/follow:
+    get:
+      operationId: follow
+      summary: Every record the caller may see, as it comes (SSE). Human only.
+      description: |
+        The same events as a turn's stream. Without Last-Event-ID it starts
+        at the newest record when it opens (that record not included): open
+        it first, then read the lists, and treat each record as "this
+        changed, read it again". With Last-Event-ID it goes on after that
+        record. It does not end on its own. Revoking the device closes it.
+      parameters:
+        - $ref: "#/components/parameters/LastEventID"
+        - name: types
+          in: query
+          required: false
+          description: 'Record types, comma-separated ("turn_state,agent_created"). Absent = all. A type no record has matches nothing.'
+          schema: { type: string, pattern: '^[^,]+(,[^,]+)*$' }
+      responses:
+        "200":
+          description: The stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
+  parameters:
+    LastEventID:
+      name: Last-Event-ID
+      in: header
+      required: false
+      description: The id of the last record received; the stream goes on after it.
+      schema: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
   securitySchemes:
     deviceToken:
       type: http
@@ -488,6 +558,20 @@ components:
         type: { type: string, enum: [user, agent, system] }
         device: { type: string }
         agent: { type: string }
+    Record:
+      type: object
+      required: [id, source, at, type, payload]
+      description: One stored record, the data of an SSE "record" event.
+      properties:
+        id: { type: integer, minimum: 1 }
+        agent: { type: string, description: Absent for a server-level record. }
+        turn: { type: string, description: Absent for a record of no turn. }
+        source: { type: string, enum: [server, adapter, derived] }
+        pod_run: { type: string, description: With source adapter. }
+        seq: { type: integer, minimum: 1, description: With source adapter. }
+        at: { type: string, format: date-time }
+        type: { type: string, description: 'Record types are only ever added: skip one you do not know.' }
+        payload: { type: object, description: As fixed for its type. }
     ErrorResponse:
       type: object
       required: [error]

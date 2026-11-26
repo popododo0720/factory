@@ -62,7 +62,8 @@ func TestEventsAfterFilter(t *testing.T) {
 		t.Errorf("last of none %d, %v", id, err)
 	}
 	// A turn's records are read through the index, not the whole log.
-	rows, _ := s.db.Query(`EXPLAIN QUERY PLAN `+qEventsAfter+` AND turn = ? AND turn <> '' ORDER BY id LIMIT ?`, 0, 7, "tu_1", 10)
+	q, args := eventsAfter(0, 7, EventFilter{Turn: "tu_1", Types: []string{"turn_state"}}, 10)
+	rows, _ := s.db.Query(`EXPLAIN QUERY PLAN `+q, args...)
 	var plan []string
 	for rows.Next() {
 		var a, b, c int

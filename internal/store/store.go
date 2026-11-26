@@ -356,18 +356,8 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&hi); err != nil {
 		return nil, 0, err
 	}
-	q, args := qEventsAfter, []any{afterID, hi}
-	if f.Turn != "" {
-		q += ` AND turn = ? AND turn <> ''` // the partial index events_turn
-		args = append(args, string(f.Turn))
-	}
-	if len(f.Types) > 0 {
-		q += ` AND type IN (?` + strings.Repeat(`, ?`, len(f.Types)-1) + `)`
-		for _, t := range f.Types {
-			args = append(args, t)
-		}
-	}
-	rows, err := s.db.QueryContext(ctx, q+` ORDER BY id LIMIT ?`, append(args, limit)...)
+	q, args := eventsAfter(afterID, hi, f, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -397,8 +387,24 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	return out, next, nil
 }
 
-const qEventsAfter = `SELECT id, agent, turn, source, COALESCE(pod_run, ''), COALESCE(seq, 0), at, type, payload
+// eventsAfter is EventsAfter's read: the records in (afterID, hi] that pass
+// f, in id order, at most limit.
+func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
+	q := `SELECT id, agent, turn, source, COALESCE(pod_run, ''), COALESCE(seq, 0), at, type, payload
 	FROM events WHERE id > ? AND id <= ?`
+	args := []any{afterID, hi}
+	if f.Turn != "" {
+		q += ` AND turn = ? AND turn <> ''` // the partial index events_turn
+		args = append(args, string(f.Turn))
+	}
+	if len(f.Types) > 0 {
+		q += ` AND type IN (?` + strings.Repeat(`, ?`, len(f.Types)-1) + `)`
+		for _, t := range f.Types {
+			args = append(args, t)
+		}
+	}
+	return q + ` ORDER BY id LIMIT ?`, append(args, limit)
+}
 
 // LastEventID is the newest record id, 0 for none: where a Follow without
 // Last-Event-ID starts.
