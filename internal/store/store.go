@@ -29,6 +29,10 @@ import (
 type Store struct {
 	db          *sql.DB
 	afterCommit atomic.Pointer[func()]
+	// clock is the server's time where a step is not given one:
+	// AppendAdapterEvents, whose caller (the gateway) has no clock. Tests
+	// set it.
+	clock func() time.Time
 }
 
 // AfterCommit sets the one function called after every commit of this Store
@@ -142,7 +146,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, clock: time.Now}, nil
 }
 
 // setWAL puts the database in WAL mode. Two processes that open a new file
@@ -275,16 +279,38 @@ func (s *Store) Close() error { return s.db.Close() }
 // no ack was given: the runner resends from its last ack + 1.
 var ErrSeqGap = errors.New("store: adapter records do not continue the stored sequence")
 
+// ErrRunEnded: the pod run is over (or is not one of the agent's); it stores
+// nothing more. The end of a run ends its turn, so a record let in after it
+// would be a record of a finished turn.
+var ErrRunEnded = errors.New("store: the pod run has ended")
+
+// ErrForeignTurn: a record names a turn that is not a turn of its agent. A
+// pod cannot write into another agent's turn.
+var ErrForeignTurn = errors.New("store: the turn is not a turn of this agent")
+
 // AppendAdapterEvents stores records of one pod run of an agent. Each record
 // carries Seq, Turn, At, Type and Payload; Agent, PodRun and Source are set
 // here. Seqs within the batch count up by one. Records at or below the stored
 // ackedSeq are replays and are skipped; the rest must start at ackedSeq+1.
 // On any error nothing of the batch is stored and there is no ack. Otherwise
 // it returns the highest seq stored for the pod run, which the runner may
-// drop from its spool.
+// drop from its spool. A nil batch stores nothing and returns the stored seq.
 //
-// The derived records that follow from adapter records (context_change) are
-// not written yet; that comes with the gateway.
+// In the same transaction (Shared 2026-11-25-control-loop):
+//
+//   - the pod run must be the agent's and live, else ErrRunEnded;
+//   - every record's turn, when set, must be a turn of the agent, else
+//     ErrForeignTurn;
+//   - a stored turn_end of a Running turn ends it: domain.OnTurnEnd (no
+//     held login until logins exist) and setTurnState, the turn_state
+//     record at the server's time. OnTurnEnd's time is the record's cut to
+//     [the turn's start, now]: a pod's clock in the future would make the
+//     pod look busy for ever. A turn_end of a turn that is not Running is
+//     stored and changes nothing.
+//
+// So "the turn_end is stored" and "the turn is over" never come apart. The
+// derived records that follow from adapter records (context_change) are not
+// written yet.
 func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error) {
 	if agent == "" || run == "" {
 		return 0, errors.New("store: adapter records need an agent and a pod run")
@@ -303,11 +329,35 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			return 0, fmt.Errorf("store: adapter record seq %d: time %s is outside 1678-2262 and cannot be stored", e.Seq, e.At)
 		}
 	}
+	now := s.clock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	var live int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pod_runs WHERE id = ? AND agent = ? AND ended_at IS NULL`,
+		string(run), string(agent)).Scan(&live); err != nil {
+		return 0, err
+	}
+	if live == 0 {
+		return 0, ErrRunEnded
+	}
+	ours := map[domain.TurnID]bool{}
+	for _, e := range events {
+		if e.Turn == "" || ours[e.Turn] {
+			continue
+		}
+		var of string
+		err := tx.QueryRowContext(ctx, `SELECT agent FROM turns WHERE id = ?`, string(e.Turn)).Scan(&of)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && of != string(agent) {
+			return 0, fmt.Errorf("%w: seq %d names turn %s", ErrForeignTurn, e.Seq, e.Turn)
+		}
+		if err != nil {
+			return 0, err
+		}
+		ours[e.Turn] = true
+	}
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE source = 'adapter' AND agent = ? AND pod_run = ?`,
 		string(agent), string(run)).Scan(&ackedSeq); err != nil {
@@ -329,6 +379,10 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			testHookAfterInsert(e.Seq)
 		}
 		ackedSeq = e.Seq
+		e.Source = domain.SourceAdapter
+		if err := endTurn(ctx, tx, e, now); err != nil {
+			return 0, err
+		}
 	}
 	if err := s.commit(tx); err != nil {
 		return 0, err

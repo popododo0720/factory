@@ -251,3 +251,28 @@ type more struct {
 
 func (m more) Scan(dest ...any) error { return m.r.Scan(append(dest, m.tail...)...) }
 
+// endTurn ends e's turn when e is a turn_end and the turn is Running
+// (AppendAdapterEvents).
+func endTurn(ctx context.Context, tx *sql.Tx, e domain.Event, now time.Time) error {
+	outcome, detail, ok := domain.TurnEnd(e)
+	if !ok {
+		return nil
+	}
+	t, err := scanTurn(tx.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE id = ?`, string(e.Turn)))
+	if err != nil {
+		return err
+	}
+	r, ok := t.State.(domain.Running)
+	if !ok {
+		return nil
+	}
+	at := e.At // the pod's clock: never before the start, never after now
+	if at.Before(r.StartedAt) {
+		at = r.StartedAt
+	}
+	if at.After(now) {
+		at = now
+	}
+	to, _ := domain.OnTurnEnd(t, outcome, detail, nil, at)
+	return setTurnState(ctx, tx, t, to, now)
+}

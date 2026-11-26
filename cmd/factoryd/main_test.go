@@ -303,6 +303,11 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The store takes records of the agent's own turns only.
+	if _, _, err := st.CreateTurn(ctx, time.Now(), store.NewTurn{ID: "tu_1", NewSession: "se_1", Agent: lead.ID, From: domain.UserPrincipal("dv_1"),
+		Session: domain.NewSession{}, Input: "x"}, func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+		t.Fatal(err)
+	}
 	srv := httptest.NewServer(gateway.New(st, podAuth(svc)))
 	defer srv.Close()
 	dial := func(token string) (*websocket.Conn, error) {

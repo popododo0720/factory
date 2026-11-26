@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -125,7 +126,9 @@ func TestScheduleSnapshot(t *testing.T) {
 	}
 	// A turn that ended after the run started: its end.
 	t2 := t1.Add(time.Minute)
-	s.Schedule(ctx, t2, func(domain.Snapshot) domain.Plan { return domain.Plan{FailTurns: map[domain.TurnID]string{"tu_2": "x"}} })
+	s.Schedule(ctx, t2, func(domain.Snapshot) domain.Plan {
+		return domain.Plan{FailTurns: map[domain.TurnID]string{"tu_2": "x"}}
+	})
 	if _, err := s.db.Exec(`UPDATE turns SET state = 'done', started_at = NULL, outcome = 'completed', final_text = '', error = '', ended_at = ? WHERE id = 'tu_1'`, nanos(t2)); err != nil {
 		t.Fatal(err)
 	}
@@ -253,4 +256,141 @@ func plan(t *testing.T, s *Store, q string, args ...any) []string {
 		t.Fatalf("no plan for %s", q)
 	}
 	return out
+}
+
+func adapterRec(seq int64, turn domain.TurnID, at time.Time, line string) domain.Event {
+	var l struct{ Type string }
+	json.Unmarshal([]byte(line), &l)
+	return domain.Event{Seq: seq, Turn: turn, At: at, Type: l.Type, Payload: json.RawMessage(line)}
+}
+
+// running is world with tu_1 dispatched at t1, and the store's clock at t9.
+func running(t *testing.T) (s *Store, t1, t9 time.Time) {
+	t.Helper()
+	s = world(t)
+	t1, t9 = t0.Add(time.Minute), t0.Add(9*time.Minute)
+	if _, err := s.Schedule(ctx, t1, real); err != nil {
+		t.Fatal(err)
+	}
+	s.clock = func() time.Time { return t9 }
+	return s, t1, t9
+}
+
+// A stored turn_end of the running turn ends it in the same transaction:
+// Done as OnTurnEnd says, with its turn_state at the server's time. The
+// record's time is cut to [the start, now].
+func TestTurnEndEndsTheTurn(t *testing.T) {
+	for name, c := range map[string]struct {
+		at, want func(t1, t9 time.Time) time.Time
+	}{
+		"in time":  {func(t1, _ time.Time) time.Time { return t1.Add(time.Second) }, func(t1, _ time.Time) time.Time { return t1.Add(time.Second) }},
+		"future":   {func(_, t9 time.Time) time.Time { return t9.Add(time.Hour) }, func(_, t9 time.Time) time.Time { return t9 }},
+		"too soon": {func(t1, _ time.Time) time.Time { return t1.Add(-time.Hour) }, func(t1, _ time.Time) time.Time { return t1 }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, t1, t9 := running(t)
+			before := len(all(t, s))
+			acked, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{
+				adapterRec(1, "tu_1", t1, `{"type":"step_start","turn_id":"tu_1","step":1}`),
+				adapterRec(2, "tu_1", c.at(t1, t9), `{"type":"turn_end","turn_id":"tu_1","outcome":"completed","final_text":"done"}`),
+			})
+			if err != nil || acked != 2 {
+				t.Fatal(acked, err)
+			}
+			want := domain.Done{Outcome: domain.Completed, FinalText: "done", EndedAt: c.want(t1, t9)}
+			if st := state(t, s, "tu_1"); st != domain.TurnState(want) {
+				t.Errorf("%+v, want %+v", st, want)
+			}
+			evs := all(t, s)[before:]
+			if len(evs) != 3 || evs[2].Type != "turn_state" || evs[2].Source != domain.SourceServer || !evs[2].At.Equal(t9) {
+				t.Fatalf("%+v", evs)
+			}
+			// The turn_end again (a resend) is a replay: nothing more.
+			s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{adapterRec(2, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"failed"}`)})
+			if n := len(all(t, s)) - before; n != 3 {
+				t.Errorf("%d records after the resend", n)
+			}
+		})
+	}
+}
+
+// A turn_end of a turn that is not running is stored and changes nothing.
+// One that does not read fails the turn.
+func TestTurnEndOfAnotherTurn(t *testing.T) {
+	s, t1, _ := running(t)
+	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{
+		adapterRec(1, "tu_2", t1, `{"type":"turn_end","turn_id":"tu_2","outcome":"completed"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(t, s, "tu_2"); st != domain.TurnState(domain.Queued{}) {
+		t.Errorf("queued turn %+v", st)
+	}
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Running{StartedAt: t1}) {
+		t.Errorf("running turn %+v", st)
+	}
+	s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{adapterRec(2, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"sideways"}`)})
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Done{Outcome: domain.Failed, Error: "unknown adapter outcome sideways", EndedAt: t1}) {
+		t.Errorf("%+v", st)
+	}
+}
+
+// The run must be the agent's and live, and every record's turn the
+// agent's; else nothing of the batch is stored.
+func TestAdapterRecordsOfLiveRunsAndOwnTurns(t *testing.T) {
+	s, t1, _ := running(t)
+	if err := live(s, "ag_9", "pr_9", "tu_9"); err != nil {
+		t.Fatal(err)
+	}
+	ok := adapterRec(1, "tu_1", t1, `{"type":"step_start","turn_id":"tu_1","step":1}`)
+	for name, c := range map[string]struct {
+		agent domain.AgentID
+		run   domain.PodRunID
+		evs   []domain.Event
+		want  error
+	}{
+		"unknown run":        {"ag_1", "pr_nope", []domain.Event{ok}, ErrRunEnded},
+		"another's run":      {"ag_1", "pr_9", []domain.Event{ok}, ErrRunEnded},
+		"no batch, no run":   {"ag_1", "pr_nope", nil, ErrRunEnded},
+		"unknown turn":       {"ag_1", "pr_1", []domain.Event{ok, adapterRec(2, "tu_nope", t1, `{"type":"note","turn_id":"tu_nope"}`)}, ErrForeignTurn},
+		"another agent's":    {"ag_1", "pr_1", []domain.Event{ok, adapterRec(2, "tu_9", t1, `{"type":"note","turn_id":"tu_9"}`)}, ErrForeignTurn},
+		"another's turn_end": {"ag_9", "pr_9", []domain.Event{adapterRec(1, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"completed"}`)}, ErrForeignTurn},
+	} {
+		before := len(all(t, s))
+		if _, err := s.AppendAdapterEvents(ctx, c.agent, c.run, c.evs); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", name, err, c.want)
+		}
+		if n := len(all(t, s)) - before; n != 0 {
+			t.Errorf("%s: %d stored", name, n)
+		}
+	}
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Running{StartedAt: t1}) {
+		t.Errorf("%+v", st)
+	}
+	// An ended run stores nothing more.
+	if err := s.EndPodRun(ctx, "pr_9", t1, started); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendAdapterEvents(ctx, "ag_9", "pr_9", nil); !errors.Is(err, ErrRunEnded) {
+		t.Errorf("ended run: %v", err)
+	}
+}
+
+// The turn_end and the end of its turn are one transaction: when the end
+// cannot be written, the record is not stored either.
+func TestTurnEndIsOneTransaction(t *testing.T) {
+	s, t1, _ := running(t)
+	s.clock = func() time.Time { return time.Time{} } // setTurnState refuses it
+	before := len(all(t, s))
+	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{
+		adapterRec(1, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"completed"}`),
+	}); err == nil {
+		t.Fatal("stored")
+	}
+	if n := len(all(t, s)) - before; n != 0 {
+		t.Errorf("%d stored", n)
+	}
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Running{StartedAt: t1}) {
+		t.Errorf("%+v", st)
+	}
 }

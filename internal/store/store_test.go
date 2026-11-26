@@ -41,6 +41,45 @@ func recs(from, to int64) []domain.Event {
 	return out
 }
 
+// live makes run a live pod run of agent, and turns queued turns of it, as
+// the store takes adapter records only of those (Shared
+// 2026-11-25-control-loop). Plain rows, no records: the tests count records.
+// An agent or turn already there is kept.
+func live(s *Store, agent domain.AgentID, run domain.PodRunID, turns ...domain.TurnID) error {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO agents (id, name, harness, model, instructions, lifetime, pod_mode, secret_refs, login_group,
+		spawn_disposable, spawn_standing, created_at) VALUES (?, ?, 'pi', 'm', '', 'standing', 'on_demand', '[]', '', 'no', 'no', 1)`, agent, agent); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`INSERT INTO pod_runs (id, agent, token_hash, started_at) VALUES (?, ?, ?, 1)`, run, agent, hash(string(run))); err != nil {
+		return err
+	}
+	for _, tu := range turns {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO sessions (id, agent, title, created_at) VALUES (?, ?, '', 1)`, "se_"+tu, agent); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO turns (id, session, agent, from_kind, from_id, send_key, input, state, wait_reason, created_at)
+			VALUES (?, ?, ?, 'system', '', '', '', 'queued', '', 1)`, tu, "se_"+tu, agent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mustLive(t *testing.T, s *Store, agent domain.AgentID, run domain.PodRunID, turns ...domain.TurnID) {
+	t.Helper()
+	if err := live(s, agent, run, turns...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// end ends run as a plain row, so that the agent may have another.
+func end(t *testing.T, s *Store, run domain.PodRunID) {
+	t.Helper()
+	if _, err := s.db.Exec(`UPDATE pod_runs SET ended_at = 2 WHERE id = ?`, run); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func all(t *testing.T, s *Store) []domain.Event {
 	t.Helper()
 	evs, _, err := s.EventsAfter(context.Background(), 0, EventFilter{}, 1<<20)
@@ -60,6 +99,7 @@ func appendOK(t *testing.T, s *Store, agent domain.AgentID, run domain.PodRunID,
 
 func TestAdapterRecordsRoundTrip(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "f.db"))
+	mustLive(t, s, "ag_1", "run_1", "tu_1")
 	appendOK(t, s, "ag_1", "run_1", recs(1, 2), 2)
 	evs := all(t, s)
 	if len(evs) != 2 {
@@ -82,6 +122,7 @@ func TestAdapterRecordsRoundTrip(t *testing.T) {
 // records are added once, and a gap stores nothing.
 func TestReplayIsDeduplicated(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "f.db"))
+	mustLive(t, s, "ag_1", "run_1", "tu_1")
 	appendOK(t, s, "ag_1", "run_1", recs(1, 3), 3)
 	appendOK(t, s, "ag_1", "run_1", recs(1, 3), 3) // full replay
 	appendOK(t, s, "ag_1", "run_1", recs(2, 5), 5) // overlap
@@ -90,8 +131,13 @@ func TestReplayIsDeduplicated(t *testing.T) {
 		t.Errorf("gap: err %v, want ErrSeqGap", err)
 	}
 	// Another pod run and another agent count from 1 on their own.
+	end(t, s, "run_1")
+	mustLive(t, s, "ag_1", "run_2")
 	appendOK(t, s, "ag_1", "run_2", recs(1, 2), 2)
-	appendOK(t, s, "ag_2", "run_1", recs(1, 1), 1)
+	mustLive(t, s, "ag_2", "run_3", "tu_2")
+	other := recs(1, 1)
+	other[0].Turn = "tu_2"
+	appendOK(t, s, "ag_2", "run_3", other, 1)
 
 	seen := map[domain.ReplayKey]int{}
 	for _, e := range all(t, s) {
@@ -110,6 +156,7 @@ func TestReplayIsDeduplicated(t *testing.T) {
 
 func TestBadBatchesStoreNothing(t *testing.T) {
 	s := open(t, filepath.Join(t.TempDir(), "f.db"))
+	mustLive(t, s, "ag_1", "run_1", "tu_1")
 	noType := recs(1, 1)
 	noType[0].Type = ""
 	tooLate := recs(1, 1)
@@ -132,6 +179,8 @@ func TestBadBatchesStoreNothing(t *testing.T) {
 		}
 	}
 	// After an ack, a gap inside a batch is the same error as at its start.
+	end(t, s, "run_1")
+	mustLive(t, s, "ag_1", "run_9")
 	appendOK(t, s, "ag_1", "run_9", recs(1, 1), 1)
 	if _, err := s.AppendAdapterEvents(context.Background(), "ag_1", "run_9", []domain.Event{recs(2, 2)[0], recs(4, 4)[0]}); !errors.Is(err, ErrSeqGap) {
 		t.Errorf("gap 2,4 after ack 1: err %v, want ErrSeqGap", err)
@@ -152,6 +201,10 @@ func TestMain(m *testing.M) {
 	if path := os.Getenv(crashChildEnv); path != "" {
 		s, err := Open(context.Background(), path)
 		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := live(s, "ag_1", "run_1", "tu_1"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
