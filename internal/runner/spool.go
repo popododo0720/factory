@@ -1,0 +1,437 @@
+//go:build unix
+
+package runner
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/popododo0720/factory/internal/runnerwire"
+)
+
+// spool is the disk state of one pod run: the records the server has not
+// acked, and what the run knows about its turns. One writer (the turn loop);
+// the link reads and reports acks. Everything a method returns from is on
+// disk: file fsync, and directory fsync where a name was added.
+//
+//	SpoolDir/<pod run>/
+//	    lock          flock, held for the life of the process
+//	    turns.log     JSON lines, appended:
+//	                    {"turn":"tu_1"}              received
+//	                    {"turn":"tu_1","stop":true}  told to stop
+//	                    {"turn":"tu_1","end":57}     its turn_end is record 57
+//	    rec/<seq>     one record: the runnerwire.FromRunner message as sent,
+//	                  seq as 20 digits. Written as tmp/<seq>, then renamed.
+//	    tmp/          emptied at open
+//
+// Two rules carry the design:
+//
+//   - turns.log before the thing it describes. "received" is on disk before
+//     the adapter gets the turn; "end":N is on disk before rec/N. A crash
+//     between leaves a turn that Unended reports, and finishing it uses the
+//     seq already noted, so a turn never gets two turn_end records.
+//   - the newest record file is never deleted, acked or not. So the highest
+//     seq this run ever used is always on disk, with no counter file, and an
+//     "end":N whose record is missing can only be N = last+1.
+//
+// turns.log is never cut: a "turn T" can arrive again after T ended and was
+// acked. One short line per event.
+type spool struct {
+	mu          sync.Mutex
+	podRun      string
+	dir         string
+	lock, turns *os.File
+	marks       map[string]*turnMark
+	order       []string
+	first, last int64         // seqs on disk; 0, 0 for none
+	grew        chan struct{} // closed at the next record
+	pending     string        // a turn whose noted end (last+1) has no record yet
+}
+
+// turnMark is what turns.log says about one turn.
+type turnMark struct {
+	Turn string `json:"turn"`
+	Stop bool   `json:"stop,omitempty"`
+	End  int64  `json:"end,omitempty"` // 0: none noted
+}
+
+// openSpool creates or opens dir/<podRun>/ and takes its lock; a lock held by
+// another process is an error (two runners on one spool). It then deletes
+// every other entry of dir whose lock is free: spools of earlier pod runs. A
+// last line of turns.log without its newline is cut off.
+func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	d := filepath.Join(dir, podRun)
+	for _, sub := range []string{"rec", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(d, sub), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	lock, err := takeLock(d)
+	if err != nil {
+		return nil, err
+	}
+	s := &spool{podRun: podRun, dir: d, lock: lock, marks: map[string]*turnMark{}, grew: make(chan struct{})}
+	if err := s.load(); err != nil {
+		s.close()
+		return nil, fmt.Errorf("spool %s: %w", d, err)
+	}
+	dropOthers(dir, podRun, logger)
+	return s, nil
+}
+
+func takeLock(d string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(d, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("spool %s is in use by another runner: %w", d, err)
+	}
+	return f, nil
+}
+
+// dropOthers deletes what other pod runs left in dir, except a spool a live
+// runner holds. A pod run that ended took its turns with it; records it never
+// sent would be records of ended turns (runner rationale, decision 6).
+func dropOthers(dir, podRun string, logger *log.Logger) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.Name() == podRun {
+			continue
+		}
+		d := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			lock, err := takeLock(d)
+			if err != nil {
+				logger.Printf("spool: leaving %s: %v", e.Name(), err)
+				continue
+			}
+			n, lo, hi := recRange(filepath.Join(d, "rec"))
+			logger.Printf("spool: deleting the spool of pod run %s: %d records, seq %d..%d", e.Name(), n, lo, hi)
+			defer lock.Close() // after RemoveAll: no runner takes it in between
+		}
+		if err := os.RemoveAll(d); err != nil {
+			logger.Printf("spool: %v", err)
+		}
+	}
+}
+
+// recRange counts the record files in dir and returns their seq range.
+func recRange(dir string) (n int, first, last int64) {
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		seq, err := strconv.ParseInt(e.Name(), 10, 64)
+		if err != nil || seq < 1 {
+			continue
+		}
+		if n == 0 || seq < first {
+			first = seq
+		}
+		last = max(last, seq)
+		n++
+	}
+	return n, first, last
+}
+
+func (s *spool) load() error {
+	tmp := filepath.Join(s.dir, "tmp")
+	ents, err := os.ReadDir(tmp)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if err := os.Remove(filepath.Join(tmp, e.Name())); err != nil {
+			return err
+		}
+	}
+	n, first, last := recRange(filepath.Join(s.dir, "rec"))
+	if n > 0 && int64(n) != last-first+1 {
+		return fmt.Errorf("rec/ has %d records for seq %d..%d", n, first, last)
+	}
+	s.first, s.last = first, last
+
+	s.turns, err = os.OpenFile(filepath.Join(s.dir, "turns.log"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	r := bufio.NewReader(s.turns)
+	var off int64
+	for {
+		b, err := r.ReadBytes('\n')
+		if err == io.EOF {
+			if len(b) > 0 { // a write that did not finish; nothing acted on it
+				if err := s.turns.Truncate(off); err != nil {
+					return err
+				}
+			}
+			break
+		}
+		if err != nil {
+			return err
+		}
+		var m turnMark
+		if err := json.Unmarshal(b, &m); err != nil || m.Turn == "" {
+			return fmt.Errorf("turns.log at byte %d: not a turn mark", off)
+		}
+		s.merge(m)
+		off += int64(len(b))
+	}
+	for _, m := range s.marks {
+		if m.End > s.last {
+			if m.End != s.last+1 || s.pending != "" {
+				return fmt.Errorf("turns.log notes end %d for %s, the records end at %d", m.End, m.Turn, s.last)
+			}
+			s.pending = m.Turn
+		}
+	}
+	_, err = s.turns.Seek(off, io.SeekStart)
+	return err
+}
+
+func (s *spool) merge(m turnMark) {
+	cur := s.marks[m.Turn]
+	if cur == nil {
+		cur = &turnMark{Turn: m.Turn}
+		s.marks[m.Turn] = cur
+		s.order = append(s.order, m.Turn)
+	}
+	cur.Stop = cur.Stop || m.Stop
+	if m.End != 0 {
+		cur.End = m.End
+	}
+}
+
+// note appends one turn mark and syncs it. On failure the file is cut back,
+// so a half-written line never stands in front of the next one.
+func (s *spool) note(m turnMark) error {
+	b, _ := json.Marshal(m)
+	off, _ := s.turns.Seek(0, io.SeekCurrent)
+	_, err := s.turns.Write(append(b, '\n'))
+	if err == nil {
+		err = s.turns.Sync()
+	}
+	if err != nil {
+		s.turns.Truncate(off)
+		s.turns.Seek(off, io.SeekStart)
+		return fmt.Errorf("spool: %w", err)
+	}
+	s.merge(m)
+	if m.End > s.last {
+		s.pending = m.Turn
+	}
+	return nil
+}
+
+// Bounds returns the lowest and highest seq on disk, 0 and 0 for none.
+func (s *spool) Bounds() (first, last int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.first, s.last
+}
+
+// Received and Stop append to turns.log. Saying the same thing twice is fine.
+func (s *spool) Received(turn string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.note(turnMark{Turn: turn})
+}
+
+func (s *spool) Stop(turn string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.note(turnMark{Turn: turn, Stop: true})
+}
+
+// Turn reports a turn of this pod run; ok is false for one never received.
+func (s *spool) Turn(turn string) (m turnMark, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.marks[turn]; p != nil {
+		return *p, true
+	}
+	return turnMark{}, false
+}
+
+// Unended lists the turns a restart has to finish: received with no end
+// noted, or an end noted whose record is not on disk (End > last). That one
+// (there can be only one, at last+1) comes first: finish it before any other
+// record takes its seq.
+func (s *spool) Unended() []turnMark {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var noted, open []turnMark
+	for _, t := range s.order {
+		switch m := s.marks[t]; {
+		case m.End > s.last:
+			noted = append(noted, *m)
+		case m.End == 0:
+			open = append(open, *m)
+		}
+	}
+	return append(noted, open...)
+}
+
+// Append stores one adapter line as the next record. line is the adapter's
+// bytes without the newline.
+func (s *spool) Append(at time.Time, line []byte) (seq int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending != "" {
+		return 0, fmt.Errorf("spool: the turn_end of %s must be written first", s.pending)
+	}
+	seq = s.last + 1
+	return seq, s.put(seq, at, line)
+}
+
+// End stores turn's turn_end: the "end" line in turns.log, then the record.
+// If turns.log already has an end for turn, it writes the record with that
+// seq when it is missing and does nothing otherwise.
+func (s *spool) End(turn string, at time.Time, line []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.marks[turn]; m != nil && m.End != 0 {
+		if m.End <= s.last {
+			return nil
+		}
+		return s.put(m.End, at, line) // = last+1: nothing is written between the note and the record
+	}
+	if s.pending != "" {
+		return fmt.Errorf("spool: the turn_end of %s must be written first", s.pending)
+	}
+	seq := s.last + 1
+	if err := s.note(turnMark{Turn: turn, End: seq}); err != nil {
+		return err
+	}
+	return s.put(seq, at, line)
+}
+
+// put writes record seq, which must be last+1: tmp/<seq>, fsync, rename into
+// rec/, fsync rec/.
+func (s *spool) put(seq int64, at time.Time, line []byte) error {
+	if seq != s.last+1 {
+		return fmt.Errorf("spool: record %d after %d", seq, s.last)
+	}
+	msg, err := encode(runnerwire.FromRunner{PodRun: s.podRun, Seq: seq, At: at, Event: line})
+	if err != nil {
+		return fmt.Errorf("spool: record %d: %w", seq, err)
+	}
+	name := recName(seq)
+	tmp := filepath.Join(s.dir, "tmp", name)
+	err = writeSynced(tmp, msg)
+	if err == nil {
+		err = os.Rename(tmp, filepath.Join(s.dir, "rec", name))
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("spool: %w", err)
+	}
+	if err := syncDir(filepath.Join(s.dir, "rec")); err != nil {
+		return fmt.Errorf("spool: %w", err)
+	}
+	if s.first == 0 {
+		s.first = seq
+	}
+	s.last = seq
+	s.pending = ""
+	close(s.grew)
+	s.grew = make(chan struct{})
+	return nil
+}
+
+func recName(seq int64) string { return fmt.Sprintf("%020d", seq) }
+
+func writeSynced(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func syncDir(d string) error {
+	f, err := os.Open(d)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+// Message returns the wire message of record seq. ok is false when the spool
+// has no such record (not yet, or not any more).
+func (s *spool) Message(seq int64) (msg []byte, ok bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.first == 0 || seq < s.first || seq > s.last {
+		return nil, false, nil
+	}
+	b, err := os.ReadFile(filepath.Join(s.dir, "rec", recName(seq)))
+	if err != nil {
+		return nil, false, fmt.Errorf("spool: %w", err)
+	}
+	return b, true, nil
+}
+
+// Acked deletes the records up to seq, except the newest.
+func (s *spool) Acked(seq int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.first != 0 && s.first <= min(seq, s.last-1) {
+		if err := os.Remove(filepath.Join(s.dir, "rec", recName(s.first))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("spool: %w", err)
+		}
+		s.first++
+	}
+	return nil
+}
+
+// Wait returns a channel that is closed at the next Append or End.
+func (s *spool) Wait() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.grew
+}
+
+func (s *spool) close() {
+	if s.turns != nil {
+		s.turns.Close()
+	}
+	s.lock.Close() // releases the flock
+}
+
+// encode writes a message as the gateway reads it, with the line's "<", ">"
+// and "&" as the adapter wrote them (json.Marshal would escape them).
+func encode(m runnerwire.FromRunner) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}

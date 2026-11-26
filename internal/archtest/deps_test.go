@@ -6,7 +6,9 @@
 //   - internal/towire imports only the standard library, internal/domain and
 //     proto/api: a pure leaf the store can import;
 //   - only internal/compute imports a Kubernetes client;
-//   - only internal/gateway imports the WebSocket library;
+//   - only internal/gateway and internal/runner import the WebSocket library;
+//   - internal/runner and cmd/factory-runner import none of the server's
+//     packages (runnerNot), so the runner binary links no store or SQLite;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
 //   - no code branches on a harness name (`if harness == "pi"`).
@@ -70,10 +72,17 @@ var kubernetesClients = []string{
 	"sigs.k8s.io/controller-runtime",
 }
 
-// websocketOnlyIn is the one directory that may import websocketLib.
-const (
-	websocketOnlyIn = "internal/gateway"
-	websocketLib    = "github.com/coder/websocket"
+// websocketOnlyIn are the directories that may import websocketLib: the
+// server's end of the runner port and the runner's.
+var websocketOnlyIn = []string{"internal/gateway", "internal/runner"}
+
+const websocketLib = "github.com/coder/websocket"
+
+// runnerIn holds the runner; runnerNot are the server's packages it must not
+// import (module-map.md).
+var (
+	runnerIn  = []string{"internal/runner", "cmd/factory-runner"}
+	runnerNot = []string{"internal/store", "internal/gateway", "internal/api", "internal/control"}
 )
 
 // noGoIn holds plugins written against the spec, not against Go packages.
@@ -540,8 +549,15 @@ func checkImport(dir, path string, standard bool) string {
 			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
 		}
 	}
-	if under(path, websocketLib) && !under(dir, websocketOnlyIn) {
-		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, websocketOnlyIn)
+	if under(path, websocketLib) && !slices.ContainsFunc(websocketOnlyIn, func(d string) bool { return under(dir, d) }) {
+		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, strings.Join(websocketOnlyIn, " and "))
+	}
+	for _, r := range runnerIn {
+		for _, n := range runnerNot {
+			if under(dir, r) && under(path, module+"/"+n) {
+				return fmt.Sprintf("%s imports %s, but the runner imports none of the server's packages (module-map.md): it would link the store and SQLite into every pod. Talk to the server over internal/runnerwire.", dir, path)
+			}
+		}
 	}
 	return ""
 }
