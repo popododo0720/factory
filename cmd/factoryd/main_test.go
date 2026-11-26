@@ -174,7 +174,8 @@ func TestServe(t *testing.T) {
 		t.Fatalf("first line %q, %v", line, err)
 	}
 	line, err = lines.ReadString('\n')
-	if _, ok := strings.CutPrefix(strings.TrimSpace(line), "factoryd: runner port on "); err != nil || !ok {
+	runnerAddr, ok := strings.CutPrefix(strings.TrimSpace(line), "factoryd: runner port on ")
+	if err != nil || !ok {
 		t.Fatalf("second line %q, %v", line, err)
 	}
 	go io.Copy(io.Discard, lines)
@@ -279,7 +280,30 @@ func TestServe(t *testing.T) {
 		t.Errorf("send again: %d", st)
 	}
 	readUntil(follow, `"input":"again"`)
-	// Open streams do not hold shutdown up (it would wait 10 s and fail).
+	// A runner connected on the runner port.
+	out.Reset()
+	if code := run(context.Background(), []string{"pod-run", "--db", db, "--agent", lead.ID}, &out, io.Discard); code != 0 {
+		t.Fatal("pod-run")
+	}
+	var token string
+	for _, l := range strings.Fields(out.String()) {
+		if v, ok := strings.CutPrefix(l, "FACTORY_TOKEN="); ok {
+			token = v
+		}
+	}
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dcancel()
+	rc, _, err := websocket.Dial(dctx, "ws://"+runnerAddr, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.CloseNow()
+	if _, m, err := rc.Read(dctx); err != nil || !strings.Contains(string(m), `"type":"ack"`) {
+		t.Fatalf("hello %s, %v", m, err)
+	}
+	// Open streams and runner connections do not hold shutdown up (it would
+	// wait 10 s and fail), and serve returns only after the runner
+	// connection's handler has.
 	cancel()
 	select {
 	case code := <-done:
@@ -288,6 +312,15 @@ func TestServe(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not stop")
+	}
+	// What the loop told the runner before the end may still be buffered.
+	for {
+		if _, _, err := rc.Read(dctx); err != nil {
+			if dctx.Err() != nil {
+				t.Error("the runner connection is still open")
+			}
+			break
+		}
 	}
 }
 
@@ -424,4 +457,25 @@ func TestPodRun(t *testing.T) {
 	if code := run(ctx, []string{"pod-run", "--db", db, "--agent", "ag_nope"}, io.Discard, &errb); code != 1 {
 		t.Errorf("unknown agent: exit %d %s", code, errb.String())
 	}
+
+	// Settings that cannot be written: the new run is ended again, and the
+	// command fails.
+	errb.Reset()
+	if code := run(ctx, []string{"pod-run", "--db", db, "--agent", string(lead.ID)}, brokenWriter{}, &errb); code != 1 {
+		t.Errorf("broken stdout: exit %d %s", code, errb.String())
+	}
+	evs, _, _ = st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10)
+	if len(evs) != 3 || !strings.Contains(string(evs[2].Payload), `"reason":"not_delivered"`) {
+		t.Errorf("pod_stopped %+v", evs)
+	}
+	if _, err := st.ReplacePodRun(ctx, lead.ID, "pr_check", make([]byte, store.HashLen), time.Now(), json.RawMessage(`{}`), "replaced"); err != nil {
+		t.Fatal(err)
+	}
+	if evs, _, _ := st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10); len(evs) != 3 {
+		t.Errorf("a live run was left behind: %+v", evs)
+	}
 }
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

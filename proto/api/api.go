@@ -363,7 +363,8 @@ type PodStartedPayload struct {
 // was gone too long), "abort_grace" (an aborted turn did not end in time),
 // "turn_mismatch" (its runner sent a record of a turn that is not running),
 // "replaced" (`factoryd pod-run` started the agent's next run),
-// "bad_message" (its runner sent a message that can never be stored), or one
+// "bad_message" (its runner sent a message that can never be stored),
+// "not_delivered" (`factoryd pod-run` could not hand out its token), or one
 // that later parts add.
 type PodStoppedPayload struct {
 	PodRun string `json:"pod_run"`

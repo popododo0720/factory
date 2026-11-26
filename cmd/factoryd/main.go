@@ -108,7 +108,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case addr != nil:
 		err = serve(ctx, st, svc, rules.Limits, *addr, *runnerAddr, *publicURL, stderr)
 	case agent != nil:
-		err = podRun(ctx, st, svc, domain.AgentID(*agent), stdout)
+		err = podRun(ctx, svc, domain.AgentID(*agent), stdout)
 	default:
 		err = pair(ctx, svc, *publicURL, stdout)
 	}
@@ -131,21 +131,22 @@ func pair(ctx context.Context, svc *api.Service, publicURL string, stdout io.Wri
 	return nil
 }
 
-// podRun ends the agent's live pod run ("replaced"), starts a new one and
-// prints the runner's settings, one NAME=value per line.
-func podRun(ctx context.Context, st *store.Store, svc *api.Service, agent domain.AgentID, stdout io.Writer) error {
-	if old, err := st.LivePodRun(ctx, agent); err == nil {
-		if err := svc.EndPodRun(ctx, old, "", "replaced"); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	run, token, err := svc.NewPodRun(ctx, agent, "")
+// podRun starts a new pod run of the agent, ending its live one
+// ("replaced") in the same transaction, and prints the runner's settings,
+// one NAME=value per line. When they cannot be written, nobody has the
+// token: the new run is ended again ("not_delivered") so that nothing waits
+// on it.
+func podRun(ctx context.Context, svc *api.Service, agent domain.AgentID, stdout io.Writer) error {
+	run, token, err := svc.ReplacePodRun(ctx, agent, "", "replaced")
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "FACTORY_POD_RUN=%s\nFACTORY_TOKEN=%s\n", run, token)
+	if _, err := fmt.Fprintf(stdout, "FACTORY_POD_RUN=%s\nFACTORY_TOKEN=%s\n", run, token); err != nil {
+		if e := svc.EndPodRun(context.WithoutCancel(ctx), run, "", "not_delivered"); e != nil {
+			return errors.Join(fmt.Errorf("the settings of pod run %s could not be written: %w", run, err), e)
+		}
+		return fmt.Errorf("the settings of pod run %s could not be written, so it was ended: %w", run, err)
+	}
 	return nil
 }
 
@@ -166,18 +167,25 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
 	loop = control.New(st, gw, svc, control.Config{Limits: limits, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
 	st.AfterCommit(func() { svc.Wake(); loop.Wake() })
-	// The runner port's connections are hijacked, so Shutdown does not wait
-	// for them; their requests' context ends with rctx instead.
+	// The runner port's connections are hijacked, so neither Shutdown nor
+	// Close waits for them: their requests' context is rctx, and gw.Wait
+	// waits for their handlers.
 	rctx, rcancel := context.WithCancel(context.Background())
-	defer rcancel()
 	rsrv := &http.Server{Handler: gw, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
 	lctx, lcancel := context.WithCancel(ctx)
-	defer lcancel()
 	loopDone := make(chan struct{})
 	go func() { loop.Run(lctx); close(loopDone) }()
-	defer func() { lcancel(); <-loopDone }()
 	go rsrv.Serve(rln)
-	defer rsrv.Close()
+	// On the way out, before the caller closes the store: no new runner
+	// connection, the open ones end and their handlers return, then the
+	// loop stops.
+	defer func() {
+		rsrv.Close()
+		rcancel()
+		gw.Wait()
+		lcancel()
+		<-loopDone
+	}()
 	srv := &http.Server{
 		Handler:           api.NewHandler(svc, publicURL),
 		ReadHeaderTimeout: 10 * time.Second,

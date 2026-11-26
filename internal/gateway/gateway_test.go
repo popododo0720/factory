@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -259,7 +260,8 @@ func TestDeltasAreLiveOnly(t *testing.T) {
 }
 
 // A line longer than the library's 32 KiB default is stored; a message longer
-// than an adapter line may be closes the connection with 1009.
+// than an adapter line may be closes the connection with 1009, and ends the
+// pod run: it would be too big again on every resend.
 func TestLongLines(t *testing.T) {
 	f := newFixture(t)
 	r := f.connect(t)
@@ -274,6 +276,10 @@ func TestLongLines(t *testing.T) {
 	if evs := f.records(t); len(evs) != 1 || len(evs[0].Payload) < 1<<20 {
 		t.Errorf("%d records", len(evs))
 	}
+	eventually(t, "pod_stopped bad_message", func() bool {
+		evs, _, _ := f.st.EventsAfter(context.Background(), 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10)
+		return len(evs) == 1 && string(evs[0].Payload) == `{"pod_run":"`+string(pod.Run)+`","reason":"bad_message"}`
+	})
 }
 
 // A message at the read limit, so a full-size adapter line in its envelope, is
@@ -654,6 +660,92 @@ func TestTellDoesNotBlock(t *testing.T) {
 
 // At each ping the token is read again: once its run has ended, the
 // connection closes.
+// A newer connection of the run waits for the old one's work in flight (here
+// a Tell being written) and starts its own only after; the old one does
+// nothing more and is closed.
+func TestReplacedConnectionStopsFirst(t *testing.T) {
+	f := newFixture(t)
+	hold, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.gw.beforeTell = func() { once.Do(func() { close(hold); <-release }) }
+	r1 := f.connect(t)
+	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+	f.gw.Tell(pod.Run, turnMsg("tu_1"))
+	<-hold // r1's write is in flight
+	r2 := f.connect(t)
+	r2.send(msg(1, line(1, adapter.EvNote)))
+	time.Sleep(200 * time.Millisecond)
+	if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
+		t.Fatalf("the new connection worked while the old one did: stored %d %v", stored, err)
+	}
+	close(release)
+	if m, err := r1.next(); err != nil || m != turnMsg("tu_1") {
+		t.Fatalf("the write in flight: %+v %v", m, err)
+	}
+	r1.closed(websocket.StatusPolicyViolation)
+	if r2.ack() != 1 {
+		t.Error("the new connection's record")
+	}
+}
+
+// holding blocks the first store of a record until released.
+type holding struct {
+	Records
+	once          sync.Once
+	hold, release chan struct{}
+}
+
+func (h *holding) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) > 0 {
+		h.once.Do(func() { close(h.hold); <-h.release })
+	}
+	return h.Records.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// The same with a store in flight on the old connection: the new one
+// stores nothing until it is done.
+func TestReplacedConnectionStoresFirst(t *testing.T) {
+	f := newFixture(t)
+	h := &holding{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	f.gw.st = h
+	r1 := f.connect(t)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	<-h.hold // r1's store is in flight
+	r2 := f.connect(t)
+	r2.send(msg(1, line(1, adapter.EvNote)))
+	time.Sleep(200 * time.Millisecond)
+	if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
+		t.Fatalf("the new connection stored while the old one did: stored %d %v", stored, err)
+	}
+	close(h.release)
+	if r1.ack() != 1 {
+		t.Error("the store in flight")
+	}
+	r1.closed(websocket.StatusPolicyViolation)
+	if r2.ack() != 1 {
+		t.Error("the new connection's resend")
+	}
+}
+
+// Wait returns only when the handlers, and their goroutines, have.
+func TestWait(t *testing.T) {
+	f := newFixture(t)
+	r := f.connect(t)
+	done := make(chan struct{})
+	go func() { f.gw.Wait(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("returned with a connection open")
+	case <-time.After(100 * time.Millisecond):
+	}
+	r.c.CloseNow()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not return after the connection closed")
+	}
+}
+
 // A Tell is never written to the connection of a run that has ended, in
 // the store, whether it ended before the Tell or after the Tell was queued
 // and before its write: the connection closes with nothing on it.

@@ -100,19 +100,10 @@ func TestSpawnAllowedRefusals(t *testing.T) {
 func TestPodRuns(t *testing.T) {
 	s := newStore(t)
 	createAgent(s, agent("ag_1"), created)
-	live := func(want domain.PodRunID) {
-		t.Helper()
-		r, err := s.LivePodRun(ctx, "ag_1")
-		if want == "" && !errors.Is(err, ErrNotFound) || want != "" && (err != nil || r != want) {
-			t.Errorf("live run %q %v, want %q", r, err, want)
-		}
-	}
-	live("")
 	started := json.RawMessage(`{"pod_run":"pr_1"}`)
 	if err := s.StartPodRun(ctx, "ag_1", "pr_1", hash("pod-1"), t0, started); err != nil {
 		t.Fatal(err)
 	}
-	live("pr_1")
 	if a, r, err := s.PodRunByTokenHash(ctx, hash("pod-1")); err != nil || a != "ag_1" || r != "pr_1" {
 		t.Errorf("by token: %q %q %v", a, r, err)
 	}
@@ -131,7 +122,6 @@ func TestPodRuns(t *testing.T) {
 	if _, _, err := s.PodRunByTokenHash(ctx, hash("pod-1")); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ended run: %v", err)
 	}
-	live("")
 	if err := s.EndPodRun(ctx, "pr_1", t0.Add(2*time.Minute), stopped); err != nil {
 		t.Errorf("end twice: %v", err)
 	}
@@ -141,7 +131,6 @@ func TestPodRuns(t *testing.T) {
 	if err := s.StartPodRun(ctx, "ag_1", "pr_2", hash("pod-2"), t0.Add(time.Minute), started); err != nil {
 		t.Fatalf("after the end: %v", err)
 	}
-	live("pr_2")
 	evs := all(t, s)
 	want := []string{domain.ServerAgentCreated, domain.ServerPodStarted, domain.ServerPodStopped, domain.ServerPodStarted}
 	if len(evs) != len(want) {

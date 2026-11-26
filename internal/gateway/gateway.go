@@ -81,6 +81,8 @@ type Gateway struct {
 
 	mu    sync.Mutex
 	conns map[domain.PodRunID]*conn // one per pod run: the newest
+
+	serving sync.WaitGroup // ServeHTTP calls, with their goroutines
 }
 
 // conn is one runner connection as Tell sees it.
@@ -91,6 +93,31 @@ type conn struct {
 	want   runnerwire.ToRunner // what Tell asked for last; zero = nothing
 	sent   runnerwire.ToRunner // what was written last
 	kick   chan struct{}       // room for one: want changed
+
+	// op is held by each piece of work done for this connection: storing a
+	// message and acking it, ending its run, writing a Tell. retired is set
+	// under it when a newer connection of the run replaces this one, so
+	// retire waits for the work in flight, and no work starts after it.
+	op      sync.Mutex
+	retired bool
+}
+
+// do runs f unless c has been replaced, and says whether it ran.
+func (c *conn) do(f func()) bool {
+	c.op.Lock()
+	defer c.op.Unlock()
+	if c.retired {
+		return false
+	}
+	f()
+	return true
+}
+
+// retire waits for c's work in flight and stops all work after it.
+func (c *conn) retire() {
+	c.op.Lock()
+	c.retired = true
+	c.op.Unlock()
 }
 
 // New: wake is called when a runner connects or disconnects (the loop's
@@ -142,17 +169,26 @@ func (g *Gateway) Tell(run domain.PodRunID, want runnerwire.ToRunner) {
 
 // add makes c the connection of run, closing the one it replaces: a runner
 // that reconnects before the server noticed its old connection die must not
-// be refused.
+// be refused. The old one is retired first, outside the map's lock: its
+// store or write in flight ends, and it starts no other. Only then does add
+// return and c start its own work, so the two never work at once.
 func (g *Gateway) add(run domain.PodRunID, c *conn) {
 	g.mu.Lock()
 	old := g.conns[run]
 	g.conns[run] = c
 	g.mu.Unlock()
 	if old != nil {
+		old.retire()
 		go old.ws.Close(websocket.StatusPolicyViolation, "replaced by a newer connection of this pod run") // Close waits for the old peer
 	}
 	g.wake()
 }
+
+// Wait returns when every ServeHTTP call and its goroutines have returned.
+// The http.Server does not wait for them (the connections are hijacked):
+// cancel their context (http.Server.BaseContext), then Wait, then close the
+// store.
+func (g *Gateway) Wait() { g.serving.Wait() }
 
 // remove forgets c, unless a newer connection has replaced it.
 func (g *Gateway) remove(run domain.PodRunID, c *conn) {
@@ -181,22 +217,29 @@ func (g *Gateway) tells(ctx context.Context, c *conn) {
 		if want == sent {
 			continue
 		}
-		if g.beforeTell != nil {
-			g.beforeTell()
-		}
-		if _, err := g.auth(ctx, c.bearer); err != nil {
-			if ctx.Err() == nil {
-				c.ws.Close(websocket.StatusPolicyViolation, "the pod run has ended")
+		stop := true
+		c.do(func() {
+			if g.beforeTell != nil {
+				g.beforeTell()
 			}
+			if _, err := g.auth(ctx, c.bearer); err != nil {
+				if ctx.Err() == nil {
+					c.ws.Close(websocket.StatusPolicyViolation, "the pod run has ended")
+				}
+				return
+			}
+			if !g.write(ctx, c.ws, want) {
+				c.ws.CloseNow()
+				return
+			}
+			g.mu.Lock()
+			c.sent = want
+			g.mu.Unlock()
+			stop = false
+		})
+		if stop {
 			return
 		}
-		if !g.write(ctx, c.ws, want) {
-			c.ws.CloseNow()
-			return
-		}
-		g.mu.Lock()
-		c.sent = want
-		g.mu.Unlock()
 	}
 }
 
@@ -214,6 +257,8 @@ func (g *Gateway) tells(ctx context.Context, c *conn) {
 // (pod_stopped "bad_message", its Running turn with it) before the
 // connection closes with 1008. The store gives the same answers.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.serving.Add(1)
+	defer g.serving.Done()
 	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || bearer == "" {
 		http.Error(w, "no pod token", http.StatusUnauthorized)
@@ -231,8 +276,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer c.CloseNow()
 	c.SetReadLimit(readLimit)
 	ctx, cancel := context.WithCancel(r.Context())
+	var work sync.WaitGroup // keepAlive and tells: done before ServeHTTP returns
+	defer work.Wait()
 	defer cancel()
-	go g.keepAlive(ctx, c, bearer)
+	work.Add(1)
+	go func() { defer work.Done(); g.keepAlive(ctx, c, bearer) }()
 	// Hello: the server speaks first, with the seq it has stored for this pod
 	// run (0 for none; a nil batch stores nothing) and the pod run itself. A
 	// runner sends nothing before it, and stops when it is set up for another
@@ -249,38 +297,52 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	me := &conn{agent: pod.Agent, ws: c, bearer: bearer, kick: make(chan struct{}, 1)}
 	g.add(pod.Run, me)
 	defer g.remove(pod.Run, me)
-	go g.tells(ctx, me)
+	work.Add(1)
+	go func() { defer work.Done(); g.tells(ctx, me) }()
 	for {
 		typ, data, err := c.Read(ctx)
-		if err != nil {
-			return // closed, too big (the library closes with 1009) or broken
-		}
-		if typ != websocket.MessageText {
-			g.never(ctx, c, pod, errors.New("text messages only"))
+		if errors.Is(err, websocket.ErrMessageTooBig) {
+			// The library has closed with 1009. The runner would send the
+			// same message again, and it would be too big again: never.
+			me.do(func() { g.never(ctx, c, pod, fmt.Errorf("a message longer than %d bytes", readLimit)) })
 			return
 		}
-		m, err := decode(data)
 		if err != nil {
-			g.never(ctx, c, pod, err)
-			return
+			return // closed or broken
 		}
-		e, live, err := record(pod, m)
-		if err != nil {
-			g.never(ctx, c, pod, err)
-			return
-		}
-		if live {
-			continue // deltas reach Stream once it exists
-		}
-		acked, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, []domain.Event{e})
-		if err != nil {
-			c.Close(websocket.StatusInternalError, "not stored; resend from the last ack")
-			return
-		}
-		if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: acked}) {
+		more := false
+		me.do(func() { more = g.handle(ctx, c, pod, typ, data) })
+		if !more { // handled and closed, or replaced
 			return
 		}
 	}
+}
+
+// handle stores one message and acks it, and says whether to read on.
+func (g *Gateway) handle(ctx context.Context, c *websocket.Conn, pod Pod, typ websocket.MessageType, data []byte) bool {
+	if typ != websocket.MessageText {
+		g.never(ctx, c, pod, errors.New("text messages only"))
+		return false
+	}
+	m, err := decode(data)
+	if err != nil {
+		g.never(ctx, c, pod, err)
+		return false
+	}
+	e, live, err := record(pod, m)
+	if err != nil {
+		g.never(ctx, c, pod, err)
+		return false
+	}
+	if live {
+		return true // deltas reach Stream once it exists
+	}
+	acked, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, []domain.Event{e})
+	if err != nil {
+		c.Close(websocket.StatusInternalError, "not stored; resend from the last ack")
+		return false
+	}
+	return g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: acked})
 }
 
 // never ends the pod run for a message that can never be stored, then
