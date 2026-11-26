@@ -70,8 +70,14 @@ type Runners interface {
 	// What the loop read may be stale by the time it tells: another process
 	// (`factoryd pod-run`) can end the run in between. So Tell must never
 	// write to the connection of a run that has ended: the gateway checks
-	// the run's token right before each write and closes the connection
-	// instead.
+	// the run's token right before each socket write (not when it queues
+	// the state) and closes the connection instead.
+	//
+	// That check narrows the window; it does not close it. A message that
+	// passed it can still cross the end of the run, and the adapter may
+	// start that turn. Its records are refused and the runner stops at the
+	// 401 of its next dial, but what the adapter already did is not undone:
+	// the same as for a turn sent just before its run ended.
 	Tell(run domain.PodRunID, want runnerwire.ToRunner)
 }
 
@@ -193,18 +199,15 @@ func (l *Loop) Tick(ctx context.Context) error {
 		return errors.Join(schedErr, fmt.Errorf("control: running turns: %w", err))
 	}
 	errs := []error{schedErr}
-	var fresh map[domain.PodRunID]domain.AgentID // read again only when a run is lost
 	for run, why := range overdue(now, l.lastSeen, running, l.cfg) {
 		var turn domain.TurnID
 		switch why {
 		case ReasonLost:
-			// conn was read before Schedule; its runner may have come back
-			// since. A runner that comes back after this check finds its
-			// token dead (401) and stops.
-			if fresh == nil {
-				fresh = l.rn.Connected()
-			}
-			if _, ok := fresh[run]; ok {
+			// conn was read before Schedule, and ending another run takes
+			// time too: its runner may have come back since. So ask again,
+			// right before ending each one. A runner that comes back after
+			// this check finds its token dead (401) and stops.
+			if _, ok := l.rn.Connected()[run]; ok {
 				l.lastSeen[run] = now
 				continue
 			}

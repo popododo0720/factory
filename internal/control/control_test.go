@@ -67,15 +67,22 @@ type pods struct {
 	st    *store.Store
 	now   *time.Time
 	ended []string
+	after func(run domain.PodRunID) // after each end, when set
 }
 
 func (p *pods) EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error {
 	p.ended = append(p.ended, string(run)+" "+reason)
 	payload := json.RawMessage(fmt.Sprintf(`{"pod_run":%q,"reason":%q}`, run, reason))
+	var err error
 	if turn != "" {
-		return p.st.EndAbortedPodRun(ctx, run, turn, *p.now, payload)
+		err = p.st.EndAbortedPodRun(ctx, run, turn, *p.now, payload)
+	} else {
+		err = p.st.EndPodRun(ctx, run, *p.now, payload)
 	}
-	return p.st.EndPodRun(ctx, run, *p.now, payload)
+	if p.after != nil {
+		p.after(run)
+	}
+	return err
 }
 
 // fixture: agent ag_1 (model m, instructions be brief) with live run pr_1
@@ -396,6 +403,42 @@ func TestLostRunCameBack(t *testing.T) {
 	}
 	f.tick(t)
 	told(t, f.rn, turn1)
+}
+
+// Two runs are lost in one pass, and the runner of the second comes back
+// while the first is being ended: the loop asks again before each end.
+func TestLostRunsAreCheckedOneByOne(t *testing.T) {
+	f := newFixture(t)
+	b := domain.Agent{ID: "ag_2", Name: "other", Harness: "pi", Model: "m",
+		Lifetime: domain.Standing{Pod: domain.OnDemand}, Spawn: domain.SpawnPolicy{Disposable: domain.Never, Standing: domain.Never}, CreatedAt: t0}
+	if _, err := f.st.Spawn(ctx, t0, "", func(domain.World) (domain.SpawnDecision, json.RawMessage, error) {
+		return domain.SpawnAllowed{Resolved: b}, json.RawMessage(`{}`), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hash := make([]byte, store.HashLen)
+	hash[0] = 1
+	if err := f.st.StartPodRun(ctx, "ag_2", "pr_2", hash, t0, json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	f.rn.conn = nil
+	f.tick(t) // first sight of both
+	f.now = f.now.Add(DefaultLostAfter)
+	agents := map[domain.PodRunID]domain.AgentID{"pr_1": "ag_1", "pr_2": "ag_2"}
+	f.pods.after = func(ended domain.PodRunID) {
+		f.pods.after = nil
+		f.rn.mu.Lock()
+		defer f.rn.mu.Unlock()
+		for run, agent := range agents {
+			if run != ended {
+				f.rn.conn = map[domain.PodRunID]domain.AgentID{run: agent}
+			}
+		}
+	}
+	f.tick(t)
+	if len(f.pods.ended) != 1 {
+		t.Errorf("ended %v, want only the first", f.pods.ended)
+	}
 }
 
 // A connection seen in a pass counts even when that pass cannot read the
