@@ -404,20 +404,35 @@ func TestWrongPodRunTouchesNoSpool(t *testing.T) {
 	}
 }
 
-// After the first hello the spools of other pod runs go.
-func TestOtherSpoolsGoAfterTheHello(t *testing.T) {
+// Spools of other pod runs stay, records not sent included: SpoolDir may be
+// shared with another agent whose run goes on. Only their own runner sends
+// them.
+func TestOtherSpoolsStay(t *testing.T) {
 	srv := newFakeServer(t)
 	p := newPod(t, srv.url())
 	other, err := openSpool(p.spool, "pr_7", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	other.Received("tu_7")
+	other.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_7","step":1}`))
 	other.close()
-	p.start()
-	eventually(t, "pr_7 to go", func() bool {
-		_, err := os.Stat(filepath.Join(p.spool, "pr_7"))
-		return errors.Is(err, os.ErrNotExist)
-	})
+	stop := p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"pr_7/rec/" + recName(1), "pr_7/turns.log"} {
+		if _, err := os.Stat(filepath.Join(p.spool, f)); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
+	for _, e := range srv.events() {
+		if e.TurnID == "tu_7" {
+			t.Fatalf("sent pr_7's record: %+v", e)
+		}
+	}
 }
 
 // An adapter that closes stdout before ready, and lives on, fails the turn

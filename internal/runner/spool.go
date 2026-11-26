@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/runnerwire"
-	"github.com/popododo0720/factory/proto/adapter"
 )
 
 // spool is the disk state of one pod run: the records the server has not
@@ -86,8 +85,10 @@ func runMarkText(podRun string) []byte {
 
 // openSpool creates or opens dir/<podRun>/ and takes its lock; a lock held by
 // another process is an error (two runners on one spool). A last line of
-// turns.log without its newline is cut off. It deletes nothing outside
-// dir/<podRun>/: DropOthers does, once the server has said hello.
+// turns.log without its newline is cut off. It never deletes anything
+// outside dir/<podRun>/. Spools of other pod runs stay: a runner cannot
+// know that their run has ended (another agent may share SpoolDir, and the
+// server limits runs per agent), so it leaves them, and never sends them.
 func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
@@ -143,7 +144,7 @@ func ownRoot(dir string) error {
 	if len(ents) > 0 {
 		return fmt.Errorf("SpoolDir %s holds files and no %s: it is not the runner's; give the runner a directory of its own", dir, rootMark)
 	}
-	if err := writeSynced(mark, []byte("factory-runner spools; the runner deletes what it made here\n")); err != nil {
+	if err := writeSynced(mark, []byte("factory-runner: the spools of pod runs\n")); err != nil {
 		return err
 	}
 	return syncDir(dir)
@@ -207,48 +208,6 @@ func takeLock(d string) (*os.File, error) {
 	return f, nil
 }
 
-// DropOthers deletes the spools of other pod runs in SpoolDir, except one a
-// live runner holds. A pod run that ended took its turns with it; records it
-// never sent would be records of ended turns (runner rationale, decision 6).
-// Only a spool counts (isSpool); anything else in SpoolDir is left alone.
-func (s *spool) DropOthers(logger *log.Logger) {
-	ents, err := os.ReadDir(s.root)
-	if err != nil {
-		logger.Printf("spool: %v", err)
-		return
-	}
-	var held []*os.File
-	defer func() { // after RemoveAll: no runner takes one in between
-		for _, f := range held {
-			f.Close()
-		}
-	}()
-	dropped := false
-	for _, e := range ents {
-		d := filepath.Join(s.root, e.Name())
-		if e.Name() == s.podRun || !adapter.ValidID(e.Name()) || !isSpool(d, e.Name()) {
-			continue
-		}
-		lock, err := takeLock(d)
-		if err != nil {
-			logger.Printf("spool: leaving %s: %v", e.Name(), err)
-			continue
-		}
-		held = append(held, lock)
-		n, lo, hi := recRange(filepath.Join(d, "rec"))
-		logger.Printf("spool: deleting the spool of pod run %s: %d records, seq %d..%d", e.Name(), n, lo, hi)
-		if err := os.RemoveAll(d); err != nil {
-			logger.Printf("spool: %v", err)
-		}
-		dropped = true
-	}
-	if dropped {
-		if err := syncDir(s.root); err != nil {
-			logger.Printf("spool: %v", err)
-		}
-	}
-}
-
 // isSpool: d is a directory, not a symlink, made by makeSpool for podRun.
 func isSpool(d, podRun string) bool {
 	if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
@@ -265,12 +224,17 @@ func isSpool(d, podRun string) bool {
 }
 
 // recRange counts the record files in dir and returns their seq range.
-func recRange(dir string) (n int, first, last int64) {
-	ents, _ := os.ReadDir(dir)
+// Anything in rec/ but regular files named as a seq is an error: a symlink
+// is not followed, so no record is read from outside the spool.
+func recRange(dir string) (n int, first, last int64, err error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0, 0, err
+	}
 	for _, e := range ents {
-		seq, err := strconv.ParseInt(e.Name(), 10, 64)
-		if err != nil || seq < 1 {
-			continue
+		seq, perr := strconv.ParseInt(e.Name(), 10, 64)
+		if perr != nil || seq < 1 || e.Name() != recName(seq) || !e.Type().IsRegular() {
+			return 0, 0, 0, fmt.Errorf("rec/%s is not a record file", e.Name())
 		}
 		if n == 0 || seq < first {
 			first = seq
@@ -278,7 +242,7 @@ func recRange(dir string) (n int, first, last int64) {
 		last = max(last, seq)
 		n++
 	}
-	return n, first, last
+	return n, first, last, nil
 }
 
 func (s *spool) load() error {
@@ -292,7 +256,10 @@ func (s *spool) load() error {
 			return err
 		}
 	}
-	n, first, last := recRange(filepath.Join(s.dir, "rec"))
+	n, first, last, err := recRange(filepath.Join(s.dir, "rec"))
+	if err != nil {
+		return err
+	}
 	if n > 0 && int64(n) != last-first+1 {
 		return fmt.Errorf("rec/ has %d records for seq %d..%d", n, first, last)
 	}
@@ -522,7 +489,15 @@ func (s *spool) Message(seq int64) (msg []byte, ok bool, err error) {
 	if s.first == 0 || seq < s.first || seq > s.last {
 		return nil, false, nil
 	}
-	b, err := os.ReadFile(filepath.Join(s.dir, "rec", recName(seq)))
+	f, err := os.OpenFile(filepath.Join(s.dir, "rec", recName(seq)), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, false, fmt.Errorf("spool: %w", err)
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("spool: record %d is not a regular file", seq)
+	}
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return nil, false, fmt.Errorf("spool: %w", err)
 	}

@@ -213,7 +213,6 @@ func (a *agent) fromServer(ctx context.Context, m runnerwire.ToRunner) error {
 				return err
 			}
 		}
-		a.sp.DropOthers(a.log) // the server knows this pod run: the others are over
 		return nil
 	}
 	if !adapter.ValidID(m.TurnID) {
