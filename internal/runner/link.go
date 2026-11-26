@@ -20,20 +20,25 @@ import (
 
 // The link: one connection at a time.
 //
-//	dial      Authorization: Bearer Token. 401 -> ErrRunEnded. Anything else
+//	dial      Authorization: Bearer Token, within handshakeWait. 401 ->
+//	          ErrRunEnded. Anything else
 //	          that fails: wait and dial again, 250ms doubling to 30s, with
 //	          jitter. The wait goes back to 250ms only when an ack moves
 //	          forward, so a server that closes right after every hello is not
 //	          hammered.
 //	hello     the server speaks first: an ack of the seq S it has stored for
 //	          this pod run. With first, last = spool.Bounds():
+//	            S < 0                                   -> drop the connection
 //	            S > last, or first > 0 and S < first-1  -> ErrSpoolMismatch
 //	            else spool.Acked(S); cursor = S
-//	          No hello within helloWait: drop the connection.
+//	          No hello within handshakeWait: drop the connection.
 //	send      while the spool has cursor+1: write that message, cursor++.
 //	          Otherwise wait for spool.Wait() or a delta, taking the Wait
-//	          channel before reading the spool. A delta is written only when
-//	          cursor == last; else it is dropped.
+//	          channel before reading the spool. A delta carries the last seq
+//	          when it was made, and is written only when that is cursor and
+//	          last: right after the record it followed. Else it is dropped,
+//	          and so is a delta made with no connection, or queued for the
+//	          connection before.
 //	receive   ack N: spool.Acked(N); N > last -> ErrSpoolMismatch. turn and
 //	          stop go to the turn loop, in order. Others are logged.
 //	ping      the runner pings too: without it an idle runner behind a dead
@@ -42,17 +47,25 @@ import (
 const (
 	dialMin   = 250 * time.Millisecond
 	dialMax   = 30 * time.Second
-	helloWait = 10 * time.Second
 	writeWait = 10 * time.Second
 	pingEvery = 30 * time.Second
 	pingWait  = 10 * time.Second
 )
+
+// handshakeWait bounds the upgrade, and then the hello. A var for the tests.
+var handshakeWait = 10 * time.Second
 
 // readLimit: a turn carries input and instructions.
 const readLimit = adapter.MaxLineBytes + 4<<10
 
 // helloType marks the hello in link.in; it never crosses the wire.
 const helloType = "hello"
+
+// delta is a seq-0 message and the last seq when the adapter printed it.
+type delta struct {
+	after int64
+	msg   []byte
+}
 
 type link struct {
 	cfg Config
@@ -61,7 +74,7 @@ type link struct {
 
 	in     chan runnerwire.ToRunner // hello first, then turn and stop
 	fatal  chan error
-	deltas chan []byte
+	deltas chan delta
 	done   chan struct{}
 	sent   atomic.Int64 // the cursor of the connection; -1 while none
 
@@ -71,7 +84,7 @@ type link struct {
 
 func newLink(cfg Config, sp *spool, logger *log.Logger) *link {
 	l := &link{cfg: cfg, sp: sp, log: logger, in: make(chan runnerwire.ToRunner, 16), fatal: make(chan error, 1),
-		deltas: make(chan []byte, 64), done: make(chan struct{})}
+		deltas: make(chan delta, 64), done: make(chan struct{})}
 	l.sent.Store(-1)
 	return l
 }
@@ -94,9 +107,11 @@ func (l *link) run(ctx context.Context) {
 
 // connect runs one connection until it breaks. It returns only fatal errors.
 func (l *link) connect(ctx context.Context) error {
-	c, resp, err := websocket.Dial(ctx, l.cfg.RunnerURL, &websocket.DialOptions{
+	dctx, dialed := context.WithTimeout(ctx, handshakeWait)
+	c, resp, err := websocket.Dial(dctx, l.cfg.RunnerURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + l.cfg.Token}},
 	})
+	dialed() // the context bounds the handshake only
 	if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 		return ErrRunEnded
 	}
@@ -109,12 +124,12 @@ func (l *link) connect(ctx context.Context) error {
 	defer c.CloseNow()
 	c.SetReadLimit(readLimit)
 
-	hctx, done := context.WithTimeout(ctx, helloWait)
+	hctx, done := context.WithTimeout(ctx, handshakeWait)
 	_, data, err := c.Read(hctx)
 	done()
 	var hello runnerwire.ToRunner
-	if err == nil && (json.Unmarshal(data, &hello) != nil || hello.Type != runnerwire.TypeAck) {
-		err = fmt.Errorf("first message is not an ack: %.100s", data)
+	if err == nil && (json.Unmarshal(data, &hello) != nil || hello.Type != runnerwire.TypeAck || hello.AckSeq < 0) {
+		err = fmt.Errorf("first message is not an ack of a seq: %.100s", data)
 	}
 	if err != nil {
 		l.log.Printf("runner port: no hello: %v", err)
@@ -146,7 +161,10 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	fatal := make(chan error, 1)
-	acks := make(chan int64, 1)
+	// The reader keeps the highest ack in acked and pokes the writer; the
+	// poke never blocks, and a poke the writer missed is covered by the next.
+	var acked atomic.Int64
+	poke := make(chan struct{}, 1)
 	go func() {
 		defer cancel()
 		for {
@@ -169,11 +187,11 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 					fatal <- err
 					return
 				}
+				for cur := acked.Load(); m.AckSeq > cur && !acked.CompareAndSwap(cur, m.AckSeq); cur = acked.Load() {
+				}
 				select { // the backoff state belongs to the link goroutine
-				case acks <- m.AckSeq:
+				case poke <- struct{}{}:
 				default:
-					<-acks
-					acks <- m.AckSeq
 				}
 			case runnerwire.TypeTurn, runnerwire.TypeStop:
 				select {
@@ -209,6 +227,13 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 		defer done()
 		return c.Write(wctx, websocket.MessageText, b) == nil
 	}
+	for drained := false; !drained; { // deltas made before this connection caught up are stale
+		select {
+		case <-l.deltas:
+		default:
+			drained = true
+		}
+	}
 	l.sent.Store(cursor)
 	defer l.sent.Store(-1)
 	for ctx.Err() == nil {
@@ -228,10 +253,10 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 		select {
 		case <-ctx.Done():
 		case <-grew:
-		case n := <-acks:
-			l.progress(n)
+		case <-poke:
+			l.progress(acked.Load())
 		case d := <-l.deltas:
-			if _, last := l.sp.Bounds(); cursor == last && !write(d) {
+			if _, last := l.sp.Bounds(); d.after == cursor && cursor == last && !write(d.msg) {
 				cancel()
 			}
 		}
@@ -245,14 +270,18 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 }
 
 // live hands a delta to the connection, or drops it (SPEC §4: deltas may be
-// dropped).
+// dropped). With no connection it would only go stale.
 func (l *link) live(at time.Time, raw []byte) {
+	if l.sent.Load() < 0 {
+		return
+	}
 	b, err := encode(runnerwire.FromRunner{PodRun: l.cfg.PodRun, Seq: 0, At: at, Event: raw})
 	if err != nil {
 		return
 	}
+	_, last := l.sp.Bounds()
 	select {
-	case l.deltas <- b:
+	case l.deltas <- delta{after: last, msg: b}:
 	default:
 	}
 }

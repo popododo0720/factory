@@ -18,12 +18,13 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/runnerwire"
+	"github.com/popododo0720/factory/proto/adapter"
 )
 
 // spool is the disk state of one pod run: the records the server has not
 // acked, and what the run knows about its turns. One writer (the turn loop);
 // the link reads and reports acks. Everything a method returns from is on
-// disk: file fsync, and directory fsync where a name was added.
+// disk: file fsync, and directory fsync where a name was added or removed.
 //
 //	SpoolDir/<pod run>/
 //	    lock          flock, held for the life of the process
@@ -50,7 +51,7 @@ import (
 type spool struct {
 	mu          sync.Mutex
 	podRun      string
-	dir         string
+	root, dir   string // SpoolDir, SpoolDir/<pod run>
 	lock, turns *os.File
 	marks       map[string]*turnMark
 	order       []string
@@ -67,9 +68,9 @@ type turnMark struct {
 }
 
 // openSpool creates or opens dir/<podRun>/ and takes its lock; a lock held by
-// another process is an error (two runners on one spool). It then deletes
-// every other entry of dir whose lock is free: spools of earlier pod runs. A
-// last line of turns.log without its newline is cut off.
+// another process is an error (two runners on one spool). A last line of
+// turns.log without its newline is cut off. It deletes nothing outside
+// dir/<podRun>/: DropOthers does, once the server has said hello.
 func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
@@ -80,21 +81,34 @@ func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 			return nil, err
 		}
 	}
-	lock, err := takeLock(d)
+	lock, err := takeLock(d, true)
 	if err != nil {
 		return nil, err
 	}
-	s := &spool{podRun: podRun, dir: d, lock: lock, marks: map[string]*turnMark{}, grew: make(chan struct{})}
+	s := &spool{podRun: podRun, root: dir, dir: d, lock: lock, marks: map[string]*turnMark{}, grew: make(chan struct{})}
 	if err := s.load(); err != nil {
 		s.close()
 		return nil, fmt.Errorf("spool %s: %w", d, err)
 	}
-	dropOthers(dir, podRun, logger)
+	// The names this open may have added: d in dir; lock, turns.log, rec/,
+	// tmp/ in d.
+	for _, p := range []string{dir, d} {
+		if err := syncDir(p); err != nil {
+			s.close()
+			return nil, fmt.Errorf("spool %s: %w", d, err)
+		}
+	}
 	return s, nil
 }
 
-func takeLock(d string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(d, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+// takeLock flocks d/lock. create is false for a spool that is not this
+// runner's: its lock must exist already.
+func takeLock(d string, create bool) (*os.File, error) {
+	flag := os.O_RDWR
+	if create {
+		flag |= os.O_CREATE
+	}
+	f, err := os.OpenFile(filepath.Join(d, "lock"), flag|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -105,33 +119,58 @@ func takeLock(d string) (*os.File, error) {
 	return f, nil
 }
 
-// dropOthers deletes what other pod runs left in dir, except a spool a live
-// runner holds. A pod run that ended took its turns with it; records it never
-// sent would be records of ended turns (runner rationale, decision 6).
-func dropOthers(dir, podRun string, logger *log.Logger) {
-	ents, err := os.ReadDir(dir)
+// DropOthers deletes the spools of other pod runs in SpoolDir, except one a
+// live runner holds. A pod run that ended took its turns with it; records it
+// never sent would be records of ended turns (runner rationale, decision 6).
+// Only what openSpool makes counts as a spool: a directory named as an id
+// holding a regular lock, a regular turns.log and a rec/ directory. Anything
+// else in SpoolDir is left alone.
+func (s *spool) DropOthers(logger *log.Logger) {
+	ents, err := os.ReadDir(s.root)
 	if err != nil {
+		logger.Printf("spool: %v", err)
 		return
 	}
+	var held []*os.File
+	defer func() { // after RemoveAll: no runner takes one in between
+		for _, f := range held {
+			f.Close()
+		}
+	}()
+	dropped := false
 	for _, e := range ents {
-		if e.Name() == podRun {
+		d := filepath.Join(s.root, e.Name())
+		if e.Name() == s.podRun || !e.IsDir() || !adapter.ValidID(e.Name()) || !isSpool(d) {
 			continue
 		}
-		d := filepath.Join(dir, e.Name())
-		if e.IsDir() {
-			lock, err := takeLock(d)
-			if err != nil {
-				logger.Printf("spool: leaving %s: %v", e.Name(), err)
-				continue
-			}
-			n, lo, hi := recRange(filepath.Join(d, "rec"))
-			logger.Printf("spool: deleting the spool of pod run %s: %d records, seq %d..%d", e.Name(), n, lo, hi)
-			defer lock.Close() // after RemoveAll: no runner takes it in between
+		lock, err := takeLock(d, false)
+		if err != nil {
+			logger.Printf("spool: leaving %s: %v", e.Name(), err)
+			continue
 		}
+		held = append(held, lock)
+		n, lo, hi := recRange(filepath.Join(d, "rec"))
+		logger.Printf("spool: deleting the spool of pod run %s: %d records, seq %d..%d", e.Name(), n, lo, hi)
 		if err := os.RemoveAll(d); err != nil {
 			logger.Printf("spool: %v", err)
 		}
+		dropped = true
 	}
+	if dropped {
+		if err := syncDir(s.root); err != nil {
+			logger.Printf("spool: %v", err)
+		}
+	}
+}
+
+func isSpool(d string) bool {
+	for name, dir := range map[string]bool{"lock": false, "turns.log": false, "rec": true} {
+		fi, err := os.Lstat(filepath.Join(d, name))
+		if err != nil || fi.IsDir() != dir || (!dir && !fi.Mode().IsRegular()) {
+			return false
+		}
+	}
+	return true
 }
 
 // recRange counts the record files in dir and returns their seq range.
@@ -248,6 +287,8 @@ func (s *spool) Bounds() (first, last int64) {
 }
 
 // Received and Stop append to turns.log. Saying the same thing twice is fine.
+// Stop of a turn not received yet is one mark that says both, so no crash can
+// leave it received without the stop.
 func (s *spool) Received(turn string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -401,11 +442,18 @@ func (s *spool) Message(seq int64) (msg []byte, ok bool, err error) {
 func (s *spool) Acked(seq int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	removed := false
 	for s.first != 0 && s.first <= min(seq, s.last-1) {
 		if err := os.Remove(filepath.Join(s.dir, "rec", recName(s.first))); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("spool: %w", err)
 		}
 		s.first++
+		removed = true
+	}
+	if removed {
+		if err := syncDir(filepath.Join(s.dir, "rec")); err != nil {
+			return fmt.Errorf("spool: %w", err)
+		}
 	}
 	return nil
 }

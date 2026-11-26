@@ -16,6 +16,10 @@ import (
 	"github.com/popododo0720/factory/proto/adapter"
 )
 
+// waitDelay bounds Wait after the adapter exits: a process outside its group
+// that still holds stderr cannot keep it from being reaped.
+const waitDelay = 2 * time.Second
+
 // child is one start of the adapter process.
 type child struct {
 	cmd   *exec.Cmd
@@ -43,6 +47,7 @@ func startChild(argv []string, stderr io.Writer) (*child, error) {
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stderr = stderr
+	cmd.WaitDelay = waitDelay
 	setProcessGroup(cmd)
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -134,12 +139,25 @@ func (c *child) closeStdin() { c.once.Do(func() { close(c.in) }) }
 
 func (c *child) kill() { killTree(c.cmd) }
 
-// discard kills the adapter and reads what it still prints into nothing.
-func (c *child) discard() {
-	c.kill()
+// reap closes stdin, gives the adapter d to exit, kills its group if it has
+// not, and returns once the process is reaped. What it still prints is read
+// into nothing. Every child the runner starts ends here or in discard.
+func (c *child) reap(d time.Duration) {
 	c.closeStdin()
 	go func() {
 		for range c.lines {
 		}
 	}()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-c.gone:
+		return
+	case <-t.C:
+	}
+	c.kill()
+	<-c.gone
 }
+
+// discard kills the adapter now and returns once it is reaped.
+func (c *child) discard() { c.reap(0) }

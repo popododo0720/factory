@@ -5,8 +5,12 @@ package runner
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -16,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/popododo0720/factory/internal/runnerwire"
 	"github.com/popododo0720/factory/proto/adapter"
 )
 
@@ -25,9 +30,9 @@ func TestTurnIsRelayed(t *testing.T) {
 	srv := newFakeServer(t)
 	p := newPod(t, srv.url())
 	p.start()
-	srv.tell(turn("tu_1", "hello <b>"))
+	srv.tell(turn("tu_1", "pause <b>"))
 	end := srv.waitEnd("tu_1")
-	if end.Outcome != adapter.OutcomeCompleted || end.FinalText != "hello <b>" {
+	if end.Outcome != adapter.OutcomeCompleted || end.FinalText != "pause <b>" {
 		t.Fatalf("turn_end %+v", end)
 	}
 	want := []string{adapter.EvContext, adapter.EvStepStart, adapter.EvStepEnd, adapter.EvTurnEnd}
@@ -35,10 +40,10 @@ func TestTurnIsRelayed(t *testing.T) {
 		t.Fatalf("records %q, want %q", got, want)
 	}
 	srv.mu.Lock()
-	deltas, first := len(srv.deltas), srv.records[0]
+	order, first := slices.Clone(srv.order), srv.records[0]
 	srv.mu.Unlock()
-	if deltas != 1 {
-		t.Errorf("%d deltas, want 1", deltas)
+	if !slices.Equal(order, []int64{1, 2, 0, 3, 4}) {
+		t.Errorf("received seqs %v, want the delta (0) right after step_start (2)", order)
 	}
 	if !strings.Contains(string(first.Event), `"system_prompt":"<sys>"`) || first.At.IsZero() {
 		t.Errorf("first record %s at %v: the line must pass as printed, stamped", first.Event, first.At)
@@ -89,6 +94,10 @@ func TestStop(t *testing.T) {
 	srv.tell(stopTurn("tu_2"))
 	if end := srv.waitEnd("tu_2"); end.Outcome != adapter.OutcomeAborted {
 		t.Fatalf("turn_end %+v", end)
+	}
+	marks, _ := os.ReadFile(filepath.Join(p.spool, "pr_9", "turns.log"))
+	if !strings.Contains(string(marks), "{\"turn\":\"tu_2\",\"stop\":true}\n{\"turn\":\"tu_2\",\"end\":") || strings.Contains(string(marks), "{\"turn\":\"tu_2\"}\n") {
+		t.Fatalf("turns.log %q: tu_2 received and stopped in one mark, then its end", marks)
 	}
 	srv.tell(turn("tu_2", "x"))
 
@@ -176,6 +185,7 @@ func TestRestartEndsOpenTurns(t *testing.T) {
 	sp.Stop("tu_2")
 	sp.Received("tu_3")
 	sp.note(turnMark{Turn: "tu_3", End: 1}) // died between the note and the record
+	sp.Stop("tu_4")                         // a stop of a turn never received, and nothing after
 	sp.close()
 
 	p.start()
@@ -186,7 +196,10 @@ func TestRestartEndsOpenTurns(t *testing.T) {
 		t.Fatalf("tu_2 %+v", end)
 	}
 	srv.waitEnd("tu_3")
-	if got := types(srv.events()); len(got) != 3 || srv.events()[0].TurnID != "tu_3" {
+	if end := srv.waitEnd("tu_4"); end.Outcome != adapter.OutcomeAborted {
+		t.Fatalf("tu_4 %+v", end)
+	}
+	if got := types(srv.events()); len(got) != 4 || srv.events()[0].TurnID != "tu_3" {
 		t.Fatalf("records %+v: tu_3's noted seq 1 first", srv.events())
 	}
 }
@@ -324,16 +337,189 @@ func TestHelloMismatchEndsTheRunner(t *testing.T) {
 	}
 }
 
+// A 401 ends the runner, and the adapter with it; the runner deletes no
+// other spool for a server that does not know it.
 func TestRefusedTokenEndsTheRunner(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "unknown pod token", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
 	p := newPod(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+	other, err := openSpool(p.spool, "pr_7", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := RunAgent(ctx, p.config()); !errors.Is(err, ErrRunEnded) {
 		t.Fatalf("RunAgent: %v", err)
+	}
+	p.noAdapterLeft()
+	if _, err := os.Stat(filepath.Join(p.spool, "pr_7")); err != nil {
+		t.Fatalf("pr_7 deleted before any hello: %v", err)
+	}
+}
+
+// After the first hello the spools of other pod runs go.
+func TestOtherSpoolsGoAfterTheHello(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	other, err := openSpool(p.spool, "pr_7", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.close()
+	p.start()
+	eventually(t, "pr_7 to go", func() bool {
+		_, err := os.Stat(filepath.Join(p.spool, "pr_7"))
+		return errors.Is(err, os.ErrNotExist)
+	})
+}
+
+// An adapter that closes stdout before ready, and lives on, fails the turn
+// at once and is killed; it cannot hold the runner.
+func TestAdapterClosingStdoutFailsTheTurn(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.mode = "close-stdout"
+	stop := p.start()
+	at := time.Now()
+	srv.tell(turn("tu_1", "a"))
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "stdout closed before ready") {
+		t.Fatalf("turn_end %+v", end)
+	}
+	if d := time.Since(at); d > p.cfg.ReadyTimeout {
+		t.Fatalf("failed after %s, the ready timeout", d)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	p.noAdapterLeft()
+}
+
+// A runner that stops reaps its adapter, also one that closes stdout and
+// lives on.
+func TestShutdownReapsTheAdapter(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.mode = "linger"
+	stop := p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	at := time.Now()
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(at); d > 3*p.cfg.ExitGrace+waitDelay {
+		t.Fatalf("stopped after %s", d)
+	}
+	p.noAdapterLeft()
+}
+
+// Acks come as fast as the server likes; none of them holds up a turn.
+func TestManyAcks(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	for range 2000 {
+		srv.tell(runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: 4})
+	}
+	srv.tell(turn("tu_2", "b"))
+	srv.waitEnd("tu_2")
+	srv.noRefusals()
+}
+
+// An upgrade that never answers is given up after handshakeWait, and dialled
+// again.
+func TestDialIsBounded(t *testing.T) {
+	old := handshakeWait
+	handshakeWait = 200 * time.Millisecond
+	defer func() { handshakeWait = old }()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c // and never answer
+		}
+	}()
+	p := newPod(t, "ws://"+ln.Addr().String())
+	p.start()
+	for i := range 2 {
+		select {
+		case c := <-accepted:
+			defer c.Close()
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d dials, want 2", i)
+		}
+	}
+}
+
+// A hello with a negative seq is no hello: the connection is dropped, and
+// the next one sends the spool.
+func TestNegativeHelloIsDropped(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, _ := openSpool(p.spool, "pr_9", nil)
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	sp.close()
+	n := 0
+	srv.hello = func(stored int64) int64 {
+		if n++; n == 1 {
+			return -1
+		}
+		return stored
+	}
+	p.start()
+	eventually(t, "record 1", func() bool { return len(srv.events()) == 1 })
+	srv.mu.Lock()
+	conns := srv.conns
+	srv.mu.Unlock()
+	if conns < 2 {
+		t.Fatalf("%d connections: the negative hello was taken", conns)
+	}
+}
+
+// A delta made with no connection, queued for one that is gone, or made
+// before a record the connection has sent since, is not sent later.
+func TestStaleDeltasAreDropped(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	l := newLink(p.config(), sp, log.New(io.Discard, "", 0))
+	d := []byte(`{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`)
+	l.live(time.Now(), d) // no connection
+	if len(l.deltas) != 0 {
+		t.Fatal("a delta with no connection was queued")
+	}
+	msg, _ := encode(runnerwire.FromRunner{PodRun: "pr_9", At: time.Now(), Event: d})
+	l.deltas <- delta{after: 0, msg: msg} // left by a connection before
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.run(ctx)
+	defer func() { cancel(); <-l.done }()
+	<-l.in // the hello
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	eventually(t, "record 1", func() bool { return len(srv.events()) == 1 })
+	l.deltas <- delta{after: 0, msg: msg} // made before record 1
+	time.Sleep(50 * time.Millisecond)
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if len(srv.deltas) != 0 {
+		t.Fatalf("stale delta sent: %v", srv.order)
 	}
 }
 

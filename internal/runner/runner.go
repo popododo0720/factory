@@ -141,18 +141,19 @@ func RunAgent(ctx context.Context, cfg Config) error {
 	defer sp.close()
 	a.sp = sp
 
-	if err := a.ensureAdapter(ctx); err != nil {
-		a.log.Printf("%v; the next turn tries again", err)
-	}
 	linkCtx, stopLink := context.WithCancel(context.Background())
 	defer stopLink()
 	a.link = newLink(cfg, sp, a.log)
 	go a.link.run(linkCtx)
 
+	if err := a.ensureAdapter(ctx); err != nil {
+		a.log.Printf("%v; the next turn tries again", err)
+	}
 	err = a.loop(ctx)
 	if err == nil {
 		err = a.shutdown()
 	}
+	a.stopAdapter(a.cfg.ExitGrace) // on every way out, fatal ones too
 	stopLink()
 	<-a.link.done
 	return err
@@ -207,6 +208,7 @@ func (a *agent) fromServer(ctx context.Context, m runnerwire.ToRunner) error {
 				return err
 			}
 		}
+		a.sp.DropOthers(a.log) // the server knows this pod run: the others are over
 		return nil
 	}
 	if !adapter.ValidID(m.TurnID) {
@@ -250,12 +252,7 @@ func (a *agent) fromServer(ctx context.Context, m runnerwire.ToRunner) error {
 			a.ch.send(adapter.Command{Type: adapter.CmdAbort, TurnID: t})
 			a.graceC = time.After(a.cfg.StopGrace)
 		default:
-			if !known {
-				if err := a.sp.Received(t); err != nil {
-					return err
-				}
-			}
-			if err := a.sp.Stop(t); err != nil {
+			if err := a.sp.Stop(t); err != nil { // received and stopped, in one mark
 				return err
 			}
 			return a.end(t, true, "")
@@ -309,12 +306,7 @@ func (a *agent) broke(rule, detail string) error {
 func (a *agent) adapterGone() error {
 	ch := a.ch
 	a.ch = nil
-	select {
-	case <-ch.gone:
-	case <-time.After(a.cfg.ExitGrace):
-		ch.kill()
-		<-ch.gone
-	}
+	ch.reap(a.cfg.ExitGrace)
 	a.log.Printf("adapter exited: %v", exitText(ch.exit))
 	if a.run == nil {
 		return nil
@@ -357,14 +349,15 @@ func (a *agent) ensureAdapter(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("the adapter did not start: %w", err)
 	}
-	timeout := time.After(a.cfg.ReadyTimeout)
+	timeout := time.NewTimer(a.cfg.ReadyTimeout)
+	defer timeout.Stop()
 	select {
 	case l, ok := <-ch.lines:
 		var why string
 		switch ev, vs := adapter.CheckLine(l.raw); {
 		case !ok:
-			<-ch.gone
-			why = "it exited: " + exitText(ch.exit)
+			ch.discard()
+			return fmt.Errorf("the adapter did not start: its stdout closed before ready (%s)", exitText(ch.exit))
 		case l.err != nil:
 			why = l.err.Error()
 		case len(vs) > 0:
@@ -377,7 +370,7 @@ func (a *agent) ensureAdapter(ctx context.Context) error {
 		}
 		ch.discard()
 		return fmt.Errorf("the adapter did not start: %s", why)
-	case <-timeout:
+	case <-timeout.C:
 		ch.discard()
 		return fmt.Errorf("the adapter did not start: no ready within %s", a.cfg.ReadyTimeout)
 	case <-ctx.Done():
@@ -393,29 +386,39 @@ func (a *agent) discardAdapter() {
 	}
 }
 
+// stopAdapter closes stdin, gives the adapter d to exit, kills it after
+// that, and returns once it is reaped.
+func (a *agent) stopAdapter(d time.Duration) {
+	if a.ch != nil {
+		a.ch.reap(d)
+		a.ch = nil
+	}
+}
+
 // shutdown: close the adapter's stdin and let it finish for ExitGrace, still
 // spooling what it prints; then kill it, end the running turn, and give the
 // link ExitGrace to send what is left.
 func (a *agent) shutdown() error {
 	if a.ch != nil {
 		a.ch.closeStdin()
-		deadline := time.After(a.cfg.ExitGrace)
+		end := time.Now().Add(a.cfg.ExitGrace)
+		deadline := time.NewTimer(a.cfg.ExitGrace)
+		defer deadline.Stop()
 	wait:
 		for a.ch != nil {
 			select {
 			case l, ok := <-a.ch.lines:
 				if !ok {
-					a.ch = nil
-					break wait
+					break wait // stdout closed; the process may still run
 				}
 				if err := a.fromAdapter(l); err != nil {
 					return err
 				}
-			case <-deadline:
+			case <-deadline.C:
 				break wait
 			}
 		}
-		a.discardAdapter()
+		a.stopAdapter(time.Until(end))
 	}
 	if a.run != nil {
 		r := a.run

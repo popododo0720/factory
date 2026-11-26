@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,13 +45,31 @@ func TestMain(m *testing.M) {
 //	exit          start a step, then exit 3
 //	wrong-id      print a step_start with another turn's id
 //	twice         print a step_start with "step" twice
-//	anything else one step that answers the input, completed
+//	anything else one step that answers the input, completed; with input
+//	              "pause ..." it waits 100ms before and after the delta
 //
-// Every command it reads is appended to the command log. Mode "no-ready"
-// prints nothing at all.
+// Every command it reads is appended to the command log, and its pid to
+// <command log>.pid. Modes:
+//
+//	no-ready      print nothing at all
+//	close-stdout  close stdout, then sleep
+//	linger        as ok, but at stdin EOF close stdout and sleep
 func testAdapter(mode, cmdLog string) {
-	if mode == "no-ready" {
+	pidf, _ := os.OpenFile(cmdLog+".pid", os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	fmt.Fprintln(pidf, os.Getpid())
+	pidf.Close()
+	switch mode {
+	case "no-ready":
 		time.Sleep(time.Hour)
+	case "close-stdout":
+		os.Stdout.Close()
+		time.Sleep(time.Hour)
+	}
+	if mode == "linger" {
+		defer func() {
+			os.Stdout.Close()
+			time.Sleep(time.Hour)
+		}()
 	}
 	logf, _ := os.OpenFile(cmdLog, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	var mu sync.Mutex
@@ -100,9 +119,16 @@ func testAdapter(mode, cmdLog string) {
 				fmt.Printf(`{"type":"step_start","turn_id":%q,"step":1,"step":2}`+"\n", id)
 				mu.Unlock()
 			default:
+				pause := func() {
+					if strings.HasPrefix(c.Input, "pause") {
+						time.Sleep(100 * time.Millisecond)
+					}
+				}
 				emit(adapter.Event{Type: adapter.EvContext, TurnID: id, Model: c.Model, SystemPrompt: "<sys>"})
 				step()
+				pause()
 				emit(adapter.Event{Type: adapter.EvDelta, TurnID: id, Step: 1, Channel: adapter.ChannelText, Text: c.Input})
+				pause()
 				emit(adapter.Event{Type: adapter.EvStepEnd, TurnID: id, Step: 1, Text: c.Input})
 				emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeCompleted, FinalText: c.Input})
 			}
@@ -125,6 +151,7 @@ type fakeServer struct {
 	hello   func(stored int64) int64 // what the hello says; nil = the truth
 	records []runnerwire.FromRunner  // stored, seq 1..n
 	sends   []int64                  // every seq received, resends included
+	order   []int64                  // every seq received, deltas (0) included
 	deltas  []runnerwire.FromRunner
 	bad     []string // why a message was refused
 }
@@ -181,6 +208,7 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			c.Close(websocket.StatusPolicyViolation, "refused")
 			return
 		}
+		f.order = append(f.order, m.Seq)
 		if m.Seq == 0 {
 			f.deltas = append(f.deltas, m)
 			f.mu.Unlock()
@@ -397,6 +425,33 @@ func (p *pod) commands(typ string) []string {
 		}
 	}
 	return out
+}
+
+// pids returns the pids of the adapters this pod started.
+func (p *pod) pids() []int {
+	b, _ := os.ReadFile(p.cmdLog + ".pid")
+	var out []int
+	for _, f := range strings.Fields(string(b)) {
+		var pid int
+		fmt.Sscan(f, &pid)
+		out = append(out, pid)
+	}
+	return out
+}
+
+// noAdapterLeft fails unless every adapter this pod started is gone and
+// reaped (a zombie still answers signal 0).
+func (p *pod) noAdapterLeft() {
+	p.t.Helper()
+	pids := p.pids()
+	if len(pids) == 0 {
+		p.t.Fatal("no adapter started")
+	}
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+			p.t.Errorf("adapter %d is still there: %v", pid, err)
+		}
+	}
 }
 
 func turn(id, input string) runnerwire.ToRunner {

@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,8 +137,9 @@ func TestSpoolAckedKeepsTheNewest(t *testing.T) {
 	}
 }
 
-// One runner per spool; spools of other pod runs go, unless a live runner
-// holds one.
+// One runner per spool. Opening deletes nothing; DropOthers deletes the
+// spools of other pod runs, unless a live runner holds one, and nothing that
+// is not a spool.
 func TestSpoolLockAndOtherRuns(t *testing.T) {
 	dir := t.TempDir()
 	s := mustOpen(t, dir)
@@ -147,19 +150,61 @@ func TestSpoolLockAndOtherRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.MkdirAll(filepath.Join(dir, "pr_7", "rec"), 0o700) // a dead one
-	os.WriteFile(filepath.Join(dir, "pr_7", "rec", recName(1)), []byte("{}"), 0o600)
+	dead, err := openSpool(dir, "pr_7", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead.Append(time.Now(), []byte(stepLine))
+	dead.close()
+	notSpools := []string{"notes.txt", "work/src/main.go", "pr_6/rec/" + recName(1), "pr_5/lock", "pr_5/turns.log"}
+	for _, f := range notSpools {
+		os.MkdirAll(filepath.Join(dir, filepath.Dir(f)), 0o700)
+		os.WriteFile(filepath.Join(dir, f), []byte("keep"), 0o600)
+	}
+	os.Symlink(filepath.Join(dir, "work"), filepath.Join(dir, "pr_4"))
 	s.close()
 
 	s = mustOpen(t, dir)
 	defer s.close()
+	if _, err := os.Stat(filepath.Join(dir, "pr_7")); err != nil {
+		t.Fatalf("opening deleted pr_7: %v", err)
+	}
+	s.DropOthers(log.New(io.Discard, "", 0))
 	if _, err := os.Stat(filepath.Join(dir, "pr_7")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pr_7 left: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "pr_8")); err != nil {
 		t.Fatalf("pr_8, held by a runner, deleted: %v", err)
 	}
+	for _, f := range append(notSpools, "pr_4/src/main.go") {
+		if b, err := os.ReadFile(filepath.Join(dir, f)); err != nil || string(b) != "keep" {
+			t.Errorf("%s, not a spool, touched: %q %v", f, b, err)
+		}
+	}
+	for _, f := range []string{"work/lock", "pr_6/lock"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s made: %v", f, err)
+		}
+	}
 	old.close()
+}
+
+// Stop of a turn not received is one mark: a crash right after it leaves
+// the turn received and told to stop, never only received.
+func TestSpoolStopIsAlsoReceived(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	s.Stop("tu_1")
+	s.close()
+	b, _ := os.ReadFile(filepath.Join(dir, "pr_9", "turns.log"))
+	if want := "{\"turn\":\"tu_1\",\"stop\":true}\n"; string(b) != want {
+		t.Fatalf("turns.log %q, want %q", b, want)
+	}
+	s = mustOpen(t, dir)
+	defer s.close()
+	if u := s.Unended(); len(u) != 1 || u[0].Turn != "tu_1" || !u[0].Stop {
+		t.Fatalf("unended %+v", u)
+	}
 }
 
 // What the runner spools is what the real gateway stores: a runner whose
