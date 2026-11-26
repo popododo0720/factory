@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -586,6 +587,47 @@ func TestStaleDeltasAreDropped(t *testing.T) {
 	defer srv.mu.Unlock()
 	if !slices.Equal(srv.order, []int64{1, 0}) {
 		t.Fatalf("received %v, want record 1 and one delta", srv.order)
+	}
+}
+
+// A link that is stopped while its reader applies an ack is done only once
+// that ack is applied: no runner touches a spool after it gave up the lock.
+func TestLinkWaitsForItsAck(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":2}`))
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	testBeforeAck = func() { once.Do(func() { close(held); <-release }) }
+	defer func() { testBeforeAck = nil }()
+	var released sync.Once
+	defer released.Do(func() { close(release) })
+
+	l := newLink(p.config(), sp, log.New(io.Discard, "", 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.run(ctx)
+	select {
+	case <-held:
+	case <-time.After(15 * time.Second):
+		t.Fatal("no ack read")
+	}
+	cancel()
+	select {
+	case <-l.done:
+		t.Fatal("the link was done while its reader still had an ack to apply")
+	case <-time.After(200 * time.Millisecond):
+	}
+	released.Do(func() { close(release) })
+	select {
+	case <-l.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the link never finished")
 	}
 }
 

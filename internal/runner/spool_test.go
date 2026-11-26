@@ -199,8 +199,10 @@ func TestSpoolDirMustBeTheRunners(t *testing.T) {
 		dir := t.TempDir()
 		mustOpen(t, filepath.Join(dir, "real")).close()
 		os.Symlink(filepath.Join(dir, "real"), filepath.Join(dir, "link"))
-		if _, err := openSpool(filepath.Join(dir, "link"), "pr_9", nil); err == nil {
-			t.Fatal("opened")
+		for _, p := range []string{filepath.Join(dir, "link"), filepath.Join(dir, "link") + "/", filepath.Join(dir, "link") + "/."} {
+			if _, err := openSpool(p, "pr_9", nil); err == nil {
+				t.Fatalf("opened %q", p)
+			}
 		}
 	})
 	t.Run("this run a symlink", func(t *testing.T) {
@@ -267,6 +269,29 @@ func TestSpoolDirMustBeTheRunners(t *testing.T) {
 		}
 		mustOpen(t, dir).close() // and opens again
 	})
+}
+
+// Two pod runs that open a new SpoolDir at the same time both get it: the
+// one that did not make the mark finds it made.
+func TestSpoolDirOpenedByTwoAtOnce(t *testing.T) {
+	for i := range 300 {
+		dir := filepath.Join(t.TempDir(), "spool")
+		errs := make(chan error, 2)
+		for _, run := range []string{"pr_a", "pr_b"} {
+			go func() {
+				s, err := openSpool(dir, run, nil)
+				if err == nil {
+					s.close()
+				}
+				errs <- err
+			}()
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("try %d: %v", i, err)
+			}
+		}
+	}
 }
 
 // Stop of a turn not received is one mark: a crash right after it leaves

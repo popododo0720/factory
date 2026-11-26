@@ -9,6 +9,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,6 +56,10 @@ const (
 
 // handshakeWait bounds the upgrade, and then the hello. A var for the tests.
 var handshakeWait = 10 * time.Second
+
+// testBeforeAck, when set, runs in the reader before an ack is applied: a
+// test holds it there to see that the link waits for it.
+var testBeforeAck func()
 
 // readLimit: a turn carries input and instructions.
 const readLimit = adapter.MaxLineBytes + 4<<10
@@ -166,7 +171,13 @@ func (l *link) progress(seq int64) {
 	}
 }
 
+// session runs one connection. It returns only once its reader and pinger
+// have: an ack read on this connection is applied before the link is done,
+// so nothing of this runner touches the spool after RunAgent closed it and
+// gave up the lock.
 func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	fatal := make(chan error, 1)
@@ -174,7 +185,9 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 	// poke never blocks, and a poke the writer missed is covered by the next.
 	var acked atomic.Int64
 	poke := make(chan struct{}, 1)
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
 		defer cancel()
 		for {
 			_, data, err := c.Read(ctx)
@@ -191,6 +204,9 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 				if _, last := l.sp.Bounds(); m.AckSeq > last {
 					fatal <- fmt.Errorf("%w: ack %d, the spool ends at %d", ErrSpoolMismatch, m.AckSeq, last)
 					return
+				}
+				if testBeforeAck != nil {
+					testBeforeAck()
 				}
 				if err := l.sp.Acked(m.AckSeq); err != nil {
 					fatal <- err
@@ -214,6 +230,7 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 		}
 	}()
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(pingEvery)
 		defer t.Stop()
 		for {
@@ -273,6 +290,8 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 			}
 		}
 	}
+	cancel()
+	wg.Wait() // the reader has sent its fatal error, if it had one
 	select {
 	case err := <-fatal:
 		return err

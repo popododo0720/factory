@@ -93,6 +93,7 @@ func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+	dir = filepath.Clean(dir) // "link/" would let Lstat follow the link
 	if err := ownRoot(dir); err != nil {
 		return nil, err
 	}
@@ -131,20 +132,50 @@ func ownRoot(dir string) error {
 		return fmt.Errorf("SpoolDir %s is not a directory (symlinks are not followed): %v", dir, err)
 	}
 	mark := filepath.Join(dir, rootMark)
-	if fi, err := os.Lstat(mark); err == nil {
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("SpoolDir %s: %s is not a file", dir, rootMark)
+	// marked: the mark is there. Another runner may make it at any moment
+	// (two pod runs on a new SpoolDir), so ask again before refusing.
+	marked := func() (bool, error) {
+		fi, err := os.Lstat(mark)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
-		return nil
+		if err == nil && !fi.Mode().IsRegular() {
+			err = fmt.Errorf("SpoolDir %s: %s is not a file", dir, rootMark)
+		}
+		return err == nil, err
+	}
+	refused := fmt.Errorf("SpoolDir %s holds files and no %s: it is not the runner's; give the runner a directory of its own", dir, rootMark)
+	if ok, err := marked(); ok || err != nil {
+		return err
 	}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	if len(ents) > 0 {
-		return fmt.Errorf("SpoolDir %s holds files and no %s: it is not the runner's; give the runner a directory of its own", dir, rootMark)
+		if ok, err := marked(); ok || err != nil {
+			return err
+		}
+		return refused
 	}
-	if err := writeSynced(mark, []byte("factory-runner: the spools of pod runs\n")); err != nil {
+	f, err := os.OpenFile(mark, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if errors.Is(err, os.ErrExist) { // another runner was first
+		if ok, err := marked(); ok || err != nil {
+			return err
+		}
+		return refused
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString("factory-runner: the spools of pod runs\n")
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
 	return syncDir(dir)
