@@ -228,6 +228,7 @@ has exactly this shape must wrap it (for example in another object) to keep
 it from being read as a reference. In a reference, `blob_file` is a plain file
 name (no directories) of a regular file, not a symlink, that exists in
 `FACTORY_BLOB_DIR` when the line is printed, and `media_type` is a non-empty string. The
+file is at most 64 MiB (`MaxBlobBytes`). The
 runner uploads the file and rewrites the object into a server reference before
 the event is stored.
 

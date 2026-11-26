@@ -54,7 +54,7 @@ const module = "github.com/popododo0720/factory"
 
 // stdlibOnly: packages under these directories import only the standard
 // library and their own subtree.
-var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin"}
+var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin", "internal/blobfile"}
 
 // leaves: packages under these directories import only the standard
 // library, their own subtree and the listed directories of this module.

@@ -198,6 +198,7 @@ var migrations = []string{
 	`CREATE INDEX events_turn ON events (turn, id) WHERE turn <> '';`,
 	// 5: Schedule reads when an agent's last turn ended.
 	`CREATE INDEX turns_ended ON turns (agent, ended_at) WHERE state = 'done';`,
+	blobsSchema,
 }
 
 // migrationHints[v] is added to the error when the migration to version v
