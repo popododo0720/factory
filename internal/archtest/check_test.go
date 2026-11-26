@@ -147,7 +147,18 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"kubernetes client outside compute", map[string]string{
 			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/client-go/kubernetes\"\n"},
 			"only internal/compute may import a Kubernetes client"},
+		{"runner imports the store", map[string]string{
+			"internal/store/s.go": "package store\n",
+			runner:                "package runner\n\nimport _ \"" + module + "/internal/store\"\n"},
+			"the runner imports none of the server's packages"},
+		{"runner main imports the gateway", map[string]string{
+			"internal/gateway/g.go":      "package gateway\n",
+			"cmd/factory-runner/main.go": "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n"},
+			"the runner imports none of the server's packages"},
 		// allowed
+		{"runner imports the wire types", map[string]string{
+			"internal/runnerwire/w.go": "package runnerwire\n",
+			runner:                     "package runner\n\nimport _ \"" + module + "/internal/runnerwire\"\n", "cmd/factoryd/main.go": useRunner}, ""},
 		{"fake adapter imports its own subtree", map[string]string{}, ""},
 		{"harness compared with a variable", map[string]string{
 			runner: "package runner\n\nfunc F(harness, other string) bool { return harness == other }\n", "cmd/factoryd/main.go": useRunner}, ""},
@@ -231,7 +242,8 @@ func TestKubernetesImportRule(t *testing.T) {
 		{"internal/compute/apply", "k8s.io/api/core/v1", false},
 		{"internal/store", "sigs.k8s.io/yaml", false},
 		{"internal/api", "github.com/coder/websocket", true},
-		{"internal/runner", "github.com/coder/websocket/wsjson", true},
+		{"internal/runner", "github.com/coder/websocket/wsjson", false},
+		{"internal/runnerwire", "github.com/coder/websocket", true},
 		{"internal/gateway", "github.com/coder/websocket", false},
 		{"internal/gateway/x", "github.com/coder/websocket/wsjson", false},
 		{"internal/api", "github.com/coder/websocketx", false},

@@ -78,7 +78,8 @@ func New(st Records, auth PodAuth) *Gateway {
 // Authorization header only; without a valid one there is no upgrade. Per
 // message: record(), store, ack. A message record() refuses, a store error or
 // a seq gap closes the connection and stores nothing of that message: the
-// gateway never skips a seq, and the runner resends from its last ack.
+// gateway never skips a seq, and the runner resends from its last ack. The
+// first message on a connection is the server's: an ack of what is stored.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || bearer == "" {
@@ -99,6 +100,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	go g.keepAlive(ctx, c)
+	// Hello: the server speaks first, with the seq it has stored for this pod
+	// run (0 for none; a nil batch stores nothing) and the pod run itself. A
+	// runner sends nothing before it, and stops when it is set up for another
+	// pod run or its spool cannot continue from it, so a spool that is not
+	// this run's cannot be mistaken for a resend.
+	stored, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, nil)
+	if err != nil {
+		c.Close(websocket.StatusInternalError, "stored seq unknown; dial again")
+		return
+	}
+	if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: string(pod.Run)}) {
+		return
+	}
 	for {
 		typ, data, err := c.Read(ctx)
 		if err != nil {
@@ -126,14 +140,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			c.Close(websocket.StatusInternalError, "not stored; resend from the last ack")
 			return
 		}
-		ack, _ := json.Marshal(runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: acked})
-		wctx, done := context.WithTimeout(ctx, g.writeTimeout)
-		err = c.Write(wctx, websocket.MessageText, ack)
-		done()
-		if err != nil {
+		if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: acked}) {
 			return
 		}
 	}
+}
+
+func (g *Gateway) write(ctx context.Context, c *websocket.Conn, m runnerwire.ToRunner) bool {
+	ack, _ := json.Marshal(m)
+	wctx, done := context.WithTimeout(ctx, g.writeTimeout)
+	defer done()
+	return c.Write(wctx, websocket.MessageText, ack) == nil
 }
 
 // keepAlive pings until ctx ends, and drops the connection at the first ping

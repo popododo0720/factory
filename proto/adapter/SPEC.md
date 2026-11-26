@@ -68,7 +68,9 @@ adapter starts are killed with it.
 ## 2. Lines
 
 Every line on stdout is exactly one JSON object followed by `\n`, also the
-last one, and at most 16 MiB long (`line.json`). Every object has a string
+last one, and at most 16 MiB long (`line.json`). The line is valid UTF-8, and
+its object names no key twice (`line.json`; inside `args` and `result` this is
+not checked). Every object has a string
 `type` from section 4 (`event.type`). A line carries only the fields listed for
 its type, each with the listed JSON type, and every required field
 (`event.fields`). `null` is never a valid value, except inside `args` and

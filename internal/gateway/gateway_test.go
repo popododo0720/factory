@@ -59,10 +59,12 @@ func (f *fixture) dial(t *testing.T, header http.Header) (*websocket.Conn, *http
 	return websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.srv.URL, "http"), &websocket.DialOptions{HTTPHeader: header})
 }
 
-// runner is one connection, as a runner holds it.
+// runner is one connection, as a runner holds it. hello is the server's
+// first message: the seq stored when it connected, and the pod run.
 type runner struct {
-	t *testing.T
-	c *websocket.Conn
+	t     *testing.T
+	c     *websocket.Conn
+	hello runnerwire.ToRunner
 }
 
 func (f *fixture) connect(t *testing.T) *runner {
@@ -73,7 +75,13 @@ func (f *fixture) connect(t *testing.T) *runner {
 	}
 	c.SetReadLimit(1 << 20)
 	t.Cleanup(func() { c.CloseNow() })
-	return &runner{t, c}
+	r := &runner{t: t, c: c}
+	m, err := r.next()
+	if err != nil || m.Type != runnerwire.TypeAck {
+		t.Fatalf("want the hello, got %+v %v", m, err)
+	}
+	r.hello = m
+	return r
 }
 
 func line(seq int64, typ string) json.RawMessage {
@@ -176,6 +184,27 @@ func TestResendAfterReconnectIsStoredOnce(t *testing.T) {
 			string(e.Payload) != fmt.Sprintf(`{"step":%d}`, i+1) {
 			t.Errorf("record %d: %+v %s", i, e, e.Payload)
 		}
+	}
+}
+
+// The server speaks first on every connection: an ack of the seq stored for
+// the pod run, naming the pod run of the token, before the runner has sent
+// anything. Later acks name no pod run.
+func TestHelloIsTheStoredSeq(t *testing.T) {
+	f := newFixture(t)
+	r := f.connect(t)
+	if r.hello.AckSeq != 0 || r.hello.PodRun != string(pod.Run) {
+		t.Fatalf("hello %+v on an empty store, want seq 0 of %s", r.hello, pod.Run)
+	}
+	for seq := int64(1); seq <= 3; seq++ {
+		r.send(msg(seq, line(seq, adapter.EvStepStart)))
+		if m, err := r.next(); err != nil || m.Type != runnerwire.TypeAck || m.AckSeq != seq || m.PodRun != "" {
+			t.Fatalf("ack %+v %v", m, err)
+		}
+	}
+	r.c.Close(websocket.StatusNormalClosure, "")
+	if r := f.connect(t); r.hello.AckSeq != 3 || r.hello.PodRun != string(pod.Run) {
+		t.Fatalf("hello %+v after storing 3, want seq 3 of %s", r.hello, pod.Run)
 	}
 }
 

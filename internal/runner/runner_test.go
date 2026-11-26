@@ -1,0 +1,654 @@
+//go:build unix
+
+package runner
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/popododo0720/factory/internal/runnerwire"
+	"github.com/popododo0720/factory/proto/adapter"
+)
+
+// A turn's lines arrive numbered from 1 as the adapter printed them, stamped;
+// deltas live with seq 0; the adapter's turn_end ends it.
+func TestTurnIsRelayed(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.start()
+	srv.tell(turn("tu_1", "pause <b>"))
+	end := srv.waitEnd("tu_1")
+	if end.Outcome != adapter.OutcomeCompleted || end.FinalText != "pause <b>" {
+		t.Fatalf("turn_end %+v", end)
+	}
+	want := []string{adapter.EvContext, adapter.EvStepStart, adapter.EvStepEnd, adapter.EvTurnEnd}
+	if got := types(srv.events()); !slices.Equal(got, want) {
+		t.Fatalf("records %q, want %q", got, want)
+	}
+	srv.mu.Lock()
+	order, first := slices.Clone(srv.order), srv.records[0]
+	srv.mu.Unlock()
+	if !slices.Equal(order, []int64{1, 2, 0, 3, 4}) {
+		t.Errorf("received seqs %v, want the delta (0) right after step_start (2)", order)
+	}
+	if !strings.Contains(string(first.Event), `"system_prompt":"<sys>"`) || first.At.IsZero() {
+		t.Errorf("first record %s at %v: the line must pass as printed, stamped", first.Event, first.At)
+	}
+	srv.noRefusals()
+}
+
+// R1: the same turn, told again on the same connection, after a reconnect
+// and after a runner restart, reaches the adapter once.
+func TestTurnToldAgainRunsOnce(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	stop := p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	srv.drop()
+	srv.tell(turn("tu_1", "a"))
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.tell(turn("tu_2", "b"))
+	srv.waitEnd("tu_2")
+	if got := p.commands(adapter.CmdTurn); !slices.Equal(got, []string{"tu_1", "tu_2"}) {
+		t.Fatalf("adapter got turns %q", got)
+	}
+	srv.waitEnd("tu_1")
+	srv.noRefusals()
+}
+
+// R2: stop of a running turn aborts it in the adapter; stop of a turn never
+// received ends it at once, and that turn then never runs; stop of an ended
+// turn does nothing.
+func TestStop(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.start()
+
+	srv.tell(turn("tu_1", "wait"))
+	eventually(t, "step_start", func() bool { return len(srv.events()) == 2 })
+	srv.tell(stopTurn("tu_1"))
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeAborted || end.Error != "" {
+		t.Fatalf("turn_end %+v", end)
+	}
+
+	srv.tell(stopTurn("tu_2"))
+	if end := srv.waitEnd("tu_2"); end.Outcome != adapter.OutcomeAborted {
+		t.Fatalf("turn_end %+v", end)
+	}
+	marks, _ := os.ReadFile(filepath.Join(p.spool, "pr_9", "turns.log"))
+	if !strings.Contains(string(marks), "{\"turn\":\"tu_2\",\"stop\":true}\n{\"turn\":\"tu_2\",\"end\":") || strings.Contains(string(marks), "{\"turn\":\"tu_2\"}\n") {
+		t.Fatalf("turns.log %q: tu_2 received and stopped in one mark, then its end", marks)
+	}
+	srv.tell(turn("tu_2", "x"))
+
+	n := len(srv.events())
+	srv.tell(stopTurn("tu_1"))
+	srv.tell(turn("tu_3", "y"))
+	srv.waitEnd("tu_3")
+	if got := p.commands(adapter.CmdTurn); !slices.Equal(got, []string{"tu_1", "tu_3"}) {
+		t.Fatalf("adapter got turns %q", got)
+	}
+	if got := p.commands(adapter.CmdAbort); !slices.Equal(got, []string{"tu_1"}) {
+		t.Fatalf("adapter got aborts %q", got)
+	}
+	if got := len(srv.events()); got != n+4 { // tu_3's four only
+		t.Fatalf("%d records after the stops, want %d", got, n+4)
+	}
+	srv.noRefusals()
+}
+
+// R2: an adapter that does not stop is killed after StopGrace; the turn ends
+// aborted, and the next turn runs in a new adapter.
+func TestStopKillsAnAdapterThatGoesOn(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.start()
+	srv.tell(turn("tu_1", "ignore-abort"))
+	eventually(t, "step_start", func() bool { return len(srv.events()) == 1 })
+	at := time.Now()
+	srv.tell(stopTurn("tu_1"))
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeAborted {
+		t.Fatalf("turn_end %+v", end)
+	}
+	if d := time.Since(at); d < p.cfg.StopGrace {
+		t.Fatalf("ended after %s, before the grace of %s", d, p.cfg.StopGrace)
+	}
+	srv.tell(turn("tu_2", "b"))
+	if end := srv.waitEnd("tu_2"); end.Outcome != adapter.OutcomeCompleted {
+		t.Fatalf("turn_end %+v", end)
+	}
+}
+
+// R3: an adapter that exits mid-turn gets its turn a failed turn_end from
+// the runner, and the next turn starts it again.
+func TestAdapterExitMidTurn(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.start()
+	srv.tell(turn("tu_1", "exit"))
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "adapter exited") {
+		t.Fatalf("turn_end %+v", end)
+	}
+	srv.tell(turn("tu_2", "b"))
+	if end := srv.waitEnd("tu_2"); end.Outcome != adapter.OutcomeCompleted {
+		t.Fatalf("turn_end %+v", end)
+	}
+}
+
+// A runner that stops ends its running turn and sends that turn_end.
+func TestShutdownEndsTheRunningTurn(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	stop := p.start()
+	srv.tell(turn("tu_1", "ignore-abort"))
+	eventually(t, "step_start", func() bool { return len(srv.events()) == 1 })
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if ends := srv.turnEnds("tu_1"); len(ends) != 1 || ends[0].Outcome != adapter.OutcomeFailed || !strings.Contains(ends[0].Error, "runner stopped") {
+		t.Fatalf("turn_end %+v", ends)
+	}
+}
+
+// R3: a runner that starts and finds a received turn without turn_end (the
+// last process died) ends it at the first hello: failed, or aborted when it
+// was told to stop. An end noted without its record gets that seq.
+func TestRestartEndsOpenTurns(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.Received("tu_1")
+	sp.Received("tu_2")
+	sp.Stop("tu_2")
+	sp.Received("tu_3")
+	sp.note(turnMark{Turn: "tu_3", End: 1}) // died between the note and the record
+	sp.Stop("tu_4")                         // a stop of a turn never received, and nothing after
+	sp.close()
+
+	p.start()
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "runner restarted") {
+		t.Fatalf("tu_1 %+v", end)
+	}
+	if end := srv.waitEnd("tu_2"); end.Outcome != adapter.OutcomeAborted {
+		t.Fatalf("tu_2 %+v", end)
+	}
+	srv.waitEnd("tu_3")
+	if end := srv.waitEnd("tu_4"); end.Outcome != adapter.OutcomeAborted {
+		t.Fatalf("tu_4 %+v", end)
+	}
+	if got := types(srv.events()); len(got) != 4 || srv.events()[0].TurnID != "tu_3" {
+		t.Fatalf("records %+v: tu_3's noted seq 1 first", srv.events())
+	}
+}
+
+// R4: a line with another turn's id, or one adapter.CheckLine refuses, is
+// not sent; the turn ends failed and the next turn runs in a new adapter.
+func TestBrokenLineFailsTheTurn(t *testing.T) {
+	for _, c := range []struct{ input, rule string }{
+		{"wrong-id", adapter.RuleTurnID},
+		{"twice", adapter.RuleLineJSON},
+	} {
+		t.Run(c.input, func(t *testing.T) {
+			srv := newFakeServer(t)
+			p := newPod(t, srv.url())
+			p.start()
+			srv.tell(turn("tu_1", c.input))
+			if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "adapter broke "+c.rule) {
+				t.Fatalf("turn_end %+v", end)
+			}
+			srv.tell(turn("tu_2", "b"))
+			srv.waitEnd("tu_2")
+			if got := types(srv.events()); got[0] != adapter.EvTurnEnd {
+				t.Fatalf("records %q: the broken line was sent", got)
+			}
+			srv.noRefusals()
+		})
+	}
+}
+
+// A turn told while another runs (a server bug) fails at once and does not
+// reach the adapter.
+func TestSecondTurnFails(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.start()
+	srv.tell(turn("tu_1", "wait"))
+	eventually(t, "step_start", func() bool { return len(srv.events()) == 2 })
+	srv.tell(turn("tu_2", "b"))
+	if end := srv.waitEnd("tu_2"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "server bug") {
+		t.Fatalf("turn_end %+v", end)
+	}
+	if got := p.commands(adapter.CmdTurn); !slices.Equal(got, []string{"tu_1"}) {
+		t.Fatalf("adapter got turns %q", got)
+	}
+}
+
+// An adapter that never prints ready fails the turn waiting for it.
+func TestAdapterWithoutReadyFailsTheTurn(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.mode = "no-ready"
+	p.cfg.ReadyTimeout = 200 * time.Millisecond
+	p.start()
+	srv.tell(turn("tu_1", "a"))
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "did not start") {
+		t.Fatalf("turn_end %+v", end)
+	}
+}
+
+// After a reconnect the runner continues from the server's hello: records
+// the server lost are sent again, the others are not.
+func TestResendFromTheHello(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.noAck = true
+	p := newPod(t, srv.url())
+	p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	srv.mu.Lock()
+	srv.records, srv.noAck = srv.records[:2], false // the server lost 3 and 4
+	srv.mu.Unlock()
+	srv.drop()
+	eventually(t, "the resend", func() bool { return len(srv.events()) == 4 })
+	srv.mu.Lock()
+	sends := slices.Clone(srv.sends)
+	srv.mu.Unlock()
+	if !slices.Equal(sends, []int64{1, 2, 3, 4, 3, 4}) {
+		t.Fatalf("sent %v: want 1..4, then 3, 4 again", sends)
+	}
+	srv.noRefusals()
+}
+
+// The runner sends nothing before the server's hello.
+func TestNothingBeforeHello(t *testing.T) {
+	early := make(chan error, 1)
+	url := newServerFor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), 300*time.Millisecond)
+		_, data, err := c.Read(ctx)
+		cancel()
+		if err == nil {
+			early <- errors.New("got " + string(data))
+		} else {
+			early <- nil
+		}
+	}))
+	p := newPod(t, url)
+	sp, _ := openSpool(p.spool, "pr_9", nil)
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	sp.close()
+	p.start()
+	if err := <-early; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A hello this spool cannot continue from ends the runner: the server has
+// more than the spool ever held, or records the spool already dropped are
+// missing on the server.
+func TestHelloMismatchEndsTheRunner(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		hello int64
+	}{{"server ahead", 9}, {"gap", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := newFakeServer(t)
+			p := newPod(t, srv.url())
+			sp, _ := openSpool(p.spool, "pr_9", nil)
+			for range 3 {
+				sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+			}
+			sp.Acked(2) // seq 3 is left
+			sp.close()
+			srv.hello = func(int64) int64 { return c.hello }
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := RunAgent(ctx, p.config()); !errors.Is(err, ErrSpoolMismatch) {
+				t.Fatalf("RunAgent: %v", err)
+			}
+		})
+	}
+}
+
+// A 401 ends the runner, and the adapter with it; the runner deletes no
+// other spool for a server that does not know it.
+//
+// "ready first": the 401 comes once the adapter is up, which must then be
+// reaped. "no ready": the 401 cuts the wait for a ready short.
+func TestRefusedTokenEndsTheRunner(t *testing.T) {
+	for _, c := range []struct {
+		name, mode string
+		delay      time.Duration
+	}{{"ready first", "ok", 500 * time.Millisecond}, {"no ready", "no-ready", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				time.Sleep(c.delay)
+				http.Error(w, "unknown pod token", http.StatusUnauthorized)
+			}))
+			defer srv.Close()
+			p := newPod(t, "ws"+strings.TrimPrefix(srv.URL, "http"))
+			p.mode = c.mode
+			other, err := openSpool(p.spool, "pr_7", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other.close()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			at := time.Now()
+			if err := RunAgent(ctx, p.config()); !errors.Is(err, ErrRunEnded) {
+				t.Fatalf("RunAgent: %v", err)
+			}
+			if d := time.Since(at); d > p.cfg.ReadyTimeout/2 {
+				t.Fatalf("returned after %s", d)
+			}
+			if c.mode == "ok" || len(p.pids()) > 0 { // "no ready" may be cut before the adapter wrote its pid
+				p.noAdapterLeft()
+			}
+			if _, err := os.Stat(filepath.Join(p.spool, "pr_7")); err != nil {
+				t.Fatalf("pr_7 deleted before any hello: %v", err)
+			}
+		})
+	}
+}
+
+// A hello for another pod run (the token is not this pod run's) ends the
+// runner before it acks or deletes anything: both spools stay as they were.
+func TestWrongPodRunTouchesNoSpool(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	sp.close()
+	cfg := p.config()
+	cfg.PodRun = "pr_typo"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := RunAgent(ctx, cfg); !errors.Is(err, ErrWrongPodRun) {
+		t.Fatalf("RunAgent: %v", err)
+	}
+	for _, f := range []string{"pr_9/rec/" + recName(1), "pr_typo/turns.log"} {
+		if _, err := os.Stat(filepath.Join(p.spool, f)); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
+}
+
+// Spools of other pod runs stay, records not sent included: SpoolDir may be
+// shared with another agent whose run goes on. Only their own runner sends
+// them.
+func TestOtherSpoolsStay(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	other, err := openSpool(p.spool, "pr_7", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Received("tu_7")
+	other.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_7","step":1}`))
+	other.close()
+	stop := p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"pr_7/rec/" + recName(1), "pr_7/turns.log"} {
+		if _, err := os.Stat(filepath.Join(p.spool, f)); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
+	for _, e := range srv.events() {
+		if e.TurnID == "tu_7" {
+			t.Fatalf("sent pr_7's record: %+v", e)
+		}
+	}
+}
+
+// An adapter that closes stdout before ready, and lives on, fails the turn
+// at once and is killed; it cannot hold the runner.
+func TestAdapterClosingStdoutFailsTheTurn(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.mode = "close-stdout"
+	stop := p.start()
+	at := time.Now()
+	srv.tell(turn("tu_1", "a"))
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "stdout closed before ready") {
+		t.Fatalf("turn_end %+v", end)
+	}
+	if d := time.Since(at); d > p.cfg.ReadyTimeout {
+		t.Fatalf("failed after %s, the ready timeout", d)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	p.noAdapterLeft()
+}
+
+// A runner that stops reaps its adapter, also one that closes stdout and
+// lives on.
+func TestShutdownReapsTheAdapter(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.mode = "linger"
+	stop := p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	at := time.Now()
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(at); d > 3*p.cfg.ExitGrace+waitDelay {
+		t.Fatalf("stopped after %s", d)
+	}
+	p.noAdapterLeft()
+}
+
+// Acks come as fast as the server likes; none of them holds up a turn.
+func TestManyAcks(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.start()
+	srv.tell(turn("tu_1", "a"))
+	srv.waitEnd("tu_1")
+	for range 2000 {
+		srv.tell(runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: 4})
+	}
+	srv.tell(turn("tu_2", "b"))
+	srv.waitEnd("tu_2")
+	srv.noRefusals()
+}
+
+// An upgrade that never answers is given up after handshakeWait, and dialled
+// again.
+func TestDialIsBounded(t *testing.T) {
+	old := handshakeWait
+	handshakeWait = 200 * time.Millisecond
+	defer func() { handshakeWait = old }()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c // and never answer
+		}
+	}()
+	p := newPod(t, "ws://"+ln.Addr().String())
+	p.start()
+	for i := range 2 {
+		select {
+		case c := <-accepted:
+			defer c.Close()
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d dials, want 2", i)
+		}
+	}
+}
+
+// A hello with a negative seq is no hello: the connection is dropped, and
+// the next one sends the spool.
+func TestNegativeHelloIsDropped(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, _ := openSpool(p.spool, "pr_9", nil)
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	sp.close()
+	n := 0
+	srv.hello = func(stored int64) int64 {
+		if n++; n == 1 {
+			return -1
+		}
+		return stored
+	}
+	p.start()
+	eventually(t, "record 1", func() bool { return len(srv.events()) == 1 })
+	srv.mu.Lock()
+	conns := srv.conns
+	srv.mu.Unlock()
+	if conns < 2 {
+		t.Fatalf("%d connections: the negative hello was taken", conns)
+	}
+}
+
+// A delta made with no connection, queued for one that is gone, or made
+// before a record the connection has sent since, is not sent later.
+func TestStaleDeltasAreDropped(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	l := newLink(p.config(), sp, log.New(io.Discard, "", 0))
+	d := []byte(`{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`)
+	l.live(time.Now(), d) // no connection
+	if len(l.deltas) != 0 {
+		t.Fatal("a delta with no connection was queued")
+	}
+	msg, _ := encode(runnerwire.FromRunner{PodRun: "pr_9", At: time.Now(), Event: d})
+	l.deltas <- delta{conn: 1, after: 0, msg: msg} // queued before the connection
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.run(ctx)
+	defer func() { cancel(); <-l.done }()
+	<-l.in // the hello
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	eventually(t, "record 1", func() bool { return len(srv.events()) == 1 })
+	conn := l.conn.Load()
+	l.deltas <- delta{conn: conn + 1, after: 1, msg: msg} // made for another connection, same cursor
+	l.deltas <- delta{conn: conn, after: 0, msg: msg}     // made before record 1
+	l.deltas <- delta{conn: conn, after: 1, msg: msg}     // the one that goes
+	eventually(t, "the live delta", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.deltas) > 0
+	})
+	time.Sleep(50 * time.Millisecond)
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if !slices.Equal(srv.order, []int64{1, 0}) {
+		t.Fatalf("received %v, want record 1 and one delta", srv.order)
+	}
+}
+
+// A link that is stopped while its reader applies an ack is done only once
+// that ack is applied: no runner touches a spool after it gave up the lock.
+func TestLinkWaitsForItsAck(t *testing.T) {
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":2}`))
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	testBeforeAck = func() { once.Do(func() { close(held); <-release }) }
+	defer func() { testBeforeAck = nil }()
+	var released sync.Once
+	defer released.Do(func() { close(release) })
+
+	l := newLink(p.config(), sp, log.New(io.Discard, "", 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	go l.run(ctx)
+	select {
+	case <-held:
+	case <-time.After(15 * time.Second):
+		t.Fatal("no ack read")
+	}
+	cancel()
+	select {
+	case <-l.done:
+		t.Fatal("the link was done while its reader still had an ack to apply")
+	case <-time.After(200 * time.Millisecond):
+	}
+	released.Do(func() { close(release) })
+	select {
+	case <-l.done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the link never finished")
+	}
+}
+
+// The reference adapter (proto/adapter/fakeadapter) under the runner: a
+// session continues into the next turn.
+func TestReferenceAdapter(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "fakeadapter")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../proto/adapter/fakeadapter").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	t.Setenv(adapter.EnvSessionDir, t.TempDir())
+	t.Setenv(adapter.EnvBlobDir, t.TempDir())
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.adapter = []string{bin}
+	p.start()
+	srv.tell(turn("tu_1", "remember walrus"))
+	srv.waitEnd("tu_1")
+	srv.tell(turn("tu_2", "what was it?"))
+	if end := srv.waitEnd("tu_2"); end.Outcome != adapter.OutcomeCompleted || !strings.Contains(end.FinalText, "walrus") {
+		t.Fatalf("turn_end %+v", end)
+	}
+	srv.noRefusals()
+}

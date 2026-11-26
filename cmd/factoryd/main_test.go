@@ -330,6 +330,10 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 		Event: json.RawMessage(`{"type":"step_start","turn_id":"tu_1","step":1}`)})
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	var hello runnerwire.ToRunner
+	if _, m, err := c.Read(rctx); err != nil || json.Unmarshal(m, &hello) != nil || hello.Type != runnerwire.TypeAck || hello.AckSeq != 0 {
+		t.Fatalf("hello %s, %v", m, err)
+	}
 	if err := c.Write(rctx, websocket.MessageText, b); err != nil {
 		t.Fatal(err)
 	}
