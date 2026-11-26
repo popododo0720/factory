@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/popododo0720/factory/internal/domain"
 	wire "github.com/popododo0720/factory/proto/api"
@@ -211,8 +214,8 @@ func TestSpawnRequestShape(t *testing.T) {
 		rootBody: func(r domain.SpawnRequest) bool {
 			return r.Parent == nil && r.Name == "lead" && r.Lifetime == domain.Standing{Pod: domain.OnDemand} && r.Grants == nil && r.Spawn == nil
 		},
-		`{"name":"  lead  ","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"always"},"unknown":1}`: func(r domain.SpawnRequest) bool {
-			return r.Name == "lead" && r.Instructions == ""
+		`{"name":"le ad ü","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"always"},"unknown":{"a":[1]}}`: func(r domain.SpawnRequest) bool {
+			return r.Name == "le ad ü" && r.Instructions == ""
 		},
 		`{"parent":"ag_1","name":"x","lifetime":{"type":"standing","pod":"on_demand"}}`: func(r domain.SpawnRequest) bool {
 			return *r.Parent == "ag_1" && r.Harness == "" && r.Model == ""
@@ -233,33 +236,42 @@ func TestSpawnRequestShape(t *testing.T) {
 		`[]`:                      "body",
 		`{"name":"a"} x`:          "body",
 		`{"name":"a","name":"b"}`: "body",
-		`{"harness":"pi","model":"m",` + lt + `}`:                                                           "name",
-		`{"name":"","harness":"pi","model":"m",` + lt + `}`:                                                 "name",
-		`{"name":"  ","harness":"pi","model":"m",` + lt + `}`:                                               "name",
-		`{"name":"a\u0007b","harness":"pi","model":"m",` + lt + `}`:                                         "name",
-		`{"name":"` + strings.Repeat("é", 65) + `","harness":"pi","model":"m",` + lt + `}`:                  "name",
-		`{"name":null,"harness":"pi","model":"m",` + lt + `}`:                                               "name",
-		`{"name":"a","model":"m",` + lt + `}`:                                                               "harness",
-		`{"name":"a",` + lt + `}`:                                                                           "harness",
-		`{"name":"a","harness":"pi",` + lt + `}`:                                                            "harness",
-		`{"parent":"ag_1","name":"a","harness":"pi",` + lt + `}`:                                            "harness",
-		`{"parent":"","name":"a","harness":"pi","model":"m",` + lt + `}`:                                    "parent",
-		`{"parent":7,"name":"a","harness":"pi","model":"m",` + lt + `}`:                                     "parent",
-		`{"name":"a","harness":"pi","model":"m","instructions":null,` + lt + `}`:                            "instructions",
-		`{"name":"a","harness":"pi","model":"m"}`:                                                           "lifetime",
-		`{"name":"a","harness":"pi","model":"m","lifetime":"standing"}`:                                     "lifetime",
-		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"forever"}}`:                             "lifetime.type",
-		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing"}}`:                            "lifetime.pod",
-		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"sometimes"}}`:          "lifetime.pod",
-		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"one_task","task":"x"}}`:                 "lifetime",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{}}`:                                    "grants.secret_refs",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":null}}`:                  "grants.secret_refs",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[1]}}`:                   "grants.secret_refs",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[""]}}`:                  "grants.secret_refs",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[],"login_group":1}}`:    "login_group",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":{"disposable":"yes"}}`:                   "spawn.standing",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":{"disposable":"maybe","standing":"no"}}`: "spawn.disposable",
-		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":null}`:                                   "spawn",
+		`{"harness":"pi","model":"m",` + lt + `}`:                                                                 "name",
+		`{"name":"","harness":"pi","model":"m",` + lt + `}`:                                                       "name",
+		`{"name":"  ","harness":"pi","model":"m",` + lt + `}`:                                                     "name",
+		`{"name":" lead","harness":"pi","model":"m",` + lt + `}`:                                                  "name",
+		`{"name":"lead\u00a0","harness":"pi","model":"m",` + lt + `}`:                                             "name",
+		`{"name":"\ufefflead","harness":"pi","model":"m",` + lt + `}`:                                             "name",
+		"{\"name\":\"a\xffb\",\"harness\":\"pi\",\"model\":\"m\"," + lt + `}`:                                     "body",
+		`{"name":"a\ud800b","harness":"pi","model":"m",` + lt + `}`:                                               "body",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"x":{"k":1,"k":2}}`:                                    "body",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"always","pod":"on_demand"}}`: "body",
+		`{"name":"a\u0007b","harness":"pi","model":"m",` + lt + `}`:                                               "name",
+		`{"name":"` + strings.Repeat("é", 65) + `","harness":"pi","model":"m",` + lt + `}`:                        "name",
+		`{"name":null,"harness":"pi","model":"m",` + lt + `}`:                                                     "name",
+		`{"name":"a","model":"m",` + lt + `}`:                                                                     "harness",
+		`{"name":"a",` + lt + `}`:                                                                                 "harness",
+		`{"name":"a","harness":"pi",` + lt + `}`:                                                                  "harness",
+		`{"parent":"ag_1","name":"a","harness":"pi",` + lt + `}`:                                                  "harness",
+		`{"parent":"ag_1","name":"a","harness":"","model":"",` + lt + `}`:                                         "harness",
+		`{"parent":"ag_1","name":"a","harness":"pi","model":"",` + lt + `}`:                                       "model",
+		`{"parent":"","name":"a","harness":"pi","model":"m",` + lt + `}`:                                          "parent",
+		`{"parent":7,"name":"a","harness":"pi","model":"m",` + lt + `}`:                                           "parent",
+		`{"name":"a","harness":"pi","model":"m","instructions":null,` + lt + `}`:                                  "instructions",
+		`{"name":"a","harness":"pi","model":"m"}`:                                                                 "lifetime",
+		`{"name":"a","harness":"pi","model":"m","lifetime":"standing"}`:                                           "lifetime",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"forever"}}`:                                   "lifetime.type",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing"}}`:                                  "lifetime.pod",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"sometimes"}}`:                "lifetime.pod",
+		`{"name":"a","harness":"pi","model":"m","lifetime":{"type":"one_task","task":"x"}}`:                       "lifetime",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{}}`:                                          "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":null}}`:                        "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[1]}}`:                         "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[""]}}`:                        "grants.secret_refs",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"grants":{"secret_refs":[],"login_group":1}}`:          "login_group",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":{"disposable":"yes"}}`:                         "spawn.standing",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":{"disposable":"maybe","standing":"no"}}`:       "spawn.disposable",
+		`{"name":"a","harness":"pi","model":"m",` + lt + `,"spawn":null}`:                                         "spawn",
 	} {
 		_, err := spawnRequestFrom([]byte(body))
 		var e *Error
@@ -312,4 +324,33 @@ func TestAgentsOverHTTP(t *testing.T) {
 	failure(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "other", 1), bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
 	failure(t, c.do("GET", "/api/v1/agents", "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
 	failure(t, c.do("GET", "/api/v1/agents/"+a.ID, "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	// Who may comes before what: any body from a pod token is forbidden.
+	for _, body := range []string{``, `{}`, `nope`, strings.Repeat("x", maxBody+1)} {
+		failure(t, c.do("POST", "/api/v1/agents", body, bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	}
+}
+
+// The name pattern in openapi.yaml (ECMAScript) and checkAgentName agree.
+// The pattern uses only escapes Go reads the same once \uXXXX is \x{XXXX}.
+func TestNamePatternIsTheServers(t *testing.T) {
+	b, err := os.ReadFile("../../proto/api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^          pattern: '(.*)'$`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("no name pattern")
+	}
+	re := regexp.MustCompile(regexp.MustCompile(`\\u([0-9a-f]{4})`).ReplaceAllString(string(m[1]), `\x{$1}`))
+	names := []string{"lead", "a", "le ad", "ü", "日本", strings.Repeat("a", 64), "a\u2028b", "a\ufeffb", "a\u00a0b"}
+	for _, r := range []rune{' ', '\t', '\n', '\v', '\f', '\r', 0x85, 0xa0, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff, 0x200b, 0x180e, 0, 0x1f, 0x7f, 0x9f} {
+		c := string(r)
+		names = append(names, c, c+"a", "a"+c, "a"+c+"b")
+	}
+	for _, n := range names {
+		_, err := checkAgentName(n)
+		if (err == nil) != (re.MatchString(n) && utf8.RuneCountInString(n) <= 64) {
+			t.Errorf("%q: server ok %v, pattern %v", n, err == nil, re.MatchString(n))
+		}
+	}
 }

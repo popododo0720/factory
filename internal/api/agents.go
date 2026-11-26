@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/jsonin"
 	"github.com/popododo0720/factory/internal/store"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -110,7 +111,7 @@ func humanOnly(by domain.Principal) error {
 // fields are ignored.
 func spawnRequestFrom(body []byte) (domain.SpawnRequest, error) {
 	var req domain.SpawnRequest
-	f, err := objectFields(body)
+	f, err := jsonin.Object(body)
 	if err != nil {
 		return req, invalid("body: want one JSON object: " + err.Error())
 	}
@@ -132,12 +133,12 @@ func spawnRequestFrom(body []byte) (domain.SpawnRequest, error) {
 	if req.Name, err = checkAgentName(name); err != nil {
 		return req, err
 	}
-	harness, err := optStr(f, "harness")
+	harness, err := optName(f, "harness")
 	if err != nil {
 		return req, err
 	}
 	req.Harness = domain.HarnessName(harness)
-	if req.Model, err = optStr(f, "model"); err != nil {
+	if req.Model, err = optName(f, "model"); err != nil {
 		return req, err
 	}
 	switch {
@@ -170,7 +171,7 @@ func spawnRequestFrom(body []byte) (domain.SpawnRequest, error) {
 }
 
 func lifetimeFrom(raw json.RawMessage) (domain.Lifetime, error) {
-	f, err := objectFields(raw)
+	f, err := jsonin.Object(raw)
 	if err != nil {
 		return nil, invalid("lifetime: want an object")
 	}
@@ -196,7 +197,7 @@ func lifetimeFrom(raw json.RawMessage) (domain.Lifetime, error) {
 
 func grantsFrom(raw json.RawMessage) (domain.Grants, error) {
 	var g domain.Grants
-	f, err := objectFields(raw)
+	f, err := jsonin.Object(raw)
 	if err != nil {
 		return g, invalid("grants: want an object")
 	}
@@ -220,7 +221,7 @@ func grantsFrom(raw json.RawMessage) (domain.Grants, error) {
 
 func spawnPolicyFrom(raw json.RawMessage) (domain.SpawnPolicy, error) {
 	var p domain.SpawnPolicy
-	f, err := objectFields(raw)
+	f, err := jsonin.Object(raw)
 	if err != nil {
 		return p, invalid("spawn: want an object")
 	}
@@ -260,16 +261,33 @@ func optStr(f map[string]json.RawMessage, name string) (string, error) {
 	return str(raw, name)
 }
 
+// optName: "" when left out; when there, a string that is not empty.
+func optName(f map[string]json.RawMessage, name string) (string, error) {
+	v, err := optStr(f, name)
+	if _, there := f[name]; err == nil && there && v == "" {
+		return "", invalid(name + ": not empty; leave it out instead")
+	}
+	return v, err
+}
+
 func invalid(msg string) error { return refuse(wire.ErrInvalid, msg) }
 
+// checkAgentName: 1 to 64 characters, no control characters, and no space
+// at either end (refused, not trimmed, so the name stored is the name sent
+// and the openapi pattern says the same).
 func checkAgentName(name string) (string, error) {
-	name = strings.TrimSpace(name)
 	n := utf8.RuneCountInString(name)
-	if !utf8.ValidString(name) || n == 0 || n > maxAgentName || strings.ContainsFunc(name, unicode.IsControl) {
-		return "", invalid(fmt.Sprintf("name: 1 to %d characters, no control characters", maxAgentName))
+	r0, _ := utf8.DecodeRuneInString(name)
+	r1, _ := utf8.DecodeLastRuneInString(name)
+	if n == 0 || n > maxAgentName || strings.ContainsFunc(name, unicode.IsControl) || edgeSpace(r0) || edgeSpace(r1) {
+		return "", invalid(fmt.Sprintf("name: 1 to %d characters, no control characters, no space at either end", maxAgentName))
 	}
 	return name, nil
 }
+
+// edgeSpace is the white space of the openapi pattern (ECMAScript \s) that is
+// not a control character: unicode.IsSpace and U+FEFF.
+func edgeSpace(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' }
 
 // ---- domain -> wire --------------------------------------------------------------
 

@@ -117,6 +117,12 @@ const agentNamesSchema = `
 CREATE UNIQUE INDEX agents_live_name ON agents (COALESCE(parent, ''), name) WHERE deleted_at IS NULL;
 `
 
+// agentNamesHint: a database from before migration 2 may hold two live agents
+// with one parent and one name (no factoryd wrote one, but SQL can).
+const agentNamesHint = `; two live agents share a parent and a name. Find them with
+  SELECT COALESCE(parent, '') AS parent, name, group_concat(id) FROM agents WHERE deleted_at IS NULL GROUP BY 1, 2 HAVING COUNT(*) > 1;
+rename all but one (UPDATE agents SET name = '<new name>' WHERE id = '<id>';) and start again`
+
 // ErrRunLive: the agent already has a live pod run; end it first.
 var ErrRunLive = errors.New("store: the agent has a live pod run")
 
@@ -124,9 +130,14 @@ var ErrRunLive = errors.New("store: the agent has a live pod run")
 // of this store begins immediate, so a second writer, in this process or
 // another one on the same file, waits at BEGIN):
 //
-//  1. load the world: Agents = every agent row, deleted ones too; Tree from
-//     them; AlwaysOnPods = live agents that are Standing{AlwaysOn}.
-//     Registered and Limits are left empty: decide fills them in;
+//  1. load the world, as much of it as the rules read: every live agent
+//     with its id, parent and name only (for names, depth and children),
+//     and the agent on in full, deleted or not (the parent: what a child
+//     takes from it, or "parent_gone"); AlwaysOnPods = live agents that are
+//     Standing{AlwaysOn}. Registered and Limits are left empty: decide fills
+//     them in. The rest of an agent (instructions above all) is not read
+//     under the write lock. When approvals come, Approver reads ancestors'
+//     Spawn and Lifetime and this load grows to them;
 //  2. call decide;
 //  3. write what it decided, with the payload it returned, at now:
 //     SpawnAllowed: the agent row as given (decide sets ID and CreatedAt)
@@ -152,16 +163,42 @@ func (s *Store) Spawn(ctx context.Context, now time.Time, on domain.AgentID,
 		return nil, err
 	}
 	defer tx.Rollback()
-	agents, err := scanAgents(tx.QueryContext(ctx, `SELECT `+agentColumns+` FROM agents`))
+	w := domain.World{Agents: map[domain.AgentID]domain.Agent{}}
+	rows, err := tx.QueryContext(ctx, `SELECT id, parent, name FROM agents WHERE deleted_at IS NULL`)
 	if err != nil {
 		return nil, err
 	}
-	w := domain.World{Agents: make(map[domain.AgentID]domain.Agent, len(agents))}
-	for _, a := range agents {
-		w.Agents[a.ID] = a
-		if st, ok := a.Lifetime.(domain.Standing); ok && st.Pod == domain.AlwaysOn && a.DeletedAt == nil {
-			w.AlwaysOnPods++
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			a      domain.Agent
+			parent sql.NullString
+		)
+		if err := rows.Scan(&a.ID, &parent, &a.Name); err != nil {
+			return nil, err
 		}
+		if parent.Valid {
+			p := domain.AgentID(parent.String)
+			a.Parent = &p
+		}
+		w.Agents[a.ID] = a
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if on != "" {
+		a, err := scanAgent(tx.QueryRowContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE id = ?`, string(on)))
+		switch {
+		case err == nil:
+			w.Agents[a.ID] = a
+		case !errors.Is(err, sql.ErrNoRows):
+			return nil, err
+		}
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM agents WHERE deleted_at IS NULL AND lifetime = 'standing' AND pod_mode = 'always'`).
+		Scan(&w.AlwaysOnPods); err != nil {
+		return nil, err
 	}
 	w.Tree = domain.NewTree(w.Agents)
 	d, payload, err := decide(w)

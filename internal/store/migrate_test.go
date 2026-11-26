@@ -153,6 +153,49 @@ func TestMigrateChecksUnderItsLock(t *testing.T) {
 	}
 }
 
+// Migration 2 on a database whose live agents already share a parent and a
+// name fails with what to do, and leaves the rows and version 1 as they were.
+func TestNameMigrationOnDuplicates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins := `INSERT INTO agents (id, name, harness, model, instructions, lifetime, pod_mode, secret_refs, login_group,
+		spawn_disposable, spawn_standing, created_at) VALUES (?, 'lead', 'pi', 'm', '', 'standing', 'always', '[]', '', 'no', 'no', 1)`
+	if _, err := db.Exec(migrations[0] + `PRAGMA user_version = 1;`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"ag_1", "ag_2"} {
+		if _, err := db.Exec(ins, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	if _, err := Open(ctx, path); err == nil || !strings.Contains(err.Error(), "schema version 2") || !strings.Contains(err.Error(), "share a parent and a name") {
+		t.Fatalf("open: %v", err)
+	}
+	db, _ = sql.Open("sqlite", path)
+	var n int
+	db.QueryRow(`SELECT COUNT(*) FROM agents`).Scan(&n)
+	db.Close()
+	if n != 2 || userVersion(t, path) != 1 {
+		t.Errorf("%d agents, version %d", n, userVersion(t, path))
+	}
+	// Renamed as the error says, it migrates.
+	db, _ = sql.Open("sqlite", path)
+	db.Exec(`UPDATE agents SET name = 'lead2' WHERE id = 'ag_2'`)
+	db.Close()
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if v := userVersion(t, path); v != len(migrations) {
+		t.Errorf("version %d", v)
+	}
+}
+
 // Processes that open a new database at once (serve, and pair beside it)
 // each open it, and it is migrated once. Repeated, as the race is narrow.
 func TestConcurrentOpens(t *testing.T) {

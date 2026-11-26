@@ -90,10 +90,20 @@ func TestUsage(t *testing.T) {
 		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":6,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}`, "maxAlwaysOnPods"},
 		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":-1,"maxChildren":8,"sleepAfterIdle":"10m"}}`, "negative"},
 		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"soon"}}`, "sleepAfterIdle"},
-		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChilds":8,"sleepAfterIdle":"10m"}}`, "unknown field"},
-		{`{"harnesses":{"pi":{}},"limits":` + goodLimits + `,"limit":{}}`, "unknown field"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChilds":8,"sleepAfterIdle":"10m"}}`, "limits.maxChildren: required"},
+		{`{"harnesses":{"pi":{}},"limits":` + goodLimits + `,"limit":{}}`, "a key other than"},
 		{goodConfig + `{}`, "after"},
-		{`[]`, "config JSON"},
+		{`[]`, "JSON object"},
+		// keys spelled exactly, each once, anywhere
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":1,"MAXCHILDREN":2,"sleepAfterIdle":"10m"}}`, "limits.a key other than"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":1,"maxChildren":2,"sleepAfterIdle":"10m"}}`, "twice"},
+		{`{"harnesses":{"pi":{},"pi":{}},"limits":` + goodLimits + `}`, "twice"},
+		{`{"Harnesses":{"pi":{}},"harnesses":{"pi":{}},"limits":` + goodLimits + `}`, "a key other than"},
+		{"{\"harnesses\":{\"p\xffi\":{}},\"limits\":" + goodLimits + "}", "UTF-8"},
+		// a value from the file is never printed
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":31415.9265e1,"sleepAfterIdle":"10m"}}`, "limits.maxChildren: want a whole number"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":"8","sleepAfterIdle":"10m"}}`, "limits.maxChildren: want a whole number"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"31415s9265"}}`, "sleepAfterIdle"},
 	} {
 		path := filepath.Join(t.TempDir(), "c.json")
 		if c.file != "" {
@@ -101,7 +111,8 @@ func TestUsage(t *testing.T) {
 		}
 		var errb bytes.Buffer
 		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
-		if code != 2 || !strings.Contains(errb.String(), "--config: ") || !strings.Contains(errb.String(), c.want) {
+		if code != 2 || !strings.Contains(errb.String(), "--config: ") || !strings.Contains(errb.String(), c.want) ||
+			strings.Contains(errb.String(), "31415") || strings.Contains(errb.String(), "MAXCHILDREN") {
 			t.Errorf("%s: exit %d, %q", c.file, code, errb.String())
 		}
 	}

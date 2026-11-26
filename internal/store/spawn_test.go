@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -37,28 +38,43 @@ func rootReq(name string) domain.SpawnRequest {
 	return domain.SpawnRequest{Name: name, Harness: "pi", Model: "m1", Lifetime: domain.Standing{Pod: domain.OnDemand}}
 }
 
-// decide sees every agent, deleted ones too, the tree and the always-on
-// count; Registered and Limits are left to it.
+// decide sees the live agents by id, parent and name, the agent `on` in
+// full (deleted too), the tree and the always-on count; Registered and
+// Limits are left to it.
 func TestSpawnShowsTheWorld(t *testing.T) {
 	s := newStore(t)
 	createAgent(s, agent("ag_1"), created) // always on
 	gone := agent("ag_2")
 	gone.Name = "gone"
-	createAgent(s, gone, created)
+	createAgent(s, gone, created) // always on, deleted below
 	sub := agent("ag_3")
-	sub.Name, sub.Parent, sub.Lifetime = "sub", &gone.ID, domain.Standing{Pod: domain.OnDemand}
+	sub.Name, sub.Parent, sub.Lifetime = "sub", new(domain.AgentID), domain.Standing{Pod: domain.OnDemand}
+	*sub.Parent = "ag_1"
 	createAgent(s, sub, created)
 	if _, err := s.db.Exec(`UPDATE agents SET deleted_at = 1 WHERE id = 'ag_2'`); err != nil {
 		t.Fatal(err)
 	}
-	var seen domain.World
-	s.Spawn(ctx, t0, "", func(w domain.World) (domain.SpawnDecision, json.RawMessage, error) {
-		seen = w
-		return nil, nil, errors.New("stop")
-	})
-	if len(seen.Agents) != 3 || seen.Agents["ag_2"].DeletedAt == nil || seen.AlwaysOnPods != 1 ||
-		seen.Tree.Depth("ag_3") != 1 || len(seen.Tree.Children("ag_2")) != 1 || seen.Registered != nil || seen.Limits != (domain.Limits{}) {
-		t.Errorf("world %+v", seen)
+	look := func(on domain.AgentID) domain.World {
+		var seen domain.World
+		s.Spawn(ctx, t0, on, func(w domain.World) (domain.SpawnDecision, json.RawMessage, error) {
+			seen = w
+			return nil, nil, errors.New("stop")
+		})
+		return seen
+	}
+	w := look("")
+	if len(w.Agents) != 2 || w.Agents["ag_3"].Name != "sub" || *w.Agents["ag_3"].Parent != "ag_1" || w.Agents["ag_1"].Instructions != "" ||
+		w.AlwaysOnPods != 1 || w.Tree.Depth("ag_3") != 1 || len(w.Tree.Children("ag_1")) != 1 || w.Registered != nil || w.Limits != (domain.Limits{}) {
+		t.Errorf("world %+v", w)
+	}
+	if w := look("ag_1"); !reflect.DeepEqual(w.Agents["ag_1"], agent("ag_1")) {
+		t.Errorf("on in full: %+v", w.Agents["ag_1"])
+	}
+	if w := look("ag_2"); len(w.Agents) != 3 || w.Agents["ag_2"].DeletedAt == nil || w.Agents["ag_2"].Instructions != "be brief" {
+		t.Errorf("a deleted on: %+v", w.Agents)
+	}
+	if w := look("ag_nope"); len(w.Agents) != 2 {
+		t.Errorf("an unknown on: %+v", w.Agents)
 	}
 }
 

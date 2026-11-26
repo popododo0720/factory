@@ -45,8 +45,12 @@ func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 			want = append(want, strings.Split(f.Tag.Get("json"), ",")[0])
 		}
 		var got []string
+		inProps := false // the keys at eight spaces under "properties:", not under dependentRequired
 		for _, l := range blocks[typ.Name()] {
-			if strings.HasPrefix(l, "        ") && !strings.HasPrefix(l, "         ") {
+			if strings.HasPrefix(l, "      ") && !strings.HasPrefix(l, "       ") {
+				inProps = strings.TrimSpace(l) == "properties:"
+			}
+			if inProps && strings.HasPrefix(l, "        ") && !strings.HasPrefix(l, "         ") {
 				got = append(got, strings.SplitN(strings.TrimSpace(l), ":", 2)[0])
 			}
 		}

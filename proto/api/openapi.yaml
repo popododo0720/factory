@@ -31,9 +31,10 @@ info:
     (OPTIONS with Access-Control-Request-Method) is answered 204, allowing
     GET, POST, DELETE and the headers Authorization and Content-Type.
 
-    A request body is one JSON object, at most 64 KiB, no key twice; each
-    required field spelled exactly, with a value of its type (not null).
-    Unknown fields are ignored. A body of the wrong shape is invalid and, for
+    A request body is one JSON object, at most 64 KiB, in valid UTF-8, with
+    no key twice in any object at any depth and no \u escape of half a
+    surrogate pair; each field spelled exactly (case counts), with a value
+    of its type (not null). Unknown fields are ignored. A body of the wrong shape is invalid and, for
     /pair, does not use up or count as a wrong code.
 
     This part covers pairing, devices and creating agents; the rest of the
@@ -137,11 +138,14 @@ paths:
         one of: not_your_subtree, parent_gone, parent_is_one_task,
         unknown_harness, grants_exceed, spawn_exceeds, not_permitted,
         always_on_limit, depth_limit, children_limit, name_taken (reasons
-        are only ever added). A name is unique among the live agents of the
-        same parent (roots among roots), so sending the same request again
-        is refused with name_taken and creates nothing: a client that lost
-        the answer finds the agent by name in GET /api/v1/agents. Agent
-        tokens are refused (403).
+        are only ever added). Agent tokens are refused (403), whatever the
+        body.
+
+        No idempotency key: one parent never has two live agents of one
+        name, so a request sent again never makes a second agent. It is
+        refused, but not always with name_taken (the first one may have
+        filled children_limit, for one). A client that lost an answer looks
+        for the parent and name in GET /api/v1/agents, whatever the refusal.
       requestBody:
         required: true
         content:
@@ -275,20 +279,35 @@ components:
       type: object
       required: [name, lifetime]
       properties:
-        parent: { type: string, description: The parent agent's id. Absent for a root. }
-        name: { type: string, minLength: 1, maxLength: 64, description: 'No control characters; spaces around it are removed. Unique among live siblings, compared byte for byte.' }
-        harness: { type: string, description: 'A registered harness. A root names it; a child names harness and model both, or neither to run its parent''s.' }
-        model: { type: string, description: Opaque to the server. Named with harness. }
+        parent: { type: string, minLength: 1, description: The parent agent's id. Absent for a root. }
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff\x00-\x1f\x7f-\x9f]([^\x00-\x1f\x7f-\x9f]*[^\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff\x00-\x1f\x7f-\x9f])?$'
+          description: 'No control characters and no space at either end (refused, not trimmed). Unique among live siblings, compared byte for byte.'
+        harness: { type: string, minLength: 1, description: 'A registered harness. A root names it; a child names harness and model both, or neither to run its parent''s.' }
+        model: { type: string, minLength: 1, description: Opaque to the server. Named with harness. }
         instructions: { type: string, description: Absent is empty. }
-        lifetime:
-          description: Only standing may be asked for yet; one_task is invalid until disposable agents exist.
-          allOf: [{ $ref: "#/components/schemas/Lifetime" }]
+        lifetime: { $ref: "#/components/schemas/SpawnLifetime" }
         grants:
           description: Absent = none for a root, the parent's for a child. Never more than the parent's.
           allOf: [{ $ref: "#/components/schemas/Grants" }]
         spawn:
           description: Absent = no/no for a root, the parent's for a child. Never more than the parent's; standing never above disposable.
           allOf: [{ $ref: "#/components/schemas/SpawnPolicy" }]
+      dependentRequired:
+        harness: [model]
+        model: [harness]
+      if: { not: { required: [parent] } }
+      then: { required: [harness, model] }
+    SpawnLifetime:
+      type: object
+      required: [type, pod]
+      description: What a request may ask for yet. one_task is added when disposable agents exist; until then it is invalid.
+      properties:
+        type: { type: string, const: standing }
+        pod: { type: string, enum: [always, on_demand] }
     AgentList:
       type: object
       required: [agents]
@@ -326,7 +345,7 @@ components:
       properties:
         secret_refs:
           type: array
-          items: { type: string }
+          items: { type: string, minLength: 1 }
           description: Names of Secrets the pod gets as env. [] for none.
         login_group: { type: string, description: Absent for no login. }
     SpawnPolicy:

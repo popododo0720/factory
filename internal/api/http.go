@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/jsonin"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -180,6 +180,11 @@ func (h *handler) spawn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Who may, before what: a pod token is forbidden whatever its body.
+	if err := humanOnly(by); err != nil {
+		writeError(w, r, err)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
@@ -243,7 +248,7 @@ func readStrings(w http.ResponseWriter, r *http.Request, names ...string) (map[s
 		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
 		return nil, false
 	}
-	fields, err := objectFields(body)
+	fields, err := jsonin.Object(body)
 	if err != nil {
 		writeError(w, r, refuse(wire.ErrInvalid, "body: want one JSON object: "+err.Error()))
 		return nil, false
@@ -259,38 +264,6 @@ func readStrings(w http.ResponseWriter, r *http.Request, names ...string) (map[s
 		out[n] = v
 	}
 	return out, true
-}
-
-// objectFields reads one JSON object into its top-level fields and refuses
-// anything else: not an object, a key twice, data after it.
-func objectFields(data []byte) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return nil, errors.New("not an object")
-	}
-	fields := map[string]json.RawMessage{}
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
-			return nil, errors.New("malformed")
-		}
-		k := tok.(string) // inside an object the decoder yields only string keys
-		if _, dup := fields[k]; dup {
-			return nil, errors.New("a key twice")
-		}
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			return nil, errors.New("malformed")
-		}
-		fields[k] = v
-	}
-	if _, err := dec.Token(); err != nil {
-		return nil, errors.New("malformed")
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("data after the object")
-	}
-	return fields, nil
 }
 
 func noStore(w http.ResponseWriter) { w.Header().Set("Cache-Control", "no-store") }

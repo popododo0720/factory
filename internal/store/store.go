@@ -165,6 +165,13 @@ var migrations = []string{
 	agentNamesSchema,
 }
 
+// migrationHints[v] is added to the error when the migration to version v
+// fails on what a database holds: what the operator fixes before starting
+// again. The database stays at the version before.
+var migrationHints = map[int]string{
+	2: agentNamesHint,
+}
+
 // migrate runs the migrations the database lacks, each in one transaction
 // with its new version, so a failure leaves the database at the version
 // before it. A database of a newer version than this binary knows is
@@ -213,7 +220,7 @@ func migrateOne(ctx context.Context, db *sql.DB) (done bool, err error) {
 		return true, nil
 	}
 	if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
-		return false, fmt.Errorf("store: migrate to schema version %d: %w", v+1, err)
+		return false, fmt.Errorf("store: migrate to schema version %d: %w%s", v+1, err, migrationHints[v+1])
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, v+1)); err != nil {
 		return false, err
