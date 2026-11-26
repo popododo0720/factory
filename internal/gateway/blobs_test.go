@@ -1,13 +1,16 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,7 +62,10 @@ func (f *blobFixture) put(t *testing.T, path, token string, body io.Reader) int 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if token != "" {
+	switch {
+	case strings.HasSuffix(t.Name(), "no_Bearer"):
+		req.Header.Set("Authorization", "tok") // the valid token, without the scheme
+	case token != "":
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	res, err := http.DefaultClient.Do(req)
@@ -113,6 +119,7 @@ func TestBlobUploadRefuses(t *testing.T) {
 	}{
 		"no token":        {"/blobs/" + name, "", bytes.NewReader(b), http.StatusUnauthorized},
 		"unknown token":   {"/blobs/" + name, "tik", bytes.NewReader(b), http.StatusUnauthorized},
+		"no Bearer":       {"/blobs/" + name, "", bytes.NewReader(b), http.StatusUnauthorized}, // with header "tok" below
 		"not a sha256":    {"/blobs/" + strings.ToUpper(name), "tok", bytes.NewReader(b), http.StatusBadRequest},
 		"a path":          {"/blobs/../" + name, "tok", bytes.NewReader(b), http.StatusBadRequest},
 		"other bytes":     {"/blobs/" + name, "tok", strings.NewReader("another screenshot"), http.StatusBadRequest},
@@ -178,6 +185,66 @@ func TestBlobUploadIsBounded(t *testing.T) {
 	}
 	if n := f.rows(t); n != 0 {
 		t.Errorf("%d rows", n)
+	}
+}
+
+// A refusal does not wait for the rest of a body that is not coming: the
+// answer goes out at once and the connection closes, also on a server with
+// no read deadline (httptest's).
+func TestBlobRefusalsDoNotWaitForTheBody(t *testing.T) {
+	f := newBlobFixture(t)
+	name := sum([]byte("x"))
+	for what, c := range map[string]struct {
+		req  string
+		want int
+	}{
+		"no token":              {"PUT /blobs/" + name + " HTTP/1.1\r\n", http.StatusUnauthorized},
+		"bad name":              {"PUT /blobs/x HTTP/1.1\r\nAuthorization: Bearer tok\r\n", http.StatusBadRequest},
+		"not PUT":               {"POST /blobs/" + name + " HTTP/1.1\r\nAuthorization: Bearer tok\r\n", http.StatusMethodNotAllowed},
+		"other path":            {"PUT /x HTTP/1.1\r\nAuthorization: Bearer tok\r\n", http.StatusNotFound},
+		"wrong bytes":           {"PUT /blobs/" + name + " HTTP/1.1\r\nAuthorization: Bearer tok\r\n", http.StatusBadRequest},
+		"wrong bytes, all sent": {"PUT /blobs/" + name + " HTTP/1.1\r\nAuthorization: Bearer tok\r\n", http.StatusBadRequest},
+	} {
+		t.Run(what, func(t *testing.T) {
+			c2, err := net.Dial("tcp", strings.TrimPrefix(f.url, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c2.Close()
+			c2.SetDeadline(time.Now().Add(5 * time.Second))
+			// 1000 bytes said, 16 sent: the rest never comes. (net/http reads
+			// a rest of up to 256 KiB before it answers; a larger rest it
+			// does not wait for.) "wrong bytes"
+			// passes every check before the body, so Put reads it and
+			// readTimeout cuts it: a 500, and the connection closes too.
+			body := "the first bytes."
+			if what == "wrong bytes" {
+				f.b.readTimeout = 100 * time.Millisecond
+				defer func() { f.b.readTimeout = blobReadTimeout }()
+			}
+			said := 1000
+			if what == "wrong bytes, all sent" {
+				said = len(body)
+			}
+			fmt.Fprintf(c2, "%sHost: x\r\nContent-Length: %d\r\n\r\n%s", c.req, said, body)
+			br := bufio.NewReader(c2)
+			res, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("no answer: %v", err)
+			}
+			io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			want := c.want
+			if what == "wrong bytes" {
+				want = http.StatusInternalServerError // the deadline, not the hash
+			}
+			if res.StatusCode != want || !res.Close {
+				t.Fatalf("%d (Connection: close %v), want %d and close: a client must not reuse it", res.StatusCode, res.Close, want)
+			}
+			if _, err := br.ReadByte(); err != io.EOF {
+				t.Fatalf("connection still open: %v", err)
+			}
+		})
 	}
 }
 

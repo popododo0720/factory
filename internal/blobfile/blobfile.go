@@ -81,18 +81,17 @@ func Put(dir, name string, r io.Reader, max int64) (int64, error) {
 }
 
 // mkdirSynced makes dir if it is missing, and then syncs its parent so the
-// new entry survives a crash.
+// entry survives a crash. Also when dir is there already: another Put may
+// have made it and not synced its parent yet.
 func mkdirSynced(dir string) error {
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil
-		}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return syncDir(filepath.Dir(dir))
 }
 
-func syncDir(dir string) error {
+// syncDir is a variable so tests can see which directories are synced.
+var syncDir = func(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

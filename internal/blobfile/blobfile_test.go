@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -66,6 +67,29 @@ func TestPutRefuses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The directories may be there already, made by another Put that has not
+// synced their parents yet: Put syncs every parent on the way and the
+// blob's directory after the rename.
+func TestPutSyncsTheDirectories(t *testing.T) {
+	b := []byte("a screenshot")
+	name := hash(b)
+	dir := filepath.Join(t.TempDir(), "blobs")
+	sub := filepath.Join(dir, name[:2])
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var synced []string
+	real := syncDir
+	syncDir = func(d string) error { synced = append(synced, d); return real(d) }
+	defer func() { syncDir = real }()
+	if _, err := Put(dir, name, bytes.NewReader(b), 100); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{filepath.Dir(dir), dir, sub}; !slices.Equal(synced, want) {
+		t.Fatalf("synced %q, want %q", synced, want)
 	}
 }
 

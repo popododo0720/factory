@@ -56,7 +56,8 @@ func TestAddBlobRefuses(t *testing.T) {
 	if _, err := s.AddBlob(ctx, "ag_1", "pr_9", sha, 1); !errors.Is(err, ErrRunEnded) {
 		t.Errorf("no such run: %v", err)
 	}
-	for _, bad := range []string{strings.Repeat("AB", 32), strings.Repeat("ab", 31), strings.Repeat("ab", 31) + "zz", ""} {
+	for _, bad := range []string{strings.Repeat("AB", 32), strings.Repeat("ab", 31), strings.Repeat("ab", 31) + "zz", "",
+		sha + "\x00x", strings.Repeat("ab", 31) + "\x00b" + "a"} { // length and GLOB stop at a NUL
 		if _, err := s.AddBlob(ctx, "ag_1", "pr_1", bad, 1); err == nil {
 			t.Errorf("name %q taken", bad)
 		}

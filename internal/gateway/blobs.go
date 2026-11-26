@@ -52,32 +52,39 @@ func NewBlobs(st BlobStore, auth PodAuth, dir string) *Blobs {
 func (b *Blobs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name, ok := strings.CutPrefix(r.URL.Path, "/blobs/")
 	if !ok {
-		http.NotFound(w, r)
+		refuse(w, "not found", http.StatusNotFound)
 		return
 	}
 	if r.Method != http.MethodPut {
 		w.Header().Set("Allow", http.MethodPut)
-		http.Error(w, "PUT only", http.StatusMethodNotAllowed)
+		refuse(w, "PUT only", http.StatusMethodNotAllowed)
 		return
 	}
-	bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || bearer == "" {
+		refuse(w, "no pod token", http.StatusUnauthorized)
+		return
+	}
 	pod, err := b.auth(r.Context(), bearer)
 	if err != nil {
-		http.Error(w, "no pod token, or an unknown one", http.StatusUnauthorized)
+		refuse(w, "unknown pod token", http.StatusUnauthorized)
 		return
 	}
 	if !blobfile.ValidName(name) {
-		http.Error(w, "a blob is named by its sha256, 64 lowercase hex digits", http.StatusBadRequest)
+		refuse(w, "a blob is named by its sha256, 64 lowercase hex digits", http.StatusBadRequest)
 		return
 	}
-	http.NewResponseController(w).SetReadDeadline(time.Now().Add(b.readTimeout))
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(b.readTimeout)); err != nil {
+		refuse(w, "cannot bound the upload", http.StatusInternalServerError)
+		return
+	}
 	n, err := blobfile.Put(b.dir, name, r.Body, adapter.MaxBlobBytes)
 	switch {
 	case errors.Is(err, blobfile.ErrTooBig), errors.Is(err, blobfile.ErrMismatch):
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		refuse(w, err.Error(), http.StatusBadRequest)
 		return
 	case err != nil:
-		http.Error(w, "not stored; send it again", http.StatusInternalServerError)
+		refuse(w, "not stored; send it again", http.StatusInternalServerError)
 		return
 	}
 	// Any store error is "send it again", the run having ended included: the
@@ -85,10 +92,21 @@ func (b *Blobs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	created, err := b.st.AddBlob(r.Context(), pod.Agent, pod.Run, name, n)
 	switch {
 	case err != nil:
-		http.Error(w, "not stored; send it again", http.StatusInternalServerError)
+		refuse(w, "not stored; send it again", http.StatusInternalServerError)
 	case created:
 		w.WriteHeader(http.StatusCreated)
 	default:
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+// refuse answers without reading what is left of the body. net/http would
+// otherwise read it before the answer goes out (to reuse the connection),
+// so a pod that sent half a body would hold the request, and a server's
+// Shutdown, until the pod gave up. The read deadline is moved to now and the
+// connection closes after the answer.
+func refuse(w http.ResponseWriter, msg string, code int) {
+	http.NewResponseController(w).SetReadDeadline(time.Now())
+	w.Header().Set("Connection", "close")
+	http.Error(w, msg, code)
 }
