@@ -41,7 +41,7 @@ func recs(from, to int64) []domain.Event {
 	return out
 }
 
-// live makes run a live pod run of agent, and turns queued turns of it, as
+// live makes run a live pod run of agent, and turns running turns of it, as
 // the store takes adapter records only of those (Shared
 // 2026-11-25-control-loop). Plain rows, no records: the tests count records.
 // An agent or turn already there is kept.
@@ -57,8 +57,8 @@ func live(s *Store, agent domain.AgentID, run domain.PodRunID, turns ...domain.T
 		if _, err := s.db.Exec(`INSERT OR IGNORE INTO sessions (id, agent, title, created_at) VALUES (?, ?, '', 1)`, "se_"+tu, agent); err != nil {
 			return err
 		}
-		if _, err := s.db.Exec(`INSERT OR IGNORE INTO turns (id, session, agent, from_kind, from_id, send_key, input, state, wait_reason, created_at)
-			VALUES (?, ?, ?, 'system', '', '', '', 'queued', '', 1)`, tu, "se_"+tu, agent); err != nil {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO turns (id, session, agent, from_kind, from_id, send_key, input, state, wait_reason, started_at, created_at)
+			VALUES (?, ?, ?, 'system', '', '', '', 'running', NULL, 1, 1)`, tu, "se_"+tu, agent); err != nil {
 			return err
 		}
 	}

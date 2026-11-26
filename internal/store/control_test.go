@@ -327,24 +327,47 @@ func TestTurnEndEndsTheTurn(t *testing.T) {
 	}
 }
 
-// A turn_end of a turn that is not running is stored and changes nothing.
-// One that does not read fails the turn.
-func TestTurnEndOfAnotherTurn(t *testing.T) {
+// A new record must be of the running turn: not of a queued one, and not
+// of the running one once its turn_end is in (in the same batch or later),
+// so no record of a turn comes after its end. A replay is not checked. A
+// turn_end that does not read fails the turn.
+func TestRecordsOfTheRunningTurnOnly(t *testing.T) {
 	s, t1, _ := running(t)
-	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{
-		adapterRec(1, "tu_2", t1, `{"type":"turn_end","turn_id":"tu_2","outcome":"completed"}`),
-	}); err != nil {
+	step := func(seq int64, turn domain.TurnID) domain.Event {
+		return adapterRec(seq, turn, t1, `{"type":"step_start","turn_id":"`+string(turn)+`","step":1}`)
+	}
+	end := func(seq int64, turn domain.TurnID, outcome string) domain.Event {
+		return adapterRec(seq, turn, t1, `{"type":"turn_end","turn_id":"`+string(turn)+`","outcome":"`+outcome+`"}`)
+	}
+	before := len(all(t, s))
+	for name, evs := range map[string][]domain.Event{
+		"a queued turn":          {end(1, "tu_2", "completed")},
+		"after its end in batch": {step(1, "tu_1"), end(2, "tu_1", "completed"), step(3, "tu_1")},
+	} {
+		if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", evs); !errors.Is(err, ErrForeignTurn) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if n := len(all(t, s)) - before; n != 0 || state(t, s, "tu_1") != domain.TurnState(domain.Running{StartedAt: t1}) {
+		t.Fatalf("%d stored", n)
+	}
+	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{step(1, "tu_1"), end(2, "tu_1", "sideways")}); err != nil {
 		t.Fatal(err)
 	}
-	if st := state(t, s, "tu_2"); st != domain.TurnState(domain.Queued{}) {
-		t.Errorf("queued turn %+v", st)
-	}
-	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Running{StartedAt: t1}) {
-		t.Errorf("running turn %+v", st)
-	}
-	s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{adapterRec(2, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"sideways"}`)})
 	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Done{Outcome: domain.Failed, Error: "unknown adapter outcome sideways", EndedAt: t1}) {
 		t.Errorf("%+v", st)
+	}
+	n := len(all(t, s))
+	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{step(3, "tu_1")}); !errors.Is(err, ErrForeignTurn) {
+		t.Errorf("after the end: %v", err)
+	}
+	// The resend of 1..2 with the next turn's 3: the replays pass unchecked.
+	s.Schedule(ctx, t1, real) // tu_2 runs
+	if acked, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{step(1, "tu_1"), end(2, "tu_1", "sideways"), step(3, "tu_2")}); err != nil || acked != 3 {
+		t.Errorf("resend: %d %v", acked, err)
+	}
+	if got := len(all(t, s)) - n; got != 2 { // tu_2's turn_state running, its step
+		t.Errorf("%d new records", got)
 	}
 }
 
@@ -393,7 +416,9 @@ func TestAdapterRecordsOfLiveRunsAndOwnTurns(t *testing.T) {
 // cannot be written, the record is not stored either.
 func TestTurnEndIsOneTransaction(t *testing.T) {
 	s, t1, _ := running(t)
-	s.clock = func() time.Time { return time.Time{} } // setTurnState refuses it
+	if _, err := s.db.Exec(`CREATE TRIGGER no_end BEFORE UPDATE ON turns WHEN NEW.state = 'done' BEGIN SELECT RAISE(ABORT, 'no'); END`); err != nil {
+		t.Fatal(err)
+	}
 	before := len(all(t, s))
 	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{
 		adapterRec(1, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"completed"}`),
@@ -499,5 +524,94 @@ func TestEndPodRunEndsTheTurn(t *testing.T) {
 	s := world(t)
 	if err := s.EndPodRun(ctx, "pr_1", t0, started); err != nil || state(t, s, "tu_1") != domain.TurnState(domain.Queued{}) {
 		t.Errorf("%v", err)
+	}
+}
+
+// What decide changes in its snapshot does not change what the plan is
+// checked against.
+func TestScheduleChecksTheStateAsRead(t *testing.T) {
+	s, _, _ := running(t) // tu_1 running on pr_1
+	for name, decide := range map[string]func(domain.Snapshot) domain.Plan{
+		"a running turn made queued": func(snap domain.Snapshot) domain.Plan {
+			for i := range snap.Turns {
+				snap.Turns[i].State = domain.Queued{}
+			}
+			return domain.Plan{FailTurns: map[domain.TurnID]string{"tu_1": "x"}}
+		},
+		"a run made up": func(snap domain.Snapshot) domain.Plan {
+			snap.Pods["ag_2"] = domain.PodInfo{Run: "pr_fake"}
+			return domain.Plan{Dispatch: []domain.TurnID{"tu_3"}}
+		},
+	} {
+		if _, err := s.Schedule(ctx, t0, decide); err == nil {
+			t.Errorf("%s: applied", name)
+		}
+	}
+	if state(t, s, "tu_1") == domain.TurnState(domain.Queued{}) || state(t, s, "tu_3") != domain.TurnState(domain.Queued{Reason: domain.WaitPod}) {
+		t.Errorf("changed: %+v %+v", state(t, s, "tu_1"), state(t, s, "tu_3"))
+	}
+}
+
+// A server clock out of range stores nothing.
+func TestAdapterRecordsNeedAClock(t *testing.T) {
+	s, t1, _ := running(t)
+	s.clock = func() time.Time { return time.Time{} }
+	before := len(all(t, s))
+	if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{adapterRec(1, "tu_1", t1, `{"type":"turn_end","turn_id":"tu_1","outcome":"completed"}`)}); err == nil || len(all(t, s)) != before {
+		t.Errorf("%v", err)
+	}
+}
+
+// Only a step that wrote something wakes the readers: a quiet Schedule, a
+// hello and a batch of replays commit nothing.
+func TestQuietStepsDoNotWake(t *testing.T) {
+	s, t1, _ := running(t)
+	var n int
+	s.AfterCommit(func() { n++ })
+	s.Schedule(ctx, t1, real) // the same state: nothing to change
+	s.Schedule(ctx, t1, func(domain.Snapshot) domain.Plan {
+		return domain.Plan{Requeue: map[domain.TurnID]domain.WaitReason{"tu_3": domain.WaitPod}}
+	})
+	s.AppendAdapterEvents(ctx, "ag_1", "pr_1", nil)
+	if n != 0 {
+		t.Fatalf("%d wakes", n)
+	}
+	rec := []domain.Event{adapterRec(1, "tu_1", t1, `{"type":"step_start","turn_id":"tu_1","step":1}`)}
+	s.AppendAdapterEvents(ctx, "ag_1", "pr_1", rec)
+	s.AppendAdapterEvents(ctx, "ag_1", "pr_1", rec) // a replay
+	if n != 1 {
+		t.Errorf("%d wakes", n)
+	}
+}
+
+// The server's clock behind a turn's start: the turn still ends at its start
+// or later, by turn_end or by the end of its run.
+func TestEndNeverBeforeTheStart(t *testing.T) {
+	s, t1, _ := running(t)
+	s.clock = func() time.Time { return t1.Add(-time.Second) }
+	s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{adapterRec(1, "tu_1", t1.Add(-2*time.Second), `{"type":"turn_end","turn_id":"tu_1","outcome":"completed"}`)})
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Done{Outcome: domain.Completed, EndedAt: t1}) {
+		t.Errorf("turn_end: %+v", st)
+	}
+	s.Schedule(ctx, t1.Add(time.Second), real) // tu_2 runs from t1+1s
+	t2 := t1.Add(time.Second)
+	s.EndPodRun(ctx, "pr_1", t2.Add(-time.Second), started)
+	if st := state(t, s, "tu_2"); st != domain.TurnState(domain.Done{Outcome: domain.Failed, Error: "the pod stopped during the turn", EndedAt: t2}) {
+		t.Errorf("run end: %+v", st)
+	}
+}
+
+// A run with no turn ended yet is busy since its start, whenever that was.
+func TestLastBusyWithoutAnEnd(t *testing.T) {
+	s := newStore(t)
+	createAgent(s, plain("ag_1", "a"), created)
+	old := time.Date(1969, 7, 20, 20, 17, 0, 0, time.UTC)
+	if err := s.StartPodRun(ctx, "ag_1", "pr_1", hash("p"), old, started); err != nil {
+		t.Fatal(err)
+	}
+	var busy time.Time
+	s.Schedule(ctx, t0, func(snap domain.Snapshot) domain.Plan { busy = snap.Pods["ag_1"].LastBusy; return domain.Plan{} })
+	if !busy.Equal(old) {
+		t.Errorf("%s", busy)
 	}
 }

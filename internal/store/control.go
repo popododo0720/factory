@@ -63,14 +63,21 @@ func (s *Store) Schedule(ctx context.Context, now time.Time, decide func(domain.
 	if err != nil {
 		return domain.Plan{}, err
 	}
-	p := decide(snap)
-	if err := unsupported(p); err != nil {
-		return domain.Plan{}, err
-	}
+	// The plan is checked against the state as read, kept before decide
+	// runs: decide may change what it is given.
 	open := map[domain.TurnID]domain.Turn{}
 	for _, t := range snap.Turns {
 		open[t.ID] = t
 	}
+	liveRun := map[domain.AgentID]bool{}
+	for a := range snap.Pods {
+		liveRun[a] = true
+	}
+	p := decide(snap)
+	if err := unsupported(p); err != nil {
+		return domain.Plan{}, err
+	}
+	wrote := false
 	named := map[domain.TurnID]bool{}
 	queued := func(id domain.TurnID) (domain.Turn, error) {
 		t, ok := open[id]
@@ -85,12 +92,13 @@ func (s *Store) Schedule(ctx context.Context, now time.Time, decide func(domain.
 		if err != nil {
 			return domain.Plan{}, err
 		}
-		if _, ok := snap.Pods[t.Agent]; !ok {
+		if !liveRun[t.Agent] {
 			return domain.Plan{}, fmt.Errorf("store: the plan dispatches turn %s, but agent %s has no live pod run", id, t.Agent)
 		}
 		if err := setTurnState(ctx, tx, t, domain.Running{StartedAt: now}, now); err != nil {
 			return domain.Plan{}, err
 		}
+		wrote = true
 	}
 	for _, id := range sortedKeys(p.Requeue) {
 		t, err := queued(id)
@@ -104,6 +112,7 @@ func (s *Store) Schedule(ctx context.Context, now time.Time, decide func(domain.
 		if err := setTurnState(ctx, tx, t, to, now); err != nil {
 			return domain.Plan{}, err
 		}
+		wrote = true
 	}
 	for _, id := range sortedKeys(p.FailTurns) {
 		t, err := queued(id)
@@ -113,6 +122,10 @@ func (s *Store) Schedule(ctx context.Context, now time.Time, decide func(domain.
 		if err := setTurnState(ctx, tx, t, domain.Done{Outcome: domain.Failed, Error: p.FailTurns[id], EndedAt: now}, now); err != nil {
 			return domain.Plan{}, err
 		}
+		wrote = true
+	}
+	if !wrote { // a quiet step: no commit, so no AfterCommit to wake anyone
+		return p, nil
 	}
 	if err := s.commit(tx); err != nil {
 		return domain.Plan{}, err
@@ -200,7 +213,11 @@ func snapshot(ctx context.Context, tx *sql.Tx, now time.Time) (domain.Snapshot, 
 			if err := tx.QueryRowContext(ctx, qLastEnd, r.agent).Scan(&end); err != nil {
 				return domain.Snapshot{}, err
 			}
-			info.LastBusy = time.Unix(0, max(r.started, end.Int64)).UTC()
+			busy := r.started
+			if end.Valid {
+				busy = max(busy, end.Int64)
+			}
+			info.LastBusy = time.Unix(0, busy).UTC()
 		}
 		snap.Pods[domain.AgentID(r.agent)] = info
 	}
@@ -253,30 +270,26 @@ type more struct {
 
 func (m more) Scan(dest ...any) error { return m.r.Scan(append(dest, m.tail...)...) }
 
-// endTurn ends e's turn when e is a turn_end and the turn is Running
+// endTurn ends t, the Running turn e is of, when e is a turn_end
 // (AppendAdapterEvents).
-func endTurn(ctx context.Context, tx *sql.Tx, e domain.Event, now time.Time) error {
+func endTurn(ctx context.Context, tx *sql.Tx, t domain.Turn, e domain.Event, now time.Time) (bool, error) {
 	outcome, detail, ok := domain.TurnEnd(e)
 	if !ok {
-		return nil
-	}
-	t, err := scanTurn(tx.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE id = ?`, string(e.Turn)))
-	if err != nil {
-		return err
+		return false, nil
 	}
 	r, ok := t.State.(domain.Running)
 	if !ok {
-		return nil
+		return false, fmt.Errorf("store: turn %s is not running", t.ID)
 	}
-	at := e.At // the pod's clock: never before the start, never after now
-	if at.Before(r.StartedAt) {
-		at = r.StartedAt
-	}
+	at := e.At // the pod's clock: never after now, and never before the start, whatever the clocks say
 	if at.After(now) {
 		at = now
 	}
+	if at.Before(r.StartedAt) {
+		at = r.StartedAt
+	}
 	to, _ := domain.OnTurnEnd(t, outcome, detail, nil, at)
-	return setTurnState(ctx, tx, t, to, now)
+	return true, setTurnState(ctx, tx, t, to, now)
 }
 
 // runningTurn is the agent's Running turn, nil for none, and whether an

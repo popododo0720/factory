@@ -469,9 +469,13 @@ func (s *Store) EndPodRun(ctx context.Context, run domain.PodRunID, now time.Tim
 		return err
 	}
 	if t != nil {
-		to := domain.Done{Outcome: domain.Failed, Error: "the pod stopped during the turn", EndedAt: now}
+		end := now // never before its start, whatever the clock says
+		if r, ok := t.State.(domain.Running); ok && end.Before(r.StartedAt) {
+			end = r.StartedAt
+		}
+		to := domain.Done{Outcome: domain.Failed, Error: "the pod stopped during the turn", EndedAt: end}
 		if abort {
-			to = domain.Done{Outcome: domain.Aborted, EndedAt: now}
+			to = domain.Done{Outcome: domain.Aborted, EndedAt: end}
 		}
 		if err := setTurnState(ctx, tx, *t, to, now); err != nil {
 			return err
