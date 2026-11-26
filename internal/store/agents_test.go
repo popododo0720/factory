@@ -23,15 +23,23 @@ func agent(id domain.AgentID) domain.Agent {
 
 var created = json.RawMessage(`{"by":{"type":"user","device":"dv_1"}}`)
 
-func TestCreateAgent(t *testing.T) {
+// createAgent stores a as Spawn does once the rules allowed it.
+func createAgent(s *Store, a domain.Agent, payload json.RawMessage) error {
+	_, err := s.Spawn(ctx, t0, "", func(domain.World) (domain.SpawnDecision, json.RawMessage, error) {
+		return domain.SpawnAllowed{Resolved: a}, payload, nil
+	})
+	return err
+}
+
+func TestSpawnStoresTheAgent(t *testing.T) {
 	s := newStore(t)
 	lead := agent("ag_lead")
-	if err := s.CreateAgent(ctx, lead, created); err != nil {
+	if err := createAgent(s, lead, created); err != nil {
 		t.Fatal(err)
 	}
 	sub := agent("ag_sub")
 	sub.Parent, sub.Lifetime, sub.Grants = &lead.ID, &domain.Standing{Pod: domain.OnDemand}, domain.Grants{}
-	if err := s.CreateAgent(ctx, sub, created); err != nil {
+	if err := createAgent(s, sub, created); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Agent(ctx, "ag_lead")
@@ -52,10 +60,10 @@ func TestCreateAgent(t *testing.T) {
 	}
 }
 
-// What CreateAgent refuses stores neither the row nor the record.
-func TestCreateAgentRefusals(t *testing.T) {
+// An allowed agent the store cannot take stores neither the row nor the record.
+func TestSpawnAllowedRefusals(t *testing.T) {
 	s := newStore(t)
-	s.CreateAgent(ctx, agent("ag_1"), created)
+	createAgent(s, agent("ag_1"), created)
 	orphan := agent("ag_2")
 	orphan.Parent = new(domain.AgentID)
 	*orphan.Parent = "ag_nope"
@@ -77,7 +85,7 @@ func TestCreateAgentRefusals(t *testing.T) {
 		"array payload":  {agent("ag_2"), `[]`},
 		"null payload":   {agent("ag_2"), `null`},
 	} {
-		if err := s.CreateAgent(ctx, c.a, json.RawMessage(c.payload)); err == nil {
+		if err := createAgent(s, c.a, json.RawMessage(c.payload)); err == nil {
 			t.Errorf("%s: stored", name)
 		}
 	}
@@ -91,7 +99,7 @@ func TestCreateAgentRefusals(t *testing.T) {
 
 func TestPodRuns(t *testing.T) {
 	s := newStore(t)
-	s.CreateAgent(ctx, agent("ag_1"), created)
+	createAgent(s, agent("ag_1"), created)
 	started := json.RawMessage(`{"pod_run":"pr_1"}`)
 	if err := s.StartPodRun(ctx, "ag_1", "pr_1", hash("pod-1"), t0, started); err != nil {
 		t.Fatal(err)
@@ -169,7 +177,7 @@ func TestPodRuns(t *testing.T) {
 // A deleted agent's token stops working, and its pod cannot start again.
 func TestDeletedAgentHasNoPod(t *testing.T) {
 	s := newStore(t)
-	s.CreateAgent(ctx, agent("ag_1"), created)
+	createAgent(s, agent("ag_1"), created)
 	s.StartPodRun(ctx, "ag_1", "pr_1", hash("pod-1"), t0, json.RawMessage(`{}`))
 	if _, err := s.db.Exec(`UPDATE agents SET deleted_at = ? WHERE id = 'ag_1'`, nanos(t0)); err != nil {
 		t.Fatal(err)
@@ -283,7 +291,7 @@ func TestSchemaRules(t *testing.T) {
 // still works, and a retry ends it with one record.
 func TestEndPodRunIsOneTransaction(t *testing.T) {
 	s := newStore(t)
-	s.CreateAgent(ctx, agent("ag_1"), created)
+	createAgent(s, agent("ag_1"), created)
 	s.StartPodRun(ctx, "ag_1", "pr_1", hash("pod-1"), t0, json.RawMessage(`{}`))
 	for _, bad := range []string{`[]`, `null`, `"x"`, ``} {
 		if err := s.EndPodRun(ctx, "pr_1", t0, json.RawMessage(bad)); err == nil {

@@ -9,9 +9,11 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +41,8 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/pair", h.method(http.MethodPost, h.pair))
 	mux.HandleFunc("/api/v1/devices", h.method(http.MethodGet, h.listDevices))
 	mux.HandleFunc("/api/v1/devices/{id}", h.method(http.MethodDelete, h.revokeDevice))
+	mux.HandleFunc("/api/v1/agents", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.listAgents, http.MethodPost: h.spawn}))
+	mux.HandleFunc("/api/v1/agents/{id}", h.method(http.MethodGet, h.getAgent))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
 	})
@@ -69,10 +73,16 @@ type handler struct {
 
 // method answers any other method with a JSON error, as every failure is.
 func (h *handler) method(m string, f http.HandlerFunc) http.HandlerFunc {
+	return h.methods(map[string]http.HandlerFunc{m: f})
+}
+
+func (h *handler) methods(fs map[string]http.HandlerFunc) http.HandlerFunc {
+	allow := slices.Sorted(maps.Keys(fs))
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != m {
-			w.Header().Set("Allow", m)
-			writeErrorStatus(w, r, http.StatusMethodNotAllowed, refuse(wire.ErrInvalid, "method not allowed here; use "+m))
+		f, ok := fs[r.Method]
+		if !ok {
+			w.Header().Set("Allow", strings.Join(allow, ", "))
+			writeErrorStatus(w, r, http.StatusMethodNotAllowed, refuse(wire.ErrInvalid, "method not allowed here; use "+strings.Join(allow, " or ")))
 			return
 		}
 		f(w, r)
@@ -163,6 +173,59 @@ func (h *handler) revokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *handler) spawn(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
+		return
+	}
+	req, err := spawnRequestFrom(body)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	a, err := h.svc.Spawn(r.Context(), by, req)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, wireAgent(a))
+}
+
+func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	as, err := h.svc.ListAgents(r.Context(), by)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	out := wire.AgentList{Agents: make([]wire.Agent, 0, len(as))}
+	for _, a := range as {
+		out.Agents = append(out.Agents, wireAgent(a))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *handler) getAgent(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	a, err := h.svc.GetAgent(r.Context(), by, domain.AgentID(r.PathValue("id")))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, wireAgent(a))
 }
 
 func wireDevice(d domain.Device) wire.Device {
@@ -264,7 +327,7 @@ func writeErrorStatus(w http.ResponseWriter, r *http.Request, status int, err er
 		log.Printf("api: internal error %s on %s %q: %s", id, r.Method, r.Pattern, errorClass(err))
 		e = &Error{Code: wire.ErrUnavailable, Message: "internal error " + id + "; try again"}
 	}
-	out := wire.Error{Code: e.Code, Message: e.Message}
+	out := wire.Error{Code: e.Code, Message: e.Message, Reason: e.Reason}
 	if e.Code == wire.ErrPairingLocked {
 		out.RetryAfterS = retryAfterS(e.RetryAfter)
 		w.Header().Set("Retry-After", strconv.FormatInt(out.RetryAfterS, 10))

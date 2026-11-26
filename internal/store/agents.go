@@ -107,21 +107,101 @@ CREATE UNIQUE INDEX IF NOT EXISTS turns_send_key ON turns (from_kind, from_id, s
 CREATE INDEX IF NOT EXISTS turns_open ON turns (agent) WHERE state <> 'done';
 `
 
+// agentNamesSchema is migration 2. A live agent's name is unique among its
+// siblings (roots are siblings of each other). The rule and its answer are
+// DecideSpawn's (name_taken); this index is the second lock, for a writer
+// that forgets the rule, and its violation is a store error, never turned
+// into name_taken. The limits (children, depth, always-on) need counts and
+// the config, and stay out of the schema.
+const agentNamesSchema = `
+CREATE UNIQUE INDEX agents_live_name ON agents (COALESCE(parent, ''), name) WHERE deleted_at IS NULL;
+`
+
 // ErrRunLive: the agent already has a live pod run; end it first.
 var ErrRunLive = errors.New("store: the agent has a live pod run")
 
-// CreateAgent stores a Standing agent with its agent_created record (agent =
-// a.ID, at = a.CreatedAt), whose payload the caller gives. It is the storing
-// step of Spawn and holds no rule: DecideSpawn ran before. A OneTask agent is
-// refused: it must be stored together with its one turn, as Schedule deletes
-// a OneTask agent without an open turn, and that method comes with Spawn.
-func (s *Store) CreateAgent(ctx context.Context, a domain.Agent, payload json.RawMessage) error {
+// Spawn runs one creation step in ONE write transaction (every transaction
+// of this store begins immediate, so a second writer, in this process or
+// another one on the same file, waits at BEGIN):
+//
+//  1. load the world: Agents = every agent row, deleted ones too; Tree from
+//     them; AlwaysOnPods = live agents that are Standing{AlwaysOn}.
+//     Registered and Limits are left empty: decide fills them in;
+//  2. call decide;
+//  3. write what it decided, with the payload it returned, at now:
+//     SpawnAllowed: the agent row as given (decide sets ID and CreatedAt)
+//     and agent_created on the new agent. SpawnRefused: spawn_refused only,
+//     on the agent on if it exists (deleted or not), else on none.
+//     Anything else (SpawnNeedsApproval, a OneTask agent, nil) is an error
+//     and nothing is written: approvals and one-task agents do not exist yet.
+//
+// on is the agent a refusal is recorded on: the parent a human named, ""
+// for a root. It comes from the request, so it is used only once found.
+//
+// decide runs inside the transaction, which holds the store's only
+// connection: it must only decide and encode, never call the store. An error
+// from it aborts the step. The decision is returned as decided: a refusal is
+// a result, not an error.
+func (s *Store) Spawn(ctx context.Context, now time.Time, on domain.AgentID,
+	decide func(domain.World) (domain.SpawnDecision, json.RawMessage, error)) (domain.SpawnDecision, error) {
+	if !storable(now) {
+		return nil, errTime
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	agents, err := scanAgents(tx.QueryContext(ctx, `SELECT `+agentColumns+` FROM agents`))
+	if err != nil {
+		return nil, err
+	}
+	w := domain.World{Agents: make(map[domain.AgentID]domain.Agent, len(agents))}
+	for _, a := range agents {
+		w.Agents[a.ID] = a
+		if st, ok := a.Lifetime.(domain.Standing); ok && st.Pod == domain.AlwaysOn && a.DeletedAt == nil {
+			w.AlwaysOnPods++
+		}
+	}
+	w.Tree = domain.NewTree(w.Agents)
+	d, payload, err := decide(w)
+	if err != nil {
+		return nil, err
+	}
+	switch d := d.(type) {
+	case domain.SpawnAllowed:
+		a := d.Resolved
+		if err := insertAgent(ctx, tx, a); err != nil {
+			return nil, err
+		}
+		if err := insertServerRecord(ctx, tx, a.ID, domain.ServerAgentCreated, now, payload); err != nil {
+			return nil, err
+		}
+	case domain.SpawnRefused:
+		if _, ok := w.Agents[on]; !ok {
+			on = ""
+		}
+		if err := insertServerRecord(ctx, tx, on, domain.ServerSpawnRefused, now, payload); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("store: Spawn stores an allowed or a refused spawn, not %T", d)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// insertAgent writes a new Standing agent. A OneTask agent is refused: it is
+// stored together with its one turn, which comes with turns.
+func insertAgent(ctx context.Context, tx *sql.Tx, a domain.Agent) error {
 	st, ok := a.Lifetime.(domain.Standing)
 	if p, isPtr := a.Lifetime.(*domain.Standing); isPtr && p != nil {
 		st, ok = *p, true
 	}
 	if !ok {
-		return errors.New("store: CreateAgent stores Standing agents only")
+		return errors.New("store: only Standing agents are stored yet")
 	}
 	if !storable(a.CreatedAt) || a.DeletedAt != nil {
 		return errors.New("store: a new agent needs a creation time and no deletion")
@@ -134,25 +214,47 @@ func (s *Store) CreateAgent(ctx context.Context, a domain.Agent, payload json.Ra
 	if a.Parent != nil {
 		parent = string(*a.Parent)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO agents (id, parent, name, harness, model, instructions, lifetime, pod_mode,
+	_, err = tx.ExecContext(ctx, `INSERT INTO agents (id, parent, name, harness, model, instructions, lifetime, pod_mode,
 		secret_refs, login_group, spawn_disposable, spawn_standing, created_at) VALUES (?, ?, ?, ?, ?, ?, 'standing', ?, ?, ?, ?, ?, ?)`,
 		string(a.ID), parent, a.Name, string(a.Harness), a.Model, a.Instructions, string(st.Pod),
-		string(refs), a.Grants.LoginGroup, string(a.Spawn.Disposable), string(a.Spawn.Standing), nanos(a.CreatedAt)); err != nil {
-		return err
-	}
-	if err := insertServerRecord(ctx, tx, a.ID, domain.ServerAgentCreated, a.CreatedAt, payload); err != nil {
-		return err
-	}
-	return tx.Commit()
+		string(refs), a.Grants.LoginGroup, string(a.Spawn.Disposable), string(a.Spawn.Standing), nanos(a.CreatedAt))
+	return err
 }
+
+const agentColumns = `id, parent, name, harness, model, instructions, lifetime, pod_mode, task,
+	secret_refs, login_group, spawn_disposable, spawn_standing, created_at, deleted_at`
 
 // Agent returns one agent, a deleted one too; ErrNotFound for none.
 func (s *Store) Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error) {
+	a, err := scanAgent(s.db.QueryRowContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE id = ?`, string(id)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Agent{}, ErrNotFound
+	}
+	return a, err
+}
+
+// Agents returns the live agents, oldest first (created_at, then id).
+func (s *Store) Agents(ctx context.Context) ([]domain.Agent, error) {
+	return scanAgents(s.db.QueryContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE deleted_at IS NULL ORDER BY created_at, id`))
+}
+
+func scanAgents(rows *sql.Rows, err error) ([]domain.Agent, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Agent
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func scanAgent(r scanner) (domain.Agent, error) {
 	var (
 		a                                          domain.Agent
 		parent, podMode, task                      sql.NullString
@@ -160,14 +262,8 @@ func (s *Store) Agent(ctx context.Context, id domain.AgentID) (domain.Agent, err
 		created                                    int64
 		deleted                                    sql.NullInt64
 	)
-	err := s.db.QueryRowContext(ctx, `SELECT id, parent, name, harness, model, instructions, lifetime, pod_mode, task,
-		secret_refs, login_group, spawn_disposable, spawn_standing, created_at, deleted_at FROM agents WHERE id = ?`, string(id)).
-		Scan(&a.ID, &parent, &a.Name, &harness, &a.Model, &a.Instructions, &lifetime, &podMode, &task,
-			&refs, &a.Grants.LoginGroup, &disposable, &stand, &created, &deleted)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Agent{}, ErrNotFound
-	}
-	if err != nil {
+	if err := r.Scan(&a.ID, &parent, &a.Name, &harness, &a.Model, &a.Instructions, &lifetime, &podMode, &task,
+		&refs, &a.Grants.LoginGroup, &disposable, &stand, &created, &deleted); err != nil {
 		return domain.Agent{}, err
 	}
 	if parent.Valid {
@@ -181,7 +277,7 @@ func (s *Store) Agent(ctx context.Context, id domain.AgentID) (domain.Agent, err
 		a.Lifetime = domain.OneTask{Task: task.String}
 	}
 	if err := json.Unmarshal([]byte(refs), &a.Grants.SecretRefs); err != nil {
-		return domain.Agent{}, fmt.Errorf("store: agent %s secret_refs: %w", id, err)
+		return domain.Agent{}, fmt.Errorf("store: agent %s secret_refs: %w", a.ID, err)
 	}
 	if len(a.Grants.SecretRefs) == 0 {
 		a.Grants.SecretRefs = nil

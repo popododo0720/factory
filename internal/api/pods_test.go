@@ -31,7 +31,9 @@ func (f *fixture) agent(t *testing.T, id domain.AgentID) {
 	t.Helper()
 	a := domain.Agent{ID: id, Name: "lead", Harness: "pi", Model: "m", Lifetime: domain.Standing{Pod: domain.AlwaysOn},
 		Spawn: domain.SpawnPolicy{Disposable: domain.Never, Standing: domain.Never}, CreatedAt: t0}
-	if err := f.st.CreateAgent(ctx, a, json.RawMessage(`{}`)); err != nil {
+	if _, err := f.st.Spawn(ctx, t0, "", func(domain.World) (domain.SpawnDecision, json.RawMessage, error) {
+		return domain.SpawnAllowed{Resolved: a}, json.RawMessage(`{}`), nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -175,7 +177,7 @@ func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }
 // device token is no pod token and a pod token is no device token.
 func TestTokenKindsNeverMeet(t *testing.T) {
 	f := newFixture(t)
-	f.svc = New(f.st, f.clk.now, zeros{})
+	f.svc = New(f.st, testRules, f.clk.now, zeros{})
 	f.agent(t, "ag_1")
 	_, devToken, _ := f.first(t, "laptop")
 	_, podToken, err := f.svc.NewPodRun(ctx, "ag_1", "")

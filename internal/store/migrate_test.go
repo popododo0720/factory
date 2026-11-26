@@ -35,7 +35,7 @@ func setMigrations(t *testing.T, ms ...string) {
 func TestNewDatabaseIsAtTheLatestVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "f.db")
 	s := open(t, path)
-	s.CreateAgent(ctx, agent("ag_1"), created)
+	createAgent(s, agent("ag_1"), created)
 	s.Close()
 	if v := userVersion(t, path); v != len(migrations) {
 		t.Fatalf("version %d, want %d", v, len(migrations))
@@ -74,7 +74,7 @@ func TestUpgrade(t *testing.T) {
 	v1 := migrations[0]
 	setMigrations(t, v1)
 	s := open(t, path)
-	s.CreateAgent(ctx, agent("ag_1"), created)
+	createAgent(s, agent("ag_1"), created)
 	s.Close()
 	setMigrations(t, v1, `CREATE TABLE notes (id TEXT PRIMARY KEY) STRICT; INSERT INTO notes VALUES ('n1');`)
 	s = open(t, path)

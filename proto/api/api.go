@@ -10,7 +10,8 @@
 // own; internal/api converts in both directions and checks requests there.
 // Ids are plain strings here.
 //
-// This first part has what pairing and devices need (rationale 4-7).
+// This part has what pairing, devices and creating agents need (rationale
+// 4-7, Shared 2026-11-26-spawn).
 package api
 
 import "time"
@@ -90,6 +91,94 @@ type DeviceList struct {
 	Devices []Device `json:"devices"`
 }
 
+// ---- Agents ------------------------------------------------------------------------
+//
+//	POST /api/v1/agents        SpawnRequest -> Agent (201)   the human only, for now
+//	GET  /api/v1/agents        AgentList                     live agents, oldest first
+//	GET  /api/v1/agents/{id}   Agent                         a deleted one too
+//
+// A refusal by the creation rules is 409 refused, with reason one of the
+// RefuseReason values of internal/domain (name_taken, depth_limit, ...).
+
+// Lifetime is closed: {"type":"standing","pod":"always"|"on_demand"} or
+// {"type":"one_task","task":"..."}. A request may only ask for standing yet.
+type Lifetime struct {
+	Type string `json:"type"` // LifetimeStanding | LifetimeOneTask
+	Pod  string `json:"pod,omitempty"`
+	Task string `json:"task,omitempty"`
+}
+
+const (
+	LifetimeStanding = "standing"
+	LifetimeOneTask  = "one_task"
+	PodAlways        = "always"
+	PodOnDemand      = "on_demand"
+)
+
+// Grants is what an agent's pod may hold.
+type Grants struct {
+	SecretRefs []string `json:"secret_refs"` // names only; [] for none, never null
+	LoginGroup string   `json:"login_group,omitempty"`
+}
+
+// SpawnPolicy is what an agent may create on its own: "no", "approval" or
+// "yes" each.
+type SpawnPolicy struct {
+	Disposable string `json:"disposable"`
+	Standing   string `json:"standing"`
+}
+
+// AgentConfig is an agent as records carry it.
+type AgentConfig struct {
+	ID           string      `json:"id"`               // "ag_..."
+	Parent       *string     `json:"parent,omitempty"` // absent = a root
+	Name         string      `json:"name"`
+	Harness      string      `json:"harness"`
+	Model        string      `json:"model"`
+	Instructions string      `json:"instructions"`
+	Lifetime     Lifetime    `json:"lifetime"`
+	Grants       Grants      `json:"grants"`
+	Spawn        SpawnPolicy `json:"spawn"`
+}
+
+// Agent answers POST /agents and GET /agents/{id}, and is each item of GET
+// /agents: the config, flat, and its times. Its state (status, children,
+// current turn) is added to this same object with turns.
+type Agent struct {
+	ID           string      `json:"id"`
+	Parent       *string     `json:"parent,omitempty"`
+	Name         string      `json:"name"`
+	Harness      string      `json:"harness"`
+	Model        string      `json:"model"`
+	Instructions string      `json:"instructions"`
+	Lifetime     Lifetime    `json:"lifetime"`
+	Grants       Grants      `json:"grants"`
+	Spawn        SpawnPolicy `json:"spawn"`
+	CreatedAt    time.Time   `json:"created_at"`
+	DeletedAt    *time.Time  `json:"deleted_at,omitempty"`
+}
+
+// AgentList answers GET /api/v1/agents: the live agents, oldest first.
+type AgentList struct {
+	Agents []Agent `json:"agents"`
+}
+
+// SpawnRequest is the body of POST /api/v1/agents, and the request as asked
+// in spawn_refused. Without parent it makes a root, which names its harness
+// and model; a child names both or neither (then it runs its parent's).
+// Without grants a root gets none and a child its parent's; without spawn a
+// root gets no/no and a child its parent's.
+type SpawnRequest struct {
+	Parent       *string      `json:"parent,omitempty"`
+	Name         string       `json:"name"` // 1 to 64 characters, no control characters; unique among live siblings
+	Harness      string       `json:"harness,omitempty"`
+	Model        string       `json:"model,omitempty"`
+	Instructions string       `json:"instructions"`
+	Lifetime     Lifetime     `json:"lifetime"`
+	Grants       *Grants      `json:"grants,omitempty"`
+	Spawn        *SpawnPolicy `json:"spawn,omitempty"`
+}
+
 // ---- Record payloads ---------------------------------------------------------------
 
 // Server record types this part writes. Their payloads follow.
@@ -97,7 +186,26 @@ const (
 	RecordDevicePaired  = "device_paired"
 	RecordDeviceRevoked = "device_revoked"
 	RecordPodStarted    = "pod_started"
+	RecordAgentCreated  = "agent_created"
+	RecordSpawnRefused  = "spawn_refused"
 )
+
+// AgentCreatedPayload is the payload of agent_created. The record's agent is
+// the new agent.
+type AgentCreatedPayload struct {
+	By    Principal   `json:"by"`
+	Agent AgentConfig `json:"agent"`
+}
+
+// SpawnRefusedPayload is the payload of spawn_refused: a request the creation
+// rules turned down. The record's agent is the parent named, if it exists;
+// none for a root.
+type SpawnRefusedPayload struct {
+	By      Principal    `json:"by"`
+	Request SpawnRequest `json:"request"`
+	Why     string       `json:"why"` // a refuse reason
+	Detail  string       `json:"detail,omitempty"`
+}
 
 // DevicePairedPayload is the payload of device_paired. The record has no
 // agent. Never the token or the code.

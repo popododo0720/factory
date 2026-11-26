@@ -43,7 +43,7 @@ func TestPair(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	svc := api.New(st, nil, nil)
+	svc := api.New(st, api.Rules{}, nil, nil)
 	if _, _, err := svc.Pair(context.Background(), m[1], "laptop"); err != nil {
 		t.Fatalf("pair with the printed code: %v", err)
 	}
@@ -58,7 +58,8 @@ func TestPair(t *testing.T) {
 }
 
 func TestUsage(t *testing.T) {
-	for _, args := range [][]string{nil, {"nope"}, {"pair"}, {"serve", "--db", "x"}, {"pair", "--db", "x", "extra"}, {"pair", "--bogus"}} {
+	for _, args := range [][]string{nil, {"nope"}, {"pair"}, {"serve", "--db", "x"}, {"pair", "--db", "x", "extra"}, {"pair", "--bogus"},
+		{"serve", "--db", "x", "--api-addr", ":0"}, {"pair", "--db", "x", "--config", "c.json"}} {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
@@ -70,10 +71,38 @@ func TestUsage(t *testing.T) {
 		var errb bytes.Buffer
 		args := []string{cmd, "--db", db, "--public-url", "https://u:hunter2@f.example/"}
 		if cmd == "serve" {
-			args = append(args, "--api-addr", "127.0.0.1:0")
+			args = append(args, "--api-addr", "127.0.0.1:0", "--config", config(t, goodConfig))
 		}
 		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") || strings.Contains(errb.String(), "hunter2") {
 			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
+		}
+	}
+	// So does a config that is not right; the message names what is wrong.
+	// The context is done, so a serve that starts anyway returns at once.
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []struct{ file, want string }{
+		{"", "cannot read"},
+		{`{"harnesses":{"pi":{}}}`, "limits"},
+		{`{"harnesses":{},"limits":{}}`, "harnesses"},
+		{`{"harnesses":{"":{}},"limits":` + goodLimits + `}`, "harnesses"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8}}`, "limits"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":6,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}`, "maxAlwaysOnPods"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":-1,"maxChildren":8,"sleepAfterIdle":"10m"}}`, "negative"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"soon"}}`, "sleepAfterIdle"},
+		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChilds":8,"sleepAfterIdle":"10m"}}`, "unknown field"},
+		{`{"harnesses":{"pi":{}},"limits":` + goodLimits + `,"limit":{}}`, "unknown field"},
+		{goodConfig + `{}`, "after"},
+		{`[]`, "config JSON"},
+	} {
+		path := filepath.Join(t.TempDir(), "c.json")
+		if c.file != "" {
+			path = config(t, c.file)
+		}
+		var errb bytes.Buffer
+		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
+		if code != 2 || !strings.Contains(errb.String(), "--config: ") || !strings.Contains(errb.String(), c.want) {
+			t.Errorf("%s: exit %d, %q", c.file, code, errb.String())
 		}
 	}
 	if _, err := os.Stat(db); !os.IsNotExist(err) {
@@ -84,14 +113,45 @@ func TestUsage(t *testing.T) {
 	}
 }
 
-// serve answers the API on its address and stops cleanly when told to.
+const (
+	goodLimits = `{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}`
+	// The shape the chart renders: harness entries keep their own fields.
+	goodConfig = `{"harnesses":{"pi":{"image":"ghcr.io/x/pi:1","adapter":["node","main.js"]}},"limits":` + goodLimits + `}`
+)
+
+func config(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadRules(t *testing.T) {
+	r, err := loadRules(config(t, goodConfig))
+	if err != nil || len(r.Harnesses) != 1 || !r.Harnesses["pi"] ||
+		r.Limits != (domain.Limits{MaxDepth: 3, MaxChildren: 8, MaxRunningPods: 6, MaxAlwaysOnPods: 3, SleepAfterIdle: 10 * time.Minute}) {
+		t.Errorf("%+v, %v", r, err)
+	}
+}
+
+// serve answers the API on its address and stops cleanly when told to. A
+// device paired with a `factoryd pair` code creates a root agent with the
+// harness of the config and reads it back; one the config lacks is refused.
 func TestServe(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "factory.db")
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"pair", "--db", db}, &out, io.Discard); code != 0 {
+		t.Fatal("pair")
+	}
+	pairCode := strings.Fields(out.String())[1]
+	cfg := config(t, goodConfig)
 	ctx, cancel := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
 	done := make(chan int)
 	go func() {
-		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0"}, io.Discard, pw)
+		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--config", cfg}, io.Discard, pw)
 		pw.Close()
 	}()
 	line, err := bufio.NewReader(pr).ReadString('\n')
@@ -108,6 +168,34 @@ func TestServe(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), `"pairing_code_invalid"`) {
 		t.Errorf("%d %s", resp.StatusCode, b)
+	}
+	call := func(method, path, token, body string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, "http://"+addr+path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	_, paired := call("POST", "/api/v1/pair", "", `{"code":"`+pairCode+`","name":"laptop"}`)
+	var p struct{ Token string }
+	json.Unmarshal([]byte(paired), &p)
+	st, body := call("POST", "/api/v1/agents", p.Token, `{"name":"lead","harness":"pi","model":"m1","lifetime":{"type":"standing","pod":"always"}}`)
+	if st != http.StatusCreated || !strings.Contains(body, `"name":"lead"`) {
+		t.Errorf("spawn: %d %s", st, body)
+	}
+	st, body = call("POST", "/api/v1/agents", p.Token, `{"name":"cc","harness":"claude-code","model":"m1","lifetime":{"type":"standing","pod":"on_demand"}}`)
+	if st != http.StatusConflict || !strings.Contains(body, `"reason":"unknown_harness"`) {
+		t.Errorf("unknown harness: %d %s", st, body)
+	}
+	if st, body := call("GET", "/api/v1/agents", p.Token, ""); st != http.StatusOK || strings.Count(body, `"id":"ag_`) != 1 {
+		t.Errorf("list: %d %s", st, body)
 	}
 	cancel()
 	select {
@@ -130,10 +218,10 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	svc := api.New(st, nil, nil)
-	lead := domain.Agent{ID: "ag_lead", Name: "lead", Harness: "pi", Lifetime: domain.Standing{Pod: domain.AlwaysOn},
-		Spawn: domain.SpawnPolicy{Disposable: domain.Never, Standing: domain.Never}, CreatedAt: time.Now()}
-	if err := st.CreateAgent(ctx, lead, json.RawMessage(`{}`)); err != nil {
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}}, nil, nil)
+	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m",
+		Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
 		t.Fatal(err)
 	}
 	run, token, err := svc.NewPodRun(ctx, lead.ID, "")

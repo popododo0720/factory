@@ -162,6 +162,7 @@ func setWAL(ctx context.Context, db *sql.DB) error {
 // again. None exists yet; add it with the first such rebuild.
 var migrations = []string{
 	schema + devicesSchema + agentsSchema,
+	agentNamesSchema,
 }
 
 // migrate runs the migrations the database lacks, each in one transaction

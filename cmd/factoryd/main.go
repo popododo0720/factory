@@ -1,6 +1,6 @@
 // Command factoryd is the factory server.
 //
-//	factoryd serve --db PATH --api-addr ADDR [--public-url URL]
+//	factoryd serve --db PATH --api-addr ADDR --config FILE [--public-url URL]
 //	factoryd pair  --db PATH [--public-url URL]
 //
 // serve listens on the api port only; the runner port comes with the agents.
@@ -29,8 +29,9 @@ import (
 const usage = `usage: factoryd <command> [flags]
 
 commands:
-  serve --db PATH --api-addr ADDR [--public-url URL]
-      run the server: the HTTP API on ADDR
+  serve --db PATH --api-addr ADDR --config FILE [--public-url URL]
+      run the server: the HTTP API on ADDR; FILE holds the harnesses and
+      limits (JSON, rendered by the chart)
   pair --db PATH [--public-url URL]
       print a one-time code (ten minutes) to pair a device
 `
@@ -50,10 +51,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	db := fs.String("db", "", "SQLite database file")
 	publicURL := fs.String("public-url", "", "the address clients type in, for pairing links (api.CheckPublicURL says which)")
-	var addr *string
+	var addr, config *string
 	switch args[0] {
 	case "serve":
 		addr = fs.String("api-addr", "", "address of the api port, e.g. :8080")
+		config = fs.String("config", "", "JSON file with the harnesses and limits")
 	case "pair":
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
@@ -65,7 +67,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if *db == "" || fs.NArg() > 0 || addr != nil && *addr == "" {
+	if *db == "" || fs.NArg() > 0 || addr != nil && (*addr == "" || *config == "") {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -73,13 +75,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "factoryd: --public-url: %v\n", err) // not the value: it may hold a password
 		return 2
 	}
+	var rules api.Rules
+	if config != nil {
+		var err error
+		if rules, err = loadRules(*config); err != nil {
+			fmt.Fprintf(stderr, "factoryd: --config: %v\n", err)
+			return 2
+		}
+	}
 	st, err := store.Open(ctx, *db)
 	if err != nil {
 		fmt.Fprintf(stderr, "factoryd: %v\n", err)
 		return 1
 	}
 	defer st.Close()
-	svc := api.New(st, nil, nil)
+	svc := api.New(st, rules, nil, nil)
 	if addr == nil {
 		err = pair(ctx, svc, *publicURL, stdout)
 	} else {
