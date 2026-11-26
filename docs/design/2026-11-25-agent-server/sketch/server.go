@@ -345,14 +345,30 @@ type AgentPatch struct {
 // approvals and records. Kubernetes objects are derived from it. Harnesses and
 // limits are NOT stored here: they come from Config.
 type Store interface {
-	Snapshot(ctx context.Context, now time.Time) (domain.Snapshot, error)
-	// ApplyPlan and every other state change write their SourceServer records
-	// in the same transaction as the change. Those records are never deduped.
-	ApplyPlan(ctx context.Context, p domain.Plan) error
+	// Every state change writes its SourceServer records in the same
+	// transaction as the change. Those records are never deduped. A turn's
+	// state changes only in these steps (Shared 2026-11-25-control-loop):
+	// a Queued turn is ended by the server, a Running turn only by its
+	// runner's turn_end or by the end of its pod run.
+	//
+	// Schedule reads the snapshot, calls decide (domain.Schedule with the
+	// connections and limits filled in) and applies the turn part of its
+	// plan, in ONE write transaction.
+	Schedule(ctx context.Context, now time.Time, decide func(domain.Snapshot) domain.Plan) (domain.Plan, error)
+	// RunningTurns: what the runner of each live pod run must be told.
+	RunningTurns(ctx context.Context) (map[domain.PodRunID]RunningTurn, error)
 	// AppendAdapterEvents stores records from one pod run. It is idempotent on
-	// (agent, pod run, seq), so a runner may replay after a reconnect. It also
-	// writes the SourceDerived records that follow from them (context_change).
+	// (agent, pod run, seq), so a runner may replay after a reconnect. A run
+	// that ended (ErrRunEnded) or a turn of another agent (ErrForeignTurn)
+	// stores nothing; a turn_end of the Running turn ends it in the same
+	// transaction. It will also write the SourceDerived records that follow
+	// from them (context_change).
 	AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error)
+	// AbortTurn: a Queued turn ends Aborted at once; a Running one is marked,
+	// and its runner is told to stop it.
+	AbortTurn(ctx context.Context, turn domain.TurnID, now time.Time, payload json.RawMessage) (domain.Turn, error)
+	// EndPodRun ends the run and its agent's Running turn with it.
+	EndPodRun(ctx context.Context, run domain.PodRunID, now time.Time, payload json.RawMessage) error
 	// AfterCommit sets the function called after every commit of a write
 	// (Service.Wake): what wakes the streams.
 	AfterCommit(f func())

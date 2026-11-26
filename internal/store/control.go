@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -275,4 +277,74 @@ func endTurn(ctx context.Context, tx *sql.Tx, e domain.Event, now time.Time) err
 	}
 	to, _ := domain.OnTurnEnd(t, outcome, detail, nil, at)
 	return setTurnState(ctx, tx, t, to, now)
+}
+
+// runningTurn is the agent's Running turn, nil for none, and whether an
+// abort was asked for it.
+func runningTurn(ctx context.Context, tx *sql.Tx, agent domain.AgentID) (*domain.Turn, bool, error) {
+	var abort sql.NullInt64
+	t, err := scanTurn(more{tx.QueryRowContext(ctx, `SELECT `+turnColumns+`, abort_at FROM turns WHERE agent = ? AND state = 'running'`, string(agent)),
+		[]any{&abort}})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return &t, abort.Valid, nil
+}
+
+// AbortTurn takes an abort request, with its turn_abort record (payload: who
+// and why, the caller's), at now:
+//
+//	Queued  -> Done{Aborted} now.
+//	Running -> stays Running, abort_at = now. Its runner is told to stop it,
+//	           and its turn_end ends it (or the end of its pod run).
+//	Running with abort_at set, or Done -> nothing changes, nothing is written.
+//
+// It returns the turn as it is after. ErrNotFound for an unknown turn.
+func (s *Store) AbortTurn(ctx context.Context, turn domain.TurnID, now time.Time, payload json.RawMessage) (domain.Turn, error) {
+	if !storable(now) {
+		return domain.Turn{}, errTime
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Turn{}, err
+	}
+	defer tx.Rollback()
+	var abort sql.NullInt64
+	t, err := scanTurn(more{tx.QueryRowContext(ctx, `SELECT `+turnColumns+`, abort_at FROM turns WHERE id = ?`, string(turn)), []any{&abort}})
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Turn{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Turn{}, err
+	}
+	switch t.State.(type) {
+	case domain.Queued:
+		if err := insertRecord(ctx, tx, t.Agent, t.ID, domain.ServerTurnAbort, now, payload); err != nil {
+			return domain.Turn{}, err
+		}
+		to := domain.Done{Outcome: domain.Aborted, EndedAt: now}
+		if err := setTurnState(ctx, tx, t, to, now); err != nil {
+			return domain.Turn{}, err
+		}
+		t.State = to
+	case domain.Running:
+		if abort.Valid {
+			return t, nil
+		}
+		if err := insertRecord(ctx, tx, t.Agent, t.ID, domain.ServerTurnAbort, now, payload); err != nil {
+			return domain.Turn{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE turns SET abort_at = ? WHERE id = ?`, nanos(now), string(t.ID)); err != nil {
+			return domain.Turn{}, err
+		}
+	default:
+		return t, nil
+	}
+	if err := s.commit(tx); err != nil {
+		return domain.Turn{}, err
+	}
+	return t, nil
 }

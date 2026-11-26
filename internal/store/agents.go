@@ -432,6 +432,12 @@ func (s *Store) StartPodRun(ctx context.Context, agent domain.AgentID, run domai
 // EndPodRun ends a run at now, in one transaction with its pod_stopped
 // record; its token stops working. ErrNotFound for an unknown run. Ending an
 // ended run changes nothing and writes no record.
+//
+// The agent's Running turn ends with it (Shared 2026-11-25-control-loop: a
+// Running turn ends by its runner's turn_end or by the end of its pod run):
+// Done{Aborted} when an abort was asked for, else Done{Failed, "the pod
+// stopped during the turn"}. The run's records stop at once (ErrRunEnded),
+// so none of that turn comes after its end.
 func (s *Store) EndPodRun(ctx context.Context, run domain.PodRunID, now time.Time, payload json.RawMessage) error {
 	if !storable(now) {
 		return errTime
@@ -457,6 +463,19 @@ func (s *Store) EndPodRun(ctx context.Context, run domain.PodRunID, now time.Tim
 	}
 	if err := insertServerRecord(ctx, tx, domain.AgentID(agent), domain.ServerPodStopped, now, payload); err != nil {
 		return err
+	}
+	t, abort, err := runningTurn(ctx, tx, domain.AgentID(agent))
+	if err != nil {
+		return err
+	}
+	if t != nil {
+		to := domain.Done{Outcome: domain.Failed, Error: "the pod stopped during the turn", EndedAt: now}
+		if abort {
+			to = domain.Done{Outcome: domain.Aborted, EndedAt: now}
+		}
+		if err := setTurnState(ctx, tx, *t, to, now); err != nil {
+			return err
+		}
 	}
 	return s.commit(tx)
 }

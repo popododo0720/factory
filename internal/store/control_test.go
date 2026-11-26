@@ -394,3 +394,97 @@ func TestTurnEndIsOneTransaction(t *testing.T) {
 		t.Errorf("%+v", st)
 	}
 }
+
+var asked = json.RawMessage(`{"by":{"type":"user","device":"dv_1"},"reason":"stop"}`)
+
+func types(evs []domain.Event) string {
+	var out []string
+	for _, e := range evs {
+		out = append(out, string(e.Turn)+" "+e.Type)
+	}
+	return strings.Join(out, ", ")
+}
+
+// A queued turn's abort ends it at once; a running turn's only marks it,
+// with the turn_abort record, and is told to the runner. Asked again, or of
+// a done turn, it writes nothing.
+func TestAbortTurn(t *testing.T) {
+	s, t1, _ := running(t)
+	t2 := t1.Add(time.Second)
+	before := len(all(t, s))
+	got, err := s.AbortTurn(ctx, "tu_2", t2, asked)
+	if want := (domain.Done{Outcome: domain.Aborted, EndedAt: t2}); err != nil || got.State != domain.TurnState(want) || state(t, s, "tu_2") != domain.TurnState(want) {
+		t.Fatalf("queued: %+v %v", got, err)
+	}
+	got, err = s.AbortTurn(ctx, "tu_1", t2, asked)
+	if err != nil || got.State != domain.TurnState(domain.Running{StartedAt: t1}) || state(t, s, "tu_1") != got.State {
+		t.Fatalf("running: %+v %v", got, err)
+	}
+	if m, _ := s.RunningTurns(ctx); m["pr_1"].AbortAt == nil || !m["pr_1"].AbortAt.Equal(t2) {
+		t.Errorf("abort_at %+v", m["pr_1"])
+	}
+	evs := all(t, s)[before:]
+	if got := types(evs); got != "tu_2 turn_abort, tu_2 turn_state, tu_1 turn_abort" || string(evs[0].Payload) != string(asked) {
+		t.Errorf("records %s", got)
+	}
+	for _, id := range []domain.TurnID{"tu_1", "tu_2"} {
+		if _, err := s.AbortTurn(ctx, id, t2.Add(time.Second), asked); err != nil {
+			t.Error(err)
+		}
+	}
+	if n := len(all(t, s)) - before; n != 3 {
+		t.Errorf("asked again: %d records", n)
+	}
+	if _, err := s.AbortTurn(ctx, "tu_nope", t2, asked); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown: %v", err)
+	}
+	// The runner's turn_end ends it, as it says (aborted, usually).
+	s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{adapterRec(1, "tu_1", t2, `{"type":"turn_end","turn_id":"tu_1","outcome":"aborted"}`)})
+	if st := state(t, s, "tu_1"); st != domain.TurnState(domain.Done{Outcome: domain.Aborted, EndedAt: t2}) {
+		t.Errorf("%+v", st)
+	}
+}
+
+// The end of a pod run ends its agent's running turn in the same
+// transaction: Aborted when an abort was asked for, else Failed. Its records
+// stop.
+func TestEndPodRunEndsTheTurn(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		t.Run(fmt.Sprint("abort ", abort), func(t *testing.T) {
+			s, t1, _ := running(t)
+			t2 := t1.Add(2 * time.Minute)
+			if abort {
+				s.AbortTurn(ctx, "tu_1", t1, asked)
+			}
+			before := len(all(t, s))
+			if err := s.EndPodRun(ctx, "pr_1", t2, started); err != nil {
+				t.Fatal(err)
+			}
+			want := domain.Done{Outcome: domain.Failed, Error: "the pod stopped during the turn", EndedAt: t2}
+			if abort {
+				want = domain.Done{Outcome: domain.Aborted, EndedAt: t2}
+			}
+			if st := state(t, s, "tu_1"); st != domain.TurnState(want) {
+				t.Errorf("%+v", st)
+			}
+			if got := types(all(t, s)[before:]); got != " pod_stopped, tu_1 turn_state" {
+				t.Errorf("records %s", got)
+			}
+			if st := state(t, s, "tu_2"); st != domain.TurnState(domain.Queued{}) {
+				t.Errorf("queued turn %+v", st)
+			}
+			if _, err := s.AppendAdapterEvents(ctx, "ag_1", "pr_1", []domain.Event{
+				adapterRec(1, "tu_1", t2, `{"type":"turn_end","turn_id":"tu_1","outcome":"completed"}`)}); !errors.Is(err, ErrRunEnded) {
+				t.Errorf("after the end: %v", err)
+			}
+			if err := s.EndPodRun(ctx, "pr_1", t2, started); err != nil || len(all(t, s))-before != 2 {
+				t.Errorf("twice: %v", err)
+			}
+		})
+	}
+	// No running turn: only the run ends.
+	s := world(t)
+	if err := s.EndPodRun(ctx, "pr_1", t0, started); err != nil || state(t, s, "tu_1") != domain.TurnState(domain.Queued{}) {
+		t.Errorf("%v", err)
+	}
+}
