@@ -203,6 +203,10 @@ paths:
         answers 200 with the turn it made, whatever happened since (the agent
         deleted, for one). The same key with another agent or another input
         is 409 refused, key_reused. Without key every call makes a turn.
+        A matching key answers with the turn as it was made, in its own
+        session: the session asked for in the repeat is not looked at, so it
+        is never refused for it (404 for a session of another agent is for a
+        request that makes a turn).
 
         Other refusals: no such agent, or a session that is not the agent's,
         404; a deleted agent, 409 refused agent_deleted; a one-task agent,
@@ -225,7 +229,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Turn" }
         "200":
-          description: A repeat of the key; the turn it made, in its state now.
+          description: A repeat of the key; the turn it made, in its own session and its state now.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Turn" }
@@ -470,11 +474,11 @@ components:
         ended_at: { type: string, format: date-time }
       allOf:
         - if: { properties: { type: { const: queued } } }
-          then: { required: [reason] }
+          then: { required: [reason], not: { anyOf: [{ required: [started_at] }, { required: [outcome] }, { required: [final_text] }, { required: [error] }, { required: [ended_at] }] } }
         - if: { properties: { type: { const: running } } }
-          then: { required: [started_at] }
+          then: { required: [started_at], not: { anyOf: [{ required: [reason] }, { required: [outcome] }, { required: [final_text] }, { required: [error] }, { required: [ended_at] }] } }
         - if: { properties: { type: { const: done } } }
-          then: { required: [outcome, final_text, error, ended_at] }
+          then: { required: [outcome, final_text, error, ended_at], not: { anyOf: [{ required: [reason] }, { required: [started_at] }] } }
     Principal:
       type: object
       required: [type]

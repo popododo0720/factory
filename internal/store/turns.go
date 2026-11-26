@@ -24,6 +24,16 @@ import (
 // EndPodRun with the control loop). The schema keeps one running turn per
 // agent, a done turn final, and every turn (migration 3).
 
+// The reads CreateTurn makes under the write lock. Each one finds its rows
+// through an index, never by reading a table whole (TestLockedReadsUseAnIndex):
+// turns and sessions only grow, and every other writer waits meanwhile.
+// qTurnByKey says send_key <> ” so that SQLite may use the partial index.
+const (
+	qTurnByKey     = `SELECT ` + turnColumns + ` FROM turns WHERE from_kind = ? AND from_id = ? AND send_key = ? AND send_key <> ''`
+	qSessionOf     = `SELECT id FROM sessions WHERE id = ? AND agent = ?`
+	qNewestSession = `SELECT id FROM sessions WHERE agent = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`
+)
+
 // NewTurn is what Send asks for. The ids are minted by the caller before
 // the transaction, as for agents and pod runs.
 type NewTurn struct {
@@ -74,7 +84,7 @@ func (s *Store) CreateTurn(ctx context.Context, now time.Time, n NewTurn,
 	}
 	defer tx.Rollback()
 	if n.Key != "" {
-		first, err := scanTurn(tx.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE from_kind = ? AND from_id = ? AND send_key = ?`, kind, from, n.Key))
+		first, err := scanTurn(tx.QueryRowContext(ctx, qTurnByKey, kind, from, n.Key))
 		switch {
 		case err == nil:
 			return first, false, nil
@@ -124,13 +134,13 @@ func session(ctx context.Context, tx *sql.Tx, now time.Time, n NewTurn) (domain.
 	var id string
 	switch r := n.Session.(type) {
 	case domain.ThisSession:
-		err := tx.QueryRowContext(ctx, `SELECT id FROM sessions WHERE id = ? AND agent = ?`, string(r.ID), string(n.Agent)).Scan(&id)
+		err := tx.QueryRowContext(ctx, qSessionOf, string(r.ID), string(n.Agent)).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrNotFound
 		}
 		return domain.SessionID(id), err
 	case domain.CurrentSession:
-		err := tx.QueryRowContext(ctx, `SELECT id FROM sessions WHERE agent = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, string(n.Agent)).Scan(&id)
+		err := tx.QueryRowContext(ctx, qNewestSession, string(n.Agent)).Scan(&id)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return domain.SessionID(id), err
 		}

@@ -339,3 +339,38 @@ func TestTurnStateSchema(t *testing.T) {
 		t.Errorf("end an aborting turn: %v", err)
 	}
 }
+
+// The reads CreateTurn makes under the write lock find their rows through an
+// index: no SCAN of a table, no sort of its own, with the key bound as it is.
+func TestLockedReadsUseAnIndex(t *testing.T) {
+	s := newStore(t)
+	createAgent(s, agent("ag_1"), created)
+	for i := range 50 {
+		send(t, s, t0.Add(time.Duration(i)), turnOf(domain.TurnID(fmt.Sprint("tu_", i)), "ag_1", "x"), domain.NewSession{}, domain.SessionID(fmt.Sprint("se_", i)), fmt.Sprint("k", i))
+	}
+	for name, q := range map[string]struct {
+		sql  string
+		args []any
+	}{
+		"turn by key":    {qTurnByKey, []any{"user", "dv_1", "k7"}},
+		"session of":     {qSessionOf, []any{"se_1", "ag_1"}},
+		"newest session": {qNewestSession, []any{"ag_1"}},
+	} {
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+q.sql, q.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			rows.Scan(&id, &parent, &unused, &detail)
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		p := strings.Join(plan, "; ")
+		if len(plan) == 0 || strings.Contains(p, "SCAN ") || strings.Contains(p, "TEMP B-TREE") {
+			t.Errorf("%s: %s", name, p)
+		}
+	}
+}

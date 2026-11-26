@@ -131,12 +131,19 @@ CREATE UNIQUE INDEX agents_live_name ON agents (COALESCE(parent, ''), name) WHER
 // alone.
 const turnStatesSchema = `
 CREATE UNIQUE INDEX turns_running ON turns (agent) WHERE state = 'running';
+CREATE INDEX sessions_newest ON sessions (agent, created_at);
 CREATE TRIGGER turns_done_final BEFORE UPDATE ON turns WHEN OLD.state = 'done'
 	BEGIN SELECT RAISE(ABORT, 'a done turn does not change'); END;
 CREATE TRIGGER turns_no_delete BEFORE DELETE ON turns
 	BEGIN SELECT RAISE(ABORT, 'turns are never deleted'); END;
 ALTER TABLE turns ADD COLUMN abort_at INTEGER CHECK (abort_at IS NULL OR state = 'running');
 `
+
+// turnStatesHint: a database from before migration 3 may hold two running
+// turns of one agent (no factoryd wrote a turn then, but SQL can).
+const turnStatesHint = `; an agent has two running turns. Find them with
+  SELECT agent, group_concat(id) FROM turns WHERE state = 'running' GROUP BY agent HAVING COUNT(*) > 1;
+end all but one (UPDATE turns SET state = 'done', started_at = NULL, outcome = 'failed', final_text = '', error = 'two running turns', ended_at = <unix ns> WHERE id = '<id>';) and start again`
 
 // agentNamesHint: a database from before migration 2 may hold two live agents
 // with one parent and one name (no factoryd wrote one, but SQL can).

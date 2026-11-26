@@ -73,6 +73,10 @@ func TestSendKey(t *testing.T) {
 	if err != nil || created || !reflect.DeepEqual(again, first) || len(f.records(t)) != n {
 		t.Errorf("resend %+v %v, %v", again, created, err)
 	}
+	// The session of a repeat is not looked at: the first turn keeps its own.
+	if again, created, err := f.svc.Send(ctx, by, a.ID, domain.ThisSession{ID: "se_nope"}, "hi", "k1"); err != nil || created || again.Session != first.Session {
+		t.Errorf("resend naming another session: %+v %v, %v", again, created, err)
+	}
 	b, err := f.svc.Spawn(ctx, by, spawnReq(t, strings.Replace(rootBody, "lead", "b", 1)))
 	if err != nil {
 		t.Fatal(err)

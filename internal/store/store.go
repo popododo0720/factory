@@ -172,6 +172,7 @@ var migrations = []string{
 // database stays at the version before.
 var migrationHints = map[int]string{
 	2: agentNamesHint,
+	3: turnStatesHint,
 }
 
 // migrate runs the migrations the database lacks, each in one transaction

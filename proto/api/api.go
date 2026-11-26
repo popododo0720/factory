@@ -209,7 +209,8 @@ type SendRequest struct {
 	Session *SessionRef `json:"session,omitempty"` // absent = current
 	Input   string      `json:"input"`             // not empty; taken as it is
 	// Key, when set, makes a resend safe: the same key from the same device
-	// answers with the turn it made. Like an id: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+	// answers with the turn it made, in its own session; Session is then not
+	// looked at. Like an id: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
 	Key string `json:"key,omitempty"`
 }
 
