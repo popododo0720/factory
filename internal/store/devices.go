@@ -197,17 +197,23 @@ func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.T
 	return tx.Commit()
 }
 
-// insertServerRecord writes one server record (SourceServer, no turn) of
-// type typ at at, inside tx; agent is "" for a record of no agent. Server
-// records are never deduplicated. The payload must be a JSON object; its
-// fields are internal/api's to check.
+// insertServerRecord writes one server record (SourceServer) of no turn;
+// see insertRecord.
 func insertServerRecord(ctx context.Context, tx *sql.Tx, agent domain.AgentID, typ string, at time.Time, payload json.RawMessage) error {
+	return insertRecord(ctx, tx, agent, "", typ, at, payload)
+}
+
+// insertRecord writes one server record (SourceServer) of type typ at at,
+// inside tx; agent is "" for a record of no agent, turn "" for one of no
+// turn. Server records are never deduplicated. The payload must be a JSON
+// object; its fields are internal/api's or towire's.
+func insertRecord(ctx context.Context, tx *sql.Tx, agent domain.AgentID, turn domain.TurnID, typ string, at time.Time, payload json.RawMessage) error {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &obj); err != nil || obj == nil {
 		return fmt.Errorf("store: %s payload is not a JSON object", typ)
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, '', 'server', ?, ?, ?)`,
-		string(agent), nanos(at), typ, []byte(payload))
+	_, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, ?, 'server', ?, ?, ?)`,
+		string(agent), string(turn), nanos(at), typ, []byte(payload))
 	return err
 }
 

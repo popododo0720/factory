@@ -137,6 +137,13 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"parenthesised strings.EqualFold", map[string]string{
 			runner: "package runner\n\nimport \"strings\"\n\nfunc F(harness string) bool { return (strings.EqualFold)(harness, \"pi\") }\n"},
 			"strings.EqualFold"},
+		{"towire imports the store", map[string]string{
+			"internal/store/s.go":  "package store\n",
+			"internal/towire/t.go": "package towire\n\nimport _ \"" + module + "/internal/store\"\n"},
+			"internal/towire may import only the standard library and internal/domain, proto/api"},
+		{"towire imports domain, proto/api and stdlib", map[string]string{
+			"proto/api/a.go":       "package api\n",
+			"internal/towire/t.go": "package towire\n\nimport (\n\t_ \"fmt\"\n\n\t_ \"" + module + "/internal/domain\"\n\t_ \"" + module + "/proto/api\"\n)\n"}, ""},
 		{"kubernetes client outside compute", map[string]string{
 			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/client-go/kubernetes\"\n"},
 			"only internal/compute may import a Kubernetes client"},

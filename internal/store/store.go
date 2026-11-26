@@ -163,6 +163,7 @@ func setWAL(ctx context.Context, db *sql.DB) error {
 var migrations = []string{
 	schema + devicesSchema + agentsSchema,
 	agentNamesSchema,
+	turnStatesSchema,
 }
 
 // migrationHints[v] is added to the error when the migration to version v
