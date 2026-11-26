@@ -3,8 +3,8 @@
 // (both ends ship with the server and change together) and imports only the
 // standard library, so the runner binary does not link the store or SQLite.
 //
-// Only what the gateway uses so far; "turn", "abort", "credential" and the
-// keeper's messages come with the PR that first sends them.
+// "credential" and the keeper's messages come with the PR that first sends
+// them.
 package runnerwire
 
 import (
@@ -14,15 +14,31 @@ import (
 
 // ToRunner is one message from the server.
 type ToRunner struct {
-	Type string `json:"type"` // TypeAck
+	Type string `json:"type"` // TypeAck | TypeTurn | TypeStop
 
 	// ack: every record of this connection's pod run up to AckSeq is stored;
 	// the runner may drop them from its spool. Cumulative, so acks may be
-	// skipped or repeated.
+	// skipped or repeated. The first message of every connection is an ack,
+	// sent before the server reads anything: AckSeq is then the seq stored
+	// for the pod run, 0 for none, and the runner sends nothing before it.
 	AckSeq int64 `json:"ack_seq,omitempty"`
+
+	// turn: this pod run should be running this turn. stop: this turn should
+	// end now; only TurnID is set. Both state what should be the case, so the
+	// server may say the same again, and does on every new connection. What
+	// the runner does with them is rules R1-R4 in internal/runner.
+	TurnID       string `json:"turn_id,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
+	Input        string `json:"input,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
 }
 
-const TypeAck = "ack"
+const (
+	TypeAck  = "ack"
+	TypeTurn = "turn"
+	TypeStop = "stop"
+)
 
 // FromRunner is one adapter line from an agent pod.
 type FromRunner struct {
