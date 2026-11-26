@@ -399,7 +399,7 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 		}
 		out = append(out, e)
 		size += len(payload)
-		full = len(out) == limit
+		full = len(out) == limit || size >= pageBytes // a record that fills the page ends it: the next is not read
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
