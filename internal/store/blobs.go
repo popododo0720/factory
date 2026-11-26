@@ -13,8 +13,9 @@ import (
 const blobsSchema = `
 CREATE TABLE blobs (
 	agent      TEXT    NOT NULL REFERENCES agents (id),
-	-- length and GLOB stop at a NUL; the byte length does not.
-	sha256     TEXT    NOT NULL CHECK (length(sha256) = 64 AND length(CAST(sha256 AS BLOB)) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+	-- length and GLOB stop at a NUL, so a NUL is refused first. (Not the
+	-- byte length: that is 128 in a UTF-16 database.)
+	sha256     TEXT    NOT NULL CHECK (instr(sha256, char(0)) = 0 AND length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
 	bytes      INTEGER NOT NULL CHECK (bytes >= 0),
 	pod_run    TEXT    NOT NULL REFERENCES pod_runs (id), -- the first upload's
 	created_at INTEGER NOT NULL,

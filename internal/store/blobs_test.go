@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -75,5 +77,34 @@ func TestAddBlobRefuses(t *testing.T) {
 	s.db.QueryRow(`SELECT COUNT(*) FROM blobs`).Scan(&rows)
 	if rows != 0 {
 		t.Errorf("%d rows, want 0", rows)
+	}
+}
+
+// A database made in UTF-16 takes the same names: the CHECK does not count
+// bytes.
+func TestAddBlobInAUTF16Database(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.db")
+	raw, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`PRAGMA encoding = 'UTF-16le'; CREATE TABLE x (y); DROP TABLE x`); err != nil {
+		t.Fatal(err)
+	}
+	var enc string
+	raw.QueryRow(`PRAGMA encoding`).Scan(&enc)
+	raw.Close()
+	if enc != "UTF-16le" {
+		t.Fatalf("encoding %q", enc)
+	}
+	s := open(t, p)
+	if err := live(s, "ag_1", "pr_1"); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := s.AddBlob(context.Background(), "ag_1", "pr_1", strings.Repeat("ab", 32), 1); err != nil || !created {
+		t.Fatalf("%v %v", created, err)
+	}
+	if _, err := s.AddBlob(context.Background(), "ag_1", "pr_1", strings.Repeat("ab", 32)+"\x00x", 1); err == nil {
+		t.Error("a NUL taken")
 	}
 }
