@@ -37,8 +37,8 @@ info:
     of its type (not null). Unknown fields are ignored. A body of the wrong shape is invalid and, for
     /pair, does not use up or count as a wrong code.
 
-    This part covers pairing, devices and creating agents; the rest of the
-    API follows.
+    This part covers pairing, devices, creating agents and sending turns;
+    the rest of the API follows.
 servers:
   - url: "{publicURL}"
     variables:
@@ -189,6 +189,67 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Agent" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/agents/{id}/turns:
+    post:
+      operationId: send
+      summary: Send a message to an agent. The human only, for now.
+      description: |
+        Returns at once: the turn waits queued until the agent's pod runs it.
+        With key, sending again is safe: the same key from the same device
+        answers 200 with the turn it made, whatever happened since (the agent
+        deleted, for one). The same key with another agent or another input
+        is 409 refused, key_reused. Without key every call makes a turn.
+
+        Other refusals: no such agent, or a session that is not the agent's,
+        404; a deleted agent, 409 refused agent_deleted; a one-task agent,
+        409 refused one_task_target. Agent tokens are refused (403), whatever
+        the body.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SendRequest" }
+      responses:
+        "201":
+          description: The new turn, queued.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Turn" }
+        "200":
+          description: A repeat of the key; the turn it made, in its state now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Turn" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/turns/{id}:
+    get:
+      operationId: getTurn
+      summary: One turn, in its state now. Human only.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The turn.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Turn" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -357,6 +418,71 @@ components:
     Permission:
       type: string
       enum: ["no", approval, "yes"]
+    SendRequest:
+      type: object
+      required: [input]
+      properties:
+        session:
+          description: Absent = current.
+          allOf: [{ $ref: "#/components/schemas/SessionRef" }]
+        input: { type: string, minLength: 1, description: The message, taken as it is (not trimmed). }
+        key:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          description: Chosen by the client, one per message. Absent = no check.
+    SessionRef:
+      type: object
+      required: [type]
+      description: 'current: the agent''s newest conversation, a new one if it has none. new: a new one. this: the conversation id names.'
+      properties:
+        type: { type: string, enum: [current, new, this] }
+        id: { type: string, minLength: 1, description: With this, and only with it. }
+      if: { properties: { type: { const: this } } }
+      then: { required: [id] }
+      else: { not: { required: [id] } }
+    Turn:
+      type: object
+      required: [id, session, agent, from, input, state, created_at]
+      properties:
+        id: { type: string, description: '"tu_…"' }
+        session: { type: string, description: '"se_…"' }
+        agent: { type: string }
+        from: { $ref: "#/components/schemas/Principal" }
+        parent_turn: { type: string, description: When from is an agent, its turn that sent this one. }
+        input: { type: string }
+        state: { $ref: "#/components/schemas/TurnState" }
+        created_at: { type: string, format: date-time }
+    TurnState:
+      type: object
+      required: [type]
+      description: |
+        queued: reason is "" (not looked at yet), pod_starting,
+        login_not_ready or capacity (reasons are only ever added).
+        running: started_at. done: outcome, final_text and error ("" when
+        none) and ended_at. A done turn does not change again.
+      properties:
+        type: { type: string, enum: [queued, running, done] }
+        reason: { type: string }
+        started_at: { type: string, format: date-time }
+        outcome: { type: string, enum: [completed, aborted, failed] }
+        final_text: { type: string }
+        error: { type: string }
+        ended_at: { type: string, format: date-time }
+      allOf:
+        - if: { properties: { type: { const: queued } } }
+          then: { required: [reason] }
+        - if: { properties: { type: { const: running } } }
+          then: { required: [started_at] }
+        - if: { properties: { type: { const: done } } }
+          then: { required: [outcome, final_text, error, ended_at] }
+    Principal:
+      type: object
+      required: [type]
+      description: 'user (with device: who, through which device), agent (with agent), or system.'
+      properties:
+        type: { type: string, enum: [user, agent, system] }
+        device: { type: string }
+        agent: { type: string }
     ErrorResponse:
       type: object
       required: [error]
@@ -373,7 +499,7 @@ components:
             server may send a code this client does not know, and the
             response must still decode (see "Reading failures").
         message: { type: string, description: English, for logs. }
-        reason: { type: string, description: 'With refused: why (for POST /agents, a creation rule such as name_taken).' }
+        reason: { type: string, description: 'With refused: why (for POST /agents, a creation rule such as name_taken; for a send, agent_deleted, one_task_target or key_reused).' }
         retry_after_s:
           type: integer
           minimum: 1

@@ -208,6 +208,25 @@ func TestServe(t *testing.T) {
 	if st, body := call("GET", "/api/v1/agents", p.Token, ""); st != http.StatusOK || strings.Count(body, `"id":"ag_`) != 1 {
 		t.Errorf("list: %d %s", st, body)
 	}
+	_, body = call("GET", "/api/v1/agents", p.Token, "")
+	var list struct{ Agents []struct{ ID string } }
+	json.Unmarshal([]byte(body), &list)
+	if len(list.Agents) != 1 {
+		t.Fatalf("agents %s", body)
+	}
+	lead := list.Agents[0]
+	st, body = call("POST", "/api/v1/agents/"+lead.ID+"/turns", p.Token, `{"input":"hi","key":"m1"}`)
+	var tu struct{ ID string }
+	json.Unmarshal([]byte(body), &tu)
+	if st != http.StatusCreated || !strings.Contains(body, `"state":{"type":"queued","reason":""}`) {
+		t.Errorf("send: %d %s", st, body)
+	}
+	if st, again := call("POST", "/api/v1/agents/"+lead.ID+"/turns", p.Token, `{"input":"hi","key":"m1"}`); st != http.StatusOK || again != body {
+		t.Errorf("resend: %d %s", st, again)
+	}
+	if st, got := call("GET", "/api/v1/turns/"+tu.ID, p.Token, ""); st != http.StatusOK || got != body {
+		t.Errorf("get turn: %d %s", st, got)
+	}
 	cancel()
 	select {
 	case code := <-done:

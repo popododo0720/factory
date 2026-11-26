@@ -180,6 +180,38 @@ type SpawnRequest struct {
 }
 
 // ---- Turns -------------------------------------------------------------------------
+//
+//	POST /api/v1/agents/{id}/turns   SendRequest -> Turn   201 new, 200 a repeat of the key
+//	GET  /api/v1/turns/{id}          Turn
+//
+// The human only, for now. A Send returns at once; the turn waits queued
+// until the agent's pod runs it. Refusals: no such agent, or a session
+// that is not the agent's, 404; 409 refused with reason agent_deleted,
+// one_task_target, or key_reused (the key was used for another agent or
+// another input).
+
+// SessionRef is closed: {"type":"current"} (the agent's newest
+// conversation, a new one if it has none), {"type":"new"}, or
+// {"type":"this","id":"se_…"}.
+type SessionRef struct {
+	Type string `json:"type"` // SessionCurrent | SessionNew | SessionThis
+	ID   string `json:"id,omitempty"`
+}
+
+const (
+	SessionCurrent = "current"
+	SessionNew     = "new"
+	SessionThis    = "this"
+)
+
+// SendRequest is the body of POST /api/v1/agents/{id}/turns.
+type SendRequest struct {
+	Session *SessionRef `json:"session,omitempty"` // absent = current
+	Input   string      `json:"input"`             // not empty; taken as it is
+	// Key, when set, makes a resend safe: the same key from the same device
+	// answers with the turn it made. Like an id: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+	Key string `json:"key,omitempty"`
+}
 
 // TurnState is closed:
 //

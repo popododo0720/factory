@@ -24,32 +24,47 @@ import (
 // EndPodRun with the control loop). The schema keeps one running turn per
 // agent, a done turn final, and every turn (migration 3).
 
-var (
-	// ErrOneTaskTarget: a one-task agent takes no turns but its task.
-	ErrOneTaskTarget = errors.New("store: a one-task agent takes no other turn")
-	// ErrNoSession: the session named is not a session of the agent.
-	ErrNoSession = errors.New("store: no such session of the agent")
-)
+// NewTurn is what Send asks for. The ids are minted by the caller before
+// the transaction, as for agents and pod runs.
+type NewTurn struct {
+	ID         domain.TurnID
+	NewSession domain.SessionID // used only when a session is made
+	Agent      domain.AgentID
+	From       domain.Principal
+	ParentTurn *domain.TurnID
+	Session    domain.SessionRef
+	Input      string
+	Key        string // "" = none
+}
 
-// CreateTurn makes the turn t asks for, Queued{""}, in ONE write transaction
-// with its turn_input and turn_state records at now, and returns it with
-// created true. From t it takes ID, Agent, From, ParentTurn and Input; the
-// session comes from ref, CreatedAt is now.
+// CreateTurn stores a Queued{""} turn in ONE write transaction (Shared
+// 2026-11-26-send-stream):
 //
-//   - key "" is no key. A key already used by the same sender (From) returns
-//     the turn made with it and created false, and writes nothing: a client
-//     that lost the answer sends again. Checked first, so the answer is the
-//     same after the agent is gone;
-//   - the agent must be live (ErrNotFound) and Standing (ErrOneTaskTarget);
-//   - CurrentSession is the agent's newest session, or a new one if it has
-//     none; NewSession is a new one; ThisSession must be one of the agent's
-//     (ErrNoSession). A new session gets the id newSession and its title
-//     from the input (domain.SessionTitle).
-func (s *Store) CreateTurn(ctx context.Context, now time.Time, t domain.Turn, ref domain.SessionRef, newSession domain.SessionID, key string) (domain.Turn, bool, error) {
+//  1. Key set and a turn of the same sender (From) has it: that turn is
+//     returned, created false, nothing is written and prepare is not
+//     called. This comes first, so a repeat answers the same whatever
+//     happened since; whether the repeat asked for the same is the caller's.
+//  2. The target agent, as stored (a deleted one too); none is ErrNotFound.
+//  3. The session: CurrentSession = the agent's newest one, or a new one;
+//     NewSession = a new one (id NewSession, title domain.SessionTitle of
+//     the input); ThisSession = that session if it is the agent's, else
+//     ErrNotFound.
+//  4. prepare(target, the turn as it will be stored). Its error aborts the
+//     step, nothing is written, and the error is returned as it is: this is
+//     where internal/api refuses, with the agent the transaction sees. Else
+//     it returns the turn_input payload.
+//  5. The session row if new, the turn row, turn_input, and turn_state
+//     through setTurnState, all at now. Both records carry the turn's agent
+//     and its id (events.turn): Stream reads a turn's records by it.
+//
+// prepare runs inside the transaction, which holds the store's only
+// connection: it only decides and encodes, and never calls the store.
+func (s *Store) CreateTurn(ctx context.Context, now time.Time, n NewTurn,
+	prepare func(target domain.Agent, t domain.Turn) (turnInput json.RawMessage, err error)) (t domain.Turn, created bool, err error) {
 	if !storable(now) {
 		return domain.Turn{}, false, errTime
 	}
-	kind, id, err := fromColumns(t.From)
+	kind, from, err := fromColumns(n.From)
 	if err != nil {
 		return domain.Turn{}, false, err
 	}
@@ -58,8 +73,8 @@ func (s *Store) CreateTurn(ctx context.Context, now time.Time, t domain.Turn, re
 		return domain.Turn{}, false, err
 	}
 	defer tx.Rollback()
-	if key != "" {
-		first, err := scanTurn(tx.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE from_kind = ? AND from_id = ? AND send_key = ?`, kind, id, key))
+	if n.Key != "" {
+		first, err := scanTurn(tx.QueryRowContext(ctx, `SELECT `+turnColumns+` FROM turns WHERE from_kind = ? AND from_id = ? AND send_key = ?`, kind, from, n.Key))
 		switch {
 		case err == nil:
 			return first, false, nil
@@ -67,34 +82,28 @@ func (s *Store) CreateTurn(ctx context.Context, now time.Time, t domain.Turn, re
 			return domain.Turn{}, false, err
 		}
 	}
-	var (
-		lifetime string
-		deleted  sql.NullInt64
-	)
-	err = tx.QueryRowContext(ctx, `SELECT lifetime, deleted_at FROM agents WHERE id = ?`, string(t.Agent)).Scan(&lifetime, &deleted)
-	switch {
-	case errors.Is(err, sql.ErrNoRows) || err == nil && deleted.Valid:
+	target, err := scanAgent(tx.QueryRowContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE id = ?`, string(n.Agent)))
+	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Turn{}, false, ErrNotFound
-	case err != nil:
-		return domain.Turn{}, false, err
-	case lifetime != "standing":
-		return domain.Turn{}, false, ErrOneTaskTarget
 	}
-	if t.Session, err = session(ctx, tx, now, t.Agent, ref, newSession, t.Input); err != nil {
+	if err != nil {
 		return domain.Turn{}, false, err
 	}
-	t.State, t.CreatedAt = domain.Queued{}, now
+	t = domain.Turn{ID: n.ID, Agent: n.Agent, From: n.From, ParentTurn: n.ParentTurn, Input: n.Input, State: domain.Queued{}, CreatedAt: now}
+	if t.Session, err = session(ctx, tx, now, n); err != nil {
+		return domain.Turn{}, false, err
+	}
+	in, err := prepare(target, t)
+	if err != nil {
+		return domain.Turn{}, false, err
+	}
 	var parent any
 	if t.ParentTurn != nil {
 		parent = string(*t.ParentTurn)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO turns (id, session, agent, from_kind, from_id, parent_turn, send_key, input, state, wait_reason, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', ?)`,
-		string(t.ID), string(t.Session), string(t.Agent), kind, id, parent, key, t.Input, nanos(now)); err != nil {
-		return domain.Turn{}, false, err
-	}
-	in, err := json.Marshal(towire.TurnInput(t))
-	if err != nil {
+		string(t.ID), string(t.Session), string(t.Agent), kind, from, parent, n.Key, t.Input, nanos(now)); err != nil {
 		return domain.Turn{}, false, err
 	}
 	if err := insertRecord(ctx, tx, t.Agent, t.ID, domain.ServerTurnInput, now, in); err != nil {
@@ -109,30 +118,29 @@ func (s *Store) CreateTurn(ctx context.Context, now time.Time, t domain.Turn, re
 	return t, true, nil
 }
 
-// session resolves ref for a turn of agent, making the session when ref
-// asks for a new one.
-func session(ctx context.Context, tx *sql.Tx, now time.Time, agent domain.AgentID, ref domain.SessionRef, newID domain.SessionID, input string) (domain.SessionID, error) {
-	switch r := ref.(type) {
+// session resolves n.Session for a turn of n.Agent, making the session
+// when it asks for a new one.
+func session(ctx context.Context, tx *sql.Tx, now time.Time, n NewTurn) (domain.SessionID, error) {
+	var id string
+	switch r := n.Session.(type) {
 	case domain.ThisSession:
-		var id string
-		err := tx.QueryRowContext(ctx, `SELECT id FROM sessions WHERE id = ? AND agent = ?`, string(r.ID), string(agent)).Scan(&id)
+		err := tx.QueryRowContext(ctx, `SELECT id FROM sessions WHERE id = ? AND agent = ?`, string(r.ID), string(n.Agent)).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", ErrNoSession
+			return "", ErrNotFound
 		}
 		return domain.SessionID(id), err
 	case domain.CurrentSession:
-		var id string
-		err := tx.QueryRowContext(ctx, `SELECT id FROM sessions WHERE agent = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, string(agent)).Scan(&id)
-		if err == nil || !errors.Is(err, sql.ErrNoRows) {
+		err := tx.QueryRowContext(ctx, `SELECT id FROM sessions WHERE agent = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, string(n.Agent)).Scan(&id)
+		if !errors.Is(err, sql.ErrNoRows) {
 			return domain.SessionID(id), err
 		}
 	case domain.NewSession:
 	default:
-		return "", fmt.Errorf("store: %T is not a session ref", ref)
+		return "", fmt.Errorf("store: %T is not a session ref", n.Session)
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO sessions (id, agent, title, created_at) VALUES (?, ?, ?, ?)`,
-		string(newID), string(agent), domain.SessionTitle(input), nanos(now))
-	return newID, err
+		string(n.NewSession), string(n.Agent), domain.SessionTitle(n.Input), nanos(now))
+	return n.NewSession, err
 }
 
 // setTurnState is the ONLY code that writes a turn's state. It writes the

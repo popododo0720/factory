@@ -59,6 +59,10 @@ type Store interface {
 	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
 	StartPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage) error
 	PodRunByTokenHash(ctx context.Context, tokenHash []byte) (domain.AgentID, domain.PodRunID, error)
+
+	CreateTurn(ctx context.Context, now time.Time, n store.NewTurn,
+		prepare func(target domain.Agent, t domain.Turn) (json.RawMessage, error)) (domain.Turn, bool, error)
+	Turn(ctx context.Context, id domain.TurnID) (domain.Turn, error)
 }
 
 var _ Store = (*store.Store)(nil)

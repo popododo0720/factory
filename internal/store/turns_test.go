@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/towire"
 )
 
 var me = domain.UserPrincipal("dv_1")
@@ -19,9 +21,18 @@ func turnOf(id domain.TurnID, to domain.AgentID, input string) domain.Turn {
 	return domain.Turn{ID: id, Agent: to, From: me, Input: input}
 }
 
+// input is the prepare internal/api passes when it allows the turn.
+func input(_ domain.Agent, t domain.Turn) (json.RawMessage, error) {
+	return json.Marshal(towire.TurnInput(t))
+}
+
+func create(s *Store, at time.Time, tu domain.Turn, ref domain.SessionRef, se domain.SessionID, key string) (domain.Turn, bool, error) {
+	return s.CreateTurn(ctx, at, NewTurn{ID: tu.ID, NewSession: se, Agent: tu.Agent, From: tu.From, ParentTurn: tu.ParentTurn, Session: ref, Input: tu.Input, Key: key}, input)
+}
+
 func send(t *testing.T, s *Store, at time.Time, tu domain.Turn, ref domain.SessionRef, se domain.SessionID, key string) domain.Turn {
 	t.Helper()
-	got, made, err := s.CreateTurn(ctx, at, tu, ref, se, key)
+	got, made, err := create(s, at, tu, ref, se, key)
 	if err != nil || !made {
 		t.Fatalf("CreateTurn %s: %v, made %v", tu.ID, err, made)
 	}
@@ -93,11 +104,11 @@ func TestSessions(t *testing.T) {
 	}
 	n := len(all(t, s))
 	for _, ref := range []domain.SessionRef{domain.ThisSession{ID: "se_3"}, domain.ThisSession{ID: "se_nope"}} {
-		if _, _, err := s.CreateTurn(ctx, next(), turnOf("tu_9", "ag_1", "x"), ref, "se_x", ""); !errors.Is(err, ErrNoSession) {
+		if _, _, err := create(s, next(), turnOf("tu_9", "ag_1", "x"), ref, "se_x", ""); !errors.Is(err, ErrNotFound) {
 			t.Errorf("%+v: %v", ref, err)
 		}
 	}
-	if _, _, err := s.CreateTurn(ctx, next(), turnOf("tu_9", "ag_1", "x"), nil, "se_x", ""); err == nil {
+	if _, _, err := create(s, next(), turnOf("tu_9", "ag_1", "x"), nil, "se_x", ""); err == nil {
 		t.Error("a nil ref")
 	}
 	if len(all(t, s)) != n || count(t, s, "sessions") != 3 {
@@ -112,7 +123,7 @@ func TestSendKey(t *testing.T) {
 	createAgent(s, agent("ag_1"), created)
 	first := send(t, s, t0, turnOf("tu_1", "ag_1", "x"), domain.NewSession{}, "se_1", "k")
 	n := len(all(t, s))
-	again, made, err := s.CreateTurn(ctx, t0.Add(time.Second), turnOf("tu_2", "ag_1", "y"), domain.NewSession{}, "se_2", "k")
+	again, made, err := create(s, t0.Add(time.Second), turnOf("tu_2", "ag_1", "y"), domain.NewSession{}, "se_2", "k")
 	if err != nil || made || !reflect.DeepEqual(again, first) || len(all(t, s)) != n || count(t, s, "sessions") != 1 {
 		t.Errorf("repeat: %+v made %v, %v", again, made, err)
 	}
@@ -123,7 +134,7 @@ func TestSendKey(t *testing.T) {
 	send(t, s, t0, turnOf("tu_5", "ag_1", "x"), domain.CurrentSession{}, "se_x", "")
 	// After the agent is deleted the answer is still the first turn.
 	s.db.Exec(`UPDATE agents SET deleted_at = 1 WHERE id = 'ag_1'`)
-	if again, made, err := s.CreateTurn(ctx, t0, turnOf("tu_6", "ag_1", "x"), domain.CurrentSession{}, "se_x", "k"); err != nil || made || again.ID != "tu_1" {
+	if again, made, err := create(s, t0, turnOf("tu_6", "ag_1", "x"), domain.CurrentSession{}, "se_x", "k"); err != nil || made || again.ID != "tu_1" {
 		t.Errorf("repeat after delete: %+v made %v, %v", again, made, err)
 	}
 	if n := count(t, s, "turns"); n != 4 {
@@ -146,7 +157,7 @@ func TestSendKeyUnderRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			s := []*Store{a, b}[i%2]
-			_, m, err := s.CreateTurn(ctx, t0, turnOf(domain.TurnID(fmt.Sprint("tu_", i)), "ag_1", "x"), domain.NewSession{}, domain.SessionID(fmt.Sprint("se_", i)), "k")
+			_, m, err := create(s, t0, turnOf(domain.TurnID(fmt.Sprint("tu_", i)), "ag_1", "x"), domain.NewSession{}, domain.SessionID(fmt.Sprint("se_", i)), "k")
 			if err != nil {
 				t.Error(err)
 			}
@@ -163,7 +174,8 @@ func TestSendKeyUnderRace(t *testing.T) {
 	}
 }
 
-// What CreateTurn refuses writes nothing.
+// What CreateTurn refuses writes nothing. prepare sees the target as
+// stored, deleted too, and its error comes back as it is.
 func TestCreateTurnRefusals(t *testing.T) {
 	s := newStore(t)
 	createAgent(s, agent("ag_1"), created)
@@ -181,24 +193,43 @@ func TestCreateTurnRefusals(t *testing.T) {
 		want error
 	}{
 		"unknown agent": {turnOf("tu_2", "ag_x", "x"), t0, ErrNotFound},
-		"deleted agent": {turnOf("tu_2", "ag_2", "x"), t0, ErrNotFound},
 		"nobody":        {nobody, t0, nil},
 		"no time":       {turnOf("tu_2", "ag_1", "x"), time.Time{}, errTime},
 		"id taken":      {turnOf("tu_1", "ag_1", "x"), t0, nil}, // after the new session was made: it goes too
 	} {
-		_, _, err := s.CreateTurn(ctx, c.at, c.tu, domain.NewSession{}, "se_2", "")
+		_, _, err := create(s, c.at, c.tu, domain.NewSession{}, "se_2", "")
 		if err == nil || c.want != nil && !errors.Is(err, c.want) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	// A one-task agent cannot be stored yet; the row is written by hand.
-	s.db.Exec(`INSERT INTO agents (id, parent, name, harness, model, instructions, lifetime, task, secret_refs, login_group, spawn_disposable, spawn_standing, created_at)
-		VALUES ('ag_3', 'ag_1', 'one', 'pi', 'm', '', 'one_task', 'do it', '[]', '', 'no', 'no', 1)`)
-	if _, _, err := s.CreateTurn(ctx, t0, turnOf("tu_2", "ag_3", "x"), domain.NewSession{}, "se_2", ""); !errors.Is(err, ErrOneTaskTarget) {
-		t.Errorf("one task: %v", err)
+	no := errors.New("no")
+	var seen []domain.Agent
+	refuse := func(a domain.Agent, tu domain.Turn) (json.RawMessage, error) {
+		seen = append(seen, a)
+		if tu.Session != "se_2" || tu.ID != "tu_2" || !tu.CreatedAt.Equal(t0) {
+			t.Errorf("prepare sees %+v", tu)
+		}
+		return nil, no
+	}
+	for _, to := range []domain.AgentID{"ag_1", "ag_2"} {
+		if _, _, err := s.CreateTurn(ctx, t0, NewTurn{ID: "tu_2", NewSession: "se_2", Agent: to, From: me, Session: domain.NewSession{}, Input: "x"}, refuse); err != no {
+			t.Errorf("%s: %v", to, err)
+		}
+	}
+	if len(seen) != 2 || seen[1].DeletedAt == nil || !reflect.DeepEqual(seen[0], agent("ag_1")) {
+		t.Errorf("prepare saw %+v", seen)
+	}
+	bad := func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`[]`), nil }
+	if _, _, err := s.CreateTurn(ctx, t0, NewTurn{ID: "tu_2", NewSession: "se_2", Agent: "ag_1", From: me, Session: domain.NewSession{}, Input: "x"}, bad); err == nil {
+		t.Error("a payload that is no object")
 	}
 	if len(all(t, s)) != n || count(t, s, "sessions") != 1 || count(t, s, "turns") != 1 {
 		t.Error("a refusal wrote something")
+	}
+	// A repeat key does not call prepare.
+	send(t, s, t0, turnOf("tu_3", "ag_1", "x"), domain.CurrentSession{}, "se_x", "k")
+	if _, made, err := s.CreateTurn(ctx, t0, NewTurn{ID: "tu_4", NewSession: "se_x", Agent: "ag_1", From: me, Session: domain.CurrentSession{}, Input: "x", Key: "k"}, refuse); err != nil || made || len(seen) != 2 {
+		t.Errorf("repeat: made %v, %v, prepare called %d", made, err, len(seen))
 	}
 }
 
