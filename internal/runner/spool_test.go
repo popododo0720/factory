@@ -329,7 +329,7 @@ func TestGatewaySharedSpoolDir(t *testing.T) {
 			return gateway.Pod{Agent: "ag_b", Run: "pr_9"}, nil
 		}
 		return gateway.Pod{}, errors.New("unknown token")
-	})
+	}, func() {})
 	seedRun(t, st, "a", gateway.Pod{Agent: "ag_a", Run: "pr_a"}, "tu_a")
 	seedRun(t, st, "b", gateway.Pod{Agent: "ag_b", Run: "pr_9"})
 	p := newPod(t, newServerFor(t, gw))
@@ -379,7 +379,7 @@ func TestGatewayWrongPodRun(t *testing.T) {
 			return gateway.Pod{}, errors.New("unknown token")
 		}
 		return gateway.Pod{Agent: "ag_1", Run: "pr_9"}, nil
-	})
+	}, func() {})
 	seedRun(t, st, "lead", gateway.Pod{Agent: "ag_1", Run: "pr_9"}, "tu_1")
 	p := newPod(t, newServerFor(t, gw))
 	sp := mustOpen(t, p.spool)
@@ -429,7 +429,7 @@ func TestGatewayStoresTheSpool(t *testing.T) {
 			return gateway.Pod{}, errors.New("unknown token")
 		}
 		return gateway.Pod{Agent: "ag_1", Run: "pr_9"}, nil
-	})
+	}, func() {})
 	seedRun(t, st, "lead", gateway.Pod{Agent: "ag_1", Run: "pr_9"}, "tu_1", "tu_2")
 	p.serverURL = newServerFor(t, gw)
 	p.start()

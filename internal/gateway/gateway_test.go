@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,9 +28,11 @@ var (
 )
 
 type fixture struct {
-	st  *store.Store
-	gw  *Gateway
-	srv *httptest.Server
+	st    *store.Store
+	gw    *Gateway
+	srv   *httptest.Server
+	ended atomic.Bool  // the token's run has ended, as PodAuth sees it
+	wakes atomic.Int32 // calls of wake
 }
 
 // newFixture serves a gateway on a real store. The one valid token is "tok".
@@ -40,13 +43,19 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	seed(t, st)
-	auth := func(_ context.Context, bearer string) (Pod, error) {
-		if bearer != "tok" {
+	f := &fixture{st: st}
+	// The token's run is read from the store, as factoryd does: a run ended
+	// there fails it.
+	auth := func(ctx context.Context, bearer string) (Pod, error) {
+		if bearer != "tok" || f.ended.Load() {
 			return Pod{}, errors.New("unknown token")
+		}
+		if _, _, err := st.PodRunByTokenHash(ctx, make([]byte, store.HashLen)); err != nil {
+			return Pod{}, err
 		}
 		return pod, nil
 	}
-	f := &fixture{st: st, gw: New(st, auth)}
+	f.gw = New(st, auth, func() { f.wakes.Add(1) })
 	f.srv = httptest.NewServer(f.gw)
 	t.Cleanup(func() { f.srv.Close(); st.Close() })
 	return f
@@ -277,12 +286,13 @@ func TestFullSizeLineFits(t *testing.T) {
 	if len(ev) != adapter.MaxLineBytes {
 		t.Fatalf("line of %d bytes", len(ev))
 	}
-	r.send(runnerwire.FromRunner{PodRun: strings.Repeat("p", 100), Seq: 1, At: t0, Event: ev})
-	r.closed(websocket.StatusPolicyViolation) // read whole, then refused for its pod run, with a reason
-	r = f.connect(t)
-	r.send(runnerwire.FromRunner{PodRun: strings.Repeat("é", 100), Seq: 1, At: t0, Event: ev})
-	r.closed(websocket.StatusPolicyViolation)
-	r = f.connect(t)
+	// Read whole, then refused for its pod run, with a reason that fits.
+	for _, run := range []string{strings.Repeat("p", 100), strings.Repeat("é", 100)} {
+		g := newFixture(t)
+		r := g.connect(t)
+		r.send(runnerwire.FromRunner{PodRun: run, Seq: 1, At: t0, Event: ev})
+		r.closed(websocket.StatusPolicyViolation)
+	}
 	r.send(msg(1, ev))
 	if r.ack() != 1 {
 		t.Error("full-size line not acked")
@@ -314,36 +324,60 @@ func TestTokenOnlyInTheHeader(t *testing.T) {
 	}
 }
 
-// What record refuses closes the connection and stores nothing; a seq gap too.
-func TestRefusedMessagesCloseAndStoreNothing(t *testing.T) {
-	for name, c := range map[string]struct {
-		m    runnerwire.FromRunner
-		code websocket.StatusCode
-	}{
-		"other pod run": {runnerwire.FromRunner{PodRun: "pr_8", Seq: 1, At: t0, Event: line(1, adapter.EvNote)}, websocket.StatusPolicyViolation},
-		"gap":           {msg(2, line(2, adapter.EvNote)), websocket.StatusInternalError},
-		"not an object": {msg(1, json.RawMessage(`[1]`)), websocket.StatusPolicyViolation},
-		"time too late": {runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC), Event: line(1, adapter.EvNote)}, websocket.StatusInternalError},
+// A message refused for what it says can never be stored: the pod run ends
+// (pod_stopped "bad_message", its Running turn Failed), nothing of it is
+// stored, and the connection closes with 1008. A seq gap is "not now": the
+// connection closes, and the run lives on.
+func TestRefusedMessages(t *testing.T) {
+	text := func(m runnerwire.FromRunner) (websocket.MessageType, []byte) {
+		b, _ := json.Marshal(m)
+		return websocket.MessageText, b
+	}
+	type tc struct {
+		typ   websocket.MessageType
+		data  []byte
+		never bool
+	}
+	mk := func(m runnerwire.FromRunner, never bool) tc { typ, b := text(m); return tc{typ, b, never} }
+	for name, c := range map[string]tc{
+		"gap":           mk(msg(2, line(2, adapter.EvNote)), false),
+		"other pod run": mk(runnerwire.FromRunner{PodRun: "pr_8", Seq: 1, At: t0, Event: line(1, adapter.EvNote)}, true),
+		"not an object": mk(msg(1, json.RawMessage(`[1]`)), true),
+		"time too late": mk(runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC), Event: line(1, adapter.EvNote)}, true),
+		"binary":        {websocket.MessageBinary, []byte(`{}`), true},
+		"cut off":       {websocket.MessageText, []byte(`{"seq":`), true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
 			r := f.connect(t)
-			r.send(c.m)
-			r.closed(c.code)
+			if err := r.c.Write(context.Background(), c.typ, c.data); err != nil {
+				t.Fatal(err)
+			}
+			if c.never {
+				r.closed(websocket.StatusPolicyViolation)
+			} else {
+				r.closed(websocket.StatusInternalError)
+			}
 			if n := len(f.records(t)); n != 0 {
 				t.Errorf("%d records", n)
 			}
+			tu, err := f.st.Turn(context.Background(), "tu_1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done, ended := tu.State.(domain.Done)
+			if ended != c.never || ended && done.Outcome != domain.Failed {
+				t.Errorf("tu_1 %+v", tu.State)
+			}
+			evs, _, _ := f.st.EventsAfter(context.Background(), 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10)
+			if c.never && (len(evs) != 1 || string(evs[0].Payload) != `{"pod_run":"`+string(pod.Run)+`","reason":"bad_message"}`) {
+				t.Errorf("pod_stopped %+v", evs)
+			}
+			if !c.never {
+				f.connect(t) // the run lives on
+			}
 		})
 	}
-	f := newFixture(t)
-	r := f.connect(t)
-	if err := r.c.Write(context.Background(), websocket.MessageBinary, []byte(`{}`)); err != nil {
-		t.Fatal(err)
-	}
-	r.closed(websocket.StatusUnsupportedData)
-	r = f.connect(t)
-	r.c.Write(context.Background(), websocket.MessageText, []byte(`{"seq":`))
-	r.closed(websocket.StatusPolicyViolation)
 }
 
 // record, one rule per case.
@@ -384,6 +418,7 @@ func TestRecord(t *testing.T) {
 		{"type twice", ok(1, `{"type":"delta","type":"note","turn_id":"tu_1"}`), false, ""},
 		{"turn_id twice", ok(1, `{"type":"note","turn_id":"tu_1","turn_id":"tu_2"}`), false, ""},
 		{"no time", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
+		{"time not storable", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
 	} {
 		e, live, err := record(pod, c.m)
 		switch {
@@ -534,4 +569,135 @@ func TestManyKeysAreLinear(t *testing.T) {
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("400k keys took %v", d)
 	}
+}
+
+// eventually waits for cond, failing after a few seconds.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never: %s", what)
+		}
+	}
+}
+
+func turnMsg(id string) runnerwire.ToRunner {
+	return runnerwire.ToRunner{Type: runnerwire.TypeTurn, TurnID: id, SessionID: "se_1", Input: "x", Model: "m"}
+}
+
+// A connected runner is listed until it goes, and both wake the loop.
+func TestConnected(t *testing.T) {
+	f := newFixture(t)
+	if len(f.gw.Connected()) != 0 {
+		t.Fatal("connected before any runner")
+	}
+	r := f.connect(t)
+	eventually(t, "listed", func() bool { return f.gw.Connected()[pod.Run] == pod.Agent })
+	if f.wakes.Load() < 1 {
+		t.Error("no wake on connect")
+	}
+	w := f.wakes.Load()
+	r.c.Close(websocket.StatusNormalClosure, "")
+	eventually(t, "gone", func() bool { return len(f.gw.Connected()) == 0 })
+	eventually(t, "wake on disconnect", func() bool { return f.wakes.Load() > w })
+}
+
+// Tell writes a state once per connection: the same again writes nothing, a
+// new one is written, and a new connection is told again.
+func TestTell(t *testing.T) {
+	f := newFixture(t)
+	f.gw.Tell(pod.Run, turnMsg("tu_1")) // no runner: nothing, and no block
+	r := f.connect(t)
+	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+	f.gw.Tell(pod.Run, turnMsg("tu_1"))
+	if m, err := r.next(); err != nil || m != turnMsg("tu_1") {
+		t.Fatalf("%+v %v", m, err)
+	}
+	f.gw.Tell(pod.Run, turnMsg("tu_1"))
+	stop := runnerwire.ToRunner{Type: runnerwire.TypeStop, TurnID: "tu_1"}
+	f.gw.Tell(pod.Run, stop)
+	if m, err := r.next(); err != nil || m != stop {
+		t.Fatalf("after the same again: %+v %v", m, err)
+	}
+	// A new connection replaces the old one, which is closed, and has been
+	// told nothing.
+	r2 := f.connect(t)
+	r.closed(websocket.StatusPolicyViolation)
+	eventually(t, "replaced", func() bool {
+		f.gw.mu.Lock()
+		defer f.gw.mu.Unlock()
+		c := f.gw.conns[pod.Run]
+		return c != nil && c.want == (runnerwire.ToRunner{})
+	})
+	f.gw.Tell(pod.Run, stop)
+	if m, err := r2.next(); err != nil || m != stop {
+		t.Fatalf("new connection: %+v %v", m, err)
+	}
+	if len(f.gw.Connected()) != 1 {
+		t.Error("the old connection's end removed the new one")
+	}
+}
+
+// Tell never waits for a runner that does not read.
+func TestTellDoesNotBlock(t *testing.T) {
+	f := newFixture(t)
+	f.connect(t) // never reads
+	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+	start := time.Now()
+	for i := range 10000 {
+		f.gw.Tell(pod.Run, turnMsg(fmt.Sprintf("tu_%d", i)))
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("10000 Tells took %v", d)
+	}
+}
+
+// At each ping the token is read again: once its run has ended, the
+// connection closes.
+// A Tell is never written to the connection of a run that has ended, in
+// the store, whether it ended before the Tell or after the Tell was queued
+// and before its write: the connection closes with nothing on it.
+func TestNoTellAfterTheEnd(t *testing.T) {
+	end := func(t *testing.T, f *fixture) {
+		t.Helper()
+		if err := f.st.EndPodRun(context.Background(), pod.Run, t0.Add(time.Hour), json.RawMessage(`{"pod_run":"pr_9","reason":"replaced"}`)); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Run("ended, then told", func(t *testing.T) {
+		f := newFixture(t)
+		r := f.connect(t)
+		eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+		end(t, f)
+		f.gw.Tell(pod.Run, turnMsg("tu_1"))
+		r.closed(websocket.StatusPolicyViolation)
+	})
+	t.Run("told, then ended before the write", func(t *testing.T) {
+		f := newFixture(t)
+		f.gw.beforeTell = func() { end(t, f) }
+		r := f.connect(t)
+		eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+		f.gw.Tell(pod.Run, turnMsg("tu_1"))
+		r.closed(websocket.StatusPolicyViolation)
+	})
+	t.Run("live: written", func(t *testing.T) {
+		f := newFixture(t)
+		var checks atomic.Int32
+		f.gw.beforeTell = func() { checks.Add(1) }
+		r := f.connect(t)
+		eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+		f.gw.Tell(pod.Run, turnMsg("tu_1"))
+		if m, err := r.next(); err != nil || m != turnMsg("tu_1") || checks.Load() != 1 {
+			t.Fatalf("%+v %v, %d checks", m, err, checks.Load())
+		}
+	})
+}
+
+func TestEndedRunLosesItsConnection(t *testing.T) {
+	f := newFixture(t)
+	f.gw.pingEvery = 20 * time.Millisecond
+	r := f.connect(t)
+	f.ended.Store(true)
+	r.closed(websocket.StatusPolicyViolation)
+	eventually(t, "gone", func() bool { return len(f.gw.Connected()) == 0 })
 }

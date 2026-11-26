@@ -511,6 +511,16 @@ func endRun(ctx context.Context, tx *sql.Tx, agent domain.AgentID, run domain.Po
 	return setTurnState(ctx, tx, *t, to, now)
 }
 
+// LivePodRun is the agent's live pod run; ErrNotFound when it has none.
+func (s *Store) LivePodRun(ctx context.Context, agent domain.AgentID) (domain.PodRunID, error) {
+	var run string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM pod_runs WHERE agent = ? AND ended_at IS NULL`, string(agent)).Scan(&run)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return domain.PodRunID(run), err
+}
+
 // PodRunByTokenHash finds the live run of a live agent that a pod token
 // belongs to. ErrNotFound for an unknown token, an ended run or a deleted
 // agent; the three are not told apart.

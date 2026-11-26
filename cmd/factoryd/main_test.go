@@ -59,7 +59,9 @@ func TestPair(t *testing.T) {
 
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"nope"}, {"pair"}, {"serve", "--db", "x"}, {"pair", "--db", "x", "extra"}, {"pair", "--bogus"},
-		{"serve", "--db", "x", "--api-addr", ":0"}, {"pair", "--db", "x", "--config", "c.json"}} {
+		{"serve", "--db", "x", "--api-addr", ":0"}, {"serve", "--db", "x", "--api-addr", ":0", "--config", "c.json"},
+		{"pair", "--db", "x", "--config", "c.json"}, {"pod-run", "--db", "x"}, {"pod-run", "--db", "x", "--agent", ""},
+		{"pair", "--db", "x", "--agent", "ag_1"}} {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
@@ -71,7 +73,7 @@ func TestUsage(t *testing.T) {
 		var errb bytes.Buffer
 		args := []string{cmd, "--db", db, "--public-url", "https://u:hunter2@f.example/"}
 		if cmd == "serve" {
-			args = append(args, "--api-addr", "127.0.0.1:0", "--config", config(t, goodConfig))
+			args = append(args, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", config(t, goodConfig))
 		}
 		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") || strings.Contains(errb.String(), "hunter2") {
 			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
@@ -110,7 +112,7 @@ func TestUsage(t *testing.T) {
 			path = config(t, c.file)
 		}
 		var errb bytes.Buffer
-		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
+		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
 		if code != 2 || !strings.Contains(errb.String(), "--config: ") || !strings.Contains(errb.String(), c.want) ||
 			strings.Contains(errb.String(), "31415") || strings.Contains(errb.String(), "MAXCHILDREN") {
 			t.Errorf("%s: exit %d, %q", c.file, code, errb.String())
@@ -162,15 +164,20 @@ func TestServe(t *testing.T) {
 	pr, pw := io.Pipe()
 	done := make(chan int)
 	go func() {
-		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--config", cfg}, io.Discard, pw)
+		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", cfg}, io.Discard, pw)
 		pw.Close()
 	}()
-	line, err := bufio.NewReader(pr).ReadString('\n')
-	go io.Copy(io.Discard, pr)
+	lines := bufio.NewReader(pr)
+	line, err := lines.ReadString('\n')
 	addr, ok := strings.CutPrefix(strings.TrimSpace(line), "factoryd: api on ")
 	if err != nil || !ok {
 		t.Fatalf("first line %q, %v", line, err)
 	}
+	line, err = lines.ReadString('\n')
+	if _, ok := strings.CutPrefix(strings.TrimSpace(line), "factoryd: runner port on "); err != nil || !ok {
+		t.Fatalf("second line %q, %v", line, err)
+	}
+	go io.Copy(io.Discard, lines)
 	resp, err := http.Post("http://"+addr+"/api/v1/pair", "application/json", strings.NewReader(`{"code":"ZZZZ-ZZZZ","name":"x"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -221,10 +228,11 @@ func TestServe(t *testing.T) {
 	if st != http.StatusCreated || !strings.Contains(body, `"state":{"type":"queued","reason":""}`) {
 		t.Errorf("send: %d %s", st, body)
 	}
-	if st, again := call("POST", "/api/v1/agents/"+lead.ID+"/turns", p.Token, `{"input":"hi","key":"m1"}`); st != http.StatusOK || again != body {
+	// The loop may have moved the turn on (it waits for a pod) in between.
+	if st, again := call("POST", "/api/v1/agents/"+lead.ID+"/turns", p.Token, `{"input":"hi","key":"m1"}`); st != http.StatusOK || !strings.Contains(again, `"id":"`+tu.ID+`"`) {
 		t.Errorf("resend: %d %s", st, again)
 	}
-	if st, got := call("GET", "/api/v1/turns/"+tu.ID, p.Token, ""); st != http.StatusOK || got != body {
+	if st, got := call("GET", "/api/v1/turns/"+tu.ID, p.Token, ""); st != http.StatusOK || !strings.Contains(got, `"id":"`+tu.ID+`"`) {
 		t.Errorf("get turn: %d %s", st, got)
 	}
 	// Streams: the turn's records from the first, and Follow woken by the
@@ -311,7 +319,7 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 	if _, err := st.Schedule(ctx, time.Now(), func(domain.Snapshot) domain.Plan { return domain.Plan{Dispatch: []domain.TurnID{"tu_1"}} }); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(gateway.New(st, podAuth(svc)))
+	srv := httptest.NewServer(gateway.New(st, podAuth(svc), func() {}))
 	defer srv.Close()
 	dial := func(token string) (*websocket.Conn, error) {
 		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -361,5 +369,59 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 	if c, err := dial(token); err == nil {
 		c.CloseNow()
 		t.Error("the token of an ended run opened the runner port")
+	}
+}
+
+// pod-run starts a run and prints the runner's settings; again, it ends the
+// live run first ("replaced"), whose token then stops working.
+func TestPodRun(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "factory.db")
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}}, nil, nil)
+	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m",
+		Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func() (pr, token string) {
+		t.Helper()
+		var out, errb bytes.Buffer
+		if code := run(ctx, []string{"pod-run", "--db", db, "--agent", string(lead.ID)}, &out, &errb); code != 0 {
+			t.Fatalf("exit %d %s", code, errb.String())
+		}
+		for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			if v, ok := strings.CutPrefix(l, "FACTORY_POD_RUN="); ok {
+				pr = v
+			} else if v, ok := strings.CutPrefix(l, "FACTORY_TOKEN="); ok {
+				token = v
+			} else {
+				t.Errorf("line %q", l)
+			}
+		}
+		if a, r, err := svc.PodOf(ctx, token); err != nil || a != lead.ID || string(r) != pr {
+			t.Fatalf("token: %q %q %v", a, r, err)
+		}
+		return pr, token
+	}
+	run1, token1 := start()
+	run2, _ := start()
+	if run1 == run2 {
+		t.Error("same run")
+	}
+	if _, _, err := svc.PodOf(ctx, token1); err == nil {
+		t.Error("the replaced run's token still works")
+	}
+	evs, _, _ := st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10)
+	if len(evs) != 1 || string(evs[0].Payload) != `{"pod_run":"`+run1+`","reason":"replaced"}` {
+		t.Errorf("pod_stopped %+v", evs)
+	}
+	var errb bytes.Buffer
+	if code := run(ctx, []string{"pod-run", "--db", db, "--agent", "ag_nope"}, io.Discard, &errb); code != 1 {
+		t.Errorf("unknown agent: exit %d %s", code, errb.String())
 	}
 }
