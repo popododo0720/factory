@@ -2,12 +2,15 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -172,14 +175,22 @@ func sql2(t *testing.T, f *fixture) *sql.DB {
 }
 
 // finish ends turn tu from outside the process, as L will from inside: the
-// row done, then its turn_state record.
+// row done and its turn_state record, in one transaction.
 func finish(t *testing.T, db *sql.DB, agent, tu string) {
 	t.Helper()
-	if _, err := db.Exec(`UPDATE turns SET state = 'done', wait_reason = NULL, outcome = 'completed', final_text = 'ok', error = '', ended_at = 9 WHERE id = ?`, tu); err != nil {
+	tx, err := db.Begin()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, ?, 'server', 9, 'turn_state', ?)`,
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE turns SET state = 'done', wait_reason = NULL, outcome = 'completed', final_text = 'ok', error = '', ended_at = 9 WHERE id = ?`, tu); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, ?, 'server', 9, 'turn_state', ?)`,
 		agent, tu, []byte("{\n  \"state\": {\"type\": \"done\"}\n}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -293,6 +304,65 @@ func TestRevokeClosesTheStreams(t *testing.T) {
 	}
 }
 
+// A device revoked while its stream reads gets nothing of that read: the
+// token is checked after the read, before the first record is sent.
+func TestRevokedWhileReading(t *testing.T) {
+	setTimes(t, time.Hour, time.Hour)
+	f, c, _, by, a := streams(t)
+	p, _ := f.svc.NewPairing(ctx, by)
+	phone := c.pair(p.Code, "phone")
+	theirs := c.open("/api/v1/follow", phone.Token)
+	theirs.quiet(30 * time.Millisecond)
+	var once sync.Once
+	hook := func() {
+		once.Do(func() {
+			if err := f.svc.RevokeDevice(ctx, by, domain.DeviceID(phone.Device.ID)); err != nil {
+				t.Error(err)
+			}
+			if _, _, err := f.svc.Send(ctx, by, domain.AgentID(a.ID), domain.CurrentSession{}, "after", ""); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	f.st.beforeEvents.Store(&hook)
+	f.svc.Wake()
+	theirs.ended(time.Second)
+}
+
+// Shutdown ends a stream that is stuck writing, with records still to send:
+// the write fails at once, and no other starts.
+func TestShutdownWhileWriting(t *testing.T) {
+	setTimes(t, time.Hour, time.Hour)
+	f := newFixture(t)
+	srv := httptest.NewUnstartedServer(NewHandler(f.svc, ""))
+	srv.Config.RegisterOnShutdown(f.svc.CloseStreams)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	c := &client{t, srv}
+	first, _ := f.svc.NewLocalPairing(ctx)
+	tok := c.pair(first.Code, "laptop").Token
+	db := sql2(t, f)
+	for range 4 {
+		if _, err := db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', 1, 'big', ?)`,
+			[]byte(`"`+strings.Repeat("x", 8<<20)+`"`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET /api/v1/follow HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nLast-Event-ID: 0\r\n\r\n", tok)
+	time.Sleep(300 * time.Millisecond) // never read: the first big record fills the socket
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := srv.Config.Shutdown(sctx); err != nil {
+		t.Fatalf("shutdown: %v after %s", err, time.Since(start))
+	}
+}
+
 // CloseStreams ends every stream (server shutdown).
 func TestCloseStreams(t *testing.T) {
 	setTimes(t, time.Hour, time.Hour)
@@ -373,8 +443,16 @@ func TestStreamRefusals(t *testing.T) {
 		{"/api/v1/follow?types=", tok, nil, 400, wire.ErrInvalid},
 		{"/api/v1/follow?types=a,,b", tok, nil, 400, wire.ErrInvalid},
 		{"/api/v1/follow?types=a&types=b", tok, nil, 400, wire.ErrInvalid},
+		{"/api/v1/follow?types=a;b", tok, nil, 400, wire.ErrInvalid},
+		{"/api/v1/follow?types=a%zz", tok, nil, 400, wire.ErrInvalid},
+		{"/api/v1/follow?types=" + strings.Repeat("a,", maxTypes) + "a", tok, nil, 400, wire.ErrInvalid},
 	} {
 		s := c.open(c2.path, c2.token, c2.header...)
+		if s.resp.StatusCode == http.StatusOK {
+			t.Errorf("%s %v: opened", c2.path, c2.header)
+			s.resp.Body.Close()
+			continue
+		}
 		failure(t, s.resp, c2.status, c2.code)
 	}
 	failure(t, c.do("POST", "/api/v1/follow", "", bearer(tok)...), http.StatusMethodNotAllowed, wire.ErrInvalid)

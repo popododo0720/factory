@@ -42,6 +42,15 @@ type recorder struct {
 	args [][]byte // every hash, id, name and payload the store was given
 	// duringPair, if set, runs while PairDevice checks the code.
 	duringPair func()
+	// beforeEvents, if set, runs before each EventsAfter reads.
+	beforeEvents atomic.Pointer[func()]
+}
+
+func (r *recorder) EventsAfter(ctx context.Context, after int64, f store.EventFilter, limit int) ([]domain.Event, int64, error) {
+	if h := r.beforeEvents.Load(); h != nil {
+		(*h)()
+	}
+	return r.Store.EventsAfter(ctx, after, f, limit)
 }
 
 func (r *recorder) keep(vs ...[]byte) {

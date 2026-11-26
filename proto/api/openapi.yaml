@@ -277,7 +277,9 @@ paths:
         seconds is closed. Revoking the device closes its streams.
 
         Everything that can fail is answered before the stream opens, as an
-        ErrorResponse.
+        ErrorResponse. What fails after (a read of the database, the
+        device revoked, the server shutting down) closes the stream: come
+        back with Last-Event-ID.
       parameters:
         - name: id
           in: path
@@ -310,7 +312,7 @@ paths:
         - name: types
           in: query
           required: false
-          description: 'Record types, comma-separated ("turn_state,agent_created"). Absent = all. A type no record has matches nothing.'
+          description: 'Record types, comma-separated ("turn_state,agent_created"), at most 32. Absent = all. A type no record has matches nothing. A query that does not parse is 400.'
           schema: { type: string, pattern: '^[^,]+(,[^,]+)*$' }
       responses:
         "200":

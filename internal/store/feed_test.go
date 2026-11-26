@@ -77,6 +77,50 @@ func TestEventsAfterFilter(t *testing.T) {
 	}
 }
 
+// One read is bounded: a page ends at pageBytes of payloads (a larger
+// record alone is a page), and a read by type looks at scanSpan ids at most,
+// next moving to the end of what it looked at.
+func TestEventsAfterBounds(t *testing.T) {
+	s := newStore(t)
+	b, sp := pageBytes, scanSpan
+	pageBytes, scanSpan = 100, 10
+	t.Cleanup(func() { pageBytes, scanSpan = b, sp })
+	put := func(typ string, size int) {
+		if _, err := s.db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', 1, ?, ?)`,
+			typ, []byte(`"`+strings.Repeat("x", size-2)+`"`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a", 60)   // 1
+	put("a", 60)   // 2
+	put("a", 60)   // 3
+	put("a", 300)  // 4
+	put("a", 10)   // 5
+	for range 25 { // 6..30
+		put("b", 2)
+	}
+	put("a", 2) // 31
+	for _, c := range []struct {
+		after int64
+		f     EventFilter
+		want  []int64
+		next  int64
+	}{
+		{0, EventFilter{}, []int64{1, 2}, 2},                                // 120 bytes: the page ends
+		{2, EventFilter{}, []int64{3, 4}, 4},                                // the record past the limit is in
+		{3, EventFilter{}, []int64{4}, 4},                                   // larger than a page: alone
+		{0, EventFilter{Types: []string{"b"}}, []int64{6, 7, 8, 9, 10}, 10}, // 1..10 only
+		{10, EventFilter{Types: []string{"b"}}, []int64{11, 12, 13, 14, 15, 16, 17, 18, 19, 20}, 20},
+		{20, EventFilter{Types: []string{"a"}}, nil, 30},
+		{30, EventFilter{Types: []string{"a"}}, []int64{31}, 31},
+	} {
+		evs, next, err := s.EventsAfter(ctx, c.after, c.f, 32)
+		if err != nil || !slices.Equal(ids(evs), c.want) || next != c.next {
+			t.Errorf("after %d %+v: %v next %d, %v; want %v next %d", c.after, c.f, ids(evs), next, err, c.want, c.next)
+		}
+	}
+}
+
 // The AfterCommit function runs once per commit of a write, after the data
 // is visible, and not for a step that wrote nothing.
 func TestAfterCommit(t *testing.T) {

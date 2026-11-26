@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,8 +23,8 @@ import (
 // keepalive, its end, or the server's.
 
 const (
-	// recordPage is how many records one read returns. Small: a payload may
-	// be up to 16 MiB.
+	// recordPage is how many records one read returns at most (the store
+	// also ends a page at 1 MiB of payloads).
 	recordPage = 32
 	// writeWithin: a stream that cannot write one event in this time is
 	// closed. Its client comes back with Last-Event-ID.
@@ -39,15 +40,23 @@ var (
 	keepAliveEvery = 15 * time.Second
 )
 
-// feed is what wakes and ends the streams of a Service.
+// maxTypes is how many names ?types may hold: each is one bound value of
+// the store's read.
+const maxTypes = 32
+
+// feed is what wakes and ends the streams of a Service. closed is done once
+// the server shuts down.
 type feed struct {
 	mu      sync.Mutex
 	changed chan struct{}
-	once    sync.Once
-	closing chan struct{}
+	closed  context.Context
+	close   context.CancelFunc
 }
 
-func newFeed() feed { return feed{changed: make(chan struct{}), closing: make(chan struct{})} }
+func newFeed() feed {
+	ctx, cancel := context.WithCancel(context.Background())
+	return feed{changed: make(chan struct{}), closed: ctx, close: cancel}
+}
 
 // Changed returns a channel that is closed at the next Wake. A stream takes
 // it BEFORE it reads, so that a commit between the read and the wait is not
@@ -70,7 +79,7 @@ func (s *Service) Wake() {
 // CloseStreams ends every open stream: the server is shutting down
 // (http.Server.RegisterOnShutdown). Shutdown does not wait for a stream to
 // end on its own. Safe to call more than once.
-func (s *Service) CloseStreams() { s.feed.once.Do(func() { close(s.feed.closing) }) }
+func (s *Service) CloseStreams() { s.feed.close() }
 
 // RecordQuery asks for the records after After that the caller may see.
 type RecordQuery struct {
@@ -133,7 +142,12 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 		writeError(w, r, err)
 		return
 	}
-	ctx := r.Context()
+	// The stream ends with the request or the server, whatever it is doing:
+	// a write in progress fails at once (its deadline is moved to now), and
+	// no read or write starts after.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(h.svc.feed.closed, cancel)()
 	q := RecordQuery{Turn: turn}
 	if turn == "" {
 		types, err := typesFrom(r)
@@ -163,6 +177,9 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 		}
 	}
 	rc := http.NewResponseController(w)
+	// Stopped before the handler returns: the connection may serve another
+	// request.
+	defer context.AfterFunc(ctx, func() { rc.SetWriteDeadline(time.Now()) })()
 	hd := w.Header()
 	hd.Set("Content-Type", "text/event-stream")
 	hd.Set("Cache-Control", "no-store")
@@ -170,6 +187,9 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 	w.WriteHeader(http.StatusOK)
 	send := func(text string) bool {
 		rc.SetWriteDeadline(time.Now().Add(writeWithin))
+		if ctx.Err() != nil { // after: an end from now on moves the deadline back
+			return false
+		}
 		if _, err := fmt.Fprint(w, text); err != nil {
 			return false
 		}
@@ -181,14 +201,17 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 	token := bearerToken(r)
 	keepAlive := time.NewTimer(keepAliveEvery)
 	defer keepAlive.Stop()
+	// A revoked device's streams close: RevokeDevice's commit wakes every
+	// stream, and each checks its token again, AFTER it read and before it
+	// sends: what it read was committed before the token was still good.
+	// While it sends, a wake has it check again before the next record.
+	authorized := func() bool {
+		_, err := h.svc.Authenticate(ctx, token)
+		return err == nil
+	}
 	for {
 		changed := h.svc.Changed() // 1. before reading
-		// A revoked device's streams close: RevokeDevice's commit wakes
-		// every stream, and each checks its token again.
-		if _, err := h.svc.Authenticate(ctx, token); err != nil {
-			return
-		}
-		done := false // 2. before reading: Done before the read, and nothing read, is all
+		done := false              // 2. before reading: Done before the read, and nothing read, is all
 		if turn != "" {
 			t, err := h.svc.Turn(ctx, by, turn)
 			if err != nil {
@@ -197,10 +220,18 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 			_, done = t.State.(domain.Done)
 		}
 		evs, next, err := h.svc.Records(ctx, by, RecordQuery{After: cur, Turn: q.Turn, Types: q.Types}) // 3.
-		if err != nil {
+		if err != nil || !authorized() {                                                                // 4. after reading
 			return
 		}
 		for _, e := range evs {
+			select {
+			case <-changed:
+				changed = h.svc.Changed()
+				if !authorized() {
+					return
+				}
+			default:
+			}
 			if !send(sseRecord(e)) {
 				return
 			}
@@ -229,9 +260,6 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 			}
 			keepAlive.Reset(keepAliveEvery)
 		case <-ctx.Done():
-			poll.Stop()
-			return
-		case <-h.svc.feed.closing:
 			poll.Stop()
 			return
 		}
@@ -266,10 +294,15 @@ func lastEventID(r *http.Request) (id int64, set bool, err error) {
 	return id, true, nil
 }
 
-// typesFrom reads ?types=a,b: absent is every type; present, a list of
-// names that are not empty. A name no record has matches nothing.
+// typesFrom reads ?types=a,b: absent is every type; present, a list of up
+// to maxTypes names that are not empty. A name no record has matches
+// nothing. A query that does not parse is refused, not read in part.
 func typesFrom(r *http.Request) ([]string, error) {
-	vs, ok := r.URL.Query()["types"]
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, invalid("query: does not parse")
+	}
+	vs, ok := query["types"]
 	if !ok {
 		return nil, nil
 	}
@@ -277,6 +310,9 @@ func typesFrom(r *http.Request) ([]string, error) {
 		return nil, invalid("types: once, as a,b")
 	}
 	types := strings.Split(vs[0], ",")
+	if len(types) > maxTypes {
+		return nil, invalid(fmt.Sprintf("types: at most %d", maxTypes))
+	}
 	for _, t := range types {
 		if t == "" {
 			return nil, invalid("types: names separated by commas, none empty")

@@ -340,11 +340,22 @@ type EventFilter struct {
 	Types []string      // empty = all
 }
 
+// One EventsAfter reads at most this much, so that it holds the store's
+// only connection, and memory, for a bounded time: a page ends after the
+// record that brings its payloads to pageBytes (one record alone may be
+// larger), and a read by type, which no index serves, looks at no more than
+// scanSpan ids. Variables so tests can shorten them.
+var (
+	pageBytes       = 1 << 20
+	scanSpan  int64 = 4096
+)
+
 // EventsAfter returns up to limit records with an id above afterID that pass
 // f, in id order, and next, the id to read after the next time: the last one
-// returned when there are limit of them, else the newest id that existed
-// when it ran (never below afterID). So a reader whose filter lets little
-// through does not scan the same rows again.
+// returned when the page is full (limit records, or pageBytes), else the
+// highest id it looked at (never below afterID). So a reader whose filter
+// lets little through does not scan the same rows again, and comes back for
+// more when next moved.
 //
 // Resuming by id loses nothing: SQLite has one writer at a time from its
 // first write to its commit, and ids only grow, so no record becomes visible
@@ -356,14 +367,20 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&hi); err != nil {
 		return nil, 0, err
 	}
+	if len(f.Types) > 0 && hi-afterID > scanSpan {
+		hi = afterID + scanSpan
+	}
 	q, args := eventsAfter(afterID, hi, f, limit)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
-	var out []domain.Event
-	for rows.Next() {
+	var (
+		out  []domain.Event
+		size int
+	)
+	for size < pageBytes && rows.Next() {
 		var (
 			e                           domain.Event
 			agent, turn, source, podRun string
@@ -376,12 +393,13 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 		e.Agent, e.Turn, e.Source, e.PodRun = domain.AgentID(agent), domain.TurnID(turn), domain.EventSource(source), domain.PodRunID(podRun)
 		e.At, e.Payload = time.Unix(0, at).UTC(), payload
 		out = append(out, e)
+		size += len(payload)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
 	next := max(afterID, hi)
-	if len(out) == limit && limit > 0 {
+	if len(out) > 0 && (len(out) == limit || size >= pageBytes) {
 		next = out[len(out)-1].ID
 	}
 	return out, next, nil
