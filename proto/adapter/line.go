@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Single-line rules: one line on its own, without the turn around it.
@@ -86,6 +87,16 @@ func parseLine(raw []byte) (ev Event, readable bool, vs []Violation) {
 		add(RuleLineJSON, "not one JSON object per line: %s", clip(string(raw)))
 		return Event{}, false, vs
 	}
+	// encoding/json reads both quietly: bad bytes as U+FFFD, a key twice as
+	// its last value. Two readers of the line could then see two lines.
+	if !utf8.Valid(raw) {
+		add(RuleLineJSON, "line is not valid UTF-8: %s", clip(strings.ToValidUTF8(string(raw), "\uFFFD")))
+		return Event{}, false, vs
+	}
+	if k := twiceKey(raw); k != "" {
+		add(RuleLineJSON, "key %q twice in one line: %s", k, clip(string(raw)))
+		return Event{}, false, vs
+	}
 	var typ string
 	if t, has := fields["type"]; !has || json.Unmarshal(t, &typ) != nil || typ == "" {
 		add(RuleEventType, "line has no string \"type\": %s", clip(string(raw)))
@@ -137,6 +148,46 @@ func parseLine(raw []byte) (ev Event, readable bool, vs []Violation) {
 		}
 	}
 	return ev, true, vs
+}
+
+// CheckLine checks one stdout line, without its newline, against every rule
+// that needs no other line (SPEC.md sections 2 and 4): no violation means the
+// line is valid on its own, and ev is what it says. Nested JSON in args and
+// result is not looked into. The runner checks each line with it before the
+// line gets a seq.
+func CheckLine(raw []byte) (ev Event, vs []Violation) {
+	if len(raw) > MaxLineBytes {
+		return Event{}, []Violation{{Rule: RuleLineJSON, Detail: fmt.Sprintf("line longer than %d bytes: %s", MaxLineBytes, clip(string(raw[:200])))}}
+	}
+	ev, _, vs = parseLine(raw)
+	if len(vs) > 0 {
+		return Event{}, vs
+	}
+	return ev, nil
+}
+
+// twiceKey returns a key that the object raw (valid JSON) names twice at its
+// top level, or "".
+func twiceKey(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.Token() // {
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		k, _ := tok.(string)
+		if seen[k] {
+			return k
+		}
+		seen[k] = true
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // checkValue returns why v is not a valid value of kind k, or "".

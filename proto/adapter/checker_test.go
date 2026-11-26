@@ -141,6 +141,11 @@ func TestSchemaAndCheckerAgreeOnLines(t *testing.T) {
 		{`{"type":"turn_end","turn_id":"t"}`, false, false},
 		{`{"type":"wat","turn_id":"t"}`, false, false},
 		{`{"turn_id":"t"}`, false, false},
+		{`{"type":"step_start","turn_id":"t","step":1,"step":1}`, false, true},
+		{`{"type":"step_start","type":"note","turn_id":"t","step":1}`, false, false},
+		{`{"type":"tool_end","turn_id":"t","call_id":"c","result":{"a":1,"a":2}}`, true, false}, // args and result are not looked into
+		{"{\"type\":\"note\",\"turn_id\":\"t\",\"kind\":\"retry\",\"detail\":\"\xff\"}", false, true},
+		{`{"type":"note","turn_id":"t","kind":"retry","detail":"\ud83d"}`, true, false}, // JSON.stringify of a string cut inside a pair
 		{`[1]`, false, false},
 		{`not json`, false, false},
 	} {
@@ -196,5 +201,20 @@ func TestAdapterEnv(t *testing.T) {
 	}
 	if _, err := adapterEnv(nil, own, []string{"factory_session_dir=/x"}, false); err != nil {
 		t.Errorf("case-sensitive OS: lower-case name is another variable, got %v", err)
+	}
+}
+
+// CheckLine is parseLine plus the length a reader enforces.
+func TestCheckLine(t *testing.T) {
+	ev, vs := CheckLine([]byte(`{"type":"step_start","turn_id":"t","step":2}`))
+	if len(vs) != 0 || ev.Type != EvStepStart || ev.Step != 2 {
+		t.Fatalf("valid line: %+v %v", ev, vs)
+	}
+	if _, vs := CheckLine([]byte(`{"type":"step_start","turn_id":"t","step":1,"step":1}`)); len(vs) != 1 || vs[0].Rule != RuleLineJSON {
+		t.Fatalf("key twice: %v", vs)
+	}
+	long := `{"type":"note","turn_id":"t","kind":"retry","detail":"` + strings.Repeat("x", MaxLineBytes) + `"}`
+	if _, vs := CheckLine([]byte(long)); len(vs) != 1 || vs[0].Rule != RuleLineJSON || !strings.Contains(vs[0].Detail, "longer than") {
+		t.Fatalf("long line: %v", vs)
 	}
 }
