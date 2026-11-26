@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -329,38 +330,84 @@ func TestRevokedWhileReading(t *testing.T) {
 	theirs.ended(time.Second)
 }
 
-// Shutdown ends a stream that is stuck writing, with records still to send:
-// the write fails at once, and no other starts.
-func TestShutdownWhileWriting(t *testing.T) {
+// Shutdown ends a stream that is stuck writing records its client does not
+// read: the write fails at once, and no other starts. A GET that declares a
+// body that never comes is refused at once, not waited for.
+func TestShutdownWhileStuck(t *testing.T) {
 	setTimes(t, time.Hour, time.Hour)
-	f := newFixture(t)
-	srv := httptest.NewUnstartedServer(NewHandler(f.svc, ""))
-	srv.Config.RegisterOnShutdown(f.svc.CloseStreams)
-	srv.Start()
-	t.Cleanup(srv.Close)
-	c := &client{t, srv}
-	first, _ := f.svc.NewLocalPairing(ctx)
-	tok := c.pair(first.Code, "laptop").Token
-	db := sql2(t, f)
-	for range 4 {
-		if _, err := db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', 1, 'big', ?)`,
-			[]byte(`"`+strings.Repeat("x", 8<<20)+`"`)); err != nil {
-			t.Fatal(err)
-		}
+	for _, c := range []struct{ name, header string }{
+		{"not read", "Last-Event-ID: 0\r\n"},
+		{"body never comes", "Content-Length: 10\r\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t)
+			srv := httptest.NewUnstartedServer(NewHandler(f.svc, ""))
+			srv.Config.ReadTimeout = time.Minute // as factoryd
+			srv.Config.RegisterOnShutdown(f.svc.CloseStreams)
+			srv.Start()
+			t.Cleanup(srv.Close)
+			cl := &client{t, srv}
+			first, _ := f.svc.NewLocalPairing(ctx)
+			tok := cl.pair(first.Code, "laptop").Token
+			db := sql2(t, f)
+			for range 4 {
+				if _, err := db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', 1, 'big', ?)`,
+					[]byte(`"`+strings.Repeat("x", 8<<20)+`"`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			fmt.Fprintf(conn, "GET /api/v1/follow HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n%s\r\n", tok, c.header)
+			if c.name == "body never comes" {
+				conn.SetReadDeadline(time.Now().Add(time.Second))
+				if l, _ := bufio.NewReader(conn).ReadString('\n'); l != "HTTP/1.1 400 Bad Request\r\n" {
+					t.Errorf("answer %q", l)
+				}
+			}
+			time.Sleep(300 * time.Millisecond) // never read: stuck
+			sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			if err := srv.Config.Shutdown(sctx); err != nil {
+				t.Fatalf("shutdown: %v after %s", err, time.Since(start))
+			}
+		})
 	}
-	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
+}
+
+// afterFunc's stop returns only once f, if it started, has returned.
+func TestAfterFuncStopWaits(t *testing.T) {
+	c, cancel := context.WithCancel(context.Background())
+	started, release := make(chan struct{}), make(chan struct{})
+	var ran atomic.Bool
+	stop := afterFunc(c, func() {
+		close(started)
+		<-release
+		ran.Store(true)
+	})
+	cancel()
+	<-started
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while f runs")
+	case <-time.After(50 * time.Millisecond):
 	}
-	defer conn.Close()
-	fmt.Fprintf(conn, "GET /api/v1/follow HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nLast-Event-ID: 0\r\n\r\n", tok)
-	time.Sleep(300 * time.Millisecond) // never read: the first big record fills the socket
-	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	if err := srv.Config.Shutdown(sctx); err != nil {
-		t.Fatalf("shutdown: %v after %s", err, time.Since(start))
+	close(release)
+	<-stopped
+	if !ran.Load() {
+		t.Error("f did not finish")
 	}
+	// Stopped first: f never runs.
+	c2, cancel2 := context.WithCancel(context.Background())
+	afterFunc(c2, func() { t.Error("ran after stop") })()
+	cancel2()
+	time.Sleep(20 * time.Millisecond)
 }
 
 // CloseStreams ends every stream (server shutdown).

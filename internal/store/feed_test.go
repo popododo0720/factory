@@ -91,9 +91,9 @@ func TestEventsAfterBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put("a", 60)   // 1
-	put("a", 60)   // 2
-	put("a", 60)   // 3
+	put("a", 40)   // 1
+	put("a", 40)   // 2
+	put("a", 40)   // 3
 	put("a", 300)  // 4
 	put("a", 10)   // 5
 	for range 25 { // 6..30
@@ -106,8 +106,8 @@ func TestEventsAfterBounds(t *testing.T) {
 		want  []int64
 		next  int64
 	}{
-		{0, EventFilter{}, []int64{1, 2}, 2},                                // 120 bytes: the page ends
-		{2, EventFilter{}, []int64{3, 4}, 4},                                // the record past the limit is in
+		{0, EventFilter{}, []int64{1, 2}, 2},                                // 3 would make 120 bytes: the next page
+		{2, EventFilter{}, []int64{3}, 3},                                   // 4 would make 340
 		{3, EventFilter{}, []int64{4}, 4},                                   // larger than a page: alone
 		{0, EventFilter{Types: []string{"b"}}, []int64{6, 7, 8, 9, 10}, 10}, // 1..10 only
 		{10, EventFilter{Types: []string{"b"}}, []int64{11, 12, 13, 14, 15, 16, 17, 18, 19, 20}, 20},

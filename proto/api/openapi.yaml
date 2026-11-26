@@ -279,7 +279,8 @@ paths:
         Everything that can fail is answered before the stream opens, as an
         ErrorResponse. What fails after (a read of the database, the
         device revoked, the server shutting down) closes the stream: come
-        back with Last-Event-ID.
+        back with Last-Event-ID. A request that declares a body is 400, and
+        the connection closes.
       parameters:
         - name: id
           in: path

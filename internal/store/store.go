@@ -341,9 +341,9 @@ type EventFilter struct {
 }
 
 // One EventsAfter reads at most this much, so that it holds the store's
-// only connection, and memory, for a bounded time: a page ends after the
-// record that brings its payloads to pageBytes (one record alone may be
-// larger), and a read by type, which no index serves, looks at no more than
+// only connection, and memory, for a bounded time: a page ends before the
+// record that would bring its payloads over pageBytes (a larger record is a
+// page alone, the next time), and a read by type, which no index serves, looks at no more than
 // scanSpan ids. Variables so tests can shorten them.
 var (
 	pageBytes       = 1 << 20
@@ -379,8 +379,9 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	var (
 		out  []domain.Event
 		size int
+		full bool
 	)
-	for size < pageBytes && rows.Next() {
+	for !full && rows.Next() {
 		var (
 			e                           domain.Event
 			agent, turn, source, podRun string
@@ -392,14 +393,19 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 		}
 		e.Agent, e.Turn, e.Source, e.PodRun = domain.AgentID(agent), domain.TurnID(turn), domain.EventSource(source), domain.PodRunID(podRun)
 		e.At, e.Payload = time.Unix(0, at).UTC(), payload
+		if len(out) > 0 && size+len(payload) > pageBytes {
+			full = true // e is the first of the next page
+			break
+		}
 		out = append(out, e)
 		size += len(payload)
+		full = len(out) == limit
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
 	next := max(afterID, hi)
-	if len(out) > 0 && (len(out) == limit || size >= pageBytes) {
+	if full {
 		next = out[len(out)-1].ID
 	}
 	return out, next, nil

@@ -134,6 +134,17 @@ func (h *handler) follow(w http.ResponseWriter, r *http.Request) { h.stream(w, r
 // stream is the one handler of both. Everything that can fail is checked
 // before the first byte, and answered as an ErrorResponse.
 func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.TurnID) {
+	// A GET has no body. One that declares a body is refused without
+	// waiting for it: the server would read it, to reuse the connection,
+	// before it answers, where neither the stream's end nor the server's
+	// shutdown would stop it. So the read fails at once and the connection
+	// closes.
+	if r.ContentLength != 0 {
+		http.NewResponseController(w).SetReadDeadline(time.Now())
+		w.Header().Set("Connection", "close")
+		writeError(w, r, invalid("a stream request has no body"))
+		return
+	}
 	by, ok := h.principal(w, r)
 	if !ok {
 		return
@@ -177,9 +188,9 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 		}
 	}
 	rc := http.NewResponseController(w)
-	// Stopped before the handler returns: the connection may serve another
-	// request.
-	defer context.AfterFunc(ctx, func() { rc.SetWriteDeadline(time.Now()) })()
+	// Stopped, and waited for, before the handler returns: the connection
+	// may serve another request.
+	defer afterFunc(ctx, func() { rc.SetWriteDeadline(time.Now()) })()
 	hd := w.Header()
 	hd.Set("Content-Type", "text/event-stream")
 	hd.Set("Cache-Control", "no-store")
@@ -264,6 +275,21 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 			return
 		}
 		poll.Stop()
+	}
+}
+
+// afterFunc is context.AfterFunc whose stop also waits for f when f has
+// started: after stop, f is not running and never will.
+func afterFunc(ctx context.Context, f func()) (stop func()) {
+	done := make(chan struct{})
+	stopF := context.AfterFunc(ctx, func() {
+		defer close(done)
+		f()
+	})
+	return func() {
+		if !stopF() {
+			<-done
+		}
 	}
 }
 
