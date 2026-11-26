@@ -70,7 +70,7 @@ func (s *Store) AddPairingCode(ctx context.Context, codeHash []byte, expiresAt t
 		codeHash, nanos(expiresAt), nullable(string(issuedBy))); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(tx)
 }
 
 // PairDevice uses up a pairing code and adds the device with its token hash,
@@ -113,7 +113,7 @@ func (s *Store) PairDevice(ctx context.Context, codeHash []byte, now time.Time, 
 	}
 	if expires <= nanos(now) {
 		// Used up even though expired: commit the delete, then refuse.
-		if err := tx.Commit(); err != nil {
+		if err := s.commit(tx); err != nil {
 			return err
 		}
 		return ErrCodeInvalid
@@ -129,7 +129,7 @@ func (s *Store) PairDevice(ctx context.Context, codeHash []byte, now time.Time, 
 	if err := insertServerRecord(ctx, tx, "", domain.ServerDevicePaired, now, p); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(tx)
 }
 
 // DeviceByTokenHash returns the device a token belongs to, revoked or not;
@@ -194,7 +194,7 @@ func (s *Store) RevokeDevice(ctx context.Context, id domain.DeviceID, now time.T
 	if err := insertServerRecord(ctx, tx, "", domain.ServerDeviceRevoked, now, payload); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(tx)
 }
 
 // insertServerRecord writes one server record (SourceServer) of no turn;

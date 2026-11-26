@@ -17,7 +17,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"factory/internal/domain"
-	"factory/proto/adapter"
 )
 
 // ---- Config: what the Helm chart values own ------------------------------------
@@ -175,8 +174,8 @@ type Service interface {
 	// Send creates a turn and returns at once. Refused for OneTask targets.
 	// key is chosen by the caller: a repeat with the same key from the same
 	// caller returns the first turn instead of making a second one (a phone
-	// retries on a bad network). "" = no check.
-	Send(ctx context.Context, by domain.Principal, to domain.AgentID, session domain.SessionRef, input string, key string) (domain.Turn, error)
+	// retries on a bad network). "" = no check. created is false for a repeat.
+	Send(ctx context.Context, by domain.Principal, to domain.AgentID, session domain.SessionRef, input string, key string) (t domain.Turn, created bool, err error)
 	ListSessions(ctx context.Context, by domain.Principal, agent domain.AgentID) ([]domain.Session, error)
 	// ListTurns is the chat history of one session, newest first, `limit` turns
 	// older than `before` ("" = from the newest). Input and final text only;
@@ -206,16 +205,19 @@ type Service interface {
 	// its request is approved, denied or cancelled.
 	WaitApproval(ctx context.Context, by domain.Principal, id domain.ApprovalID) (domain.Approval, *domain.Agent, error)
 
-	// Records
-	// Follow is how a client stays current without polling: every durable
-	// record the caller may see (domain.CanSeeRecord), across all agents, after
-	// q.AfterID, then live. No deltas. One per connected client. The client
-	// opens it with FromNow, then reads the lists, then treats each record as
-	// "this changed, read it again"; after a drop it passes the last id it saw.
-	Follow(ctx context.Context, by domain.Principal, q FollowQuery) (<-chan domain.Event, error)
-	// Stream replays durable records after `afterID`, then follows live,
-	// including deltas. Closing ctx ends it. For the one turn on screen.
-	Stream(ctx context.Context, by domain.Principal, turn domain.TurnID, afterID int64) (<-chan StreamItem, error)
+	// Records (Shared 2026-11-26-send-stream). No record is held in memory:
+	// a stream (HTTP SSE: one turn's, or Follow, every agent's) keeps one
+	// cursor and reads the database after it.
+	// Records is one page after q.After that the caller may see
+	// (domain.CanSeeRecord), in id order, and next, where to read on.
+	Records(ctx context.Context, by domain.Principal, q RecordQuery) ([]domain.Event, int64, error)
+	// LastRecord is the newest id: where a Follow without Last-Event-ID starts.
+	// The client opens Follow, then reads the lists, then treats each record
+	// as "this changed, read it again"; after a drop it passes the last id.
+	LastRecord(ctx context.Context, by domain.Principal) (int64, error)
+	// Changed is closed at the next commit (Store.AfterCommit): a hint, so a
+	// stream takes it before it reads and also reads again on a timer.
+	Changed() <-chan struct{}
 	// Trajectory is one turn in one call: its rows, time split, usage total and
 	// the turns it sent to other agents. Works for a deleted agent's turn.
 	Trajectory(ctx context.Context, by domain.Principal, turn domain.TurnID) (TurnDetail, error)
@@ -253,12 +255,11 @@ type Pairing struct {
 	Link      string    // PublicURL + code in one string, for a QR code
 }
 
-type FollowQuery struct {
-	AfterID int64    // FromNow = start at the live edge
-	Types   []string // empty = all; a list screen leaves out step and tool records
+type RecordQuery struct {
+	After int64
+	Turn  domain.TurnID // "" = every agent's (Follow); set = that turn's (Stream)
+	Types []string      // empty = all; a list screen leaves out step and tool records
 }
-
-const FromNow int64 = -1
 
 // SpawnResult is closed: the agent exists, or the request waits for approval.
 type SpawnResult interface{ isSpawnResult() }
@@ -338,11 +339,6 @@ type AgentPatch struct {
 	Name, Model, Instructions *string
 }
 
-type StreamItem struct {
-	ID    int64 // 0 for live-only deltas
-	Event adapter.Event
-}
-
 // ---- Store (SQLite) ------------------------------------------------------------
 
 // Store is the single source of truth for agents, sessions, turns, logins,
@@ -357,6 +353,9 @@ type Store interface {
 	// (agent, pod run, seq), so a runner may replay after a reconnect. It also
 	// writes the SourceDerived records that follow from them (context_change).
 	AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error)
+	// AfterCommit sets the function called after every commit of a write
+	// (Service.Wake): what wakes the streams.
+	AfterCommit(f func())
 	// … plain CRUD for agents, sessions, turns, logins, approvals omitted from the sketch.
 }
 

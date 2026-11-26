@@ -63,6 +63,9 @@ type Store interface {
 	CreateTurn(ctx context.Context, now time.Time, n store.NewTurn,
 		prepare func(target domain.Agent, t domain.Turn) (json.RawMessage, error)) (domain.Turn, bool, error)
 	Turn(ctx context.Context, id domain.TurnID) (domain.Turn, error)
+
+	EventsAfter(ctx context.Context, afterID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
+	LastEventID(ctx context.Context) (int64, error)
 }
 
 var _ Store = (*store.Store)(nil)
@@ -90,6 +93,8 @@ type Service struct {
 	randMu sync.Mutex // the injected reader need not be safe for concurrent use
 	rand   io.Reader
 
+	feed feed // wakes and ends the streams
+
 	mu          sync.Mutex // serializes Pair, so the wrong-code count is exact
 	wrong       int
 	lockedUntil time.Time
@@ -106,7 +111,7 @@ func New(st Store, rules Rules, now func() time.Time, rnd io.Reader) *Service {
 	if rnd == nil {
 		rnd = rand.Reader
 	}
-	return &Service{st: st, rules: rules, now: func() time.Time { return now().UTC().Round(0) }, rand: rnd}
+	return &Service{st: st, rules: rules, feed: newFeed(), now: func() time.Time { return now().UTC().Round(0) }, rand: rnd}
 }
 
 // Pairing is shown once to the human who asked for it.

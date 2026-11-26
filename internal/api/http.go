@@ -46,6 +46,8 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/agents/{id}", h.method(http.MethodGet, h.getAgent))
 	mux.HandleFunc("/api/v1/agents/{id}/turns", h.method(http.MethodPost, h.send))
 	mux.HandleFunc("/api/v1/turns/{id}", h.method(http.MethodGet, h.getTurn))
+	mux.HandleFunc("/api/v1/turns/{id}/stream", h.method(http.MethodGet, h.streamTurn))
+	mux.HandleFunc("/api/v1/follow", h.method(http.MethodGet, h.follow))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
 	})
@@ -54,7 +56,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 		w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -95,11 +97,7 @@ func (h *handler) methods(fs map[string]http.HandlerFunc) http.HandlerFunc {
 // principal authenticates the request from its Authorization header, the
 // only place a token is read from.
 func (h *handler) principal(w http.ResponseWriter, r *http.Request) (domain.Principal, bool) {
-	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !strings.EqualFold(scheme, "Bearer") {
-		token = ""
-	}
-	p, err := h.svc.Authenticate(r.Context(), token)
+	p, err := h.svc.Authenticate(r.Context(), bearerToken(r))
 	if err != nil {
 		writeError(w, r, err)
 		return domain.Principal{}, false

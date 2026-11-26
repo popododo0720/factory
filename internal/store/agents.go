@@ -285,7 +285,7 @@ func (s *Store) Spawn(ctx context.Context, now time.Time, on domain.AgentID,
 	default:
 		return nil, fmt.Errorf("store: Spawn stores an allowed or a refused spawn, not %T", d)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commit(tx); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -426,7 +426,7 @@ func (s *Store) StartPodRun(ctx context.Context, agent domain.AgentID, run domai
 	if err := insertServerRecord(ctx, tx, agent, domain.ServerPodStarted, now, payload); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(tx)
 }
 
 // EndPodRun ends a run at now, in one transaction with its pod_stopped
@@ -458,7 +458,7 @@ func (s *Store) EndPodRun(ctx context.Context, run domain.PodRunID, now time.Tim
 	if err := insertServerRecord(ctx, tx, domain.AgentID(agent), domain.ServerPodStopped, now, payload); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.commit(tx)
 }
 
 // PodRunByTokenHash finds the live run of a live agent that a pod token

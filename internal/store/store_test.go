@@ -43,7 +43,7 @@ func recs(from, to int64) []domain.Event {
 
 func all(t *testing.T, s *Store) []domain.Event {
 	t.Helper()
-	evs, err := s.EventsAfter(context.Background(), 0, 1<<20)
+	evs, _, err := s.EventsAfter(context.Background(), 0, EventFilter{}, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestAdapterRecordsRoundTrip(t *testing.T) {
 	if key, ok := e.ReplayKey(); !ok || key != (domain.ReplayKey{Agent: "ag_1", PodRun: "run_1", Seq: 2}) {
 		t.Errorf("replay key %+v %v", key, ok)
 	}
-	if after, _ := s.EventsAfter(context.Background(), evs[0].ID, 10); len(after) != 1 || after[0].ID != e.ID {
+	if after, _, _ := s.EventsAfter(context.Background(), evs[0].ID, EventFilter{}, 10); len(after) != 1 || after[0].ID != e.ID {
 		t.Errorf("EventsAfter(first id) = %+v", after)
 	}
 }
