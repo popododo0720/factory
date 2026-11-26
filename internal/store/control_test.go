@@ -180,6 +180,19 @@ func TestScheduleRefusesAPlan(t *testing.T) {
 	}
 }
 
+// A Requeue to the reason the turn already has writes nothing.
+func TestRequeueToTheSameReason(t *testing.T) {
+	s := world(t)
+	wait := func(domain.Snapshot) domain.Plan {
+		return domain.Plan{Requeue: map[domain.TurnID]domain.WaitReason{"tu_3": domain.WaitPod}}
+	}
+	s.Schedule(ctx, t0, wait)
+	before := len(all(t, s))
+	if _, err := s.Schedule(ctx, t0, wait); err != nil || len(all(t, s)) != before {
+		t.Errorf("%v, %d records", err, len(all(t, s))-before)
+	}
+}
+
 // FailTurns ends a queued turn Failed with the reason, at now.
 func TestScheduleFails(t *testing.T) {
 	s := world(t)
