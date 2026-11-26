@@ -20,7 +20,8 @@ import (
 
 	"github.com/popododo0720/factory/internal/domain"
 
-	_ "modernc.org/sqlite" // pure Go: no cgo, so the server cross-compiles
+	"modernc.org/sqlite" // pure Go: no cgo, so the server cross-compiles
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Store is an open database. It is safe for concurrent use.
@@ -60,8 +61,9 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 	BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 `
 
-// pragmas apply to every connection.
-const pragmas = "_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+// pragmas apply to every connection. The journal mode is not among them: it
+// is kept in the file, and setWAL sets it once.
+const pragmas = "_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)&_pragma=foreign_keys(1)&_txlock=immediate"
 
 // fileURI makes path an SQLite file URI, with '#', '?' and '%' escaped so they
 // stay part of the file name. The directory is resolved the way the OS
@@ -102,11 +104,120 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// One connection: SQLite has one writer anyway, and this keeps every
 	// read-then-write in AppendAdapterEvents free of races.
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(ctx, schema+devicesSchema+agentsSchema); err != nil {
+	// Refuse a database this binary cannot migrate before anything is
+	// written to it: setting WAL changes the file.
+	if err := checkVersion(ctx, db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("store: create schema: %w", err)
+		return nil, err
+	}
+	if err := setWAL(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: set WAL mode: %w", err)
+	}
+	if err := migrate(ctx, db); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return &Store{db: db}, nil
+}
+
+// setWAL puts the database in WAL mode. Two processes that open a new file
+// at once (serve, and pair beside it) both try to switch it, and SQLite
+// answers that with SQLITE_BUSY without waiting for busy_timeout; so a busy
+// answer is tried again, for as long as busy_timeout would wait.
+func setWAL(ctx context.Context, db *sql.DB) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var mode string
+		err := db.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&mode)
+		var se *sqlite.Error
+		switch {
+		case err == nil && mode != "wal":
+			return fmt.Errorf("journal mode is %q", mode)
+		case err == nil:
+			return nil
+		case !errors.As(err, &se) || se.Code()&0xff != sqlite3.SQLITE_BUSY || time.Now().After(deadline):
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// migrations[i] brings a database from schema version i to i+1; the version
+// is SQLite's user_version, 0 in a new file. Only ever append: a migration
+// that a database may already have run is never edited, a later one changes
+// what it made. Version 1 is the schema as it was before versions (its
+// statements say IF NOT EXISTS, so a database made then takes it unchanged).
+//
+// Each runs inside a transaction on a connection with foreign_keys on, and
+// PRAGMA foreign_keys does nothing inside a transaction. So an entry here is
+// a step that is valid with foreign keys on. Rebuilding a table that others
+// reference (create new, copy, drop old, rename) is not such a step: it needs
+// a migration kind of its own that sets foreign_keys off on its connection
+// before BEGIN, runs PRAGMA foreign_key_check before COMMIT, and sets it on
+// again. None exists yet; add it with the first such rebuild.
+var migrations = []string{
+	schema + devicesSchema + agentsSchema,
+}
+
+// migrate runs the migrations the database lacks, each in one transaction
+// with its new version, so a failure leaves the database at the version
+// before it. A database of a newer version than this binary knows is
+// refused untouched: this binary would not know its tables.
+func migrate(ctx context.Context, db *sql.DB) error {
+	for {
+		done, err := migrateOne(ctx, db)
+		if err != nil || done {
+			return err
+		}
+	}
+}
+
+// checkVersion refuses, before Open writes anything, a database whose
+// version this binary does not know. migrateOne checks again under its lock.
+func checkVersion(ctx context.Context, db *sql.DB) error {
+	var v int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
+		return err
+	}
+	return versionKnown(v)
+}
+
+// versionKnown: 0 up to len(migrations). user_version is any 32-bit number.
+func versionKnown(v int) error {
+	if v < 0 || v > len(migrations) {
+		return fmt.Errorf("store: the database is at schema version %d; this factoryd knows 0 to %d", v, len(migrations))
+	}
+	return nil
+}
+
+func migrateOne(ctx context.Context, db *sql.DB) (done bool, err error) {
+	tx, err := db.BeginTx(ctx, nil) // immediate: another process waits here
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var v int
+	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
+		return false, err
+	}
+	if err := versionKnown(v); err != nil {
+		return false, err
+	}
+	if v == len(migrations) {
+		return true, nil
+	}
+	if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
+		return false, fmt.Errorf("store: migrate to schema version %d: %w", v+1, err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, v+1)); err != nil {
+		return false, err
+	}
+	return false, tx.Commit()
 }
 
 // testHookAfterInsert, set only by tests, runs inside the write transaction

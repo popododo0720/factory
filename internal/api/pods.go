@@ -19,7 +19,8 @@ import (
 // podTokenPrefix marks a pod token. A device token is base64url, which has no
 // '.', so no device token starts with it: the kind of a token is read from
 // the token, and each kind is looked up in its own table only. A device token
-// and a pod token can never be the same string, so never the same hash.
+// and a pod token are never the same string; what keeps the kinds apart is
+// that lookup, not the hashes.
 const podTokenPrefix = "pod."
 
 func isPodToken(bearer string) bool { return strings.HasPrefix(bearer, podTokenPrefix) }
