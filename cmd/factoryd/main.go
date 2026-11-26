@@ -90,6 +90,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 	svc := api.New(st, rules, nil, nil)
+	st.AfterCommit(svc.Wake) // L2 adds the loop: func() { svc.Wake(); loop.Wake() }
 	if addr == nil {
 		err = pair(ctx, svc, *publicURL, stdout)
 	} else {
@@ -126,6 +127,9 @@ func serve(ctx context.Context, svc *api.Service, addr, publicURL string, stderr
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
+	// Shutdown waits for running calls but not for streams, which end only
+	// when told.
+	srv.RegisterOnShutdown(svc.CloseStreams)
 	fmt.Fprintf(stderr, "factoryd: api on %s\n", ln.Addr())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()

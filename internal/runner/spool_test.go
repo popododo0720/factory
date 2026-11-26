@@ -321,7 +321,7 @@ func TestGatewaySharedSpoolDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	gw := gateway.New(st, func(_ context.Context, bearer string) (gateway.Pod, error) {
+	gw := gateway.New(loop{st}, func(_ context.Context, bearer string) (gateway.Pod, error) {
 		switch bearer {
 		case "tok-a":
 			return gateway.Pod{Agent: "ag_a", Run: "pr_a"}, nil
@@ -330,6 +330,8 @@ func TestGatewaySharedSpoolDir(t *testing.T) {
 		}
 		return gateway.Pod{}, errors.New("unknown token")
 	})
+	seedRun(t, st, "a", gateway.Pod{Agent: "ag_a", Run: "pr_a"}, "tu_a")
+	seedRun(t, st, "b", gateway.Pod{Agent: "ag_b", Run: "pr_9"})
 	p := newPod(t, newServerFor(t, gw))
 	a, err := openSpool(p.spool, "pr_a", nil)
 	if err != nil {
@@ -355,7 +357,7 @@ func TestGatewaySharedSpoolDir(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- RunAgent(ctx, cfg) }()
 	eventually(t, "A's record stored", func() bool {
-		got, _ := st.EventsAfter(context.Background(), 0, 10)
+		got := adapterRecords(t, st)
 		return len(got) >= 1 && got[0].PodRun == "pr_a" && string(got[0].Turn) == "tu_a"
 	})
 	cancel()
@@ -372,12 +374,13 @@ func TestGatewayWrongPodRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	gw := gateway.New(st, func(_ context.Context, bearer string) (gateway.Pod, error) {
+	gw := gateway.New(loop{st}, func(_ context.Context, bearer string) (gateway.Pod, error) {
 		if bearer != "tok" {
 			return gateway.Pod{}, errors.New("unknown token")
 		}
 		return gateway.Pod{Agent: "ag_1", Run: "pr_9"}, nil
 	})
+	seedRun(t, st, "lead", gateway.Pod{Agent: "ag_1", Run: "pr_9"}, "tu_1")
 	p := newPod(t, newServerFor(t, gw))
 	sp := mustOpen(t, p.spool)
 	sp.Append(time.Now(), []byte(stepLine))
@@ -394,7 +397,7 @@ func TestGatewayWrongPodRun(t *testing.T) {
 			t.Errorf("%s: %v", f, err)
 		}
 	}
-	if got, _ := st.EventsAfter(context.Background(), 0, 10); len(got) != 0 {
+	if got := adapterRecords(t, st); len(got) != 0 {
 		t.Errorf("stored %d records", len(got))
 	}
 }
@@ -421,17 +424,18 @@ func TestGatewayStoresTheSpool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	gw := gateway.New(st, func(_ context.Context, bearer string) (gateway.Pod, error) {
+	gw := gateway.New(loop{st}, func(_ context.Context, bearer string) (gateway.Pod, error) {
 		if bearer != "tok" {
 			return gateway.Pod{}, errors.New("unknown token")
 		}
 		return gateway.Pod{Agent: "ag_1", Run: "pr_9"}, nil
 	})
+	seedRun(t, st, "lead", gateway.Pod{Agent: "ag_1", Run: "pr_9"}, "tu_1", "tu_2")
 	p.serverURL = newServerFor(t, gw)
 	p.start()
 	var got []domain.Event
 	eventually(t, "the gateway to store the spool", func() bool {
-		got, _ = st.EventsAfter(context.Background(), 0, 100)
+		got = adapterRecords(t, st)
 		return len(got) == len(want)
 	})
 	for i, e := range got {

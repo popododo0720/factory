@@ -29,7 +29,8 @@ info:
     Any origin may call the API: answers carry
     "Access-Control-Allow-Origin: *" (no credentials) and a preflight
     (OPTIONS with Access-Control-Request-Method) is answered 204, allowing
-    GET, POST, DELETE and the headers Authorization and Content-Type.
+    GET, POST, DELETE and the headers Authorization, Content-Type and
+    Last-Event-ID.
 
     A request body is one JSON object, at most 64 KiB, in valid UTF-8, with
     no key twice in any object at any depth and no \u escape of half a
@@ -37,8 +38,8 @@ info:
     of its type (not null). Unknown fields are ignored. A body of the wrong shape is invalid and, for
     /pair, does not use up or count as a wrong code.
 
-    This part covers pairing, devices, creating agents and sending turns;
-    the rest of the API follows.
+    This part covers pairing, devices, creating agents, sending turns and
+    reading records as they come; the rest of the API follows.
 servers:
   - url: "{publicURL}"
     variables:
@@ -203,10 +204,11 @@ paths:
         answers 200 with the turn it made, whatever happened since (the agent
         deleted, for one). The same key with another agent or another input
         is 409 refused, key_reused. Without key every call makes a turn.
-        A matching key answers with the turn as it was made, in its own
-        session: the session asked for in the repeat is not looked at, so it
-        is never refused for it (404 for a session of another agent is for a
-        request that makes a turn).
+        A valid repeat of a key does not look up the session it names: it
+        answers with the first turn, in that turn's own session and in its
+        state now. The body is still checked first (a session of type this
+        with no id is 400), and 404 for a session of another agent is only
+        for a request that makes a turn.
 
         Other refusals: no such agent, or a session that is not the agent's,
         404; a deleted agent, 409 refused agent_deleted; a one-task agent,
@@ -258,7 +260,81 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/turns/{id}/stream:
+    get:
+      operationId: streamTurn
+      summary: The records of one turn as they come (SSE). Human only.
+      description: |
+        text/event-stream. Each record is "event: record", "id: <record id>"
+        and "data: <Record>" on one line; a line starting ":" is a
+        keepalive, sent after 15 seconds of nothing. Other event names may be
+        added (deltas, without an id): skip the ones you do not know.
+
+        From the turn's first record, or after Last-Event-ID. The server
+        closes the stream once the turn is done and every record is sent; a
+        client that ended without turn_state done comes back with the id of
+        the last record it got. A stream that cannot be written for 10
+        seconds is closed. Revoking the device closes its streams.
+
+        Everything that can fail is answered before the stream opens, as an
+        ErrorResponse. What fails after (a read of the database, the
+        device revoked, the server shutting down) closes the stream: come
+        back with Last-Event-ID. A request that declares a body is 400, and
+        the connection closes.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "#/components/parameters/LastEventID"
+      responses:
+        "200":
+          description: The stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/follow:
+    get:
+      operationId: follow
+      summary: Every record the caller may see, as it comes (SSE). Human only.
+      description: |
+        The same events as a turn's stream. Without Last-Event-ID it starts
+        at the newest record when it opens (that record not included): open
+        it first, then read the lists, and treat each record as "this
+        changed, read it again". With Last-Event-ID it goes on after that
+        record. It does not end on its own. Revoking the device closes it.
+        As for a turn's stream: what fails after it opens closes it, and a
+        request that declares a body is 400, and the connection closes.
+      parameters:
+        - $ref: "#/components/parameters/LastEventID"
+        - name: types
+          in: query
+          required: false
+          description: 'Record types, comma-separated ("turn_state,agent_created"), at most 32. Absent = all. A type no record has matches nothing. A query that does not parse is 400.'
+          schema: { type: string, pattern: '^[^,]+(,[^,]+)*$' }
+      responses:
+        "200":
+          description: The stream.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
+  parameters:
+    LastEventID:
+      name: Last-Event-ID
+      in: header
+      required: false
+      description: The id of the last record received; the stream goes on after it.
+      schema: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
   securitySchemes:
     deviceToken:
       type: http
@@ -487,6 +563,20 @@ components:
         type: { type: string, enum: [user, agent, system] }
         device: { type: string }
         agent: { type: string }
+    Record:
+      type: object
+      required: [id, source, at, type, payload]
+      description: One stored record, the data of an SSE "record" event.
+      properties:
+        id: { type: integer, minimum: 1 }
+        agent: { type: string, description: Absent for a server-level record. }
+        turn: { type: string, description: Absent for a record of no turn. }
+        source: { type: string, enum: [server, adapter, derived] }
+        pod_run: { type: string, description: With source adapter. }
+        seq: { type: integer, minimum: 1, description: With source adapter. }
+        at: { type: string, format: date-time }
+        type: { type: string, description: 'Record types are only ever added: skip one you do not know.' }
+        payload: { type: object, description: As fixed for its type. }
     ErrorResponse:
       type: object
       required: [error]

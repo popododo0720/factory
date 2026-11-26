@@ -14,7 +14,10 @@
 // 4-7, Shared 2026-11-26-spawn).
 package api
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // ---- Principal on the wire -------------------------------------------------------
 //
@@ -209,8 +212,9 @@ type SendRequest struct {
 	Session *SessionRef `json:"session,omitempty"` // absent = current
 	Input   string      `json:"input"`             // not empty; taken as it is
 	// Key, when set, makes a resend safe: the same key from the same device
-	// answers with the turn it made, in its own session; Session is then not
-	// looked at. Like an id: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+	// answers with the turn it made, in its own session and its state now;
+	// Session is then checked for shape only, not looked up. Like an id:
+	// ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
 	Key string `json:"key,omitempty"`
 }
 
@@ -249,6 +253,37 @@ type Turn struct {
 	Input      string    `json:"input"`
 	State      TurnState `json:"state"`
 	CreatedAt  time.Time `json:"created_at"`
+}
+
+// ---- Records and streams -------------------------------------------------------------
+//
+//	GET /api/v1/turns/{id}/stream   the records of one turn, from the first
+//	GET /api/v1/follow              every record the caller may see, from now; ?types=a,b
+//
+// Both are SSE (text/event-stream), the human only for now. Each record is
+//
+//	event: record
+//	id: 124
+//	data: {"id":124,"agent":"ag_…","turn":"tu_…","source":"server","at":"…","type":"turn_state","payload":{…}}
+//
+// with data on one line. Sent again with Last-Event-ID, a stream goes on
+// after that record. A line starting ":" is a keepalive. Other event names
+// may be added later (deltas, without an id): a client skips the ones it
+// does not know. A turn's stream ends once the turn is done and every record
+// is sent; a client that did not get turn_state done before it ended comes
+// back with Last-Event-ID.
+
+// Record is one stored record.
+type Record struct {
+	ID      int64           `json:"id"`
+	Agent   string          `json:"agent,omitempty"` // absent = a server-level record
+	Turn    string          `json:"turn,omitempty"`
+	Source  string          `json:"source"` // "server" | "adapter" | "derived"
+	PodRun  string          `json:"pod_run,omitempty"`
+	Seq     int64           `json:"seq,omitempty"`
+	At      time.Time       `json:"at"`
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
 }
 
 // ---- Record payloads ---------------------------------------------------------------

@@ -89,7 +89,27 @@ const (
 	adapterToolEnd   = "tool_end"
 	adapterStepEnd   = "step_end"
 	adapterNote      = "note"
+	adapterTurnEnd   = "turn_end"
 )
+
+// TurnEnd reads an adapter turn_end record for OnTurnEnd. ok is false for
+// any other record. A turn_end whose payload does not read gives outcome "",
+// which OnTurnEnd fails: a turn_end always ends its turn.
+func TurnEnd(e Event) (outcome string, d TurnEndDetail, ok bool) {
+	if e.Source != SourceAdapter || e.Type != adapterTurnEnd {
+		return "", TurnEndDetail{}, false
+	}
+	var l struct {
+		Outcome     string `json:"outcome"`
+		FinalText   string `json:"final_text"`
+		Error       string `json:"error"`
+		RetryAfterS int64  `json:"retry_after_s"`
+	}
+	if json.Unmarshal(e.Payload, &l) != nil {
+		return "", TurnEndDetail{}, true
+	}
+	return l.Outcome, TurnEndDetail{FinalText: l.FinalText, Error: l.Error, RetryAfter: time.Duration(l.RetryAfterS) * time.Second}, true
+}
 
 // adapterLine is the part of an adapter line the projections read. Field
 // names follow proto/adapter/SPEC.md.

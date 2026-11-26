@@ -289,6 +289,7 @@ func TestRoutesAreInOpenAPI(t *testing.T) {
 		"/api/v1/pairings": {"post"}, "/api/v1/pair": {"post"}, "/api/v1/devices": {"get"}, "/api/v1/devices/{id}": {"delete"},
 		"/api/v1/agents": {"post", "get"}, "/api/v1/agents/{id}": {"get"},
 		"/api/v1/agents/{id}/turns": {"post"}, "/api/v1/turns/{id}": {"get"},
+		"/api/v1/turns/{id}/stream": {"get"}, "/api/v1/follow": {"get"},
 	} {
 		_, block, ok := strings.Cut(string(b), "\n  "+route+":\n")
 		if i := strings.Index(block, "\n  /"); i >= 0 {

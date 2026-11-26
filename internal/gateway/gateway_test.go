@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seed(t, st)
 	auth := func(_ context.Context, bearer string) (Pod, error) {
 		if bearer != "tok" {
 			return Pod{}, errors.New("unknown token")
@@ -137,13 +139,21 @@ func (r *runner) closed(code websocket.StatusCode) {
 	}
 }
 
+// records are the adapter records stored (not seed's), every page.
 func (f *fixture) records(t *testing.T) []domain.Event {
 	t.Helper()
-	evs, err := f.st.EventsAfter(context.Background(), 0, 1000)
-	if err != nil {
-		t.Fatal(err)
+	var out []domain.Event
+	for after := int64(0); ; {
+		evs, next, err := f.st.EventsAfter(context.Background(), after, store.EventFilter{}, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, slices.DeleteFunc(evs, func(e domain.Event) bool { return e.Source != domain.SourceAdapter })...)
+		if next == after {
+			return out
+		}
+		after = next
 	}
-	return evs
 }
 
 // A runner that reconnects and resends 1..N leaves N records, acked N.

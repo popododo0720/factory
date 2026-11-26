@@ -204,8 +204,6 @@ type TurnInputPayload struct {
 	ParentTurn   *string   `json:"parent_turn,omitempty"` // when From is an agent
 	Session      string `json:"session"`
 	Input        string    `json:"input"`
-	Model        string    `json:"model"`        // as sent with this turn
-	Instructions string    `json:"instructions"` // as sent with this turn
 }
 
 // turn_state: written on every change. agent = the turn's agent.

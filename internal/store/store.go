@@ -11,11 +11,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -26,7 +28,34 @@ import (
 
 // Store is an open database. It is safe for concurrent use.
 type Store struct {
-	db *sql.DB
+	db          *sql.DB
+	afterCommit atomic.Pointer[func()]
+	// clock is the server's time where a step is not given one:
+	// AppendAdapterEvents, whose caller (the gateway) has no clock. Tests
+	// set it.
+	clock func() time.Time
+}
+
+// AfterCommit sets the one function called after every commit of this Store
+// that wrote something (Shared 2026-11-26-send-stream). It is called on the
+// committing goroutine, so it must return at once and must not call the
+// store. Every write method commits through commit, which calls it.
+//
+// It is a hint, never the truth: a reader that missed it still finds the
+// records, by id, on its next timed pass. Writes of another process (a
+// factoryd command on the same file) are found that way only.
+func (s *Store) AfterCommit(f func()) { s.afterCommit.Store(&f) }
+
+// commit commits tx and then calls the AfterCommit function. A failed commit
+// calls nothing.
+func (s *Store) commit(tx *sql.Tx) error {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if f := s.afterCommit.Load(); f != nil && *f != nil {
+		(*f)()
+	}
+	return nil
 }
 
 const schema = `
@@ -118,7 +147,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, clock: time.Now}, nil
 }
 
 // setWAL puts the database in WAL mode. Two processes that open a new file
@@ -164,6 +193,10 @@ var migrations = []string{
 	schema + devicesSchema + agentsSchema,
 	agentNamesSchema,
 	turnStatesSchema,
+	// 4: Stream reads one turn's records by turn and id.
+	`CREATE INDEX events_turn ON events (turn, id) WHERE turn <> '';`,
+	// 5: Schedule reads when an agent's last turn ended.
+	`CREATE INDEX turns_ended ON turns (agent, ended_at) WHERE state = 'done';`,
 }
 
 // migrationHints[v] is added to the error when the migration to version v
@@ -247,16 +280,50 @@ func (s *Store) Close() error { return s.db.Close() }
 // no ack was given: the runner resends from its last ack + 1.
 var ErrSeqGap = errors.New("store: adapter records do not continue the stored sequence")
 
+// ErrRunEnded: the pod run is over (or is not one of the agent's); it stores
+// nothing more. The end of a run ends its turn, so a record let in after it
+// would be a record of a finished turn. It is also the result when
+// AppendAdapterEvents ended the run itself.
+var ErrRunEnded = errors.New("store: the pod run has ended")
+
+// podStoppedTurnMismatch: the pod_stopped reason when AppendAdapterEvents
+// ends a run whose runner sent a record of a turn that is not running.
+const podStoppedTurnMismatch = "turn_mismatch"
+
 // AppendAdapterEvents stores records of one pod run of an agent. Each record
 // carries Seq, Turn, At, Type and Payload; Agent, PodRun and Source are set
 // here. Seqs within the batch count up by one. Records at or below the stored
 // ackedSeq are replays and are skipped; the rest must start at ackedSeq+1.
-// On any error nothing of the batch is stored and there is no ack. Otherwise
-// it returns the highest seq stored for the pod run, which the runner may
-// drop from its spool.
+// It returns the highest seq stored for the pod run, which the runner may
+// drop from its spool. A nil batch stores nothing and returns the stored seq.
 //
-// The derived records that follow from adapter records (context_change) are
-// not written yet; that comes with the gateway.
+// A batch is answered in one of three ways (Shared 2026-11-25-control-loop):
+// stored (the ack); not now (an error, nothing stored, the runner sends it
+// again); never (the run is ended in this transaction, ErrRunEnded). A
+// refusal that leaves the run live does not exist: the spool is one
+// sequence, and a record that is never stored would hold back every record
+// behind it, the Running turn's turn_end included.
+//
+// In the same transaction:
+//
+//   - the pod run must be the agent's and live, else ErrRunEnded;
+//   - every new record (a replay is skipped first, unchecked) must be of the
+//     agent's Running turn. One that is not is a "never": the new records
+//     before it stay stored, it and the rest are not, and the run ends as in
+//     EndPodRun (pod_stopped "turn_mismatch", the Running turn Failed, or
+//     Aborted if an abort was asked for). That commits; the result is
+//     ErrRunEnded;
+//   - a turn_end ends that turn: domain.OnTurnEnd (no held login until
+//     logins exist) and setTurnState, the turn_state record at the server's
+//     time, read under the write lock. OnTurnEnd's time is the record's cut
+//     to [the turn's start, now], the start winning: a pod's clock in the
+//     future would make the pod look busy for ever. A record after it in
+//     the batch has no Running turn to be of.
+//
+// So "the turn_end is stored" and "the turn is over" never come apart, and
+// no record of a turn comes after its end. A batch that stores nothing
+// (hello, replays) commits nothing. The derived records that follow from
+// adapter records (context_change) are not written yet.
 func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error) {
 	if agent == "" || run == "" {
 		return 0, errors.New("store: adapter records need an agent and a pod run")
@@ -275,22 +342,56 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			return 0, fmt.Errorf("store: adapter record seq %d: time %s is outside 1678-2262 and cannot be stored", e.Seq, e.At)
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, nil) // immediate: the write lock is held from here
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	now := s.clock()
+	if !storable(now) {
+		return 0, errTime
+	}
+	var live int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pod_runs WHERE id = ? AND agent = ? AND ended_at IS NULL`,
+		string(run), string(agent)).Scan(&live); err != nil {
+		return 0, err
+	}
+	if live == 0 {
+		return 0, ErrRunEnded
+	}
+	running, _, err := runningTurn(ctx, tx, agent)
+	if err != nil {
+		return 0, err
+	}
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE source = 'adapter' AND agent = ? AND pod_run = ?`,
 		string(agent), string(run)).Scan(&ackedSeq); err != nil {
 		return 0, err
 	}
+	stored := ackedSeq
 	for _, e := range events {
 		if e.Seq <= ackedSeq {
 			continue // a replay of a stored record
 		}
 		if e.Seq != ackedSeq+1 {
 			return 0, fmt.Errorf("%w: got seq %d, stored up to %d", ErrSeqGap, e.Seq, ackedSeq)
+		}
+		if running == nil || e.Turn != running.ID { // never storable: the run ends
+			why := fmt.Sprintf("the runner sent a record of turn %q, which is not running", e.Turn)
+			payload, err := json.Marshal(struct {
+				PodRun string `json:"pod_run"`
+				Reason string `json:"reason"`
+			}{string(run), podStoppedTurnMismatch})
+			if err != nil {
+				return 0, err
+			}
+			if err := endRun(ctx, tx, agent, run, now, payload, why); err != nil {
+				return 0, err
+			}
+			if err := s.commit(tx); err != nil {
+				return 0, err
+			}
+			return 0, fmt.Errorf("%w: seq %d: %s", ErrRunEnded, e.Seq, why)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES (?, ?, 'adapter', ?, ?, ?, ?, ?)`,
@@ -301,25 +402,70 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			testHookAfterInsert(e.Seq)
 		}
 		ackedSeq = e.Seq
+		e.Source = domain.SourceAdapter
+		if ended, err := endTurn(ctx, tx, *running, e, now); err != nil {
+			return 0, err
+		} else if ended {
+			running = nil
+		}
 	}
-	if err := tx.Commit(); err != nil {
+	if ackedSeq == stored { // nothing new: no commit, so no AfterCommit
+		return ackedSeq, nil
+	}
+	if err := s.commit(tx); err != nil {
 		return 0, err
 	}
 	return ackedSeq, nil
 }
 
-// EventsAfter returns up to limit records with an id above afterID, in id
-// order: the reading order, and where a reader resumes.
-func (s *Store) EventsAfter(ctx context.Context, afterID int64, limit int) ([]domain.Event, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, agent, turn, source, COALESCE(pod_run, ''), COALESCE(seq, 0), at, type, payload
-		 FROM events WHERE id > ? ORDER BY id LIMIT ?`, afterID, limit)
+// EventFilter: the zero value lets every record through.
+type EventFilter struct {
+	Turn  domain.TurnID // "" = any
+	Types []string      // empty = all
+}
+
+// One EventsAfter reads at most this much, so that it holds the store's
+// only connection, and memory, for a bounded time: a page ends before the
+// record that would bring its payloads over pageBytes (a larger record is a
+// page alone, the next time), and a read by type, which no index serves, looks at no more than
+// scanSpan ids. Variables so tests can shorten them.
+var (
+	pageBytes       = 1 << 20
+	scanSpan  int64 = 4096
+)
+
+// EventsAfter returns up to limit records with an id above afterID that pass
+// f, in id order, and next, the id to read after the next time: the last one
+// returned when the page is full (limit records, or pageBytes), else the
+// highest id it looked at (never below afterID). So a reader whose filter
+// lets little through does not scan the same rows again, and comes back for
+// more when next moved.
+//
+// Resuming by id loses nothing: SQLite has one writer at a time from its
+// first write to its commit, and ids only grow, so no record becomes visible
+// with an id below one already committed. next is read before the records,
+// and the records are read up to it: a commit in between waits for the next
+// call.
+func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, limit int) ([]domain.Event, int64, error) {
+	var hi int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&hi); err != nil {
+		return nil, 0, err
+	}
+	if len(f.Types) > 0 && hi-afterID > scanSpan {
+		hi = afterID + scanSpan
+	}
+	q, args := eventsAfter(afterID, hi, f, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
-	var out []domain.Event
-	for rows.Next() {
+	var (
+		out  []domain.Event
+		size int
+		full bool
+	)
+	for !full && rows.Next() {
 		var (
 			e                           domain.Event
 			agent, turn, source, podRun string
@@ -327,11 +473,51 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, limit int) ([]do
 			payload                     []byte
 		)
 		if err := rows.Scan(&e.ID, &agent, &turn, &source, &podRun, &e.Seq, &at, &e.Type, &payload); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		e.Agent, e.Turn, e.Source, e.PodRun = domain.AgentID(agent), domain.TurnID(turn), domain.EventSource(source), domain.PodRunID(podRun)
 		e.At, e.Payload = time.Unix(0, at).UTC(), payload
+		if len(out) > 0 && size+len(payload) > pageBytes {
+			full = true // e is the first of the next page
+			break
+		}
 		out = append(out, e)
+		size += len(payload)
+		full = len(out) == limit || size >= pageBytes // a record that fills the page ends it: the next is not read
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	next := max(afterID, hi)
+	if full {
+		next = out[len(out)-1].ID
+	}
+	return out, next, nil
+}
+
+// eventsAfter is EventsAfter's read: the records in (afterID, hi] that pass
+// f, in id order, at most limit.
+func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
+	q := `SELECT id, agent, turn, source, COALESCE(pod_run, ''), COALESCE(seq, 0), at, type, payload
+	FROM events WHERE id > ? AND id <= ?`
+	args := []any{afterID, hi}
+	if f.Turn != "" {
+		q += ` AND turn = ? AND turn <> ''` // the partial index events_turn
+		args = append(args, string(f.Turn))
+	}
+	if len(f.Types) > 0 {
+		q += ` AND type IN (?` + strings.Repeat(`, ?`, len(f.Types)-1) + `)`
+		for _, t := range f.Types {
+			args = append(args, t)
+		}
+	}
+	return q + ` ORDER BY id LIMIT ?`, append(args, limit)
+}
+
+// LastEventID is the newest record id, 0 for none: where a Follow without
+// Last-Event-ID starts.
+func (s *Store) LastEventID(ctx context.Context) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&id)
+	return id, err
 }
