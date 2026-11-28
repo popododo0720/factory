@@ -496,6 +496,14 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 			continue
 		}
 		out = append(out, msgs...)
+		if p.ImportPath == connWorkIn {
+			msgs, err := connWork(p, lookup, sizes)
+			if err != nil {
+				out = append(out, fmt.Sprintf("%s: cannot type-check, so the connection-work rule was not checked: %v. Make the package build.", dir, err))
+				continue
+			}
+			out = append(out, msgs...)
+		}
 	}
 	return out, nil
 }

@@ -265,3 +265,60 @@ func TestKubernetesImportRule(t *testing.T) {
 		}
 	}
 }
+
+// The connection-work rule: each mistake it exists for fails, the allowed
+// forms pass. The fixture's websocket is a stub module with the real path.
+func TestConnWorkRule(t *testing.T) {
+	const head = "package gateway\n\nimport (\n\t\"context\"\n\n\t\"github.com/coder/websocket\"\n)\n\n" +
+		"type Records interface{ Store(ctx context.Context) error }\n\n" +
+		"type conn struct{ ws *websocket.Conn }\n\n" +
+		"func (c *conn) do(f func()) bool { f(); return true }\n\n" +
+		"type Gateway struct{ st Records }\n\n"
+	gomod := "module " + module + "\n\ngo 1.27.4\n\nrequire github.com/coder/websocket v0.0.0\n\nreplace github.com/coder/websocket => ./wsstub\n"
+	stub := map[string]string{
+		"go.mod":               gomod,
+		"wsstub/go.mod":        "module github.com/coder/websocket\n\ngo 1.27.4\n",
+		"wsstub/ws.go":         "package websocket\n\nimport \"context\"\n\ntype Conn struct{}\n\nfunc (*Conn) Write(context.Context, []byte) error { return nil }\n\nfunc (*Conn) Close() error { return nil }\n",
+		"cmd/factoryd/main.go": "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n",
+	}
+	for _, c := range []struct {
+		name, body, wants string // wants "" = allowed
+	}{
+		{"store in the read loop, outside do (35-r1)",
+			"func (g *Gateway) serve(ctx context.Context, c *conn) { _ = g.st.Store(ctx) }\n",
+			"stores (Records.Store) outside conn.do, in serve"},
+		{"hello before the connection is active (35-r2)",
+			"func (g *Gateway) serve(ctx context.Context, c *conn) {\n\tg.write(ctx, c.ws)\n\tc.do(func() { _ = g.st.Store(ctx) })\n}\n\nfunc (g *Gateway) write(ctx context.Context, ws *websocket.Conn) { _ = ws.Write(ctx, nil) }\n",
+			"writes to a runner (websocket.Conn.Write) outside conn.do, in write"},
+		{"a helper called inside and outside do",
+			"func (g *Gateway) a(ctx context.Context, c *conn) { c.do(func() { g.h(ctx) }); g.h(ctx) }\n\nfunc (g *Gateway) h(ctx context.Context) { _ = g.st.Store(ctx) }\n",
+			"outside conn.do, in h"},
+		{"a helper passed as a value",
+			"func (g *Gateway) a(ctx context.Context, c *conn) { f := g.h; c.do(func() { f(ctx) }) }\n\nfunc (g *Gateway) h(ctx context.Context) { _ = g.st.Store(ctx) }\n",
+			"outside conn.do, in h"},
+		{"work inside do, and in helpers only called there", // allowed
+			"func (g *Gateway) a(ctx context.Context, c *conn) {\n\tc.do(func() { _ = g.st.Store(ctx); g.h(ctx, c) })\n}\n\nfunc (g *Gateway) h(ctx context.Context, c *conn) { g.k(ctx, c) }\n\nfunc (g *Gateway) k(ctx context.Context, c *conn) { _ = c.ws.Write(ctx, nil) }\n",
+			""},
+		{"closing outside do", // allowed
+			"func (g *Gateway) a(c *conn) { _ = c.ws.Close() }\n",
+			""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			files := map[string]string{"internal/gateway/g.go": head + c.body}
+			for k, v := range stub {
+				files[k] = v
+			}
+			got, err := check(fixture(t, files))
+			if err != nil {
+				t.Fatal(err)
+			}
+			all := strings.Join(got, "\n")
+			switch {
+			case c.wants == "" && len(got) != 0:
+				t.Errorf("flagged %v", got)
+			case c.wants != "" && !strings.Contains(all, c.wants):
+				t.Errorf("got %v, want a message with %q", got, c.wants)
+			}
+		})
+	}
+}

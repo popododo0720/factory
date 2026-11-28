@@ -18,6 +18,12 @@ factory: 에이전트 서버(factoryd), CLI, 러너, 헬름 차트.
 
 PR #6 이 merge 되면 CLI 줄을 뺀 넷은 `internal/archtest` 테스트가 검사한다. 그 전에는 리뷰에서 본다.
 
+## 반복된 실수와 그걸 막는 것
+
+| 규칙 | 막는 것 |
+|---|---|
+| gateway 에서 러너 연결의 작업(저장, ack, hello, Tell 쓰기)은 `c.do(...)` 안에서만, 또는 거기서만 불리는 함수에서만 한다. 교체된 연결의 작업이 새 연결 작업과 겹치면 안 된다 (리뷰 31-r1, 35-r1, 35-r2) | `internal/archtest` 의 `connWork` (린트), gateway 의 `TestReplacedConnectionStoresFirst`·`StopsFirst` (2·3개 연결이 겹치는 순서) |
+
 ## 확인
 
 PR 마다 아래 셋이 통과해야 하고, 그 출력을 PR 본문에 붙인다 (CI 도 같은 것을 돈다).
