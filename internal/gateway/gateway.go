@@ -144,12 +144,23 @@ func (g *Gateway) Connected() map[domain.PodRunID]domain.AgentID {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make(map[domain.PodRunID]domain.AgentID, len(g.conns))
-	for run, c := range g.conns {
-		if c.ready {
+	for run := range g.conns {
+		if c := g.listedConn(run); c != nil {
 			out[run] = c.agent
 		}
 	}
 	return out
+}
+
+// listedConn is the connection of run that the loop may use: the newest,
+// once its hello is written; nil when there is none. Connected and Tell
+// read connections only through it, so neither can see or use one the
+// other does not. Callers hold mu.
+func (g *Gateway) listedConn(run domain.PodRunID) *conn {
+	if c := g.conns[run]; c != nil && c.ready {
+		return c
+	}
+	return nil
 }
 
 // Tell makes want the state the runner of that run is told. It never
@@ -157,7 +168,8 @@ func (g *Gateway) Connected() map[domain.PodRunID]domain.AgentID {
 // a newer one replaces it. The connection's own goroutine writes it, with
 // the ack's write timeout, and a failed write closes the connection. Nothing
 // is written when that connection was already told the same; a new
-// connection has been told nothing. No runner connected: nothing.
+// connection has been told nothing. No runner connected, or its newest
+// connection not listed yet: nothing.
 //
 // Right before each write, not when it queues, it reads the token again: a
 // run that has ended, in this process or another (`factoryd pod-run`), gets
@@ -169,8 +181,10 @@ func (g *Gateway) Connected() map[domain.PodRunID]domain.AgentID {
 func (g *Gateway) Tell(run domain.PodRunID, want runnerwire.ToRunner) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	c := g.conns[run]
+	c := g.listedConn(run)
 	if c == nil {
+		// Not listed: the loop did not see this connection. It is woken when
+		// the connection is listed and tells it what is true then.
 		return
 	}
 	c.want = want
@@ -191,7 +205,11 @@ func (g *Gateway) add(run domain.PodRunID, c *conn) {
 	g.mu.Lock()
 	old := g.conns[run]
 	g.conns[run] = c
+	unlisted := old != nil && old.ready // the run leaves Connected until c is listed
 	g.mu.Unlock()
+	if unlisted {
+		g.wake()
+	}
 	if old != nil {
 		<-old.active
 		old.retire()
