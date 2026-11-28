@@ -922,3 +922,51 @@ func TestListedOnlyAfterHello(t *testing.T) {
 		t.Error("no wake")
 	}
 }
+
+// Review #38 r1 (repeat: encode): a Tell to a connection that is not listed
+// yet is dropped. The loop told the run it saw (the old connection); what it
+// told must not reach the new one after its hello, when the turn may
+// already be aborted. The loop is woken when the new one is listed and
+// tells it what is true then.
+func TestTellBeforeHelloIsDropped(t *testing.T) {
+	f := newFixture(t)
+	h := &helloStore{Records: f.st}
+	f.gw.st = h
+	f.connect(t) // A, listed
+	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+	h.hold, h.release = make(chan struct{}), make(chan struct{})
+	b := f.open(t)
+	hello := b.first()
+	<-h.hold // B's hello is in flight
+	f.gw.Tell(pod.Run, turnMsg("tu_1"))
+	close(h.release)
+	if got := <-hello; got.err != nil || got.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", got.m, got.err)
+	}
+	next := b.first()
+	none(t, "the Tell from before the hello", next)
+	f.gw.Tell(pod.Run, turnMsg("tu_1")) // the loop, woken, tells again
+	if got := <-next; got.err != nil || got.m != turnMsg("tu_1") {
+		t.Fatalf("after listing: %+v %v", got.m, got.err)
+	}
+}
+
+// Review #38 r1: when a listed connection is replaced, the run leaves
+// Connected, and the loop is woken even if the new one never says hello.
+func TestReplacingAListedConnectionWakes(t *testing.T) {
+	f := newFixture(t)
+	h := &helloStore{Records: f.st}
+	f.gw.st = h
+	f.connect(t)
+	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+	before := f.wakes.Load()
+	h.fail.Store(true)
+	b := f.open(t)
+	if got := <-b.first(); websocket.CloseStatus(got.err) != websocket.StatusInternalError {
+		t.Fatalf("want 1011, got %+v %v", got.m, got.err)
+	}
+	eventually(t, "woken", func() bool { return f.wakes.Load() > before })
+	if n := len(f.gw.Connected()); n != 0 {
+		t.Errorf("%d listed", n)
+	}
+}
