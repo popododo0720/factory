@@ -51,12 +51,10 @@ type Runners interface {
 	// "turn" for a turn this pod run already received is ignored (R1); for a
 	// turn started after its abort, the next pass, which the abort's commit
 	// has already woken, tells "stop" if the turn is still Running (R2).
-	// The turn ends once, and its outcome is domain.OnTurnEnd of the first
-	// turn_end stored, whoever wrote it: an abort is a request. That the
-	// runner read "stop" does not make it aborted: an adapter that was
-	// handed the abort may still answer "completed". A turn_end the runner
-	// writes itself is aborted or failed by its rules R2 to R4, and a
-	// stopped turn whose adapter broke the protocol is failed (R4). What does
+	// How that turn then ends is not Tell's to say. An abort is a request:
+	// the outcome is domain.OnTurnEnd of the first turn_end stored, and what
+	// the runner writes when it ends a turn itself is decided in
+	// internal/runner (agent.end and its callers). What does
 	// hold: one loop, one slot, and rows that only move forward, so a run is
 	// never told "turn T" after it was told "stop T". model/stale.py checks
 	// all of this with a pass in four steps.
