@@ -72,7 +72,9 @@ func TestPair(t *testing.T) {
 
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"nope"}, {"pair"}, {"serve", "--db", "x"}, {"pair", "--db", "x", "extra"}, {"pair", "--bogus"},
-		{"serve", "--db", "x", "--api-addr", ":0"}, {"pair", "--db", "x", "--config", "c.json"}} {
+		{"serve", "--db", "x", "--api-addr", ":0"}, {"serve", "--db", "x", "--api-addr", ":0", "--config", "c.json"},
+		{"pair", "--db", "x", "--config", "c.json"}, {"pod-run", "--db", "x"}, {"pod-run", "--db", "x", "--agent", ""},
+		{"pair", "--db", "x", "--agent", "ag_1"}} {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
@@ -84,7 +86,7 @@ func TestUsage(t *testing.T) {
 		var errb bytes.Buffer
 		args := []string{cmd, "--db", db, "--public-url", "https://u:hunter2@f.example/"}
 		if cmd == "serve" {
-			args = append(args, "--api-addr", "127.0.0.1:0", "--config", config(t, goodConfig))
+			args = append(args, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", config(t, goodConfig))
 		}
 		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") || strings.Contains(errb.String(), "hunter2") {
 			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
@@ -123,7 +125,7 @@ func TestUsage(t *testing.T) {
 			path = config(t, c.file)
 		}
 		var errb bytes.Buffer
-		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
+		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
 		if code != 2 || !strings.Contains(errb.String(), "--config: ") || !strings.Contains(errb.String(), c.want) ||
 			strings.Contains(errb.String(), "31415") || strings.Contains(errb.String(), "MAXCHILDREN") {
 			t.Errorf("%s: exit %d, %q", c.file, code, errb.String())
@@ -175,15 +177,21 @@ func TestServe(t *testing.T) {
 	pr, pw := io.Pipe()
 	done := make(chan int)
 	go func() {
-		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--config", cfg}, io.Discard, pw)
+		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", cfg}, io.Discard, pw)
 		pw.Close()
 	}()
-	line, err := bufio.NewReader(pr).ReadString('\n')
-	go io.Copy(io.Discard, pr)
+	lines := bufio.NewReader(pr)
+	line, err := lines.ReadString('\n')
 	addr, ok := strings.CutPrefix(strings.TrimSpace(line), "factoryd: api on ")
 	if err != nil || !ok {
 		t.Fatalf("first line %q, %v", line, err)
 	}
+	line, err = lines.ReadString('\n')
+	runnerAddr, ok := strings.CutPrefix(strings.TrimSpace(line), "factoryd: runner port on ")
+	if err != nil || !ok {
+		t.Fatalf("second line %q, %v", line, err)
+	}
+	go io.Copy(io.Discard, lines)
 	resp, err := http.Post("http://"+addr+"/api/v1/pair", "application/json", strings.NewReader(`{"code":"ZZZZ-ZZZZ","name":"x"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -234,10 +242,11 @@ func TestServe(t *testing.T) {
 	if st != http.StatusCreated || !strings.Contains(body, `"state":{"type":"queued","reason":""}`) {
 		t.Errorf("send: %d %s", st, body)
 	}
-	if st, again := call("POST", "/api/v1/agents/"+lead.ID+"/turns", p.Token, `{"input":"hi","key":"m1"}`); st != http.StatusOK || again != body {
+	// The loop may have moved the turn on (it waits for a pod) in between.
+	if st, again := call("POST", "/api/v1/agents/"+lead.ID+"/turns", p.Token, `{"input":"hi","key":"m1"}`); st != http.StatusOK || !strings.Contains(again, `"id":"`+tu.ID+`"`) {
 		t.Errorf("resend: %d %s", st, again)
 	}
-	if st, got := call("GET", "/api/v1/turns/"+tu.ID, p.Token, ""); st != http.StatusOK || got != body {
+	if st, got := call("GET", "/api/v1/turns/"+tu.ID, p.Token, ""); st != http.StatusOK || !strings.Contains(got, `"id":"`+tu.ID+`"`) {
 		t.Errorf("get turn: %d %s", st, got)
 	}
 	// Streams: the turn's records from the first, and Follow woken by the
@@ -284,7 +293,30 @@ func TestServe(t *testing.T) {
 		t.Errorf("send again: %d", st)
 	}
 	readUntil(follow, `"input":"again"`)
-	// Open streams do not hold shutdown up (it would wait 10 s and fail).
+	// A runner connected on the runner port.
+	out.Reset()
+	if code := run(context.Background(), []string{"pod-run", "--db", db, "--agent", lead.ID}, &out, io.Discard); code != 0 {
+		t.Fatal("pod-run")
+	}
+	var token string
+	for _, l := range strings.Fields(out.String()) {
+		if v, ok := strings.CutPrefix(l, "FACTORY_TOKEN="); ok {
+			token = v
+		}
+	}
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dcancel()
+	rc, _, err := websocket.Dial(dctx, "ws://"+runnerAddr, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.CloseNow()
+	if _, m, err := rc.Read(dctx); err != nil || !strings.Contains(string(m), `"type":"ack"`) {
+		t.Fatalf("hello %s, %v", m, err)
+	}
+	// Open streams and runner connections do not hold shutdown up (it would
+	// wait 10 s and fail), and serve returns only after the runner
+	// connection's handler has.
 	cancel()
 	select {
 	case code := <-done:
@@ -293,6 +325,15 @@ func TestServe(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not stop")
+	}
+	// What the loop told the runner before the end may still be buffered.
+	for {
+		if _, _, err := rc.Read(dctx); err != nil {
+			if dctx.Err() != nil {
+				t.Error("the runner connection is still open")
+			}
+			break
+		}
 	}
 }
 
@@ -324,7 +365,7 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 	if _, err := st.Schedule(ctx, time.Now(), func(domain.Snapshot) domain.Plan { return domain.Plan{Dispatch: []domain.TurnID{"tu_1"}} }); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(gateway.New(st, podAuth(svc)))
+	srv := httptest.NewServer(gateway.New(st, podAuth(svc), func() {}))
 	defer srv.Close()
 	dial := func(token string) (*websocket.Conn, error) {
 		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -448,6 +489,10 @@ func TestPodRun(t *testing.T) {
 	}
 }
 
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
 // Review #35 r2: a real stdout whose reader is gone. Without SIGPIPE
 // ignored, the process dies on the write and leaves a live run nobody has
 // the token of; with it, the write fails, the run is ended (not_delivered),
@@ -518,7 +563,3 @@ func TestPairClosedStdout(t *testing.T) {
 		t.Fatalf("want exit 1 with the reason, got %v (%s)", err, errb.String())
 	}
 }
-
-type brokenWriter struct{}
-
-func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
