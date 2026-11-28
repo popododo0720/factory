@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -111,6 +113,64 @@ func BenchmarkRecordLongestLine(b *testing.B) {
 	for b.Loop() {
 		if _, _, err := record(pod, m); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// A stored payload has exactly the fields SPEC gives its type, less type and
+// turn_id (they are columns): with every field of each stored type in the
+// line, the payload's keys are the schema's properties of that type, no more
+// (a field it does not know is refused above) and no fewer (nothing dropped).
+func TestPayloadKeysAreTheSpecFields(t *testing.T) {
+	b, err := os.ReadFile("../../proto/adapter/schema/event.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Defs map[string]struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		} `json:"$defs"`
+	}
+	if err := json.Unmarshal(b, &schema); err != nil {
+		t.Fatal(err)
+	}
+	full := map[string]string{
+		adapter.EvStepStart: `{"type":"step_start","turn_id":"tu_1","step":1}`,
+		adapter.EvToolStart: `{"type":"tool_start","turn_id":"tu_1","step":1,"call_id":"c2","parent_call_id":"c1","name":"echo","args":{"text":"<hi>"}}`,
+		adapter.EvToolEnd:   `{"type":"tool_end","turn_id":"tu_1","call_id":"c2","result":[1.50,"x"],"is_error":false}`,
+		adapter.EvStepEnd:   `{"type":"step_end","turn_id":"tu_1","step":1,"text":"t","reasoning":"r","usage":{"input":1,"output":2},"model":"m1"}`,
+		adapter.EvContext:   `{"type":"context","turn_id":"tu_1","system_prompt":"s","tools":[],"model":"m1"}`,
+		adapter.EvNote:      `{"type":"note","turn_id":"tu_1","kind":"retry","detail":"d"}`,
+		adapter.EvTurnEnd:   `{"type":"turn_end","turn_id":"tu_1","outcome":"limited","final_text":"f","error":"e","retry_after_s":30}`,
+	}
+	for typ := range stored {
+		raw, ok := full[typ]
+		if !ok {
+			t.Errorf("stored type %q has no line here", typ)
+			continue
+		}
+		var want []string
+		for k := range schema.Defs[typ].Properties {
+			if k != "type" && k != "turn_id" {
+				want = append(want, k)
+			}
+		}
+		if len(want) == 0 {
+			t.Fatalf("%s: the schema has no properties", typ)
+		}
+		e, _, err := record(pod, runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: t0, Event: json.RawMessage(raw)})
+		if err != nil {
+			t.Errorf("%s: %v", typ, err)
+			continue
+		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		got := slices.Sorted(maps.Keys(payload))
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: payload keys %q, the schema's fields %q", typ, got, want)
 		}
 	}
 }
