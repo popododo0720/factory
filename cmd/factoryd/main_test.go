@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,6 +77,7 @@ func TestPair(t *testing.T) {
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"nope"}, {"pair"}, {"serve", "--db", "x"}, {"pair", "--db", "x", "extra"}, {"pair", "--bogus"},
 		{"serve", "--db", "x", "--api-addr", ":0"}, {"serve", "--db", "x", "--api-addr", ":0", "--config", "c.json"},
+		{"serve", "--db", "x", "--api-addr", ":0", "--runner-addr", ":0", "--config", "c.json"},
 		{"pair", "--db", "x", "--config", "c.json"}, {"pod-run", "--db", "x"}, {"pod-run", "--db", "x", "--agent", ""},
 		{"pair", "--db", "x", "--agent", "ag_1"}} {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 2 {
@@ -86,7 +91,7 @@ func TestUsage(t *testing.T) {
 		var errb bytes.Buffer
 		args := []string{cmd, "--db", db, "--public-url", "https://u:hunter2@f.example/"}
 		if cmd == "serve" {
-			args = append(args, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", config(t, goodConfig))
+			args = append(args, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", config(t, goodConfig))
 		}
 		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") || strings.Contains(errb.String(), "hunter2") {
 			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
@@ -125,7 +130,7 @@ func TestUsage(t *testing.T) {
 			path = config(t, c.file)
 		}
 		var errb bytes.Buffer
-		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
+		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", path}, io.Discard, &errb)
 		if code != 2 || !strings.Contains(errb.String(), "--config: ") || !strings.Contains(errb.String(), c.want) ||
 			strings.Contains(errb.String(), "31415") || strings.Contains(errb.String(), "MAXCHILDREN") {
 			t.Errorf("%s: exit %d, %q", c.file, code, errb.String())
@@ -176,8 +181,9 @@ func TestServe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
 	done := make(chan int)
+	blobDir := filepath.Join(t.TempDir(), "blobs") // missing: serve makes it
 	go func() {
-		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", cfg}, io.Discard, pw)
+		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
 		pw.Close()
 	}()
 	lines := bufio.NewReader(pr)
@@ -314,6 +320,59 @@ func TestServe(t *testing.T) {
 	if _, m, err := rc.Read(dctx); err != nil || !strings.Contains(string(m), `"type":"ack"`) {
 		t.Fatalf("hello %s, %v", m, err)
 	}
+	// The same port takes the run's blob uploads, with the same token, and
+	// keeps them in --blob-dir.
+	shot := []byte("a screenshot")
+	h := sha256.Sum256(shot)
+	name := hex.EncodeToString(h[:])
+	put := func(token string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPut, "http://"+runnerAddr+"/blobs/"+name, bytes.NewReader(shot))
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := put(token); code != http.StatusCreated {
+		t.Errorf("upload: %d", code)
+	}
+	if b, err := os.ReadFile(filepath.Join(blobDir, name[:2], name)); err != nil || !bytes.Equal(b, shot) {
+		t.Errorf("kept %q, %v", b, err)
+	}
+	if code := put(p.Token); code != http.StatusUnauthorized {
+		t.Errorf("upload with a device token: %d", code)
+	}
+	// A refusal on this port does not wait for a body that is not coming
+	// (Blobs' read deadline reaches the connection through the mux).
+	raw, err := net.Dial("tcp", runnerAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(raw, "PUT /blobs/%s HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nthe first bytes.", name)
+	if res, err := http.ReadResponse(bufio.NewReader(raw), nil); err != nil || res.StatusCode != http.StatusUnauthorized || !res.Close {
+		t.Errorf("stalled refusal: %v, %v", res, err)
+	}
+	raw.Close()
+	// An upload in flight, its body stalled, does not hold serve up.
+	// (That serve waits for the handlers is TestGate.)
+	stalled, err := net.Dial("tcp", runnerAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+	fmt.Fprintf(stalled, "PUT /blobs/%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Length: 1000\r\n\r\nthe first", name, token)
+	// Its handler is in blobfile.Put once the temporary file is there; it
+	// removes the file when it returns.
+	putting := func() bool { m, _ := filepath.Glob(filepath.Join(blobDir, name[:2], ".put-*")); return len(m) > 0 }
+	for start := time.Now(); !putting(); time.Sleep(5 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("the stalled upload did not start")
+		}
+	}
 	// Open streams and runner connections do not hold shutdown up (it would
 	// wait 10 s and fail), and serve returns only after the runner
 	// connection's handler has.
@@ -325,6 +384,9 @@ func TestServe(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not stop")
+	}
+	if putting() {
+		t.Error("the stalled upload's temporary file is still there")
 	}
 	// What the loop told the runner before the end may still be buffered.
 	for {
