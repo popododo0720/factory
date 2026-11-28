@@ -526,15 +526,18 @@ var errMessage = errors.New("gateway")
 // domain.Event. Pure. live is true for a delta, which has no record.
 //
 //   - m.PodRun is the pod run of the token
-//   - m.Event is at most adapter.MaxLineBytes, one JSON object with no key
-//     twice, and a string "type" and "turn_id"
-//   - turn_id is adapter.ValidID
+//   - m.Event is a valid adapter line: adapter.CheckLine, the runner's own
+//     check, finds nothing (SPEC.md 2 and 4: size, UTF-8, no key twice, the
+//     fields its type has and no other). The pod is not trusted: an agent
+//     in it can dial with the token and skip the runner (Shared
+//     2026-11-26-runner, decision 4).
 //   - m.Seq is 0 exactly when type is "delta"; never negative
 //   - m.Seq >= 1: type is a stored type, and m.At is set and storable
 //
 // The Event has Seq, Turn, At, Type and Payload set. Payload is the object
-// without "type" and "turn_id" (they are columns); every other field keeps its
-// value as sent, known to this server or not.
+// without "type" and "turn_id" (they are columns), every value as sent
+// (number spelling, "<", inside args and result). A field that a newer spec
+// adds is refused, not kept: the server is upgraded before the runner.
 func record(pod Pod, m runnerwire.FromRunner) (e domain.Event, live bool, err error) {
 	bad := func(format string, a ...any) (domain.Event, bool, error) {
 		return domain.Event{}, false, fmt.Errorf("%w: seq %d: "+format, append([]any{errMessage, m.Seq}, a...)...)
@@ -542,20 +545,11 @@ func record(pod Pod, m runnerwire.FromRunner) (e domain.Event, live bool, err er
 	if m.PodRun != string(pod.Run) {
 		return bad("pod run %q is not this connection's", m.PodRun)
 	}
-	if len(m.Event) > adapter.MaxLineBytes {
-		return bad("event of %d bytes, an adapter line has at most %d", len(m.Event), adapter.MaxLineBytes)
+	ev, vs := adapter.CheckLine(m.Event)
+	if len(vs) > 0 {
+		return bad("event: %s: %s", vs[0].Rule, vs[0].Detail)
 	}
-	obj, err := objectFields(m.Event)
-	if err != nil {
-		return bad("event: %v", err)
-	}
-	var typ, turn string
-	if json.Unmarshal(obj["type"], &typ) != nil || json.Unmarshal(obj["turn_id"], &turn) != nil {
-		return bad("event needs a string type and turn_id")
-	}
-	if !adapter.ValidID(turn) {
-		return bad("turn_id %q is not an id", turn)
-	}
+	typ, turn := ev.Type, ev.TurnID
 	switch {
 	case m.Seq < 0:
 		return bad("negative seq")
@@ -569,6 +563,10 @@ func record(pod Pod, m runnerwire.FromRunner) (e domain.Event, live bool, err er
 		return bad("no time")
 	case !time.Unix(0, m.At.UnixNano()).Equal(m.At):
 		return bad("time %s is outside 1678-2262 and cannot be stored", m.At)
+	}
+	obj, err := objectFields(m.Event)
+	if err != nil {
+		return bad("event: %v", err)
 	}
 	delete(obj, "type")
 	delete(obj, "turn_id")

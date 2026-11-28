@@ -135,6 +135,9 @@ func line(seq int64, typ string) json.RawMessage {
 	if typ == adapter.EvDelta {
 		return json.RawMessage(fmt.Sprintf(`{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x%d"}`, seq))
 	}
+	if typ == adapter.EvNote {
+		return json.RawMessage(fmt.Sprintf(`{"type":"note","turn_id":"tu_1","kind":"retry","detail":"n%d"}`, seq))
+	}
 	return json.RawMessage(fmt.Sprintf(`{"type":%q,"turn_id":"tu_1","step":%d}`, typ, seq))
 }
 
@@ -433,35 +436,46 @@ func TestRecord(t *testing.T) {
 		payload string // "" = refused
 	}{
 		{"step_start", ok(1, `{"type":"step_start","turn_id":"tu_1","step":1}`), false, `{"step":1}`},
-		{"every other field kept, known or not, zero or not",
-			ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"},"future":null,"input":0}`),
-			false, `{"call_id":"c1","future":null,"input":0,"is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"}}`},
-		{"context with an empty prompt", ok(1, `{"type":"context","turn_id":"tu_1","system_prompt":"","tools":[]}`), false, `{"system_prompt":"","tools":[]}`},
+		{"every field kept as sent, zero or not",
+			ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"}}`),
+			false, `{"call_id":"c1","is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"}}`},
+		{"context with an empty prompt", ok(1, `{"type":"context","turn_id":"tu_1","model":"m1","system_prompt":"","tools":[]}`), false, `{"model":"m1","system_prompt":"","tools":[]}`},
+		// SPEC.md 2: no field the spec does not give the type. A newer spec's
+		// field is refused, not kept: the server is upgraded first.
+		{"a field no spec has", ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","future":null}`), false, ""},
+		{"a field of another type", ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","input":0}`), false, ""},
+		{"a required field missing", ok(1, `{"type":"step_start","turn_id":"tu_1"}`), false, ""},
+		{"context without its model", ok(1, `{"type":"context","turn_id":"tu_1","system_prompt":"","tools":[]}`), false, ""},
+		{"a field of the wrong type", ok(1, `{"type":"step_start","turn_id":"tu_1","step":"1"}`), false, ""},
+		{"not UTF-8", ok(1, "{\"type\":\"note\",\"turn_id\":\"tu_1\",\"kind\":\"retry\",\"detail\":\"\xff\"}"), false, ""},
+		{"an outcome the spec does not have", ok(1, `{"type":"turn_end","turn_id":"tu_1","outcome":"done"}`), false, ""},
+		{"failed without an error", ok(1, `{"type":"turn_end","turn_id":"tu_1","outcome":"failed"}`), false, ""},
+		{"delta without its channel", ok(0, `{"type":"delta","turn_id":"tu_1","step":1,"text":"x"}`), false, ""},
 		{"turn_end", ok(9, `{"type":"turn_end","turn_id":"t.41_a-b","outcome":"completed"}`), false, `{"outcome":"completed"}`},
-		{"delta", ok(0, `{"type":"delta","turn_id":"tu_1","step":1,"text":"x"}`), true, ""},
-		{"other pod run", runnerwire.FromRunner{PodRun: "pr_8", Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
-		{"no pod run", runnerwire.FromRunner{Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
+		{"delta", ok(0, `{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`), true, ""},
+		{"other pod run", runnerwire.FromRunner{PodRun: "pr_8", Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
+		{"no pod run", runnerwire.FromRunner{Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
 		{"no event", ok(1, ``), false, ""},
 		{"event null", ok(1, `null`), false, ""},
-		{"event an array", ok(1, `[{"type":"note","turn_id":"tu_1"}]`), false, ""},
+		{"event an array", ok(1, `[{"type":"note","turn_id":"tu_1","kind":"retry"}]`), false, ""},
 		{"event a string", ok(1, `"note"`), false, ""},
 		{"no type", ok(1, `{"turn_id":"tu_1"}`), false, ""},
 		{"type not a string", ok(1, `{"type":1,"turn_id":"tu_1"}`), false, ""},
 		{"type null", ok(1, `{"type":null,"turn_id":"tu_1"}`), false, ""},
 		{"no turn_id", ok(1, `{"type":"note"}`), false, ""},
 		{"turn_id null", ok(1, `{"type":"note","turn_id":null}`), false, ""},
-		{"turn_id not an id", ok(1, `{"type":"note","turn_id":"../x"}`), false, ""},
-		{"turn_id too long", ok(1, `{"type":"note","turn_id":"`+strings.Repeat("a", adapter.MaxIDLen+1)+`"}`), false, ""},
-		{"ready", ok(1, `{"type":"ready","turn_id":"tu_1","protocol":1}`), false, ""},
+		{"turn_id not an id", ok(1, `{"type":"note","turn_id":"../x","kind":"retry"}`), false, ""},
+		{"turn_id too long", ok(1, `{"type":"note","turn_id":"`+strings.Repeat("a", adapter.MaxIDLen+1)+`","kind":"retry"}`), false, ""},
+		{"ready", ok(1, `{"type":"ready","protocol":1}`), false, ""},
 		{"unknown type", ok(1, `{"type":"turn","turn_id":"tu_1"}`), false, ""},
-		{"delta with a seq", ok(4, `{"type":"delta","turn_id":"tu_1"}`), false, ""},
-		{"record without a seq", ok(0, `{"type":"note","turn_id":"tu_1"}`), false, ""},
-		{"negative seq", ok(-1, `{"type":"note","turn_id":"tu_1"}`), false, ""},
-		{"negative seq, delta", ok(-1, `{"type":"delta","turn_id":"tu_1"}`), false, ""},
-		{"type twice", ok(1, `{"type":"delta","type":"note","turn_id":"tu_1"}`), false, ""},
-		{"turn_id twice", ok(1, `{"type":"note","turn_id":"tu_1","turn_id":"tu_2"}`), false, ""},
-		{"no time", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
-		{"time not storable", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
+		{"delta with a seq", ok(4, `{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`), false, ""},
+		{"record without a seq", ok(0, `{"type":"note","turn_id":"tu_1","kind":"retry"}`), false, ""},
+		{"negative seq", ok(-1, `{"type":"note","turn_id":"tu_1","kind":"retry"}`), false, ""},
+		{"negative seq, delta", ok(-1, `{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`), false, ""},
+		{"type twice", ok(1, `{"type":"delta","type":"note","turn_id":"tu_1","kind":"retry"}`), false, ""},
+		{"turn_id twice", ok(1, `{"type":"note","turn_id":"tu_1","turn_id":"tu_2","kind":"retry"}`), false, ""},
+		{"no time", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
+		{"time not storable", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
 	} {
 		e, live, err := record(pod, c.m)
 		switch {
@@ -489,7 +503,7 @@ func TestRecord(t *testing.T) {
 
 // decode takes each envelope key once, spelled exactly, and nothing else.
 func TestDecode(t *testing.T) {
-	const ev = `{"type":"note","turn_id":"tu_1"}`
+	const ev = `{"type":"note","turn_id":"tu_1","kind":"retry"}`
 	good := `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`
 	if m, err := decode([]byte(good)); err != nil || m.Seq != 1 || m.PodRun != "pr_9" || string(m.Event) != ev || !m.At.Equal(t0) {
 		t.Fatalf("%+v %v", m, err)
@@ -504,8 +518,8 @@ func TestDecode(t *testing.T) {
 		"not an object":    `[1]`,
 		"two objects":      good + good,
 		"broken":           `{"pod_run":`,
-		"seq null":         `{"pod_run":"pr_9","seq":null,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","turn_id":"tu_1"}}`,
-		"at null":          `{"pod_run":"pr_9","seq":0,"at":null,"event":{"type":"delta","turn_id":"tu_1"}}`,
+		"seq null":         `{"pod_run":"pr_9","seq":null,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}}`,
+		"at null":          `{"pod_run":"pr_9","seq":0,"at":null,"event":{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}}`,
 		"event null":       `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":null}`,
 		"pod_run null":     `{"pod_run":null,"seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
 		"seq not a number": `{"pod_run":"pr_9","seq":"1","at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
@@ -520,10 +534,10 @@ func TestDecode(t *testing.T) {
 // stores nothing.
 func TestDuplicateKeysAreRefused(t *testing.T) {
 	for name, data := range map[string]string{
-		"two seqs":         `{"pod_run":"pr_9","seq":2,"seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1"}}`,
-		"two types":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","type":"note","turn_id":"tu_1"}}`,
-		"two turns":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_2","turn_id":"tu_1"}}`,
-		"two other fields": `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1","text":"a","text":"b"}}`,
+		"two seqs":         `{"pod_run":"pr_9","seq":2,"seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1","kind":"retry"}}`,
+		"two types":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","type":"note","turn_id":"tu_1","kind":"retry"}}`,
+		"two turns":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_2","turn_id":"tu_1","kind":"retry"}}`,
+		"two other fields": `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1","kind":"retry","detail":"a","detail":"b"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
