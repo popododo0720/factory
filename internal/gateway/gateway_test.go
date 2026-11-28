@@ -680,7 +680,9 @@ func TestTell(t *testing.T) {
 		f.gw.mu.Lock()
 		defer f.gw.mu.Unlock()
 		c := f.gw.conns[pod.Run]
-		return c != nil && c.want == (runnerwire.ToRunner{})
+		// listed too: the runner reads its hello before the gateway lists
+		// it, and a Tell before that is dropped (Tell, listedConn).
+		return c != nil && c.ready && c.want == (runnerwire.ToRunner{})
 	})
 	f.gw.Tell(pod.Run, stop)
 	if m, err := r2.next(); err != nil || m != stop {
