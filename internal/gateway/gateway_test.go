@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -774,9 +775,20 @@ func TestReplacedConnectionStoresFirst(t *testing.T) {
 				// for that, so the next one replaces this one.
 				time.Sleep(50 * time.Millisecond)
 			}
-			for i, ch := range hellos {
-				none(t, fmt.Sprintf("connection %d's hello", i+2), ch)
+			// The middle ones are replaced while they wait: cut at once,
+			// with no hello. The newest gets nothing yet.
+			cut := make([]bool, len(hellos))
+			for i, ch := range hellos[:len(hellos)-1] {
+				select {
+				case h := <-ch:
+					if h.err == nil {
+						t.Fatalf("connection %d's hello came too early: %+v", i+2, h.m)
+					}
+					cut[i] = true
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
+			none(t, fmt.Sprintf("connection %d's hello", len(hellos)+1), hellos[len(hellos)-1])
 			if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
 				t.Fatalf("stored %d %v while the old store was held", stored, err)
 			}
@@ -788,6 +800,9 @@ func TestReplacedConnectionStoresFirst(t *testing.T) {
 			}
 			// The middle ones are replaced: gone, maybe after their hello.
 			for i, ch := range hellos[:len(hellos)-1] {
+				if cut[i] {
+					continue
+				}
 				if h := <-ch; h.err == nil {
 					if h.m.AckSeq != stored {
 						t.Errorf("connection %d: hello %+v, stored %d", i+2, h.m, stored)
@@ -1018,4 +1033,83 @@ func TestReplacedConnectionDoesNotWaitForItsPeer(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("the hello came %v after the cut store: the old handler waited for its peer", d)
 	}
+}
+
+// Review #40 r1 (repeat: encode, the replacement order of 35-r2): a
+// connection that its runner closed is still the run's until it has
+// stopped. Its Tell is held in the token check when the runner drops it; the
+// runner dials again, and the new connection gets no hello until that Tell
+// has returned. It leaves Connected at once.
+func TestReconnectWaitsForADroppedConnection(t *testing.T) {
+	f := newFixture(t)
+	inTell, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.gw.beforeTell = func() {
+		once.Do(func() { close(inTell); <-release })
+	}
+	r1 := f.connect(t)
+	eventually(t, "listed", func() bool { _, ok := f.gw.Connected()[pod.Run]; return ok })
+	f.gw.Tell(pod.Run, turnMsg("tu_1"))
+	<-inTell
+	r1.c.CloseNow()
+	eventually(t, "the dropped connection unlisted", func() bool { _, ok := f.gw.Connected()[pod.Run]; return !ok })
+	r2 := f.open(t)
+	hello := r2.first()
+	none(t, "the new connection's hello", hello)
+	close(release)
+	if h := <-hello; h.err != nil || h.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+}
+
+// Review #40 r1: a connection waiting for the one it replaces does not ping
+// yet. Nothing reads its pongs until the hello, so a ping would time out and
+// drop it before it could work.
+func TestNoPingBeforeTheHello(t *testing.T) {
+	f := newFixture(t)
+	f.gw.pingEvery, f.gw.pingTimeout = 20*time.Millisecond, 20*time.Millisecond
+	h := &holding{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	f.gw.st = h
+	r1 := f.connect(t)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	<-h.hold // r1's store is in flight
+	r2 := f.open(t)
+	hello := r2.first()
+	none(t, "the new connection's hello", hello) // many ping periods
+	close(h.release)
+	if m := <-hello; m.err != nil || m.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", m.m, m.err)
+	}
+}
+
+// Review #40 r1 should-fix: a close handshake that has already begun does
+// not hold the next connection. r1's store fails, so its handler closes with
+// 1011 and waits for an answer that this peer, reading nothing, never sends.
+// r2 replaces it meanwhile and gets its hello at once, not after the
+// library's five seconds.
+func TestReplacingCutsACloseInFlight(t *testing.T) {
+	f := newFixture(t)
+	f.gw.st = failing{f.st}
+	r1 := f.open(t) // reads nothing: not the hello, not the close
+	time.Sleep(100 * time.Millisecond)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	time.Sleep(200 * time.Millisecond) // the 1011 close is in flight
+	start := time.Now()
+	r2 := f.open(t)
+	if h := <-r2.first(); h.err != nil || h.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the hello came %v after the replacement: the old close waited for its peer", d)
+	}
+}
+
+// failing stores nothing: every batch with records fails.
+type failing struct{ Records }
+
+func (f failing) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) > 0 {
+		return 0, errors.New("test: not now")
+	}
+	return f.Records.AppendAdapterEvents(ctx, agent, run, evs)
 }
