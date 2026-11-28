@@ -61,7 +61,8 @@ var _ Store = (*store.Store)(nil)
 
 // Runners is the gateway as the loop sees it.
 type Runners interface {
-	// Connected lists the pod runs whose runner is connected now.
+	// Connected lists the pod runs whose runner is connected now, and has
+	// been told the seq stored for its run (the gateway's hello).
 	Connected() map[domain.PodRunID]domain.AgentID
 	// Tell makes want the state the runner of that run was last told. It
 	// never blocks and sends nothing when that connection was already told

@@ -49,7 +49,9 @@ commands:
 
 func main() {
 	// A stdout whose reader has gone must be a write error, not death by
-	// SIGPIPE: pod-run ends the run it could not hand over (not_delivered).
+	// SIGPIPE: pod-run ends the run it could not hand over (not_delivered),
+	// and every command that prints what the caller needs (pair, pod-run)
+	// fails when it cannot.
 	signal.Ignore(syscall.SIGPIPE)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -127,9 +129,14 @@ func pair(ctx context.Context, svc *api.Service, publicURL string, stdout io.Wri
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "code:    %s\nexpires: %s\n", p.Code, p.ExpiresAt.Format(time.RFC3339))
+	// A code nobody was shown expires unused.
+	if _, err := fmt.Fprintf(stdout, "code:    %s\nexpires: %s\n", p.Code, p.ExpiresAt.Format(time.RFC3339)); err != nil {
+		return err
+	}
 	if link := api.PairingLink(publicURL, p.Code); link != "" {
-		fmt.Fprintf(stdout, "link:    %s\n", link)
+		if _, err := fmt.Fprintf(stdout, "link:    %s\n", link); err != nil {
+			return err
+		}
 	}
 	return nil
 }

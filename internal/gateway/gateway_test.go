@@ -806,6 +806,41 @@ func TestReplacedConnectionStoresFirst(t *testing.T) {
 	}
 }
 
+// unknownSeq fails the hello's read of the stored seq, after hold is
+// closed and release is.
+type unknownSeq struct {
+	Records
+	hold, release chan struct{}
+}
+
+func (u *unknownSeq) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) == 0 {
+		close(u.hold)
+		<-u.release
+		return 0, errors.New("disk I/O error")
+	}
+	return u.Records.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// A connection is Connected, and wakes the loop, only once its hello is
+// written: one whose stored seq is unknown gets no work.
+func TestConnectedAfterTheHello(t *testing.T) {
+	f := newFixture(t)
+	u := &unknownSeq{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	f.gw.st = u
+	r := f.open(t)
+	<-u.hold
+	if len(f.gw.Connected()) != 0 || f.wakes.Load() != 0 {
+		t.Errorf("before the hello: connected %v, %d wakes", f.gw.Connected(), f.wakes.Load())
+	}
+	close(u.release)
+	r.closed(websocket.StatusInternalError)
+	f.gw.Wait() // its handler has returned
+	if len(f.gw.Connected()) != 0 || f.wakes.Load() != 0 {
+		t.Errorf("after a failed hello: connected %v, %d wakes", f.gw.Connected(), f.wakes.Load())
+	}
+}
+
 // Wait returns only when the handlers, and their goroutines, have.
 func TestWait(t *testing.T) {
 	f := newFixture(t)

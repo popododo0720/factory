@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/control"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/gateway"
 	"github.com/popododo0720/factory/internal/runnerwire"
@@ -67,6 +68,33 @@ func TestPair(t *testing.T) {
 	run(context.Background(), []string{"pair", "--db", db}, &out, &errb)
 	if strings.Contains(out.String(), "link") {
 		t.Errorf("link without a public URL: %q", out.String())
+	}
+	if code := run(context.Background(), []string{"pair", "--db", db}, brokenWriter{}, io.Discard); code != 1 {
+		t.Errorf("code not printed: exit %d", code)
+	}
+}
+
+// Review #35 r3: SIGPIPE is ignored, so a real stdout whose reader is gone
+// is a write error, and pair says it failed.
+func TestPairClosedStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no SIGPIPE")
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Close() // nobody reads
+	cmd := exec.Command(os.Args[0], "pair", "--db", filepath.Join(t.TempDir(), "factory.db"))
+	cmd.Env = append(os.Environ(), "FACTORYD_TEST_MAIN=1")
+	cmd.Stdout = pw
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	err = cmd.Run()
+	pw.Close()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("want exit 1, got %v (%s)", err, errb.String())
 	}
 }
 
@@ -537,4 +565,81 @@ func TestPodRunClosedStdout(t *testing.T) {
 	if len(evs) != 2 || evs[1].Type != "pod_stopped" || !strings.Contains(string(evs[1].Payload), `"reason":"not_delivered"`) {
 		t.Fatalf("records %+v (%s)", evs, errb.String())
 	}
+}
+
+// failedHello fails the gateway's read of the stored seq (the hello), once
+// hold is closed and release is.
+type failedHello struct {
+	*store.Store
+	hold, release chan struct{}
+}
+
+func (f *failedHello) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) == 0 {
+		close(f.hold)
+		<-f.release
+		return 0, errors.New("disk I/O error")
+	}
+	return f.Store.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// Review #35 r3: a runner whose hello failed got no command, so the loop
+// must not move a turn to it. Real store, gateway and loop: the turn stays
+// Queued, during the hello and after it failed.
+func TestFailedHelloDispatchesNothing(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "factory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	limits := domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: limits}, nil, nil)
+	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m",
+		Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := svc.NewPodRun(ctx, lead.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CreateTurn(ctx, time.Now(), store.NewTurn{ID: "tu_1", NewSession: "se_1", Agent: lead.ID, From: domain.UserPrincipal("dv_1"),
+		Session: domain.NewSession{}, Input: "x"}, func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+		t.Fatal(err)
+	}
+	fh := &failedHello{Store: st, hold: make(chan struct{}), release: make(chan struct{})}
+	gw := gateway.New(fh, podAuth(svc), func() {})
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	loop := control.New(st, gw, svc, control.Config{Limits: limits})
+	queued := func(when string) {
+		t.Helper()
+		if err := loop.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		tu, err := st.Turn(ctx, "tu_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := tu.State.(domain.Queued); !ok {
+			t.Errorf("%s: turn %T", when, tu.State)
+		}
+	}
+	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(srv.URL, "http"),
+		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	<-fh.hold
+	queued("during the hello")
+	close(fh.release)
+	if _, m, err := c.Read(dctx); websocket.CloseStatus(err) != websocket.StatusInternalError {
+		t.Fatalf("want 1011, got %s %v", m, err)
+	}
+	gw.Wait()
+	queued("after it failed")
 }
