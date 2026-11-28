@@ -552,6 +552,60 @@ func TestAbortTurn(t *testing.T) {
 	}
 }
 
+// ReplacePodRun ends the live run and starts the next in one transaction:
+// when the new run cannot be stored, the old run, its token and its running
+// turn are as they were.
+func TestReplacePodRun(t *testing.T) {
+	s, _, t9 := running(t)
+	started := json.RawMessage(`{"pod_run":"pr_2"}`)
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER no_start BEFORE INSERT ON events WHEN NEW.type = 'pod_started'
+		BEGIN SELECT RAISE(ABORT, 'no pod_started'); END`); err != nil {
+		t.Fatal(err)
+	}
+	before := len(all(t, s))
+	if _, err := s.ReplacePodRun(ctx, "ag_1", "pr_2", hash("pod-2"), t9, started, "replaced"); err == nil {
+		t.Fatal("stored")
+	}
+	if a, r, err := s.PodRunByTokenHash(ctx, hash("pod-1")); err != nil || a != "ag_1" || r != "pr_1" {
+		t.Errorf("old token after a failed replace: %q %q %v", a, r, err)
+	}
+	if _, ok := state(t, s, "tu_1").(domain.Running); !ok || len(all(t, s)) != before {
+		t.Errorf("tu_1 %+v, %d new records", state(t, s, "tu_1"), len(all(t, s))-before)
+	}
+	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER no_start`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.ReplacePodRun(ctx, "ag_1", "pr_2", hash("pod-2"), t9, started, ""); err == nil {
+		t.Error("no reason: replaced")
+	}
+	old, err := s.ReplacePodRun(ctx, "ag_1", "pr_2", hash("pod-2"), t9, started, "replaced")
+	if err != nil || old != "pr_1" {
+		t.Fatalf("%q %v", old, err)
+	}
+	if _, _, err := s.PodRunByTokenHash(ctx, hash("pod-1")); !errors.Is(err, ErrNotFound) {
+		t.Errorf("old token: %v", err)
+	}
+	if _, r, err := s.PodRunByTokenHash(ctx, hash("pod-2")); err != nil || r != "pr_2" {
+		t.Errorf("new token: %q %v", r, err)
+	}
+	if st, ok := state(t, s, "tu_1").(domain.Done); !ok || st.Outcome != domain.Failed {
+		t.Errorf("tu_1 %+v", state(t, s, "tu_1"))
+	}
+	evs := all(t, s)[before:]
+	if got := types(evs); got != " pod_stopped, tu_1 turn_state,  pod_started" || string(evs[0].Payload) != `{"pod_run":"pr_1","reason":"replaced"}` {
+		t.Errorf("records %s, %s", got, evs[0].Payload)
+	}
+
+	// Nothing live: it only starts.
+	if err := s.EndPodRun(ctx, "pr_2", t9, started); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := s.ReplacePodRun(ctx, "ag_1", "pr_3", hash("pod-3"), t9, started, "replaced"); err != nil || old != "" {
+		t.Errorf("%q %v", old, err)
+	}
+}
+
 // The end of a pod run ends its agent's running turn in the same
 // transaction: Aborted when an abort was asked for, else Failed. Its records
 // stop.

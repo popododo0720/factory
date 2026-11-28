@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +26,16 @@ import (
 	"github.com/popododo0720/factory/internal/runnerwire"
 	"github.com/popododo0720/factory/internal/store"
 )
+
+// TestMain runs main itself when a test starts this binary as factoryd.
+func TestMain(m *testing.M) {
+	if os.Getenv("FACTORYD_TEST_MAIN") == "1" {
+		os.Args = append([]string{"factoryd"}, os.Args[1:]...)
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
 
 // `factoryd pair` prints a code that pairs the first device, once.
 func TestPair(t *testing.T) {
@@ -363,3 +376,149 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 		t.Error("the token of an ended run opened the runner port")
 	}
 }
+
+// pod-run starts a run and prints the runner's settings; again, it ends the
+// live run first ("replaced"), whose token then stops working.
+func TestPodRun(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "factory.db")
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}}, nil, nil)
+	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m",
+		Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func() (pr, token string) {
+		t.Helper()
+		var out, errb bytes.Buffer
+		if code := run(ctx, []string{"pod-run", "--db", db, "--agent", string(lead.ID)}, &out, &errb); code != 0 {
+			t.Fatalf("exit %d %s", code, errb.String())
+		}
+		for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			if v, ok := strings.CutPrefix(l, "FACTORY_POD_RUN="); ok {
+				pr = v
+			} else if v, ok := strings.CutPrefix(l, "FACTORY_TOKEN="); ok {
+				token = v
+			} else {
+				t.Errorf("line %q", l)
+			}
+		}
+		if a, r, err := svc.PodOf(ctx, token); err != nil || a != lead.ID || string(r) != pr {
+			t.Fatalf("token: %q %q %v", a, r, err)
+		}
+		return pr, token
+	}
+	run1, token1 := start()
+	run2, _ := start()
+	if run1 == run2 {
+		t.Error("same run")
+	}
+	if _, _, err := svc.PodOf(ctx, token1); err == nil {
+		t.Error("the replaced run's token still works")
+	}
+	evs, _, _ := st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10)
+	if len(evs) != 1 || string(evs[0].Payload) != `{"pod_run":"`+run1+`","reason":"replaced"}` {
+		t.Errorf("pod_stopped %+v", evs)
+	}
+	var errb bytes.Buffer
+	if code := run(ctx, []string{"pod-run", "--db", db, "--agent", "ag_nope"}, io.Discard, &errb); code != 1 {
+		t.Errorf("unknown agent: exit %d %s", code, errb.String())
+	}
+
+	// Settings that cannot be written: the new run is ended again, and the
+	// command fails.
+	errb.Reset()
+	if code := run(ctx, []string{"pod-run", "--db", db, "--agent", string(lead.ID)}, brokenWriter{}, &errb); code != 1 {
+		t.Errorf("broken stdout: exit %d %s", code, errb.String())
+	}
+	evs, _, _ = st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10)
+	if len(evs) != 3 || !strings.Contains(string(evs[2].Payload), `"reason":"not_delivered"`) {
+		t.Errorf("pod_stopped %+v", evs)
+	}
+	if _, err := st.ReplacePodRun(ctx, lead.ID, "pr_check", make([]byte, store.HashLen), time.Now(), json.RawMessage(`{}`), "replaced"); err != nil {
+		t.Fatal(err)
+	}
+	if evs, _, _ := st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10); len(evs) != 3 {
+		t.Errorf("a live run was left behind: %+v", evs)
+	}
+}
+
+// Review #35 r2: a real stdout whose reader is gone. Without SIGPIPE
+// ignored, the process dies on the write and leaves a live run nobody has
+// the token of; with it, the write fails, the run is ended (not_delivered),
+// and the exit is 1.
+func TestPodRunClosedStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no SIGPIPE")
+	}
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "factory.db")
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}}, nil, nil)
+	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m",
+		Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Close() // nobody reads
+	cmd := exec.Command(os.Args[0], "pod-run", "--db", db, "--agent", string(lead.ID))
+	cmd.Env = append(os.Environ(), "FACTORYD_TEST_MAIN=1")
+	cmd.Stdout = pw
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	err = cmd.Run()
+	pw.Close()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("want exit 1, got %v (%s)", err, errb.String())
+	}
+	evs, _, err := st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_started", "pod_stopped"}}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 || evs[1].Type != "pod_stopped" || !strings.Contains(string(evs[1].Payload), `"reason":"not_delivered"`) {
+		t.Fatalf("records %+v (%s)", evs, errb.String())
+	}
+}
+
+// Review #35 r3: with SIGPIPE ignored, pair to a stdout nobody reads must
+// fail, not report a code it could not hand over.
+func TestPairClosedStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no SIGPIPE")
+	}
+	db := filepath.Join(t.TempDir(), "factory.db")
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Close() // nobody reads
+	cmd := exec.Command(os.Args[0], "pair", "--db", db)
+	cmd.Env = append(os.Environ(), "FACTORYD_TEST_MAIN=1")
+	cmd.Stdout = pw
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	err = cmd.Run()
+	pw.Close()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(errb.String(), "could not be written") {
+		t.Fatalf("want exit 1 with the reason, got %v (%s)", err, errb.String())
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

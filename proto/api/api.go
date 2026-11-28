@@ -362,8 +362,9 @@ type PodStartedPayload struct {
 // record's agent is the pod's agent. Reason is why: "crashed" (its runner
 // was gone too long), "abort_grace" (an aborted turn did not end in time),
 // "turn_mismatch" (its runner sent a record of a turn that is not running),
-// "replaced" (`factoryd pod-run` started the agent's next run), or one that
-// later parts add.
+// "replaced" (`factoryd pod-run` started the agent's next run),
+// "not_delivered" (`factoryd pod-run` could not hand out its token), or one
+// that later parts add.
 type PodStoppedPayload struct {
 	PodRun string `json:"pod_run"`
 	Reason string `json:"reason"`

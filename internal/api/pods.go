@@ -31,6 +31,18 @@ func isPodToken(bearer string) bool { return strings.HasPrefix(bearer, podTokenP
 // later. image goes into the record ("" while the runner is started by hand).
 // The agent's live run, if any, must be ended first (store.ErrRunLive).
 func (s *Service) NewPodRun(ctx context.Context, agent domain.AgentID, image string) (domain.PodRunID, string, error) {
+	return s.newPodRun(ctx, agent, image, "")
+}
+
+// ReplacePodRun is NewPodRun for `factoryd pod-run`: the agent's live run,
+// if any, ends with pod_stopped reason, its Running turn with it, in the
+// same transaction as the new run starts. If the new run is not stored, the
+// old one lives on.
+func (s *Service) ReplacePodRun(ctx context.Context, agent domain.AgentID, image, reason string) (domain.PodRunID, string, error) {
+	return s.newPodRun(ctx, agent, image, reason)
+}
+
+func (s *Service) newPodRun(ctx context.Context, agent domain.AgentID, image, replace string) (domain.PodRunID, string, error) {
 	a, err := s.st.Agent(ctx, agent)
 	if errors.Is(err, store.ErrNotFound) {
 		return "", "", refuse(wire.ErrNotFound, "no such agent")
@@ -52,7 +64,12 @@ func (s *Service) NewPodRun(ctx context.Context, agent domain.AgentID, image str
 	if err != nil {
 		return "", "", err
 	}
-	if err := s.st.StartPodRun(ctx, agent, run, hashOf(token), s.now(), payload); err != nil {
+	if replace == "" {
+		err = s.st.StartPodRun(ctx, agent, run, hashOf(token), s.now(), payload)
+	} else {
+		_, err = s.st.ReplacePodRun(ctx, agent, run, hashOf(token), s.now(), payload, replace)
+	}
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) { // deleted
 			return "", "", refuse(wire.ErrNotFound, "no such agent")
 		}
