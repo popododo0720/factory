@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	wire "github.com/popododo0720/factory/proto/api"
 )
 
 // Agents, the runs of their pods, sessions and turns (plan A, Shared
@@ -393,40 +394,70 @@ func scanAgent(r scanner) (domain.Agent, error) {
 // transaction with its pod_started record at now. ErrRunLive when the agent
 // already has a live run; ErrNotFound for an unknown or deleted agent.
 func (s *Store) StartPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage) error {
+	_, err := s.startPodRun(ctx, agent, run, tokenHash, now, payload, "")
+	return err
+}
+
+// ReplacePodRun is StartPodRun for `factoryd pod-run`: the agent's live run,
+// if any, ends first (pod_stopped with reason, its Running turn with it, as
+// EndPodRun does), in the same transaction. If the new run cannot be stored,
+// the old one lives on. It returns the run it ended, "" for none.
+func (s *Store) ReplacePodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage, reason string) (domain.PodRunID, error) {
+	if reason == "" {
+		return "", errors.New("store: no reason")
+	}
+	return s.startPodRun(ctx, agent, run, tokenHash, now, payload, reason)
+}
+
+// startPodRun: replace "" refuses when a run is live; else it ends that run
+// with that reason.
+func (s *Store) startPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage, replace string) (domain.PodRunID, error) {
+	var old domain.PodRunID
 	if len(tokenHash) != HashLen {
-		return fmt.Errorf("store: token hash has %d bytes, want %d", len(tokenHash), HashLen)
+		return "", fmt.Errorf("store: token hash has %d bytes, want %d", len(tokenHash), HashLen)
 	}
 	if !storable(now) {
-		return errTime
+		return "", errTime
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
 	var deleted sql.NullInt64
 	err = tx.QueryRowContext(ctx, `SELECT deleted_at FROM agents WHERE id = ?`, string(agent)).Scan(&deleted)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && deleted.Valid {
-		return ErrNotFound
+		return "", ErrNotFound
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
-	var live int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pod_runs WHERE agent = ? AND ended_at IS NULL`, string(agent)).Scan(&live); err != nil {
-		return err
-	}
-	if live > 0 {
-		return ErrRunLive
+	var live string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM pod_runs WHERE agent = ? AND ended_at IS NULL`, string(agent)).Scan(&live)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return "", err
+	case replace == "":
+		return "", ErrRunLive
+	default:
+		old = domain.PodRunID(live)
+		stopped, err := json.Marshal(wire.PodStoppedPayload{PodRun: live, Reason: replace})
+		if err != nil {
+			return "", err
+		}
+		if err := endRun(ctx, tx, agent, old, now, stopped, "the pod stopped during the turn"); err != nil {
+			return "", err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO pod_runs (id, agent, token_hash, started_at) VALUES (?, ?, ?, ?)`,
 		string(run), string(agent), tokenHash, nanos(now)); err != nil {
-		return err
+		return "", err
 	}
 	if err := insertServerRecord(ctx, tx, agent, domain.ServerPodStarted, now, payload); err != nil {
-		return err
+		return "", err
 	}
-	return s.commit(tx)
+	return old, s.commit(tx)
 }
 
 // EndPodRun ends a run at now, in one transaction with its pod_stopped

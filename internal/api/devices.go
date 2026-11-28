@@ -58,6 +58,7 @@ type Store interface {
 	Agents(ctx context.Context) ([]domain.Agent, error)
 	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
 	StartPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage) error
+	ReplacePodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage, reason string) (domain.PodRunID, error)
 	PodRunByTokenHash(ctx context.Context, tokenHash []byte) (domain.AgentID, domain.PodRunID, error)
 	EndPodRun(ctx context.Context, run domain.PodRunID, now time.Time, payload json.RawMessage) error
 	EndAbortedPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, now time.Time, payload json.RawMessage) error
