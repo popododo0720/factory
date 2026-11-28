@@ -38,6 +38,11 @@
 //	           no turn is running                   log it, nothing else
 //	  delta                                         hand to the link; never spooled
 //	  turn_end                                      spool.End(T, at, line); no turn is running
+//	  tool_start, tool_end with blob references     keep each file in the spool, rewrite the
+//	                                                references (rewriteBlobs), spool.Append the
+//	                                                new line. A reference that breaks blob.file,
+//	                                                or a new line longer than MaxLineBytes: as
+//	                                                not valid above (R4)
 //	  any other                                     spool.Append(at, line)
 //
 //	adapter exited or closed stdout
@@ -58,8 +63,10 @@
 // (SPEC.md session.resume is what makes that safe). Killing means the
 // process group.
 //
-// Not here yet: blob upload (a reference goes on as the adapter wrote it),
-// credentials and the keeper role.
+// The link uploads the blobs in the spool before it sends any record, so a
+// record reaches the server after the blobs it names (link.go).
+//
+// Not here yet: credentials and the keeper role.
 package runner
 
 import (
@@ -70,8 +77,10 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 
+	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/runnerwire"
 	"github.com/popododo0720/factory/proto/adapter"
 )
@@ -87,8 +96,11 @@ type Config struct {
 	// other files, and uses SpoolDir/<PodRun>/. Spools of other pod runs are
 	// never deleted, so it belongs where it ends with the pod (emptyDir).
 	SpoolDir string
-	Adapter  []string  // the adapter command
-	Log      io.Writer // the runner's own lines and the adapter's stderr; nil = os.Stderr
+	// BlobDir is FACTORY_BLOB_DIR, where the adapter writes the files it
+	// refers to (SPEC.md section 5). The adapter is given this value.
+	BlobDir string
+	Adapter []string  // the adapter command
+	Log     io.Writer // the runner's own lines and the adapter's stderr; nil = os.Stderr
 
 	// Zero means the default. Tests shorten them.
 	StopGrace    time.Duration // 30s: from abort on stdin to killing the adapter. Well under the server's AbortGrace (2m)
@@ -133,6 +145,9 @@ type running struct {
 func RunAgent(ctx context.Context, cfg Config) error {
 	if !adapter.ValidID(cfg.PodRun) {
 		return fmt.Errorf("runner: pod run %q is not an id", cfg.PodRun)
+	}
+	if !filepath.IsAbs(cfg.BlobDir) {
+		return fmt.Errorf("runner: the blob directory %q is not an absolute path", cfg.BlobDir)
 	}
 	if cfg.Log == nil {
 		cfg.Log = os.Stderr
@@ -292,7 +307,18 @@ func (a *agent) fromAdapter(l line) error {
 		a.run, a.graceC = nil, nil
 		return a.sp.End(ev.TurnID, l.at, l.raw)
 	}
-	_, err := a.sp.Append(l.at, l.raw)
+	out, err := rewriteBlobs(l.raw, ev.Type, func(name, mediaType string) (domain.BlobRef, error) {
+		return keepBlob(a.sp, a.cfg.BlobDir, name, mediaType)
+	})
+	switch {
+	case errors.Is(err, errBlob):
+		return a.broke(adapter.RuleBlobFile, err.Error())
+	case err != nil:
+		return err
+	case len(out) > adapter.MaxLineBytes: // the gateway would refuse it and end the run
+		return a.broke(adapter.RuleBlobFile, fmt.Sprintf("with its blob references rewritten the line is %d bytes, more than %d", len(out), adapter.MaxLineBytes))
+	}
+	_, err = a.sp.Append(l.at, out)
 	return err
 }
 
@@ -352,7 +378,7 @@ func (a *agent) ensureAdapter(ctx context.Context) error {
 	if a.ch != nil {
 		return nil
 	}
-	ch, err := startChild(a.cfg.Adapter, a.cfg.Log)
+	ch, err := startChild(a.cfg.Adapter, a.cfg.BlobDir, a.cfg.Log)
 	if err != nil {
 		return fmt.Errorf("the adapter did not start: %w", err)
 	}

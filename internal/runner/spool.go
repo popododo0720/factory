@@ -5,6 +5,8 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +39,10 @@ import (
 //	    rec/<seq>     one record: the runnerwire.FromRunner message as sent,
 //	                  seq as 20 digits. Written as tmp/<seq>, then renamed.
 //	    tmp/          emptied at open
+//	    blob/<sha256> a blob a record names, not uploaded yet (KeepBlob). The
+//	                  link uploads every one before it sends a record and
+//	                  deletes it after: "the file is there" is the whole
+//	                  upload state, also across a restart
 //
 // Two rules carry the design:
 //
@@ -112,6 +118,10 @@ func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 	lock, err := takeLock(d)
 	if err != nil {
 		return nil, err
+	}
+	if err := ensureBlobDir(d); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("spool %s: %w", d, err)
 	}
 	s := &spool{podRun: podRun, root: dir, dir: d, lock: lock, marks: map[string]*turnMark{}, grew: make(chan struct{})}
 	if err := s.load(); err != nil {
@@ -207,7 +217,7 @@ func makeSpool(dir, podRun string) error {
 		return err
 	}
 	defer os.RemoveAll(tmp) // gone after the rename
-	for _, sub := range []string{"rec", "tmp"} {
+	for _, sub := range []string{"rec", "tmp", "blob"} {
 		if err := os.Mkdir(filepath.Join(tmp, sub), 0o700); err != nil {
 			return err
 		}
@@ -224,6 +234,23 @@ func makeSpool(dir, podRun string) error {
 		return err
 	}
 	return syncDir(dir)
+}
+
+// ensureBlobDir makes d/blob in a spool made before blobs, and refuses one
+// that is not a directory (a symlink is not followed).
+func ensureBlobDir(d string) error {
+	p := filepath.Join(d, "blob")
+	fi, err := os.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(p, 0o700); err != nil {
+			return err
+		}
+		return syncDir(d)
+	}
+	if err == nil && !fi.IsDir() {
+		err = errors.New("blob is not a directory")
+	}
+	return err
 }
 
 // takeLock flocks d/lock, which must exist and not be a symlink.
@@ -510,6 +537,81 @@ func syncDir(d string) error {
 	}
 	defer f.Close()
 	return f.Sync()
+}
+
+// errBlobTooBig: KeepBlob read more than max bytes.
+var errBlobTooBig = errors.New("spool: the blob is too big")
+
+// KeepBlob copies r, at most max bytes, into blob/<sha256 of the bytes> and
+// returns that name and the size: a temporary file in tmp/ while it is
+// hashed, fsync, rename, fsync of blob/. So a record that names the blob,
+// spooled after this returns, never finds it missing after a crash. The
+// copy is the runner's: what the adapter does to its own file afterwards
+// changes nothing. A blob already there is replaced by the same bytes.
+func (s *spool) KeepBlob(r io.Reader, max int64) (name string, n int64, err error) {
+	f, err := os.CreateTemp(filepath.Join(s.dir, "tmp"), "blob-*")
+	if err != nil {
+		return "", 0, fmt.Errorf("spool: %w", err)
+	}
+	defer os.Remove(f.Name()) // a no-op once renamed
+	h := sha256.New()
+	n, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(r, max+1))
+	if err == nil && n > max {
+		err = errBlobTooBig
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	name = hex.EncodeToString(h.Sum(nil))
+	blobs := filepath.Join(s.dir, "blob")
+	if err := os.Rename(f.Name(), filepath.Join(blobs, name)); err != nil {
+		return "", 0, fmt.Errorf("spool: %w", err)
+	}
+	if err := syncDir(blobs); err != nil {
+		return "", 0, fmt.Errorf("spool: %w", err)
+	}
+	return name, n, nil
+}
+
+// Blobs lists the blobs not uploaded yet: the names in blob/ that are a
+// sha256. Anything else there is not the runner's and is left alone.
+func (s *spool) Blobs() ([]string, error) {
+	ents, err := os.ReadDir(filepath.Join(s.dir, "blob"))
+	if err != nil {
+		return nil, fmt.Errorf("spool: %w", err)
+	}
+	var out []string
+	for _, e := range ents {
+		if isSHA256(e.Name()) && e.Type().IsRegular() {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
+// OpenBlob opens blob name for its upload, not following a symlink.
+func (s *spool) OpenBlob(name string) (*os.File, error) {
+	return os.OpenFile(filepath.Join(s.dir, "blob", name), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+}
+
+// Uploaded deletes blob name: the server has it. No fsync: a delete lost in
+// a crash only means one more upload of bytes the server already has.
+func (s *spool) Uploaded(name string) error {
+	if err := os.Remove(filepath.Join(s.dir, "blob", name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("spool: %w", err)
+	}
+	return nil
+}
+
+func isSHA256(name string) bool {
+	b, err := hex.DecodeString(name)
+	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == name
 }
 
 // Message returns the wire message of record seq. ok is false when the spool

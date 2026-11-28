@@ -1,6 +1,6 @@
 // Command factoryd is the factory server.
 //
-//	factoryd serve   --db PATH --api-addr ADDR --runner-addr ADDR --config FILE [--public-url URL]
+//	factoryd serve   --db PATH --api-addr ADDR --runner-addr ADDR --blob-dir DIR --config FILE [--public-url URL]
 //	factoryd pair    --db PATH [--public-url URL]
 //	factoryd pod-run --db PATH --agent ID
 //
@@ -36,9 +36,10 @@ import (
 const usage = `usage: factoryd <command> [flags]
 
 commands:
-  serve --db PATH --api-addr ADDR --runner-addr ADDR --config FILE [--public-url URL]
+  serve --db PATH --api-addr ADDR --runner-addr ADDR --blob-dir DIR --config FILE [--public-url URL]
       run the server: the HTTP API on --api-addr, the runner port (agent
       pods only, cluster-internal) on --runner-addr, and the control loop;
+      the blobs runners upload are kept in DIR (next to the database);
       FILE holds the harnesses and limits (JSON, rendered by the chart)
   pair --db PATH [--public-url URL]
       print a one-time code (ten minutes) to pair a device
@@ -66,11 +67,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	db := fs.String("db", "", "SQLite database file")
 	publicURL := fs.String("public-url", "", "the address clients type in, for pairing links (api.CheckPublicURL says which)")
-	var addr, runnerAddr, config, agent *string
+	var addr, runnerAddr, blobDir, config, agent *string
 	switch args[0] {
 	case "serve":
 		addr = fs.String("api-addr", "", "address of the api port, e.g. :8080")
 		runnerAddr = fs.String("runner-addr", "", "address of the runner port, e.g. :8081")
+		blobDir = fs.String("blob-dir", "", "directory of the blobs runners upload")
 		config = fs.String("config", "", "JSON file with the harnesses and limits")
 	case "pair":
 	case "pod-run":
@@ -85,7 +87,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if *db == "" || fs.NArg() > 0 || addr != nil && (*addr == "" || *runnerAddr == "" || *config == "") || agent != nil && *agent == "" {
+	if *db == "" || fs.NArg() > 0 || addr != nil && (*addr == "" || *runnerAddr == "" || *blobDir == "" || *config == "") || agent != nil && *agent == "" {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -110,7 +112,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	svc := api.New(st, rules, nil, nil)
 	switch {
 	case addr != nil:
-		err = serve(ctx, st, svc, rules.Limits, *addr, *runnerAddr, *publicURL, stderr)
+		err = serve(ctx, st, svc, rules.Limits, *addr, *runnerAddr, *blobDir, *publicURL, stderr)
 	case agent != nil:
 		err = podRun(ctx, svc, domain.AgentID(*agent), stdout)
 	default:
@@ -163,7 +165,7 @@ func podRun(ctx context.Context, svc *api.Service, agent domain.AgentID, stdout 
 // serve runs until ctx ends, then lets running calls finish for a few seconds.
 // Every commit of this process wakes the streams and the loop; a runner that
 // connects or goes wakes the loop.
-func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, publicURL string, stderr io.Writer) error {
+func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, blobDir, publicURL string, stderr io.Writer) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -181,7 +183,14 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	// Close waits for them: their requests' context is rctx, and gw.Wait
 	// waits for their handlers.
 	rctx, rcancel := context.WithCancel(context.Background())
-	rsrv := &http.Server{Handler: gw, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
+	// The runner port: the WebSocket on any path but /blobs/, the uploads
+	// there. The mux hands the uploads the server's own ResponseWriter, so
+	// gateway.Blobs can move its read deadline (refusals do not wait for a
+	// body that is not coming); a wrapper here would have to Unwrap.
+	mux := http.NewServeMux()
+	mux.Handle("/", gw)
+	mux.Handle("/blobs/", gateway.NewBlobs(st, podAuth(svc), blobDir))
+	rsrv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
 	lctx, lcancel := context.WithCancel(ctx)
 	loopDone := make(chan struct{})
 	go func() { loop.Run(lctx); close(loopDone) }()

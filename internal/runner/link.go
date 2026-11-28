@@ -3,12 +3,16 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,7 +38,11 @@ import (
 //	            S > last, or first > 0 and S < first-1  -> ErrSpoolMismatch
 //	            else spool.Acked(S); cursor = S
 //	          No hello within handshakeWait: drop the connection.
-//	send      while the spool has cursor+1: write that message, cursor++.
+//	send      while the spool has cursor+1: upload the spool's blobs, then
+//	          write that message, cursor++. An upload is PUT /blobs/<sha256>
+//	          on the runner port with the same token, within uploadWait; a
+//	          2xx deletes the spool's file, 401 -> ErrRunEnded, anything
+//	          else drops the connection (and the next one tries again).
 //	          Otherwise wait for spool.Wait() or a delta, taking the Wait
 //	          channel before reading the spool. A delta carries the last seq
 //	          when it was made, and is written only when that is cursor and
@@ -52,6 +60,9 @@ const (
 	writeWait = 10 * time.Second
 	pingEvery = 30 * time.Second
 	pingWait  = 10 * time.Second
+	// uploadWait bounds one blob upload: the server's own bound
+	// (gateway.blobReadTimeout).
+	uploadWait = 5 * time.Minute
 )
 
 // handshakeWait bounds the upgrade, and then the hello. A var for the tests.
@@ -272,6 +283,14 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 			return err
 		}
 		if ok {
+			if err := l.upload(ctx); errors.Is(err, ErrRunEnded) {
+				return err
+			} else if err != nil {
+				if ctx.Err() == nil {
+					l.log.Printf("runner port: %v", err)
+				}
+				break
+			}
 			if !write(msg) {
 				break
 			}
@@ -298,6 +317,85 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 	default:
 		return nil
 	}
+}
+
+// upload puts every blob of the spool on the server, so the record about to
+// go out finds the blobs it names there: the turn loop keeps a record's
+// blobs before it spools the record. A blob of a later record may go early;
+// that is harmless.
+func (l *link) upload(ctx context.Context) error {
+	names, err := l.sp.Blobs()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := l.put(ctx, name); err != nil {
+			return err
+		}
+		if err := l.sp.Uploaded(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *link) put(ctx context.Context, name string) error {
+	f, err := l.sp.OpenBlob(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("spool blob %s is not a regular file", name)
+	}
+	u, err := blobURL(l.cfg.RunnerURL, name)
+	if err != nil {
+		return err
+	}
+	ctx, done := context.WithTimeout(ctx, uploadWait)
+	defer done()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, f)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = fi.Size()
+	req.Header.Set("Authorization", "Bearer "+l.cfg.Token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("blob %s: %w", name, err)
+	}
+	defer res.Body.Close()
+	why, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+	switch {
+	case res.StatusCode == http.StatusUnauthorized:
+		return ErrRunEnded
+	case res.StatusCode/100 != 2:
+		return fmt.Errorf("blob %s: %s: %s", name, res.Status, bytes.TrimSpace(why))
+	}
+	return nil
+}
+
+// blobURL is where blob name goes: the runner port, http for ws and https
+// for wss, at /blobs/<name>.
+func blobURL(runnerURL, name string) (string, error) {
+	u, err := url.Parse(runnerURL)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "ws":
+		u.Scheme = "http"
+	case "wss":
+		u.Scheme = "https"
+	default:
+		return "", fmt.Errorf("the runner port address %q is not ws:// or wss://", runnerURL)
+	}
+	u.Path, u.RawPath, u.RawQuery, u.Fragment = "/blobs/"+name, "", "", ""
+	return u.String(), nil
 }
 
 // live hands a delta to the connection, or drops it (SPEC §4: deltas may be

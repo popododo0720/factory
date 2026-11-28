@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -86,7 +90,7 @@ func TestUsage(t *testing.T) {
 		var errb bytes.Buffer
 		args := []string{cmd, "--db", db, "--public-url", "https://u:hunter2@f.example/"}
 		if cmd == "serve" {
-			args = append(args, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", config(t, goodConfig))
+			args = append(args, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", config(t, goodConfig))
 		}
 		if code := run(context.Background(), args, io.Discard, &errb); code != 2 || !strings.Contains(errb.String(), "--public-url") || strings.Contains(errb.String(), "hunter2") {
 			t.Errorf("%s: exit %d, %q", cmd, code, errb.String())
@@ -125,11 +129,14 @@ func TestUsage(t *testing.T) {
 			path = config(t, c.file)
 		}
 		var errb bytes.Buffer
-		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", path}, io.Discard, &errb)
+		code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", path}, io.Discard, &errb)
 		if code != 2 || !strings.Contains(errb.String(), "--config: ") || !strings.Contains(errb.String(), c.want) ||
 			strings.Contains(errb.String(), "31415") || strings.Contains(errb.String(), "MAXCHILDREN") {
 			t.Errorf("%s: exit %d, %q", c.file, code, errb.String())
 		}
+	}
+	if code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", config(t, goodConfig)}, io.Discard, io.Discard); code != 2 {
+		t.Errorf("no --blob-dir: exit %d", code)
 	}
 	if _, err := os.Stat(db); !os.IsNotExist(err) {
 		t.Errorf("the database was opened: %v", err)
@@ -173,11 +180,12 @@ func TestServe(t *testing.T) {
 	}
 	pairCode := strings.Fields(out.String())[1]
 	cfg := config(t, goodConfig)
+	blobDir := filepath.Join(t.TempDir(), "blobs")
 	ctx, cancel := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
 	done := make(chan int)
 	go func() {
-		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", cfg}, io.Discard, pw)
+		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
 		pw.Close()
 	}()
 	lines := bufio.NewReader(pr)
@@ -313,6 +321,39 @@ func TestServe(t *testing.T) {
 	defer rc.CloseNow()
 	if _, m, err := rc.Read(dctx); err != nil || !strings.Contains(string(m), `"type":"ack"`) {
 		t.Fatalf("hello %s, %v", m, err)
+	}
+	// Its blob uploads go to the same port, into --blob-dir.
+	blob := []byte("a screenshot")
+	sum := sha256.Sum256(blob)
+	name := hex.EncodeToString(sum[:])
+	req, _ := http.NewRequest(http.MethodPut, "http://"+runnerAddr+"/blobs/"+name, bytes.NewReader(blob))
+	req.Header.Set("Authorization", "Bearer "+token)
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload: %v %v", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+	if got, err := os.ReadFile(filepath.Join(blobDir, name[:2], name)); err != nil || !bytes.Equal(got, blob) {
+		t.Fatalf("stored %q, %v", got, err)
+	}
+	// A refusal answers at once and closes, though the body it does not read
+	// never comes: the port hands the uploads a ResponseWriter whose read
+	// deadline can be moved (and it has no read deadline of its own).
+	nc, err := net.Dial("tcp", runnerAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	nc.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(nc, "PUT /blobs/%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\nContent-Length: 1000\r\n\r\nthe first bytes.", name)
+	br := bufio.NewReader(nc)
+	if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusUnauthorized || !resp.Close {
+		t.Fatalf("refusal: %v %v", resp, err)
+	} else {
+		io.Copy(io.Discard, resp.Body)
+	}
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("the refused connection is still open: %v", err)
 	}
 	// Open streams and runner connections do not hold shutdown up (it would
 	// wait 10 s and fail), and serve returns only after the runner
