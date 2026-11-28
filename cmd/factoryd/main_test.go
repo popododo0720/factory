@@ -538,3 +538,28 @@ func TestPodRunClosedStdout(t *testing.T) {
 		t.Fatalf("records %+v (%s)", evs, errb.String())
 	}
 }
+
+// Review #35 r3: with SIGPIPE ignored, pair to a stdout nobody reads must
+// fail, not report a code it could not hand over.
+func TestPairClosedStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no SIGPIPE")
+	}
+	db := filepath.Join(t.TempDir(), "factory.db")
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Close() // nobody reads
+	cmd := exec.Command(os.Args[0], "pair", "--db", db)
+	cmd.Env = append(os.Environ(), "FACTORYD_TEST_MAIN=1")
+	cmd.Stdout = pw
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	err = cmd.Run()
+	pw.Close()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(errb.String(), "could not be written") {
+		t.Fatalf("want exit 1 with the reason, got %v (%s)", err, errb.String())
+	}
+}

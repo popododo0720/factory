@@ -872,3 +872,53 @@ func TestEndedRunLosesItsConnection(t *testing.T) {
 	r.closed(websocket.StatusPolicyViolation)
 	eventually(t, "gone", func() bool { return len(f.gw.Connected()) == 0 })
 }
+
+// helloStore makes the hello's read of the stored seq (a nil batch) wait
+// for release and then fail, or pass, as told.
+type helloStore struct {
+	Records
+	hold, release chan struct{}
+	fail          atomic.Bool
+}
+
+func (h *helloStore) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if evs == nil && h.hold != nil {
+		close(h.hold)
+		<-h.release
+		h.hold = nil
+	}
+	if evs == nil && h.fail.Swap(false) {
+		return 0, errors.New("stored seq unknown")
+	}
+	return h.Records.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// Review #35 r3: a connection is listed by Connected, and the loop woken,
+// only once its hello is written. Before, the loop could dispatch a turn to
+// a connection whose hello then failed.
+func TestListedOnlyAfterHello(t *testing.T) {
+	f := newFixture(t)
+	h := &helloStore{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	h.fail.Store(true)
+	f.gw.st = h
+	r := f.open(t)
+	first := r.first()
+	<-h.hold // the hello's read is in flight
+	if n := len(f.gw.Connected()); n != 0 || f.wakes.Load() != 0 {
+		t.Fatalf("listed before the hello: %d, %d wakes", n, f.wakes.Load())
+	}
+	close(h.release) // and it fails
+	if got := <-first; websocket.CloseStatus(got.err) != websocket.StatusInternalError {
+		t.Fatalf("want 1011, got %+v %v", got.m, got.err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := len(f.gw.Connected()); n != 0 || f.wakes.Load() != 0 {
+		t.Fatalf("a failed hello was listed: %d, %d wakes", n, f.wakes.Load())
+	}
+	// The next dial says hello: listed, and the loop woken.
+	f.connect(t)
+	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+	if f.wakes.Load() == 0 {
+		t.Error("no wake")
+	}
+}

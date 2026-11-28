@@ -106,6 +106,10 @@ type conn struct {
 	// it retires c, so replacements of one run take turns, however many
 	// overlap.
 	active chan struct{}
+	// ready is set under the gateway's mu once the hello is written: only
+	// then is c listed by Connected and the loop woken, so no turn is
+	// dispatched to a connection whose hello failed.
+	ready bool
 }
 
 // do runs f unless c has been replaced, and says whether it ran.
@@ -134,13 +138,16 @@ func New(st Records, auth PodAuth, wake func()) *Gateway {
 		conns: map[domain.PodRunID]*conn{}}
 }
 
-// Connected lists the pod runs whose runner is connected now.
+// Connected lists the pod runs whose runner is connected now: the newest
+// connection of the run, once its hello is written.
 func (g *Gateway) Connected() map[domain.PodRunID]domain.AgentID {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make(map[domain.PodRunID]domain.AgentID, len(g.conns))
 	for run, c := range g.conns {
-		out[run] = c.agent
+		if c.ready {
+			out[run] = c.agent
+		}
 	}
 	return out
 }
@@ -179,7 +186,7 @@ func (g *Gateway) Tell(run domain.PodRunID, want runnerwire.ToRunner) {
 // (its own older ones are retired), then retires it: its work in flight
 // ends, and it starts no other. Only then is c active and add returns, so no
 // two connections of a run ever work at once, and c's hello is read after
-// every older store.
+// every older store. c is not listed by Connected yet (see ready).
 func (g *Gateway) add(run domain.PodRunID, c *conn) {
 	g.mu.Lock()
 	old := g.conns[run]
@@ -191,7 +198,20 @@ func (g *Gateway) add(run domain.PodRunID, c *conn) {
 		go old.ws.Close(websocket.StatusPolicyViolation, "replaced by a newer connection of this pod run") // Close waits for the old peer
 	}
 	close(c.active)
-	g.wake()
+}
+
+// listed marks c ready, if it is still the run's connection, and wakes the
+// loop, which may now dispatch to it.
+func (g *Gateway) listed(run domain.PodRunID, c *conn) {
+	g.mu.Lock()
+	ok := g.conns[run] == c
+	if ok {
+		c.ready = true
+	}
+	g.mu.Unlock()
+	if ok {
+		g.wake()
+	}
 }
 
 // Wait returns when every ServeHTTP call and its goroutines have returned.
@@ -200,15 +220,17 @@ func (g *Gateway) add(run domain.PodRunID, c *conn) {
 // store.
 func (g *Gateway) Wait() { g.serving.Wait() }
 
-// remove forgets c, unless a newer connection has replaced it.
+// remove forgets c, unless a newer connection has replaced it, and wakes
+// the loop when c was listed.
 func (g *Gateway) remove(run domain.PodRunID, c *conn) {
 	g.mu.Lock()
 	gone := g.conns[run] == c
+	wasListed := gone && c.ready
 	if gone {
 		delete(g.conns, run)
 	}
 	g.mu.Unlock()
-	if gone {
+	if wasListed {
 		g.wake()
 	}
 }
@@ -310,8 +332,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		helloed = g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: string(pod.Run)})
 	})
 	if !helloed {
-		return // failed, or already replaced (the newer one closes it)
+		return // failed, or already replaced (the newer one closes it); never listed
 	}
+	g.listed(pod.Run, me)
 	work.Add(1)
 	go func() { defer work.Done(); g.tells(ctx, me) }()
 	for {
