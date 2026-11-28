@@ -94,12 +94,18 @@ type conn struct {
 	sent   runnerwire.ToRunner // what was written last
 	kick   chan struct{}       // room for one: want changed
 
-	// op is held by each piece of work done for this connection: storing a
-	// message and acking it, ending its run, writing a Tell. retired is set
-	// under it when a newer connection of the run replaces this one, so
-	// retire waits for the work in flight, and no work starts after it.
+	// op is held by each piece of work done for this connection: the hello,
+	// storing a message and acking it, ending its run, writing a Tell.
+	// retired is set under it when a newer connection of the run replaces
+	// this one, so retire waits for the work in flight, and no work starts
+	// after it.
 	op      sync.Mutex
 	retired bool
+	// active is closed once every older connection of the run has been
+	// retired; c does no work before. A newer connection waits for it before
+	// it retires c, so replacements of one run take turns, however many
+	// overlap.
+	active chan struct{}
 }
 
 // do runs f unless c has been replaced, and says whether it ran.
@@ -169,18 +175,22 @@ func (g *Gateway) Tell(run domain.PodRunID, want runnerwire.ToRunner) {
 
 // add makes c the connection of run, closing the one it replaces: a runner
 // that reconnects before the server noticed its old connection die must not
-// be refused. The old one is retired first, outside the map's lock: its
-// store or write in flight ends, and it starts no other. Only then does add
-// return and c start its own work, so the two never work at once.
+// be refused. Outside the map's lock, it waits until the old one is active
+// (its own older ones are retired), then retires it: its work in flight
+// ends, and it starts no other. Only then is c active and add returns, so no
+// two connections of a run ever work at once, and c's hello is read after
+// every older store.
 func (g *Gateway) add(run domain.PodRunID, c *conn) {
 	g.mu.Lock()
 	old := g.conns[run]
 	g.conns[run] = c
 	g.mu.Unlock()
 	if old != nil {
+		<-old.active
 		old.retire()
 		go old.ws.Close(websocket.StatusPolicyViolation, "replaced by a newer connection of this pod run") // Close waits for the old peer
 	}
+	close(c.active)
 	g.wake()
 }
 
@@ -281,22 +291,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	work.Add(1)
 	go func() { defer work.Done(); g.keepAlive(ctx, c, bearer) }()
-	// Hello: the server speaks first, with the seq it has stored for this pod
-	// run (0 for none; a nil batch stores nothing) and the pod run itself. A
-	// runner sends nothing before it, and stops when it is set up for another
-	// pod run or its spool cannot continue from it, so a spool that is not
-	// this run's cannot be mistaken for a resend.
-	stored, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, nil)
-	if err != nil {
-		c.Close(websocket.StatusInternalError, "stored seq unknown; dial again")
-		return
-	}
-	if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: string(pod.Run)}) {
-		return
-	}
-	me := &conn{agent: pod.Agent, ws: c, bearer: bearer, kick: make(chan struct{}, 1)}
-	g.add(pod.Run, me)
+	me := &conn{agent: pod.Agent, ws: c, bearer: bearer, kick: make(chan struct{}, 1), active: make(chan struct{})}
+	g.add(pod.Run, me) // waits for the older connections of the run
 	defer g.remove(pod.Run, me)
+	// Hello: the server speaks first, with the seq it has stored for this pod
+	// run (0 for none; a nil batch stores nothing) and the pod run itself.
+	// It is read once me is active, so no older connection stores after it.
+	// A runner sends nothing before it, and stops when it is set up for
+	// another pod run or its spool cannot continue from it, so a spool that
+	// is not this run's cannot be mistaken for a resend.
+	helloed := false
+	me.do(func() {
+		stored, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, nil)
+		if err != nil {
+			c.Close(websocket.StatusInternalError, "stored seq unknown; dial again")
+			return
+		}
+		helloed = g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: string(pod.Run)})
+	})
+	if !helloed {
+		return // failed, or already replaced (the newer one closes it)
+	}
 	work.Add(1)
 	go func() { defer work.Done(); g.tells(ctx, me) }()
 	for {

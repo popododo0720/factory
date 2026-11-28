@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +26,16 @@ import (
 	"github.com/popododo0720/factory/internal/runnerwire"
 	"github.com/popododo0720/factory/internal/store"
 )
+
+// TestMain runs main itself when a test starts this binary as factoryd.
+func TestMain(m *testing.M) {
+	if os.Getenv("FACTORYD_TEST_MAIN") == "1" {
+		os.Args = append([]string{"factoryd"}, os.Args[1:]...)
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
 
 // `factoryd pair` prints a code that pairs the first device, once.
 func TestPair(t *testing.T) {
@@ -479,3 +492,49 @@ func TestPodRun(t *testing.T) {
 type brokenWriter struct{}
 
 func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// Review #35 r2: a real stdout whose reader is gone. Without SIGPIPE
+// ignored, the process dies on the write and leaves a live run nobody has
+// the token of; with it, the write fails, the run is ended (not_delivered),
+// and the exit is 1.
+func TestPodRunClosedStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no SIGPIPE")
+	}
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "factory.db")
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}}, nil, nil)
+	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m",
+		Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Close() // nobody reads
+	cmd := exec.Command(os.Args[0], "pod-run", "--db", db, "--agent", string(lead.ID))
+	cmd.Env = append(os.Environ(), "FACTORYD_TEST_MAIN=1")
+	cmd.Stdout = pw
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	err = cmd.Run()
+	pw.Close()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("want exit 1, got %v (%s)", err, errb.String())
+	}
+	evs, _, err := st.EventsAfter(ctx, 0, store.EventFilter{Types: []string{"pod_started", "pod_stopped"}}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 || evs[1].Type != "pod_stopped" || !strings.Contains(string(evs[1].Payload), `"reason":"not_delivered"`) {
+		t.Fatalf("records %+v (%s)", evs, errb.String())
+	}
+}

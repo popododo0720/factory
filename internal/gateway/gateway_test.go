@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -79,19 +78,57 @@ type runner struct {
 
 func (f *fixture) connect(t *testing.T) *runner {
 	t.Helper()
-	c, _, err := f.dial(t, http.Header{"Authorization": {"Bearer tok"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.SetReadLimit(1 << 20)
-	t.Cleanup(func() { c.CloseNow() })
-	r := &runner{t: t, c: c}
+	r := f.open(t)
 	m, err := r.next()
 	if err != nil || m.Type != runnerwire.TypeAck {
 		t.Fatalf("want the hello, got %+v %v", m, err)
 	}
 	r.hello = m
 	return r
+}
+
+// open dials and reads nothing, not even the hello.
+func (f *fixture) open(t *testing.T) *runner {
+	t.Helper()
+	c, _, err := f.dial(t, http.Header{"Authorization": {"Bearer tok"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadLimit(1 << 20)
+	t.Cleanup(func() { c.CloseNow() })
+	return &runner{t: t, c: c}
+}
+
+// first is the first message of r (the hello, or the close), read in the
+// background so the test can check it has not come yet.
+type first struct {
+	m   runnerwire.ToRunner
+	err error
+}
+
+func (r *runner) first() <-chan first {
+	ch := make(chan first, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, b, err := r.c.Read(ctx)
+		var m runnerwire.ToRunner
+		if err == nil {
+			err = json.Unmarshal(b, &m)
+		}
+		ch <- first{m, err}
+	}()
+	return ch
+}
+
+// none: nothing on ch for a while.
+func none(t *testing.T, what string, ch <-chan first) {
+	t.Helper()
+	select {
+	case f := <-ch:
+		t.Fatalf("%s came too early: %+v %v", what, f.m, f.err)
+	case <-time.After(200 * time.Millisecond):
+	}
 }
 
 func line(seq int64, typ string) json.RawMessage {
@@ -658,72 +695,114 @@ func TestTellDoesNotBlock(t *testing.T) {
 	}
 }
 
-// At each ping the token is read again: once its run has ended, the
-// connection closes.
 // A newer connection of the run waits for the old one's work in flight (here
-// a Tell being written) and starts its own only after; the old one does
+// a Tell being written): its hello comes after, and the old one does
 // nothing more and is closed.
 func TestReplacedConnectionStopsFirst(t *testing.T) {
 	f := newFixture(t)
 	hold, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	f.gw.beforeTell = func() { once.Do(func() { close(hold); <-release }) }
+	var held atomic.Bool
+	f.gw.beforeTell = func() {
+		if held.CompareAndSwap(false, true) { // the first only; later ones pass
+			close(hold)
+			<-release
+		}
+	}
 	r1 := f.connect(t)
 	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
 	f.gw.Tell(pod.Run, turnMsg("tu_1"))
 	<-hold // r1's write is in flight
-	r2 := f.connect(t)
-	r2.send(msg(1, line(1, adapter.EvNote)))
-	time.Sleep(200 * time.Millisecond)
-	if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
-		t.Fatalf("the new connection worked while the old one did: stored %d %v", stored, err)
-	}
+	r2 := f.open(t)
+	hello := r2.first()
+	none(t, "the new connection's hello", hello)
 	close(release)
 	if m, err := r1.next(); err != nil || m != turnMsg("tu_1") {
 		t.Fatalf("the write in flight: %+v %v", m, err)
 	}
 	r1.closed(websocket.StatusPolicyViolation)
+	if h := <-hello; h.err != nil || h.m.Type != runnerwire.TypeAck || h.m.AckSeq != 0 {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+	r2.send(msg(1, line(1, adapter.EvNote)))
 	if r2.ack() != 1 {
 		t.Error("the new connection's record")
 	}
 }
 
-// holding blocks the first store of a record until released.
+// holding blocks the first store of a record until released. Only the
+// first: a store after it is not held up (sync.Once would hold it too, and
+// hide a second connection storing out of turn).
 type holding struct {
 	Records
-	once          sync.Once
+	held          atomic.Bool
 	hold, release chan struct{}
 }
 
 func (h *holding) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
-	if len(evs) > 0 {
-		h.once.Do(func() { close(h.hold); <-h.release })
+	if len(evs) > 0 && h.held.CompareAndSwap(false, true) {
+		close(h.hold)
+		<-h.release
 	}
 	return h.Records.AppendAdapterEvents(ctx, agent, run, evs)
 }
 
-// The same with a store in flight on the old connection: the new one
-// stores nothing until it is done.
+// Review #35 r2 (repeat: encode): with a store in flight on the oldest
+// connection, the newer ones get no hello until it is done, however many
+// overlap. The hello that comes is read after it (1, not 0), and only the
+// newest connection works.
 func TestReplacedConnectionStoresFirst(t *testing.T) {
-	f := newFixture(t)
-	h := &holding{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
-	f.gw.st = h
-	r1 := f.connect(t)
-	r1.send(msg(1, line(1, adapter.EvNote)))
-	<-h.hold // r1's store is in flight
-	r2 := f.connect(t)
-	r2.send(msg(1, line(1, adapter.EvNote)))
-	time.Sleep(200 * time.Millisecond)
-	if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
-		t.Fatalf("the new connection stored while the old one did: stored %d %v", stored, err)
-	}
-	close(h.release)
-	if r1.ack() != 1 {
-		t.Error("the store in flight")
-	}
-	r1.closed(websocket.StatusPolicyViolation)
-	if r2.ack() != 1 {
-		t.Error("the new connection's resend")
+	for _, n := range []int{2, 3} {
+		t.Run(fmt.Sprintf("%d connections", n), func(t *testing.T) {
+			f := newFixture(t)
+			h := &holding{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+			f.gw.st = h
+			r1 := f.connect(t)
+			r1.send(msg(1, line(1, adapter.EvNote)))
+			<-h.hold // r1's store is in flight
+			var rs []*runner
+			var hellos []<-chan first
+			for range n - 1 {
+				r := f.open(t)
+				rs, hellos = append(rs, r), append(hellos, r.first())
+				// The map lists it before the older ones are retired: wait
+				// for that, so the next one replaces this one.
+				time.Sleep(50 * time.Millisecond)
+			}
+			for i, ch := range hellos {
+				none(t, fmt.Sprintf("connection %d's hello", i+2), ch)
+			}
+			if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
+				t.Fatalf("stored %d %v while the old store was held", stored, err)
+			}
+			close(h.release)
+			if r1.ack() != 1 {
+				t.Error("the store in flight")
+			}
+			r1.closed(websocket.StatusPolicyViolation)
+			// The middle ones are replaced: closed, maybe after their hello.
+			for i, ch := range hellos[:len(hellos)-1] {
+				h := <-ch
+				if h.err == nil {
+					if h.m.AckSeq != 1 {
+						t.Errorf("connection %d: hello %+v", i+2, h.m)
+					}
+					rs[i].closed(websocket.StatusPolicyViolation)
+				} else if websocket.CloseStatus(h.err) != websocket.StatusPolicyViolation {
+					t.Errorf("connection %d: %v", i+2, h.err)
+				}
+			}
+			last := rs[len(rs)-1]
+			if h := <-hellos[len(hellos)-1]; h.err != nil || h.m.AckSeq != 1 {
+				t.Fatalf("the newest connection's hello: %+v %v", h.m, h.err)
+			}
+			last.send(msg(2, line(2, adapter.EvNote)))
+			if last.ack() != 2 {
+				t.Error("the newest connection's record")
+			}
+			if got := len(f.records(t)); got != 2 {
+				t.Errorf("%d records", got)
+			}
+		})
 	}
 }
 

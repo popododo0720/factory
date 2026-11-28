@@ -48,6 +48,9 @@ commands:
 `
 
 func main() {
+	// A stdout whose reader has gone must be a write error, not death by
+	// SIGPIPE: pod-run ends the run it could not hand over (not_delivered).
+	signal.Ignore(syscall.SIGPIPE)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
