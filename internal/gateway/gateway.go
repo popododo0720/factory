@@ -143,19 +143,26 @@ func New(st Records, auth PodAuth, wake func()) *Gateway {
 func (g *Gateway) Connected() map[domain.PodRunID]domain.AgentID {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	out := make(map[domain.PodRunID]domain.AgentID, len(g.conns))
+	out := map[domain.PodRunID]domain.AgentID{}
+	g.eachListed(func(run domain.PodRunID, c *conn) { out[run] = c.agent })
+	return out
+}
+
+// eachListed calls f with each run's listedConn that is not nil. Callers
+// hold mu.
+func (g *Gateway) eachListed(f func(domain.PodRunID, *conn)) {
 	for run := range g.conns {
 		if c := g.listedConn(run); c != nil {
-			out[run] = c.agent
+			f(run, c)
 		}
 	}
-	return out
 }
 
 // listedConn is the connection of run that the loop may use: the newest,
 // once its hello is written; nil when there is none. Connected and Tell
-// read connections only through it, so neither can see or use one the
-// other does not. Callers hold mu.
+// read connections only through it (and eachListed), so neither can see or
+// use one the other does not; internal/archtest checks that nothing else
+// reads Gateway.conns. Callers hold mu.
 func (g *Gateway) listedConn(run domain.PodRunID) *conn {
 	if c := g.conns[run]; c != nil && c.ready {
 		return c

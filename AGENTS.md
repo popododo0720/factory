@@ -22,7 +22,8 @@ PR #6 이 merge 되면 CLI 줄을 뺀 넷은 `internal/archtest` 테스트가 �
 
 | 규칙 | 막는 것 |
 |---|---|
-| gateway 에서 러너 연결의 작업(저장, ack, hello, Tell 쓰기)은 `c.do(...)` 안에서만, 또는 거기서만 불리는 함수에서만 한다. 교체된 연결의 작업이 새 연결 작업과 겹치면 안 된다 (리뷰 31-r1, 35-r1, 35-r2) | `internal/archtest` 의 `connWork` (린트), gateway 의 `TestReplacedConnectionStoresFirst`·`StopsFirst` (2·3개 연결이 겹치는 순서) |
+| gateway 에서 러너 연결의 작업(저장, ack, hello, Tell 쓰기)은 `c.do(func() { ... })` 에 바로 넘긴 리터럴 안에서만, 또는 거기서만 불리는 함수에서만 한다. `go`, `do` 인자 평가, 밖으로 나가는 콜백, 메서드 값은 안 된다. 교체된 연결의 작업이 새 연결 작업과 겹치면 안 된다 (리뷰 31-r1, 35-r1, 35-r2, 36-r1) | `internal/archtest` 의 `connWork` (린트), gateway 의 `TestReplacedConnectionStoresFirst`·`StopsFirst` (2·3개 연결이 겹치는 순서) |
+| gateway 에서 연결은 `listedConn`·`eachListed` 로만 읽는다. hello 를 쓴 현재 연결만 `Connected` 에 보이고 `Tell` 을 받는다 (리뷰 35-r3, 38-r1) | `internal/archtest` 의 `listedOnly` (린트, `Gateway.conns` 는 `add`·`remove`·`listed`·`listedConn`·`eachListed` 만), gateway 의 `TestListedOnlyAfterHello`·`TestTellBeforeHelloIsDropped` |
 
 ## 확인
 

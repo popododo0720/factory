@@ -44,14 +44,15 @@ func connWork(p listedPackage, lookup importer.Lookup, sizes types.Sizes) ([]str
 		return nil, fmt.Errorf("type-check %s: %w", p.ImportPath, err)
 	}
 
-	// method: the method a selector calls, with its receiver's named type.
+	// method: the method a selector names (a call, a method value or a
+	// method expression), with its receiver's named type.
 	method := func(e ast.Expr) (*types.Func, *types.TypeName) {
 		sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
 		if !ok {
 			return nil, nil
 		}
 		s := info.Selections[sel]
-		if s == nil || s.Kind() != types.MethodVal {
+		if s == nil || (s.Kind() != types.MethodVal && s.Kind() != types.MethodExpr) {
 			return nil, nil
 		}
 		recv := s.Recv()
@@ -68,8 +69,10 @@ func connWork(p listedPackage, lookup importer.Lookup, sizes types.Sizes) ([]str
 		fn, recv := method(call.Fun)
 		return fn != nil && fn.Name() == "do" && recv.Pkg() == pkg && recv.Name() == "conn"
 	}
-	isWork := func(call *ast.CallExpr) string {
-		fn, recv := method(call.Fun)
+	// work: what calling the method a selector names does, "" for nothing
+	// guarded.
+	work := func(e ast.Expr) string {
+		fn, recv := method(e)
 		switch {
 		case fn == nil || recv.Pkg() == nil:
 			return ""
@@ -81,18 +84,35 @@ func connWork(p listedPackage, lookup importer.Lookup, sizes types.Sizes) ([]str
 		return ""
 	}
 
-	// Walk every function of the package, knowing whether each point is
-	// inside a do literal, and which top-level function encloses it.
+	// Where a point runs, as far as the connection's turn goes:
+	//   - plain: as the enclosing function runs (guarded if that is);
+	//   - inDo: in a function literal passed inline to (*conn).do, which
+	//     calls it while it holds the turn, or a defer or an immediate call
+	//     of a literal there;
+	//   - escaped: in a go statement or in a function literal that is not
+	//     called right there, so it may run before or after the turn.
+	type where int
+	const (
+		plain where = iota
+		inDo
+		escaped
+	)
 	type use struct {
-		from *types.Func // enclosing function
-		inDo bool
-		call bool // the use is the callee of a call
-		pos  token.Pos
-		work string // for work: what it does
+		from  *types.Func // enclosing function
+		where where
+		call  bool // the use is the callee of a call
+		pos   token.Pos
+		work  string // for work: what it does
 	}
 	funcs := map[*types.Func]bool{}
 	uses := map[*types.Func][]use{} // a package function: where it is named
 	var works []use
+	var out []string
+	rel := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
+	report := func(pos token.Pos, what string) {
+		ps := fset.Position(pos)
+		out = append(out, fmt.Sprintf("%s/%s:%d: %s: %s", rel, filepath.Base(ps.Filename), ps.Line, what, fix))
+	}
 	for _, f := range files {
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
@@ -101,40 +121,67 @@ func connWork(p listedPackage, lookup importer.Lookup, sizes types.Sizes) ([]str
 			}
 			self, _ := info.Defs[fd.Name].(*types.Func)
 			funcs[self] = true
-			var walk func(n ast.Node, inDo bool)
-			walk = func(n ast.Node, inDo bool) {
+			var walk func(n ast.Node, w where)
+			// callee walks what a call calls, without counting it as a value.
+			callee := func(fun ast.Expr, w where) {
+				switch f := ast.Unparen(fun).(type) {
+				case *ast.SelectorExpr:
+					walk(f.X, w)
+				case *ast.Ident:
+				case *ast.FuncLit:
+					walk(f.Body, w) // called right here
+				default:
+					walk(f, w)
+				}
+			}
+			walk = func(n ast.Node, w where) {
+				if n == nil {
+					return
+				}
 				ast.Inspect(n, func(n ast.Node) bool {
 					switch n := n.(type) {
+					case *ast.GoStmt:
+						walk(n.Call, escaped)
+						return false
+					case *ast.FuncLit: // not called here: it may run anywhere
+						walk(n.Body, escaped)
+						return false
+					case *ast.SelectorExpr:
+						if wk := work(n); wk != "" {
+							report(n.Pos(), "takes the method that "+wk+" as a value, so where it runs is not known; call it directly")
+						}
 					case *ast.CallExpr:
 						if isDo(n) {
-							walk(n.Fun, inDo)
+							callee(n.Fun, w)
 							for _, a := range n.Args {
-								walk(a, true) // the literal runs under the connection's turn
+								if lit, ok := ast.Unparen(a).(*ast.FuncLit); ok {
+									walk(lit.Body, inDo) // do calls it while it holds the turn
+								} else {
+									walk(a, w) // evaluated before the turn
+								}
 							}
 							return false
 						}
-						if w := isWork(n); w != "" {
-							works = append(works, use{from: self, inDo: inDo, pos: n.Pos(), work: w})
+						if wk := work(n.Fun); wk != "" {
+							works = append(works, use{from: self, where: w, pos: n.Pos(), work: wk})
 						}
-						if fn := callee(info, n.Fun); fn != nil && fn.Pkg() == pkg {
-							uses[fn] = append(uses[fn], use{from: self, inDo: inDo, call: true})
-							for _, a := range n.Args {
-								walk(a, inDo)
-							}
-							if sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr); ok {
-								walk(sel.X, inDo)
-							}
-							return false
+						if fn := calleeFunc(info, n.Fun); fn != nil && fn.Pkg() == pkg {
+							uses[fn] = append(uses[fn], use{from: self, where: w, call: true})
 						}
+						callee(n.Fun, w)
+						for _, a := range n.Args {
+							walk(a, w)
+						}
+						return false
 					case *ast.Ident:
 						if fn, ok := info.Uses[n].(*types.Func); ok && fn.Pkg() == pkg {
-							uses[fn] = append(uses[fn], use{from: self, inDo: inDo}) // a function value: called from anywhere
+							uses[fn] = append(uses[fn], use{from: self, where: w}) // a function value: called from anywhere
 						}
 					}
 					return true
 				})
 			}
-			walk(fd.Body, false)
+			walk(fd.Body, plain)
 		}
 	}
 
@@ -145,6 +192,7 @@ func connWork(p listedPackage, lookup importer.Lookup, sizes types.Sizes) ([]str
 	for fn := range funcs {
 		guarded[fn] = len(uses[fn]) > 0
 	}
+	under := func(u use) bool { return u.where == inDo || u.where == plain && guarded[u.from] }
 	for changed := true; changed; {
 		changed = false
 		for fn := range funcs {
@@ -152,7 +200,7 @@ func connWork(p listedPackage, lookup importer.Lookup, sizes types.Sizes) ([]str
 				continue
 			}
 			for _, u := range uses[fn] {
-				if !u.call || (!u.inDo && !guarded[u.from]) {
+				if !u.call || !under(u) {
 					guarded[fn], changed = false, true
 					break
 				}
@@ -160,20 +208,51 @@ func connWork(p listedPackage, lookup importer.Lookup, sizes types.Sizes) ([]str
 		}
 	}
 
-	var out []string
-	rel := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
 	for _, w := range works {
-		if w.inDo || guarded[w.from] {
-			continue
+		if !under(w) {
+			report(w.pos, fmt.Sprintf("%s outside conn.do, in %s", w.work, w.from.Name()))
 		}
-		pos := fset.Position(w.pos)
-		out = append(out, fmt.Sprintf("%s/%s:%d: %s outside conn.do, in %s: %s", rel, filepath.Base(pos.Filename), pos.Line, w.work, w.from.Name(), fix))
 	}
+	out = append(out, listedOnly(fset, files, info, pkg, rel)...)
 	return out, nil
 }
 
-// callee: the package-level function or method a call names, if any.
-func callee(info *types.Info, fun ast.Expr) *types.Func {
+// connsOwners are the functions of internal/gateway that may read or write
+// Gateway.conns. Everything else (Connected, Tell, ...) goes through
+// listedConn or eachListed, which give only a run's newest connection once
+// its hello is written (review 35-r3, 38-r1: a connection used before it).
+var connsOwners = map[string]bool{"add": true, "remove": true, "listed": true, "listedConn": true, "eachListed": true}
+
+// listedOnly reports each use of Gateway.conns outside connsOwners.
+func listedOnly(fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package, rel string) []string {
+	const fix = "read a runner connection through g.listedConn(run) or g.eachListed (internal/gateway/gateway.go): only a run's newest connection, once its hello is written, may be listed or told; add, remove and listed own the map."
+	var out []string
+	for _, f := range files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil || connsOwners[fd.Name.Name] {
+				continue
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				s := info.Selections[sel]
+				if s == nil || s.Kind() != types.FieldVal || s.Obj().Name() != "conns" || s.Obj().Pkg() != pkg {
+					return true
+				}
+				ps := fset.Position(sel.Pos())
+				out = append(out, fmt.Sprintf("%s/%s:%d: %s reads Gateway.conns: %s", rel, filepath.Base(ps.Filename), ps.Line, fd.Name.Name, fix))
+				return true
+			})
+		}
+	}
+	return out
+}
+
+// calleeFunc: the package-level function or method a call names, if any.
+func calleeFunc(info *types.Info, fun ast.Expr) *types.Func {
 	switch f := ast.Unparen(fun).(type) {
 	case *ast.Ident:
 		fn, _ := info.Uses[f].(*types.Func)

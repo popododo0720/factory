@@ -273,7 +273,7 @@ func TestConnWorkRule(t *testing.T) {
 		"type Records interface{ Store(ctx context.Context) error }\n\n" +
 		"type conn struct{ ws *websocket.Conn }\n\n" +
 		"func (c *conn) do(f func()) bool { f(); return true }\n\n" +
-		"type Gateway struct{ st Records }\n\n"
+		"type Gateway struct {\n\tst    Records\n\tconns map[string]*conn\n}\n\n"
 	gomod := "module " + module + "\n\ngo 1.27.4\n\nrequire github.com/coder/websocket v0.0.0\n\nreplace github.com/coder/websocket => ./wsstub\n"
 	stub := map[string]string{
 		"go.mod":               gomod,
@@ -298,6 +298,32 @@ func TestConnWorkRule(t *testing.T) {
 			"outside conn.do, in h"},
 		{"work inside do, and in helpers only called there", // allowed
 			"func (g *Gateway) a(ctx context.Context, c *conn) {\n\tc.do(func() { _ = g.st.Store(ctx); g.h(ctx, c) })\n}\n\nfunc (g *Gateway) h(ctx context.Context, c *conn) { g.k(ctx, c) }\n\nfunc (g *Gateway) k(ctx context.Context, c *conn) { _ = c.ws.Write(ctx, nil) }\n",
+			""},
+		// Review #36 r1: only an inline literal that do calls runs under the turn.
+		{"a goroutine started inside do",
+			"func (g *Gateway) a(ctx context.Context, c *conn) {\n\tc.do(func() { go func() { _ = c.ws.Write(ctx, nil) }() })\n}\n",
+			"writes to a runner (websocket.Conn.Write) outside conn.do, in a"},
+		{"a do argument evaluated before the turn",
+			"func (g *Gateway) a(ctx context.Context, c *conn) { c.do(g.mk(ctx)) }\n\nfunc (g *Gateway) mk(ctx context.Context) func() { _ = g.st.Store(ctx); return func() {} }\n",
+			"stores (Records.Store) outside conn.do, in mk"},
+		{"a callback made inside do and called after",
+			"func (g *Gateway) a(ctx context.Context, c *conn) {\n\tvar f func()\n\tc.do(func() { f = func() { _ = g.st.Store(ctx) } })\n\tf()\n}\n",
+			"stores (Records.Store) outside conn.do, in a"},
+		{"a method value of Write",
+			"func (g *Gateway) a(ctx context.Context, c *conn) {\n\tw := c.ws.Write\n\tc.do(func() { _ = w(ctx, nil) })\n}\n",
+			"as a value, so where it runs is not known"},
+		{"a method expression outside do",
+			"func (g *Gateway) a(ctx context.Context, c *conn) { _ = (*websocket.Conn).Write(c.ws, ctx, nil) }\n",
+			"writes to a runner (websocket.Conn.Write) outside conn.do, in a"},
+		// Review #38 r1: connections are read only through listedConn.
+		{"Tell reads the map itself",
+			"func (g *Gateway) Tell(run string) { _ = g.conns[run] }\n",
+			"Tell reads Gateway.conns"},
+		{"a defer, an immediate call and a method expression inside do", // allowed
+			"func (g *Gateway) a(ctx context.Context, c *conn) {\n\tc.do(func() {\n\t\tdefer func() { _ = g.st.Store(ctx) }()\n\t\tfunc() { _ = (*websocket.Conn).Write(c.ws, ctx, nil) }()\n\t})\n}\n",
+			""},
+		{"the map owners", // allowed
+			"func (g *Gateway) listedConn(run string) *conn { return g.conns[run] }\n\nfunc (g *Gateway) add(run string, c *conn) { g.conns[run] = c }\n",
 			""},
 		{"closing outside do", // allowed
 			"func (g *Gateway) a(c *conn) { _ = c.ws.Close() }\n",
