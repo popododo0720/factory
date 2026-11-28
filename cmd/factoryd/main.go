@@ -1,11 +1,16 @@
 // Command factoryd is the factory server.
 //
-//	factoryd serve --db PATH --api-addr ADDR --config FILE [--public-url URL]
-//	factoryd pair  --db PATH [--public-url URL]
+//	factoryd serve   --db PATH --api-addr ADDR --runner-addr ADDR --config FILE [--public-url URL]
+//	factoryd pair    --db PATH [--public-url URL]
+//	factoryd pod-run --db PATH --agent ID
 //
-// serve listens on the api port only; the runner port comes with the agents.
-// pair is run inside the server pod (kubectl exec) and prints the code for
-// the first device: whoever can run it already has the database.
+// serve runs the api port, the runner port and the control loop. pair is run
+// inside the server pod (kubectl exec) and prints the code for the first
+// device: whoever can run it already has the database. pod-run starts an
+// agent's pod run by hand (step 2: no pods are started for you yet) and
+// prints the runner's settings; the agent's live run, if any, is ended
+// first. Both are other processes on the same database: the serve process
+// sees what they did at its next timed pass.
 package main
 
 import (
@@ -22,6 +27,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/control"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/gateway"
 	"github.com/popododo0720/factory/internal/store"
@@ -30,9 +36,10 @@ import (
 const usage = `usage: factoryd <command> [flags]
 
 commands:
-  serve --db PATH --api-addr ADDR --config FILE [--public-url URL]
-      run the server: the HTTP API on ADDR; FILE holds the harnesses and
-      limits (JSON, rendered by the chart)
+  serve --db PATH --api-addr ADDR --runner-addr ADDR --config FILE [--public-url URL]
+      run the server: the HTTP API on --api-addr, the runner port (agent
+      pods only, cluster-internal) on --runner-addr, and the control loop;
+      FILE holds the harnesses and limits (JSON, rendered by the chart)
   pair --db PATH [--public-url URL]
       print a one-time code (ten minutes) to pair a device
   pod-run --db PATH --agent ID
@@ -59,10 +66,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	db := fs.String("db", "", "SQLite database file")
 	publicURL := fs.String("public-url", "", "the address clients type in, for pairing links (api.CheckPublicURL says which)")
-	var addr, config, agent *string
+	var addr, runnerAddr, config, agent *string
 	switch args[0] {
 	case "serve":
 		addr = fs.String("api-addr", "", "address of the api port, e.g. :8080")
+		runnerAddr = fs.String("runner-addr", "", "address of the runner port, e.g. :8081")
 		config = fs.String("config", "", "JSON file with the harnesses and limits")
 	case "pair":
 	case "pod-run":
@@ -77,7 +85,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if *db == "" || fs.NArg() > 0 || addr != nil && (*addr == "" || *config == "") || agent != nil && *agent == "" {
+	if *db == "" || fs.NArg() > 0 || addr != nil && (*addr == "" || *runnerAddr == "" || *config == "") || agent != nil && *agent == "" {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -100,10 +108,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 	svc := api.New(st, rules, nil, nil)
-	st.AfterCommit(svc.Wake) // L2 adds the loop: func() { svc.Wake(); loop.Wake() }
 	switch {
 	case addr != nil:
-		err = serve(ctx, svc, *addr, *publicURL, stderr)
+		err = serve(ctx, st, svc, rules.Limits, *addr, *runnerAddr, *publicURL, stderr)
 	case agent != nil:
 		err = podRun(ctx, svc, domain.AgentID(*agent), stdout)
 	default:
@@ -154,11 +161,41 @@ func podRun(ctx context.Context, svc *api.Service, agent domain.AgentID, stdout 
 }
 
 // serve runs until ctx ends, then lets running calls finish for a few seconds.
-func serve(ctx context.Context, svc *api.Service, addr, publicURL string, stderr io.Writer) error {
+// Every commit of this process wakes the streams and the loop; a runner that
+// connects or goes wakes the loop.
+func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, publicURL string, stderr io.Writer) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	rln, err := net.Listen("tcp", runnerAddr)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	var loop *control.Loop
+	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
+	loop = control.New(st, gw, svc, control.Config{Limits: limits, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
+	st.AfterCommit(func() { svc.Wake(); loop.Wake() })
+	// The runner port's connections are hijacked, so neither Shutdown nor
+	// Close waits for them: their requests' context is rctx, and gw.Wait
+	// waits for their handlers.
+	rctx, rcancel := context.WithCancel(context.Background())
+	rsrv := &http.Server{Handler: gw, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
+	lctx, lcancel := context.WithCancel(ctx)
+	loopDone := make(chan struct{})
+	go func() { loop.Run(lctx); close(loopDone) }()
+	go rsrv.Serve(rln)
+	// On the way out, before the caller closes the store: no new runner
+	// connection, the open ones end and their handlers return, then the
+	// loop stops.
+	defer func() {
+		rsrv.Close()
+		rcancel()
+		gw.Wait()
+		lcancel()
+		<-loopDone
+	}()
 	srv := &http.Server{
 		Handler:           api.NewHandler(svc, publicURL),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -169,6 +206,7 @@ func serve(ctx context.Context, svc *api.Service, addr, publicURL string, stderr
 	// when told.
 	srv.RegisterOnShutdown(svc.CloseStreams)
 	fmt.Fprintf(stderr, "factoryd: api on %s\n", ln.Addr())
+	fmt.Fprintf(stderr, "factoryd: runner port on %s\n", rln.Addr())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
 	select {
@@ -189,7 +227,7 @@ func serve(ctx context.Context, svc *api.Service, addr, publicURL string, stderr
 
 // podAuth is how the runner port reads a pod token: api.Service.PodOf, in the
 // gateway's type, so that internal/api and internal/gateway do not import
-// each other. The runner port is opened with the runner (plan C).
+// each other.
 func podAuth(svc *api.Service) gateway.PodAuth {
 	return func(ctx context.Context, bearer string) (gateway.Pod, error) {
 		agent, run, err := svc.PodOf(ctx, bearer)
