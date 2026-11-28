@@ -67,6 +67,23 @@ type Runners interface {
 	// never blocks and sends nothing when that connection was already told
 	// the same. A new connection has been told nothing.
 	//
+	// Tell is keyed by the run, not by a connection (decided 2026-11-28, PR
+	// #38 r2). What a pass tells is what it read, and the store can have
+	// moved on by the time the runner reads it: the turn's abort committed,
+	// or the turn ended. It can also land on a connection that replaced the
+	// one the pass saw. Both are the same case as a message already on the
+	// wire, which nothing can exclude, and the runner's rules carry it: a
+	// "turn" for a turn this pod run already received is ignored (R1); for a
+	// turn started after its abort, the next pass, which the abort's commit
+	// has already woken, tells "stop" (R2). The turn then ends once, by
+	// whichever comes first: the stop (aborted) or the adapter finishing on
+	// its own (completed or failed, stored as it says: an abort is a
+	// request, and the first turn_end stored decides the outcome). What does
+	// hold: one loop, one slot, and rows that only move forward, so a run is
+	// never told "turn T" after it was told "stop T". model/stale.py checks
+	// all of this with a pass in four steps; internal/runner
+	// TestStaleTellConverges runs both outcomes.
+	//
 	// What the loop read may be stale by the time it tells: another process
 	// (`factoryd pod-run`) can end the run in between. So Tell must never
 	// write to the connection of a run that has ended: the gateway checks
