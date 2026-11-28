@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/blobfile"
 	"github.com/popododo0720/factory/internal/control"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/gateway"
@@ -38,9 +39,9 @@ const usage = `usage: factoryd <command> [flags]
 commands:
   serve --db PATH --api-addr ADDR --runner-addr ADDR --blob-dir DIR --config FILE [--public-url URL]
       run the server: the HTTP API on --api-addr, the runner port (agent
-      pods only, cluster-internal) on --runner-addr, and the control loop;
-      the blobs runners upload are kept in DIR (next to the database);
-      FILE holds the harnesses and limits (JSON, rendered by the chart)
+      pods only, cluster-internal: the runners' WebSocket and their blob
+      uploads, kept in DIR) on --runner-addr, and the control loop; FILE
+      holds the harnesses and limits (JSON, rendered by the chart)
   pair --db PATH [--public-url URL]
       print a one-time code (ten minutes) to pair a device
   pod-run --db PATH --agent ID
@@ -72,7 +73,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "serve":
 		addr = fs.String("api-addr", "", "address of the api port, e.g. :8080")
 		runnerAddr = fs.String("runner-addr", "", "address of the runner port, e.g. :8081")
-		blobDir = fs.String("blob-dir", "", "directory of the blobs runners upload")
+		blobDir = fs.String("blob-dir", "", "directory of the blobs runners upload (made if missing)")
 		config = fs.String("config", "", "JSON file with the harnesses and limits")
 	case "pair":
 	case "pod-run":
@@ -166,6 +167,12 @@ func podRun(ctx context.Context, svc *api.Service, agent domain.AgentID, stdout 
 // Every commit of this process wakes the streams and the loop; a runner that
 // connects or goes wakes the loop.
 func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, blobDir, publicURL string, stderr io.Writer) error {
+	// Checked now, so that a wrong path stops the server instead of failing
+	// every upload, and uploads go to the directory that was checked.
+	blobDir, err := blobfile.Prepare(blobDir)
+	if err != nil {
+		return fmt.Errorf("--blob-dir: %w", err)
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -179,29 +186,25 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
 	loop = control.New(st, gw, svc, control.Config{Limits: limits, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
 	st.AfterCommit(func() { svc.Wake(); loop.Wake() })
-	// The runner port's connections are hijacked, so neither Shutdown nor
-	// Close waits for them: their requests' context is rctx, and gw.Wait
-	// waits for their handlers.
+	// The runner port: the runners' WebSocket and their blob uploads. Its
+	// WebSocket connections are hijacked, and Close waits for no handler:
+	// the requests' context is rctx, and rgate.close waits for the handlers,
+	// which use the store.
+	rgate := &gate{h: runnerPort(gw, gateway.NewBlobs(st, podAuth(svc), blobDir))}
 	rctx, rcancel := context.WithCancel(context.Background())
-	// The runner port: the WebSocket on any path but /blobs/, the uploads
-	// there. The mux hands the uploads the server's own ResponseWriter, so
-	// gateway.Blobs can move its read deadline (refusals do not wait for a
-	// body that is not coming); a wrapper here would have to Unwrap.
-	mux := http.NewServeMux()
-	mux.Handle("/", gw)
-	mux.Handle("/blobs/", gateway.NewBlobs(st, podAuth(svc), blobDir))
-	rsrv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
+	rsrv := &http.Server{Handler: rgate, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
 	lctx, lcancel := context.WithCancel(ctx)
 	loopDone := make(chan struct{})
 	go func() { loop.Run(lctx); close(loopDone) }()
 	go rsrv.Serve(rln)
 	// On the way out, before the caller closes the store: no new runner
-	// connection, the open ones end and their handlers return, then the
-	// loop stops.
+	// connection, the open ones end and their handlers return (uploads are
+	// cut off; runners send them again), then the loop stops.
 	defer func() {
 		rsrv.Close()
 		rcancel()
-		gw.Wait()
+		rgate.close()
+		gw.Wait() // what its handlers started
 		lcancel()
 		<-loopDone
 	}()

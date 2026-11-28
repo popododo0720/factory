@@ -77,6 +77,7 @@ func TestPair(t *testing.T) {
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{nil, {"nope"}, {"pair"}, {"serve", "--db", "x"}, {"pair", "--db", "x", "extra"}, {"pair", "--bogus"},
 		{"serve", "--db", "x", "--api-addr", ":0"}, {"serve", "--db", "x", "--api-addr", ":0", "--config", "c.json"},
+		{"serve", "--db", "x", "--api-addr", ":0", "--runner-addr", ":0", "--config", "c.json"},
 		{"pair", "--db", "x", "--config", "c.json"}, {"pod-run", "--db", "x"}, {"pod-run", "--db", "x", "--agent", ""},
 		{"pair", "--db", "x", "--agent", "ag_1"}} {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 2 {
@@ -135,9 +136,6 @@ func TestUsage(t *testing.T) {
 			t.Errorf("%s: exit %d, %q", c.file, code, errb.String())
 		}
 	}
-	if code := run(done, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--config", config(t, goodConfig)}, io.Discard, io.Discard); code != 2 {
-		t.Errorf("no --blob-dir: exit %d", code)
-	}
 	if _, err := os.Stat(db); !os.IsNotExist(err) {
 		t.Errorf("the database was opened: %v", err)
 	}
@@ -180,10 +178,10 @@ func TestServe(t *testing.T) {
 	}
 	pairCode := strings.Fields(out.String())[1]
 	cfg := config(t, goodConfig)
-	blobDir := filepath.Join(t.TempDir(), "blobs")
 	ctx, cancel := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
 	done := make(chan int)
+	blobDir := filepath.Join(t.TempDir(), "blobs") // missing: serve makes it
 	go func() {
 		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
 		pw.Close()
@@ -322,38 +320,58 @@ func TestServe(t *testing.T) {
 	if _, m, err := rc.Read(dctx); err != nil || !strings.Contains(string(m), `"type":"ack"`) {
 		t.Fatalf("hello %s, %v", m, err)
 	}
-	// Its blob uploads go to the same port, into --blob-dir.
-	blob := []byte("a screenshot")
-	sum := sha256.Sum256(blob)
-	name := hex.EncodeToString(sum[:])
-	req, _ := http.NewRequest(http.MethodPut, "http://"+runnerAddr+"/blobs/"+name, bytes.NewReader(blob))
-	req.Header.Set("Authorization", "Bearer "+token)
-	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusCreated {
-		t.Fatalf("upload: %v %v", resp, err)
-	} else {
+	// The same port takes the run's blob uploads, with the same token, and
+	// keeps them in --blob-dir.
+	shot := []byte("a screenshot")
+	h := sha256.Sum256(shot)
+	name := hex.EncodeToString(h[:])
+	put := func(token string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPut, "http://"+runnerAddr+"/blobs/"+name, bytes.NewReader(shot))
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
 		resp.Body.Close()
+		return resp.StatusCode
 	}
-	if got, err := os.ReadFile(filepath.Join(blobDir, name[:2], name)); err != nil || !bytes.Equal(got, blob) {
-		t.Fatalf("stored %q, %v", got, err)
+	if code := put(token); code != http.StatusCreated {
+		t.Errorf("upload: %d", code)
 	}
-	// A refusal answers at once and closes, though the body it does not read
-	// never comes: the port hands the uploads a ResponseWriter whose read
-	// deadline can be moved (and it has no read deadline of its own).
-	nc, err := net.Dial("tcp", runnerAddr)
+	if b, err := os.ReadFile(filepath.Join(blobDir, name[:2], name)); err != nil || !bytes.Equal(b, shot) {
+		t.Errorf("kept %q, %v", b, err)
+	}
+	if code := put(p.Token); code != http.StatusUnauthorized {
+		t.Errorf("upload with a device token: %d", code)
+	}
+	// A refusal on this port does not wait for a body that is not coming
+	// (Blobs' read deadline reaches the connection through the mux).
+	raw, err := net.Dial("tcp", runnerAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	fmt.Fprintf(nc, "PUT /blobs/%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\nContent-Length: 1000\r\n\r\nthe first bytes.", name)
-	br := bufio.NewReader(nc)
-	if resp, err := http.ReadResponse(br, nil); err != nil || resp.StatusCode != http.StatusUnauthorized || !resp.Close {
-		t.Fatalf("refusal: %v %v", resp, err)
-	} else {
-		io.Copy(io.Discard, resp.Body)
+	raw.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(raw, "PUT /blobs/%s HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nthe first bytes.", name)
+	if res, err := http.ReadResponse(bufio.NewReader(raw), nil); err != nil || res.StatusCode != http.StatusUnauthorized || !res.Close {
+		t.Errorf("stalled refusal: %v, %v", res, err)
 	}
-	if _, err := br.ReadByte(); err != io.EOF {
-		t.Fatalf("the refused connection is still open: %v", err)
+	raw.Close()
+	// An upload in flight, its body stalled, does not hold serve up.
+	// (That serve waits for the handlers is TestGate.)
+	stalled, err := net.Dial("tcp", runnerAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+	fmt.Fprintf(stalled, "PUT /blobs/%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Length: 1000\r\n\r\nthe first", name, token)
+	// Its handler is in blobfile.Put once the temporary file is there; it
+	// removes the file when it returns.
+	putting := func() bool { m, _ := filepath.Glob(filepath.Join(blobDir, name[:2], ".put-*")); return len(m) > 0 }
+	for start := time.Now(); !putting(); time.Sleep(5 * time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("the stalled upload did not start")
+		}
 	}
 	// Open streams and runner connections do not hold shutdown up (it would
 	// wait 10 s and fail), and serve returns only after the runner
@@ -366,6 +384,9 @@ func TestServe(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not stop")
+	}
+	if putting() {
+		t.Error("the stalled upload's temporary file is still there")
 	}
 	// What the loop told the runner before the end may still be buffered.
 	for {
