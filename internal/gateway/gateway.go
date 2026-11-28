@@ -298,7 +298,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hw := &hijacked{ResponseWriter: w}
-	c, err := websocket.Accept(hw, r, nil)
+	aw := http.ResponseWriter(hw)
+	if !canHijack(w) {
+		aw = w // Accept refuses it (501); hw would claim it can
+	}
+	c, err := websocket.Accept(aw, r, nil)
 	if err != nil {
 		return // Accept has answered
 	}
@@ -585,4 +589,19 @@ func (h *hijacked) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	c, rw, err := http.NewResponseController(h.ResponseWriter).Hijack()
 	h.conn = c
 	return c, rw, err
+}
+
+// canHijack: w, or a writer it unwraps to, can hand over its connection, as
+// websocket.Accept and http.ResponseController look for it.
+func canHijack(w http.ResponseWriter) bool {
+	for {
+		switch t := w.(type) {
+		case http.Hijacker:
+			return true
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return false
+		}
+	}
 }
