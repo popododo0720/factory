@@ -8,7 +8,8 @@
 #     byrun    Tell lands on whatever connection the run has now   (PR #38 today)
 #     byconn   Tell lands only on the connection the pass saw      (the proposed conn id)
 # Besides the properties of sync.py it reports whether "the runner starts a
-# turn whose abort is already committed" can happen.
+# turn whose abort is already committed" can happen, and how a Running turn
+# with an abort request can end (sync.py: the first turn_end stored decides).
 import sys, os
 from collections import deque
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync.py")).read()
@@ -54,12 +55,14 @@ def settle(s):
     while q:
         x = q.popleft()
         c = x[0]
-        nx = [(n, y) for n, y in step(x, repair=True) if not (n == "finish" and c[1] and c[6] == running_turn(c[0]))]
+        # worst case, as in sync.py: the adapter of an aborted turn never finishes on its own
+        nx = [(n, y) for n, y in step(x, repair=True) if not (n in ("finish", "finish-late") and c[1] and c[6] == running_turn(c[0]))]
         if not nx: ends.append(x)
         for _, y in nx:
             if y not in seen: seen.add(y); q.append(y)
     return ends
 seen = {start()}; q = deque([start()]); parent = {start(): None}; problems = []; late = None; stale = [None, None]
+ended = {}  # how a Running turn with an abort request ended -> the first path found
 def trace(s):
     out = []
     while parent[s]: out.append(parent[s][0]); s = parent[s][1]
@@ -69,6 +72,7 @@ while q:
     db, ab, conn, told, chan, recv, run, stopping, spool, acked, starts, bud = s[0]
     if max(starts) > 1: problems.append(("a turn started twice", s))
     if run is not None and db[run] != R: problems.append(("the runner runs a turn the server has ended", s))
+    if len({t for t, _ in spool}) != len(spool): problems.append(("two turn_end records for one turn", s))
     if late is None and chan and chan[0][0] == "turn" and chan[0][1] not in recv and ab and db[chan[0][1]] == R:
         late = s
     p = s[1]
@@ -80,12 +84,15 @@ while q:
     except Violation as v:
         problems.append((str(v), s)); continue
     for name, y in nxt:
+        rt = running_turn(db)
+        if rt is not None and ab and y[0][0][rt][0] == "D" and y[0][0][rt] not in ended:
+            ended[y[0][0][rt]] = trace(s) + " > " + name
         if y not in seen:
             seen.add(y); parent[y] = (name, s); q.append(y)
 for s in list(seen):
     try:
         for e in settle(s):
-            if any(x != D for x in e[0][0]): problems.append(("a turn never ends", s)); break
+            if any(x[0] != "D" for x in e[0][0]): problems.append(("a turn never ends", s)); break
             if e[0][6] is not None: problems.append(("the runner keeps running", s)); break
     except Violation as v:
         problems.append((str(v), s))
@@ -96,5 +103,7 @@ for what, s in problems:
         shown.add(what); print(" ", what, "| shortest path:", trace(s))
 for i, what in enumerate(("the pass Tells `turn T` after T's abort committed", "the same, onto a connection newer than the one the pass saw")):
     print("  " + what + ":", "cannot happen" if stale[i] is None else "happens | shortest path: " + trace(stale[i]) + " > pass:tell")
+for k, what in (("Da", "aborted"), ("Dc", "completed"), ("Df", "failed")):
+    print(f"  a Running turn with an abort request ends {what}:", "cannot happen" if k not in ended else "happens | shortest path: " + ended[k])
 print("  the runner is about to start a turn whose abort is committed:",
       "cannot happen" if late is None else "happens | shortest path: " + trace(late) + " > runner-read")

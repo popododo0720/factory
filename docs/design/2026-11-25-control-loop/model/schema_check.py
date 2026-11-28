@@ -38,7 +38,7 @@ def insert_min(table, **vals):
 try:
     insert_min("agents", id="a1", harness="pi", lifetime="standing", pod_mode="on_demand", secret_refs="[]", spawn_disposable="no", spawn_standing="no")
 except sqlite3.Error as e:
-    print("agent insert needs more:", e); 
+    print("agent insert needs more:", e);
     print([t for t in tables if "EXISTS agents" in t][0]); sys.exit(2)
 insert_min("sessions", id="s1", agent="a1")
 q = "INSERT INTO turns (id, session, agent, from_kind, from_id, send_key, input, state, wait_reason, created_at) VALUES (?, 's1', 'a1', 'system', '', '', 'hi', 'queued', '', 1)"

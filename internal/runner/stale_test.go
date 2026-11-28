@@ -25,14 +25,16 @@ import (
 	"github.com/popododo0720/factory/proto/adapter"
 )
 
-// A stale Tell (control-loop rationale, "낡은 Tell", PR #38 r2): a pass has
-// read turn T Running and has not told it yet when T's abort commits and the
-// runner's connection is replaced (it lost the network and dialed again
-// while the gateway still held the old socket). The pass then tells "turn T"
-// to the run, not to the connection it saw. Tell is keyed by the run on
-// purpose; what must hold is that the run converges: T ends aborted, with
-// one turn_end, and the run lives on. The real store, gateway, control loop
-// and runner, with the interleaving forced at the pass's Tell.
+// A stale Tell (control-loop rationale, "낡은 Tell", PR #38 r2 and r3): a
+// pass has read turn T Running and has not told it yet when T's abort
+// commits and the runner's connection is replaced (it lost the network and
+// dialed again while the gateway still held the old socket). The pass then
+// tells "turn T" to the run, not to the connection it saw. Tell is keyed by
+// the run on purpose; what must hold is that the run converges: T ends once,
+// with one turn_end, its outcome the one of whatever ended it first (the
+// stop: aborted; the adapter on its own: completed), and the run lives on
+// and runs the next queued turn. The real store, gateway, control loop and
+// runner, with the interleaving forced at the pass's Tell.
 func TestStaleTellConverges(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -40,9 +42,18 @@ func TestStaleTellConverges(t *testing.T) {
 		// Tell is done, so the gateway does not list it yet; else it is
 		// listed, and the stale "turn T" is written to it.
 		pending bool
-	}{{"replacement pending", true}, {"replacement done", false}} {
+		input   string // "wait": the test adapter ends the turn only on abort
+		// adapterFirst: the stale Tell returns only once the adapter's own
+		// turn_end is stored, so the next pass finds T ended, not Running.
+		adapterFirst bool
+		want         domain.Outcome
+	}{
+		{"replacement pending, stop first", true, "wait", false, domain.Aborted},
+		{"replacement done, stop first", false, "wait", false, domain.Aborted},
+		{"replacement done, adapter first", false, "quick", true, domain.Completed},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const tu = domain.TurnID("tu_1")
+			const tu, next = domain.TurnID("tu_1"), domain.TurnID("tu_2")
 			pod := gateway.Pod{Agent: "ag_1", Run: "pr_9"}
 			st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "factory.db"))
 			if err != nil {
@@ -50,11 +61,24 @@ func TestStaleTellConverges(t *testing.T) {
 			}
 			defer st.Close()
 			seedRun(t, st, "lead", pod)
-			if _, _, err := st.CreateTurn(context.Background(), time.Now(), store.NewTurn{ID: tu, NewSession: "se_1", Agent: pod.Agent,
-				From: domain.UserPrincipal("dv_1"), Session: domain.NewSession{}, Input: "wait"}, // the test adapter waits for abort
-				func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
-				t.Fatal(err)
+			for _, n := range []struct {
+				id    domain.TurnID
+				input string
+			}{{tu, tc.input}, {next, "next"}} {
+				if _, _, err := st.CreateTurn(context.Background(), time.Now(), store.NewTurn{ID: n.id, NewSession: domain.SessionID("se_" + n.id), Agent: pod.Agent,
+					From: domain.UserPrincipal("dv_1"), Session: domain.NewSession{}, Input: n.input},
+					func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+					t.Fatal(err)
+				}
 			}
+			state := func(id domain.TurnID) domain.TurnState {
+				tt, err := st.Turn(context.Background(), id)
+				if err != nil {
+					t.Error(err)
+				}
+				return tt.State
+			}
+			ended := func(id domain.TurnID) bool { _, ok := state(id).(domain.Done); return ok }
 
 			var loop *control.Loop
 			rec := &heldHello{Store: st}
@@ -71,7 +95,10 @@ func TestStaleTellConverges(t *testing.T) {
 
 			release := make(chan struct{})
 			rn := &staleTell{Gateway: gw}
-			rn.before = func() {
+			rn.before = func(want runnerwire.ToRunner) bool {
+				if want.TurnID != string(tu) {
+					return false
+				}
 				if _, err := st.AbortTurn(context.Background(), tu, time.Now(), json.RawMessage(`{}`)); err != nil {
 					t.Error(err)
 				}
@@ -84,16 +111,20 @@ func TestStaleTellConverges(t *testing.T) {
 				if !tc.pending {
 					until(t, "the new connection listed", func() bool { _, ok := gw.Connected()[pod.Run]; return ok })
 				}
+				return true
 			}
 			rn.after = func() {
-				if tc.pending {
+				switch {
+				case tc.pending:
 					close(release)
-					return
+				case tc.adapterFirst:
+					until(t, "the adapter's turn_end stored", func() bool { return ended(tu) })
+				default:
+					// Until the runner has the stale turn, the next pass's
+					// "stop" could replace it unsent: wait, so that this case
+					// is the one where the adapter starts an aborted turn.
+					until(t, "the adapter to start the stale turn", func() bool { return slices.Contains(p.commands(adapter.CmdTurn), string(tu)) })
 				}
-				// Until the runner has the stale turn, the next pass's
-				// "stop" could replace it unsent: wait, so that this case
-				// is the one where the adapter starts an aborted turn.
-				until(t, "the adapter to start the stale turn", func() bool { return slices.Contains(p.commands(adapter.CmdTurn), string(tu)) })
 			}
 			loop = control.New(st, rn, noPods{}, control.Config{Limits: domain.Limits{MaxDepth: 3, MaxChildren: 5, MaxRunningPods: 4, MaxAlwaysOnPods: 1, SleepAfterIdle: time.Hour},
 				Log: func(err error) { t.Errorf("pass: %v", err) }})
@@ -104,14 +135,7 @@ func TestStaleTellConverges(t *testing.T) {
 			defer func() { cancel(); <-ran }()
 
 			stopRunner := p.start()
-			eventually(t, "the turn to end", func() bool {
-				tt, err := st.Turn(context.Background(), tu)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, done := tt.State.(domain.Done)
-				return done
-			})
+			eventually(t, "both turns to end", func() bool { return ended(tu) && ended(next) })
 			if !rn.told.Load() {
 				t.Fatal("the scenario did not happen: no pass told the turn")
 			}
@@ -119,21 +143,21 @@ func TestStaleTellConverges(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			tt, err := st.Turn(context.Background(), tu)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if d := tt.State.(domain.Done); d.Outcome != domain.Aborted {
-				t.Errorf("turn ended %q, want %q", d.Outcome, domain.Aborted)
-			}
-			var ends []string
-			for _, e := range adapterRecords(t, st) {
-				if e.Type == adapter.EvTurnEnd {
-					ends = append(ends, string(e.Payload))
+			for id, want := range map[domain.TurnID]domain.Outcome{tu: tc.want, next: domain.Completed} {
+				if d, _ := state(id).(domain.Done); d.Outcome != want {
+					t.Errorf("%s ended %q, want %q", id, d.Outcome, want)
 				}
 			}
-			if len(ends) != 1 {
-				t.Errorf("turn_end records %q, want one", ends)
+			ends := map[domain.TurnID][]string{}
+			for _, e := range adapterRecords(t, st) {
+				if e.Type == adapter.EvTurnEnd {
+					ends[e.Turn] = append(ends[e.Turn], string(e.Payload))
+				}
+			}
+			for _, id := range []domain.TurnID{tu, next} {
+				if len(ends[id]) != 1 {
+					t.Errorf("%s turn_end records %q, want one", id, ends[id])
+				}
 			}
 			stopped, _, err := st.EventsAfter(context.Background(), 0, store.EventFilter{Types: []string{"pod_stopped"}}, 10)
 			if err != nil {
@@ -142,26 +166,31 @@ func TestStaleTellConverges(t *testing.T) {
 			if len(stopped) != 0 {
 				t.Errorf("the run was ended: %s", stopped[0].Payload)
 			}
-			if started := slices.Contains(p.commands(adapter.CmdTurn), string(tu)); started == tc.pending {
-				t.Errorf("adapter started the turn: %v; the pending replacement drops the stale Tell, the done one delivers it", started)
+			// That the forced order is the one this case names:
+			started := slices.Contains(p.commands(adapter.CmdTurn), string(tu))
+			aborted := slices.Contains(p.commands(adapter.CmdAbort), string(tu))
+			if want := !tc.pending; started != want {
+				t.Errorf("adapter started %s: %v, want %v (a pending replacement drops the stale Tell, a done one delivers it)", tu, started, want)
+			}
+			if want := started && !tc.adapterFirst; aborted != want {
+				t.Errorf("adapter told to abort %s: %v, want %v", tu, aborted, want)
 			}
 		})
 	}
 }
 
 // staleTell is the gateway as the loop sees it, with before and after run
-// around the first "turn" a pass tells.
+// around the first "turn" a pass tells that before takes (returns true for).
 type staleTell struct {
 	*gateway.Gateway
-	told          atomic.Bool
-	before, after func()
+	told   atomic.Bool
+	before func(runnerwire.ToRunner) bool
+	after  func()
 }
 
 func (s *staleTell) Tell(run domain.PodRunID, want runnerwire.ToRunner) {
-	first := want.Type == runnerwire.TypeTurn && s.told.CompareAndSwap(false, true)
-	if first {
-		s.before()
-	}
+	first := want.Type == runnerwire.TypeTurn && !s.told.Load() && s.before(want) // one loop: no other Tell runs meanwhile
+	s.told.Store(s.told.Load() || first)
 	s.Gateway.Tell(run, want)
 	if first {
 		s.after()
