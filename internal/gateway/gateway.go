@@ -12,12 +12,14 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -102,7 +104,8 @@ type conn struct {
 	done   chan struct{}
 	// ready is set under the gateway's mu once the hello is written: only
 	// then is c listed by Connected and the loop woken, so no turn is
-	// dispatched to a connection whose hello failed.
+	// dispatched to a connection whose hello failed. It is cleared when c
+	// starts to leave (unlist).
 	ready bool
 }
 
@@ -172,8 +175,8 @@ func (g *Gateway) Tell(run domain.PodRunID, want runnerwire.ToRunner) {
 
 // add makes c the connection of run, ending the one it replaces: a runner
 // that reconnects before the server noticed its old connection die must not
-// be refused. Outside the map's lock, it cancels the old one and waits until
-// its ServeHTTP has returned. Its work in flight is cut off: a store either
+// be refused. Outside the map's lock, it cancels the old one, which drops its
+// socket, and waits until its ServeHTTP has returned. Its work in flight is cut off: a store either
 // committed or did not ("not now": the runner resends from c's hello), a
 // Tell is told again to c by the loop. The wait cannot be cancelled: the old
 // one, in its own add, may still wait for an older one, and c must not work
@@ -215,19 +218,26 @@ func (g *Gateway) listed(run domain.PodRunID, c *conn) {
 // store.
 func (g *Gateway) Wait() { g.serving.Wait() }
 
-// remove forgets c, unless a newer connection has replaced it, and wakes
-// the loop when c was listed.
+// unlist takes c out of Connected, and wakes the loop when it was listed.
+// c stays the run's connection until remove: a newer one that dials while
+// c's work is still stopping waits for it (add).
+func (g *Gateway) unlist(run domain.PodRunID, c *conn) {
+	g.mu.Lock()
+	was := g.listedConn(run) == c
+	c.ready = false
+	g.mu.Unlock()
+	if was {
+		g.wake()
+	}
+}
+
+// remove forgets c, unless a newer connection has replaced it.
 func (g *Gateway) remove(run domain.PodRunID, c *conn) {
 	g.mu.Lock()
-	gone := g.conns[run] == c
-	wasListed := gone && c.ready
-	if gone {
+	if g.conns[run] == c {
 		delete(g.conns, run)
 	}
 	g.mu.Unlock()
-	if wasListed {
-		g.wake()
-	}
 }
 
 // tells writes what Tell asks for until ctx ends.
@@ -248,7 +258,7 @@ func (g *Gateway) tells(ctx context.Context, c *conn) {
 			g.beforeTell()
 		}
 		if _, err := g.auth(ctx, c.bearer); err != nil {
-			closeLive(ctx, c.ws, websocket.StatusPolicyViolation, "the pod run has ended")
+			c.ws.Close(websocket.StatusPolicyViolation, "the pod run has ended")
 			return
 		}
 		if !g.write(ctx, c.ws, want) {
@@ -287,22 +297,35 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown pod token", http.StatusUnauthorized)
 		return
 	}
-	c, err := websocket.Accept(w, r, nil)
+	raw := &hijacked{ResponseWriter: w}
+	c, err := websocket.Accept(raw, r, nil)
 	if err != nil {
 		return // Accept has answered
 	}
-	defer c.CloseNow()
 	c.SetReadLimit(readLimit)
 	ctx, cancel := context.WithCancel(r.Context())
 	me := &conn{agent: pod.Agent, ws: c, bearer: bearer, kick: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{})}
-	defer close(me.done)    // after work.Wait: nothing of this connection runs any more
-	var work sync.WaitGroup // keepAlive and tells: done before ServeHTTP returns
-	defer work.Wait()
-	defer cancel()
+	var work sync.WaitGroup // what this connection runs besides ServeHTTP
 	work.Add(1)
-	go func() { defer work.Done(); g.keepAlive(ctx, c, bearer) }()
+	go func() {
+		defer work.Done()
+		<-ctx.Done()
+		// Replaced, the server stopping, or leaving: drop the socket, so
+		// nothing of c waits for its peer any more, not even a Close in
+		// progress (it waits up to five seconds for the peer's answer).
+		raw.conn.Close()
+	}()
 	g.add(pod.Run, me) // waits until the older connection of the run has returned
-	defer g.remove(pod.Run, me)
+	defer func() {
+		// Out of Connected at once; still the run's connection until
+		// nothing of it runs, so a newer one dialing now waits for that.
+		g.unlist(pod.Run, me)
+		cancel()
+		work.Wait()
+		c.CloseNow()
+		g.remove(pod.Run, me)
+		close(me.done)
+	}()
 	if ctx.Err() != nil {
 		return // replaced while it waited
 	}
@@ -314,15 +337,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// is not this run's cannot be mistaken for a resend.
 	stored, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, nil)
 	if err != nil {
-		closeLive(ctx, c, websocket.StatusInternalError, "stored seq unknown; dial again")
+		c.Close(websocket.StatusInternalError, "stored seq unknown; dial again")
 		return
 	}
 	if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: string(pod.Run)}) {
 		return // failed, or already replaced; never listed
 	}
 	g.listed(pod.Run, me)
-	work.Add(1)
+	work.Add(2)
 	go func() { defer work.Done(); g.tells(ctx, me) }()
+	go func() { defer work.Done(); g.keepAlive(ctx, c, bearer) }()
 	for {
 		typ, data, err := c.Read(ctx)
 		if errors.Is(err, websocket.ErrMessageTooBig) {
@@ -361,7 +385,7 @@ func (g *Gateway) handle(ctx context.Context, c *websocket.Conn, pod Pod, typ we
 	}
 	acked, err := g.st.AppendAdapterEvents(ctx, pod.Agent, pod.Run, []domain.Event{e})
 	if err != nil {
-		closeLive(ctx, c, websocket.StatusInternalError, "not stored; resend from the last ack")
+		c.Close(websocket.StatusInternalError, "not stored; resend from the last ack")
 		return false
 	}
 	return g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: acked})
@@ -374,20 +398,24 @@ func (g *Gateway) handle(ctx context.Context, c *websocket.Conn, pod Pod, typ we
 func (g *Gateway) never(ctx context.Context, c *websocket.Conn, pod Pod, why error) {
 	payload, _ := json.Marshal(wire.PodStoppedPayload{PodRun: string(pod.Run), Reason: ReasonBadMessage})
 	if err := g.st.EndPodRun(ctx, pod.Run, g.now(), payload); err != nil {
-		closeLive(ctx, c, websocket.StatusInternalError, "refused, and the pod run could not be ended; dial again")
+		c.Close(websocket.StatusInternalError, "refused, and the pod run could not be ended; dial again")
 		return
 	}
-	closeLive(ctx, c, websocket.StatusPolicyViolation, reason(fmt.Errorf("the pod run has ended: %w", why)))
+	c.Close(websocket.StatusPolicyViolation, reason(fmt.Errorf("the pod run has ended: %w", why)))
 }
 
-// closeLive closes c with a reason, unless ctx has ended (replaced, or the
-// server stopping): Close waits for the peer's answer, up to five seconds,
-// and a newer connection of the run waits for this handler to return. The
-// handler's CloseNow drops it instead.
-func closeLive(ctx context.Context, c *websocket.Conn, code websocket.StatusCode, why string) {
-	if ctx.Err() == nil {
-		c.Close(code, why)
-	}
+// hijacked keeps the connection websocket.Accept takes over, so ServeHTTP
+// can drop it: the library offers no way to cut short a Close that waits for
+// the peer (CloseNow waits for it too).
+type hijacked struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (h *hijacked) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	h.conn = c
+	return c, brw, err
 }
 
 func (g *Gateway) write(ctx context.Context, c *websocket.Conn, m runnerwire.ToRunner) bool {
@@ -412,7 +440,7 @@ func (g *Gateway) keepAlive(ctx context.Context, c *websocket.Conn, bearer strin
 		case <-t.C:
 		}
 		if _, err := g.auth(ctx, bearer); err != nil {
-			closeLive(ctx, c, websocket.StatusPolicyViolation, "the pod run has ended")
+			c.Close(websocket.StatusPolicyViolation, "the pod run has ended")
 			return
 		}
 		pctx, done := context.WithTimeout(ctx, g.pingTimeout)

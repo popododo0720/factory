@@ -774,8 +774,19 @@ func TestReplacedConnectionStoresFirst(t *testing.T) {
 				// for that, so the next one replaces this one.
 				time.Sleep(50 * time.Millisecond)
 			}
+			// No hello yet. A middle one is replaced while it waits: it may
+			// be dropped already, which is no hello either.
+			dropped := make([]bool, len(hellos))
+			time.Sleep(200 * time.Millisecond)
 			for i, ch := range hellos {
-				none(t, fmt.Sprintf("connection %d's hello", i+2), ch)
+				select {
+				case h := <-ch:
+					if h.err == nil || i == len(hellos)-1 {
+						t.Fatalf("connection %d: %+v %v while the old store was held", i+2, h.m, h.err)
+					}
+					dropped[i] = true
+				default:
+				}
 			}
 			if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
 				t.Fatalf("stored %d %v while the old store was held", stored, err)
@@ -788,6 +799,9 @@ func TestReplacedConnectionStoresFirst(t *testing.T) {
 			}
 			// The middle ones are replaced: gone, maybe after their hello.
 			for i, ch := range hellos[:len(hellos)-1] {
+				if dropped[i] {
+					continue
+				}
 				if h := <-ch; h.err == nil {
 					if h.m.AckSeq != stored {
 						t.Errorf("connection %d: hello %+v, stored %d", i+2, h.m, stored)
@@ -1017,5 +1031,103 @@ func TestReplacedConnectionDoesNotWaitForItsPeer(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("the hello came %v after the cut store: the old handler waited for its peer", d)
+	}
+}
+
+// Review #44 r1 (repeat: encode #35 r1): a connection that ends on its own
+// (here its runner closes) leaves Connected at once, but a newer connection
+// of the run still waits for its work in flight: the old handler is the
+// run's connection until it has returned.
+func TestLeavingConnectionStopsFirst(t *testing.T) {
+	f := newFixture(t)
+	hold, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	f.gw.beforeTell = func() {
+		if held.CompareAndSwap(false, true) {
+			close(hold)
+			<-release
+		}
+	}
+	r1 := f.connect(t)
+	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
+	f.gw.Tell(pod.Run, turnMsg("tu_1"))
+	<-hold // r1's write is in flight
+	r1.c.CloseNow()
+	eventually(t, "the leaving connection unlisted", func() bool { return len(f.gw.Connected()) == 0 })
+	r2 := f.open(t)
+	hello := r2.first()
+	none(t, "the new connection's hello", hello)
+	close(release)
+	if h := <-hello; h.err != nil || h.m.Type != runnerwire.TypeAck || h.m.AckSeq != 0 {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+}
+
+// failOnce fails the first store of a record, the way a busy store does:
+// not now. It closes failed when it has.
+type failOnce struct {
+	Records
+	n      atomic.Int32
+	failed chan struct{}
+}
+
+func (s *failOnce) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) > 0 && s.n.Add(1) == 1 {
+		defer close(s.failed)
+		return 0, errors.New("database is locked")
+	}
+	return s.Records.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// Review #44 r1: a handler that is already closing, waiting for its peer to
+// answer the close, stops waiting when it is replaced. This peer reads
+// nothing, so it never answers; the new hello does not wait the five
+// seconds of Close.
+func TestReplacedWhileClosingDoesNotWaitForItsPeer(t *testing.T) {
+	f := newFixture(t)
+	s := &failOnce{Records: f.st, failed: make(chan struct{})}
+	f.gw.st = s
+	r1 := f.connect(t)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	<-s.failed
+	time.Sleep(50 * time.Millisecond) // r1's handler is in Close, waiting for r1
+	start := time.Now()
+	r2 := f.open(t)
+	h := <-r2.first()
+	if h.err != nil || h.m.Type != runnerwire.TypeAck || h.m.AckSeq != 0 {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the hello came %v after the dial: the old handler waited for its peer", d)
+	}
+}
+
+// Review #44 r1: a connection that waits for an older one does nothing
+// before its hello: no ping, so no token check either.
+func TestWaitingConnectionDoesNotPing(t *testing.T) {
+	f := newFixture(t)
+	var checks atomic.Int32
+	auth := f.gw.auth
+	f.gw.auth = func(ctx context.Context, bearer string) (Pod, error) {
+		checks.Add(1)
+		return auth(ctx, bearer)
+	}
+	f.gw.pingEvery = 20 * time.Millisecond
+	h := &holding{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	f.gw.st = h
+	r1 := f.connect(t)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	<-h.hold                           // r1 reads nothing more, so its first ping waits for a pong
+	time.Sleep(100 * time.Millisecond) // and its one token check is done
+	r2 := f.open(t)
+	hello := r2.first()
+	before := checks.Load()
+	none(t, "the new connection's hello", hello)
+	if n := checks.Load() - before; n != 0 {
+		t.Errorf("%d token checks while the new connection waited", n)
+	}
+	close(h.release)
+	if m := <-hello; m.err != nil || m.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", m.m, m.err)
 	}
 }
