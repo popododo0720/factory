@@ -50,10 +50,12 @@ type Runners interface {
 	// wire, which nothing can exclude, and the runner's rules carry it: a
 	// "turn" for a turn this pod run already received is ignored (R1); for a
 	// turn started after its abort, the next pass, which the abort's commit
-	// has already woken, tells "stop" (R2). The turn then ends once, by
-	// whichever comes first: the stop (aborted) or the adapter finishing on
-	// its own (completed or failed, stored as it says: an abort is a
-	// request, and the first turn_end stored decides the outcome). What does
+	// has already woken, tells "stop" if the turn is still Running (R2).
+	// The turn ends once, and its outcome is domain.OnTurnEnd of the first
+	// turn_end stored, whoever wrote it: an abort is a request. That the
+	// runner read "stop" does not make it aborted: an adapter that was
+	// handed the abort may still answer "completed". Only a turn_end the
+	// runner writes itself for a stopped turn is "aborted" for sure. What does
 	// hold: one loop, one slot, and rows that only move forward, so a run is
 	// never told "turn T" after it was told "stop T". model/stale.py checks
 	// all of this with a pass in four steps.
@@ -75,7 +77,10 @@ type Config struct {
 	// AbortGrace: a Running turn whose abort was asked for this long ago and
 	// that still has not ended takes its pod run with it. Default 2 minutes;
 	// must be longer than the runner's own grace before it kills the adapter.
-	// This is what makes abort always work, whatever the pod does.
+	// It is looked at when a pass runs, so the run is ended by the first
+	// pass that succeeds after the grace (passes run on a wake-up and every
+	// Every), not at the grace itself. This is what makes abort end, whatever
+	// the pod does; it does not decide how the turn ends before that.
 	AbortGrace time.Duration
 	Now        func() time.Time // nil = time.Now
 }

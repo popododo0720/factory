@@ -41,7 +41,7 @@ Abort (Queued)  → store.AbortTurn           : Done{Aborted} + turn_abort, turn
 Abort (Running) → store.AbortTurn           : abort_at 표시 + turn_abort. 상태는 그대로
 루프 한 바퀴     → gw.Tell(run, stop T)
 러너 → turn_end → 위와 같은 길로 끝남 (보통 aborted)
-2분 안에 안 끝나면 → EndPodRun             : pod run 종료 + 턴 Done{Aborted}
+2분 뒤에도 Running → 다음 바퀴가 EndPodRun : pod run 종료 + 턴 Done{Aborted}
 ```
 
 ## 후보
@@ -107,15 +107,36 @@ DB 쓰기와 러너 전송은 한 트랜잭션이 될 수 없다. 순서는 **DB
 - **끊김만으로는 DB 가 안 바뀐다.** 러너가 살아 있으면 턴은 끝까지 가고, 다시 붙어서 기록을 낸다.
 - **끊긴 채 10분**(`LostAfter`, 서버가 떠 있는 동안만 센다)이면 루프가 그 pod run 을 끝낸다 (`crashed`). 턴은 같은 트랜잭션에서 Failed. 이게 없으면 사라진 파드가 턴과 파드 자리를 영영 잡는다.
 - **abort 는 요청이다.** Running 턴은 표시만 되고, 러너가 `stop T` 를 받아 어댑터를 멈추고 낸 `turn_end` 로 끝난다. 러너가 그 턴을 받은 적이 없으면 러너가 `turn_end` 를 직접 써서 낸다 (R2).
-- **결과는 턴을 끝낸 것이 정한다 (2026-11-28 에 명시, PR #38 r3).** 중단을 요청한 Running 턴의 결과는 `aborted` 로 정해져 있지 않다. 서버가 먼저 저장한 `turn_end` 가 적은 그대로다: 어댑터가 `stop` 보다 먼저 끝냈으면 `completed`(또는 `failed`), 멈췄으면 `aborted`, 러너가 대신 썼으면 `stop` 을 받은 턴은 `aborted`, 아니면 `failed`(R3). `turn_end` 없이 pod run 이 끝날 때만 서버가 결과를 정하고, 그때는 중단 표시가 있으면 Aborted 다. 서버가 `completed` 를 `aborted` 로 바꿔 적지 않는 이유: 일은 실제로 끝났고 답도 있다. 바꿔 적으면 `turn_state` 가 `turn_end` 기록과 어긋난다. 보장하는 것은 결과가 아니라 이것이다: 그 턴은 `AbortGrace` 안에 한 번 끝나고, `turn_end` 는 많아야 하나고, 어댑터가 스스로 끝내지 않아도 끝난다.
-- **abort 뒤 2분**(`AbortGrace`) 안에 안 끝나면 루프가 pod run 을 끝내고 턴은 Aborted 가 된다. 러너가 끊겨 있든 말을 안 듣든 사용자는 2분 넘게 갇히지 않는다. 대가: 그 파드는 다시 띄워야 한다.
+- **결과는 턴을 끝낸 것이 정한다 (2026-11-28 에 명시, PR #38 r3. 같은 날 PR #39 r1 로 세 군데를 약하게 고침).** 중단을 요청한 Running 턴의 결과는 `aborted` 로 정해져 있지 않다. 서버가 먼저 저장한 `turn_end` 에 `domain.OnTurnEnd` 를 적용한 값이다.
+
+  | 먼저 저장된 `turn_end` 의 outcome | 턴의 결과 |
+  |---|---|
+  | `completed`, `aborted`, `failed` | 그대로 |
+  | `limited`, `auth_required` | 쥔 로그인이 없으면 Failed. L2 에는 로그인이 없어서 늘 이쪽이다 |
+  | 규격에 없는 값 | Failed |
+  | (`turn_end` 없이 pod run 이 끝남) | 서버가 정한다: 중단 표시가 있으면 Aborted, 없으면 Failed |
+
+  누가 그 `turn_end` 를 쓰는가가 outcome 을 정한다. 어댑터가 쓰면 어댑터가 적은 값이다. **`stop` 을 받았다는 사실은 결과를 정하지 않는다:** 러너가 어댑터에 abort 를 넘긴 뒤에도 어댑터가 `completed` 를 내면 Completed 다. `aborted` 가 정해진 경우는 러너가 직접 쓸 때뿐이다 (R2·R3: 받은 적 없는 턴의 `stop`, 유예 뒤 kill, `stop` 을 받은 턴의 어댑터가 `turn_end` 없이 죽음).
+
+  서버가 `completed` 를 `aborted` 로 바꿔 적지 않는 이유: 일은 실제로 끝났고 답도 있다. 바꿔 적으면 `turn_state` 가 `turn_end` 기록과 어긋난다.
+
+  보장하는 것과 아닌 것:
+
+  | | 보장 | 근거 |
+  |---|---|---|
+  | 그 턴은 한 번 끝난다 | 예 | 스키마(Done 은 안 바뀜), 모델 |
+  | 그 턴의 `turn_end` 는 많아야 하나 | 예 | R3, 모델 |
+  | 어댑터가 스스로 끝내지 않아도 끝난다 | 예 | 모델의 최악 경우 검사, 아래 기한 |
+  | 결과가 `aborted` 다 | 아니오 | 위 표 |
+  | `AbortGrace` 안에 끝난다 | 아니오 | 아래 |
+- **abort 뒤 `AbortGrace`(기본 2분)가 지나도 그 턴이 Running 이면, 그 뒤 처음 성공한 바퀴가 그 pod run 을 끝내고 턴은 Aborted 가 된다.** 기한은 바퀴가 돌 때만 본다. 바퀴는 깨울 때와 3초(`Every`)마다 도니까 보통은 `AbortGrace` 에 3초를 더한 안쪽이다. 바퀴가 실패하면(store 오류) 다음 바퀴로 밀리고, 서버가 꺼져 있으면 켜진 뒤다 (`abort_at` 은 DB 에 있어서 꺼져 있던 시간도 센다). 그 바퀴가 끝내기 전에 `turn_end` 가 먼저 저장되면 그쪽이 이기고 run 은 산다. 러너가 끊겨 있든 말을 안 듣든 사용자는 영영 갇히지는 않는다. 대가: 그 파드는 다시 띄워야 한다.
 - **pod run 이 끝나면** 그 run 의 기록은 더 안 받는다 (`ErrRunEnded`, 연결을 닫는다).
 - **기록 하나에 서버의 답은 셋뿐이다 (2026-11-26 고침, PR #32 r2):** 저장(ack) / 지금은 안 됨(아무것도 안 쓰고 끊음, 러너가 다시 보냄) / 영영 안 됨(그 호출의 트랜잭션에서 pod run 을 끝냄). "거절했는데 run 은 살아 있다"는 없다. 스풀은 한 줄이라 영영 저장 못 할 기록 하나가 뒤의 기록(도는 턴의 `turn_end` 포함)을 전부 막고, `LostAfter` 는 연결 없이 지난 시간을 세는데 그 러너는 계속 다시 붙으니 기한에 기댈 수 없다.
   - store: 새 기록이 그 에이전트의 Running 턴 것이 아니면 "영영 안 됨"이다. 배치에서 그 앞의 새 기록은 저장되고, 그 기록부터는 안 저장되고, run 은 `EndPodRun` 과 같은 코드로 끝난다 (`pod_stopped` 에 사유, 도는 턴은 Failed 또는 중단 요청이 있었으면 Aborted). 결과는 `ErrRunEnded`. `ErrForeignTurn` 은 없앴다.
   - gateway 가 내용 때문에 거절하는 메시지(`decode`, `record()`)도 같은 규칙이다: `EndPodRun` 뒤에 끊는다. 단위 5.
   - 처음 판의 "Running 이 아닌 턴의 `turn_end` 는 저장만 한다"는 버렸다. Done 뒤에 그 턴의 기록이 붙고(#32 r1 block 2), Queued 턴이면 나중에 진짜 `turn_end` 가 하나 더 온다.
 
-앱에 보이는 차이: Running 턴을 중단하면 `turn_abort` 기록이 바로 나오고 `turn_state` done 은 조금 뒤(보통 1초 안, 최악 2분)에 나온다. "중단 중" 표시는 `turn_abort` 로 한다. 끝난 모습은 `turn_state` 의 결과로 그린다: `turn_abort` 가 있는 턴이 `completed` 나 `failed` 로 끝날 수 있다.
+앱에 보이는 차이: Running 턴을 중단하면 `turn_abort` 기록이 바로 나오고 `turn_state` done 은 조금 뒤에 나온다 (보통 1초 안. 말을 안 듣는 파드면 `AbortGrace` 2분이 지난 뒤의 첫 바퀴, 바퀴는 3초마다). "중단 중" 표시는 `turn_abort` 로 한다. 끝난 모습은 `turn_state` 의 결과로 그린다: `turn_abort` 가 있는 턴이 `completed` 나 `failed` 로 끝날 수 있다.
 
 ## C 가 지켜야 하는 것
 
@@ -142,7 +163,7 @@ gateway (gateway.go 의 C 블록).
 
 - **낡은 `Tell`** (2026-11-28, PR #38 r2 block 때문에 더함. `python3 -I model/stale.py [턴 수] [byrun|byconn]`): `sync.py` 는 "읽고 알리기"가 한 걸음이라 낡은 알림이 없었다. `stale.py` 는 한 바퀴를 Connected 읽기 → Schedule → RunningTurns 읽기 → Tell 넷으로 나누고 그 사이에 모든 것을 끼워 넣는다. 턴 2개 86944 상태, 3개 442431 상태, 문제 0 (결과 종류를 넣기 전에는 44242, 161380). R1 을 뺀 변형(`nodedupe`)은 깨진다. 아래 "낡은 Tell" 절.
 
-확인 못 한 것: 에이전트 여럿, 말을 안 듣는 러너(기한이 처리한다고 설계했지만 모델에 없다), `limited` 재대기, SQLite 트랜잭션 끼어들기, `Schedule` 규칙 자체. 2판은 반대 검토를 다시 받지 않았다.
+확인 못 한 것: 에이전트 여럿, 말을 안 듣는 러너(기한이 처리한다고 설계했지만 모델에 없다), 기한의 시간(모델에 시계가 없다. `AbortGrace`·`LostAfter` 가 언제 끝내는지는 코드와 그 테스트만 본다), `limited` 재대기, SQLite 트랜잭션 끼어들기, `Schedule` 규칙 자체. 2판은 반대 검토를 다시 받지 않았다.
 
 ## 반대 검토 (1판) 와 처리
 
@@ -175,20 +196,21 @@ Quench 가 재현한 것: 한 바퀴가 연결 A 를 보고 Running 턴 T 를 �
 | RunningTurns 를 읽은 뒤, `Tell` 전에 중단 commit. 연결은 그대로 | 일어남 | 일어남 |
 | 위와 같고 그 사이 연결이 바뀜 | 일어남 | 안 일어남 |
 
-`stale.py` 가 두 방식 모두에서 첫째·둘째 문을 찾는다. 세 문 모두 그 뒤가 같다: 러너가 T 를 시작하고, 중단의 commit 이 이미 깨운 다음 바퀴가 `stop T` 를 보낸다. 거기서 둘로 갈린다. `stop T` 가 먼저 닿으면 러너가 멈추고 `turn_end {aborted}` 를 낸다. 어댑터가 그보다 먼저 끝내면 `turn_end {completed}` 가 저장되고 턴은 Completed 다. 그 뒤에 닿은 `stop T` 는 러너가 무시한다 (R2, 이미 끝난 턴). 러너의 상태(받은 턴, 스풀)는 연결이 아니라 pod run 에 붙어 있어서 A 든 B 든 러너가 하는 일이 같다.
+`stale.py` 가 두 방식 모두에서 첫째·둘째 문을 찾는다. 세 문 모두 그 뒤가 같다: 러너가 T 를 시작하고, 중단의 commit 이 이미 깨운 다음 바퀴가 `stop T` 를 보낸다. 다음 바퀴는 그 턴이 아직 Running 일 때만 `stop T` 를 보낸다. 거기서 갈린다. `stop T` 가 닿기 전에 어댑터가 끝내면 그 `turn_end` 가 저장되고(보통 `completed`), 그 뒤에 닿은 `stop T` 는 러너가 무시한다 (R2, 이미 끝난 턴). `stop T` 가 먼저 닿으면 러너가 어댑터에 abort 를 넘긴다. 그 뒤의 결과도 어댑터가 낸 `turn_end` 다: 보통 `aborted` 지만, abort 를 받은 어댑터가 `completed` 를 내면 Completed 다. 어댑터가 유예 안에 아무것도 안 내면 러너가 죽이고 `aborted` 를 직접 쓴다. 결과 규칙은 4장의 표. 러너의 상태(받은 턴, 스풀)는 연결이 아니라 pod run 에 붙어 있어서 A 든 B 든 러너가 하는 일이 같다.
 
 **고친 것 (2026-11-28, PR #38 r3).** 이 절의 처음 판은 "러너가 멈추고 `turn_end {aborted}` 를 낸다"만 적었다. 틀렸다. Quench 가 실제 코드로 빠른 어댑터가 `completed` 로 끝내는 것을 재현했다. `completed` 는 허용이다: 4장의 "결과는 턴을 끝낸 것이 정한다". 첫째 문(연결 그대로, 전선 위)에서도 똑같이 나오고 어떤 설계로도 못 막는다.
 
 그래서 지킬 것은 "새 연결의 첫 알림은 최신"이 아니라 이 셋이다. 셋 다 지금 성립한다.
 
 - 한 run 에 `stop T` 를 알린 뒤 `turn T` 를 알리는 일은 없다. 루프가 하나고, 자리가 하나고, DB 의 턴 상태와 중단 표시는 앞으로만 간다.
-- 낡은 `turn T` 는 러너가 받아 낸다. 이미 받은 턴이면 무시(R1). 중단된 턴이면 다음 바퀴가 `stop T` 를 보내고, 턴은 `stop` 과 어댑터 중 먼저인 쪽으로 한 번 끝난다(R2).
+- 낡은 `turn T` 는 러너가 받아 낸다. 이미 받은 턴이면 무시(R1). 중단된 턴이면 다음 바퀴가, 그 턴이 아직 Running 이면, `stop T` 를 보낸다. 턴은 한 번 끝나고 결과는 먼저 저장된 `turn_end` 가 정한다. `stop` 이 닿았다고 `aborted` 가 되는 것은 아니다(4장의 표).
 - 끝난 run 에는 쓰지 않는다 (쓰기 직전 토큰 확인, 이건 좁히기만 한다).
 
 회귀 테스트는 "B 가 처음 받는 것이 `stop`"이 아니라 수렴을 본다. 교체가 끼어든 뒤 두 순서를 다 고정한다:
 
-- `stop` 이 먼저 (어댑터가 중단을 기다림): 턴은 Aborted, `turn_end` 하나.
-- 어댑터가 먼저 (빠른 완료): 턴은 Completed, `turn_end` 하나, 어댑터는 중단 명령을 받지 않음.
+- `stop` 이 먼저 닿고 어댑터가 abort 에 `aborted` 로 답함: 턴은 Aborted, `turn_end` 하나.
+- 어댑터가 먼저 끝냄 (빠른 완료): 턴은 Completed, `turn_end` 하나, 어댑터는 중단 명령을 받지 않음.
+- (#39 r1 로 더함) `stop` 이 먼저 닿았는데 어댑터가 `completed` 로 답함: 턴은 Completed, `turn_end` 하나.
 
 두 순서 모두에서: run 은 살아 있고(`pod_stopped` 없음), 그 뒤 다음 대기 턴이 그 run 에서 돈다.
 
@@ -205,6 +227,7 @@ Quench 가 재현한 것: 한 바퀴가 연결 A 를 보고 Running 턴 T 를 �
 
 - **`DeleteAgent`**: `domain.OnDelete` 는 지워지는 에이전트의 Running 턴을 Aborted 로 끝내라고 한다. 핵심 규칙과 맞추려면 삭제 트랜잭션이 그 에이전트의 pod run 도 같이 끝내야 한다 ("pod run 종료로 끝남"에 해당). 삭제 PR 에서 그렇게 만든다.
 - **시도 번호**: 반대 검토 1번. 로그인 PR 전에.
+- **중단 표시가 있는 턴의 `limited`·`auth_required`**: 쥔 로그인이 있으면 `OnTurnEnd` 는 턴을 Queued 로 돌려보내는데, 스키마는 Queued 에 중단 표시를 거절한다. 로그인 PR 에서 정한다 (제안: 중단 표시가 있으면 다시 대기시키지 않고 Aborted 로 끝낸다). L2 에는 쥔 로그인이 없어서 안 일어난다.
 
 ## 범위 밖
 
