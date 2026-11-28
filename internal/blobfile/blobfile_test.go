@@ -150,6 +150,16 @@ func TestPrepare(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "c")); !os.IsNotExist(err) {
 		t.Errorf("made c beside the link: %v", err)
 	}
+	// Relative, from a working directory entered through a link: ".." is
+	// the parent of the link's target, also with a blobs beside the link.
+	os.Mkdir(filepath.Join(root, "vol"), 0o700)
+	os.Mkdir(filepath.Join(root, "vol", "deep"), 0o700)
+	os.Symlink(filepath.Join(root, "vol", "deep"), filepath.Join(root, "in"))
+	os.Mkdir(filepath.Join(root, "blobs2"), 0o700)
+	t.Chdir(filepath.Join(root, "in")) // sets $PWD, through the link
+	if got, err := Prepare("../blobs2"); err != nil || got != filepath.Join(root, "vol", "blobs2") {
+		t.Errorf("relative: %q, %v", got, err)
+	}
 	// A directory that cannot be written is refused at once.
 	if os.Geteuid() != 0 {
 		ro := filepath.Join(root, "ro")
