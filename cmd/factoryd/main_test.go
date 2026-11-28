@@ -181,7 +181,7 @@ func TestServe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
 	done := make(chan int)
-	blobDir := filepath.Join(t.TempDir(), "var", "blobs") // missing: serve makes it
+	blobDir := filepath.Join(t.TempDir(), "blobs") // missing: serve makes it
 	go func() {
 		done <- run(ctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
 		pw.Close()
@@ -358,7 +358,7 @@ func TestServe(t *testing.T) {
 	}
 	raw.Close()
 	// An upload in flight, its body stalled, does not hold serve up.
-	// (That serve waits for an upload's handler is TestBlobsWait.)
+	// (That serve waits for the handlers is TestGate.)
 	stalled, err := net.Dial("tcp", runnerAddr)
 	if err != nil {
 		t.Fatal(err)

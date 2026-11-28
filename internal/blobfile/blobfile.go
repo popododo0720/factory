@@ -80,6 +80,35 @@ func Put(dir, name string, r io.Reader, max int64) (int64, error) {
 	return n, syncDir(sub)
 }
 
+// Prepare readies dir for Put and returns the path to give Put: absolute and
+// with its links resolved, so the directory checked here is the one written
+// later. dir's parent must exist (only dir itself is made, with its entry
+// synced, so that nothing above it can vanish in a crash), and dir must be
+// writable: Prepare makes and removes a file in it.
+func Prepare(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", fmt.Errorf("blobfile: the parent of %s: %w", abs, err)
+	}
+	if err := mkdirSynced(filepath.Join(parent, filepath.Base(abs))); err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(filepath.Join(parent, filepath.Base(abs))) // dir may be a link
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(real, ".prepare-*")
+	if err != nil {
+		return "", fmt.Errorf("blobfile: %s is not writable: %w", real, err)
+	}
+	f.Close()
+	return real, os.Remove(f.Name())
+}
+
 // mkdirSynced makes dir if it is missing, and then syncs its parent so the
 // entry survives a crash. Also when dir is there already: another Put may
 // have made it and not synced its parent yet.

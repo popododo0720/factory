@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/blobfile"
 	"github.com/popododo0720/factory/internal/control"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/gateway"
@@ -166,10 +167,11 @@ func podRun(ctx context.Context, svc *api.Service, agent domain.AgentID, stdout 
 // Every commit of this process wakes the streams and the loop; a runner that
 // connects or goes wakes the loop.
 func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, blobDir, publicURL string, stderr io.Writer) error {
-	// Made now, so that a wrong path stops the server instead of failing
-	// every upload (blobfile.Put makes only the last directory).
-	if err := os.MkdirAll(blobDir, 0o700); err != nil {
-		return err
+	// Checked now, so that a wrong path stops the server instead of failing
+	// every upload, and uploads go to the directory that was checked.
+	blobDir, err := blobfile.Prepare(blobDir)
+	if err != nil {
+		return fmt.Errorf("--blob-dir: %w", err)
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -184,18 +186,13 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
 	loop = control.New(st, gw, svc, control.Config{Limits: limits, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
 	st.AfterCommit(func() { svc.Wake(); loop.Wake() })
-	blobs := gateway.NewBlobs(st, podAuth(svc), blobDir)
-	// The runner port: blob uploads under /blobs/, the runners' WebSocket on
-	// every other path. ServeMux hands net/http's own ResponseWriter on, so
-	// the read deadlines Blobs sets reach the connection.
-	rmux := http.NewServeMux()
-	rmux.Handle("/blobs/", blobs)
-	rmux.Handle("/", gw)
-	// The runner port's WebSocket connections are hijacked, and Close does not
-	// wait for any handler: their requests' context is rctx, and gw.Wait and
-	// blobs.Wait wait for the handlers, which use the store.
+	// The runner port: the runners' WebSocket and their blob uploads. Its
+	// WebSocket connections are hijacked, and Close waits for no handler:
+	// the requests' context is rctx, and rgate.close waits for the handlers,
+	// which use the store.
+	rgate := &gate{h: runnerPort(gw, gateway.NewBlobs(st, podAuth(svc), blobDir))}
 	rctx, rcancel := context.WithCancel(context.Background())
-	rsrv := &http.Server{Handler: rmux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
+	rsrv := &http.Server{Handler: rgate, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
 	lctx, lcancel := context.WithCancel(ctx)
 	loopDone := make(chan struct{})
 	go func() { loop.Run(lctx); close(loopDone) }()
@@ -206,8 +203,8 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	defer func() {
 		rsrv.Close()
 		rcancel()
-		gw.Wait()
-		blobs.Wait()
+		rgate.close()
+		gw.Wait() // what its handlers started
 		lcancel()
 		<-loopDone
 	}()

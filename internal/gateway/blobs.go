@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/popododo0720/factory/internal/blobfile"
@@ -44,22 +43,13 @@ type Blobs struct {
 	dir  string
 
 	readTimeout time.Duration // tests shorten it
-
-	serving sync.WaitGroup // ServeHTTP calls
 }
 
 func NewBlobs(st BlobStore, auth PodAuth, dir string) *Blobs {
 	return &Blobs{st: st, auth: auth, dir: dir, readTimeout: blobReadTimeout}
 }
 
-// Wait returns when every ServeHTTP call has returned, so the store can be
-// closed after it. As with Gateway.Wait: stop the server first, so that no
-// call starts, and end their context (http.Server.BaseContext).
-func (b *Blobs) Wait() { b.serving.Wait() }
-
 func (b *Blobs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	b.serving.Add(1)
-	defer b.serving.Done()
 	name, ok := strings.CutPrefix(r.URL.Path, "/blobs/")
 	if !ok {
 		refuse(w, "not found", http.StatusNotFound)
