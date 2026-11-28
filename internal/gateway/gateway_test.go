@@ -1131,3 +1131,33 @@ func TestWaitingConnectionDoesNotPing(t *testing.T) {
 		t.Fatalf("hello %+v %v", m.m, m.err)
 	}
 }
+
+// plainWriter hides every method of the server's writer but these: it cannot
+// hand over its connection.
+type plainWriter struct{ http.ResponseWriter }
+
+// unwrapping hides Hijack too, but leads to a writer that has it.
+type unwrapping struct{ w http.ResponseWriter }
+
+func (u unwrapping) Header() http.Header         { return u.w.Header() }
+func (u unwrapping) Write(b []byte) (int, error) { return u.w.Write(b) }
+func (u unwrapping) WriteHeader(code int)        { u.w.WriteHeader(code) }
+func (u unwrapping) Unwrap() http.ResponseWriter { return u.w }
+
+// Review #44 r2: behind a writer that cannot hand over its connection, the
+// upgrade is refused (501), not answered with a 101 that leads nowhere. One
+// that leads to a writer that can, through Unwrap, is upgraded.
+func TestUpgradeNeedsAWriterThatHijacks(t *testing.T) {
+	f := newFixture(t)
+	wrap := func(w http.ResponseWriter) http.ResponseWriter { return plainWriter{w} }
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.gw.ServeHTTP(wrap(w), r) })
+	c, resp, err := f.dial(t, http.Header{"Authorization": {"Bearer tok"}})
+	if err == nil {
+		c.CloseNow()
+	}
+	if err == nil || resp == nil || resp.StatusCode != http.StatusNotImplemented {
+		t.Errorf("a writer that cannot hijack: %v %v", resp, err)
+	}
+	wrap = func(w http.ResponseWriter) http.ResponseWriter { return unwrapping{w} }
+	f.connect(t) // the hello comes
+}
