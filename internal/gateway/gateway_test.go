@@ -177,6 +177,15 @@ func (r *runner) ack() int64 {
 	return m.AckSeq
 }
 
+// gone: the connection ends, with or without a close frame, and delivers
+// nothing more.
+func (r *runner) gone() {
+	r.t.Helper()
+	if m, err := r.next(); err == nil {
+		r.t.Fatalf("want the connection gone, got %+v", m)
+	}
+}
+
 // closed: the server closes with code, and sends no ack before.
 func (r *runner) closed(code websocket.StatusCode) {
 	r.t.Helper()
@@ -665,7 +674,7 @@ func TestTell(t *testing.T) {
 	// A new connection replaces the old one, which is closed, and has been
 	// told nothing.
 	r2 := f.connect(t)
-	r.closed(websocket.StatusPolicyViolation)
+	r.gone()
 	eventually(t, "replaced", func() bool {
 		f.gw.mu.Lock()
 		defer f.gw.mu.Unlock()
@@ -716,10 +725,7 @@ func TestReplacedConnectionStopsFirst(t *testing.T) {
 	hello := r2.first()
 	none(t, "the new connection's hello", hello)
 	close(release)
-	if m, err := r1.next(); err != nil || m != turnMsg("tu_1") {
-		t.Fatalf("the write in flight: %+v %v", m, err)
-	}
-	r1.closed(websocket.StatusPolicyViolation)
+	r1.gone() // the work in flight was cut: the old connection is told nothing
 	if h := <-hello; h.err != nil || h.m.Type != runnerwire.TypeAck || h.m.AckSeq != 0 {
 		t.Fatalf("hello %+v %v", h.m, h.err)
 	}
@@ -775,29 +781,29 @@ func TestReplacedConnectionStoresFirst(t *testing.T) {
 				t.Fatalf("stored %d %v while the old store was held", stored, err)
 			}
 			close(h.release)
-			if r1.ack() != 1 {
-				t.Error("the store in flight")
+			r1.gone() // its store in flight was cut or finished; either way it works no more
+			stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			r1.closed(websocket.StatusPolicyViolation)
-			// The middle ones are replaced: closed, maybe after their hello.
+			// The middle ones are replaced: gone, maybe after their hello.
 			for i, ch := range hellos[:len(hellos)-1] {
-				h := <-ch
-				if h.err == nil {
-					if h.m.AckSeq != 1 {
-						t.Errorf("connection %d: hello %+v", i+2, h.m)
+				if h := <-ch; h.err == nil {
+					if h.m.AckSeq != stored {
+						t.Errorf("connection %d: hello %+v, stored %d", i+2, h.m, stored)
 					}
-					rs[i].closed(websocket.StatusPolicyViolation)
-				} else if websocket.CloseStatus(h.err) != websocket.StatusPolicyViolation {
-					t.Errorf("connection %d: %v", i+2, h.err)
+					rs[i].gone()
 				}
 			}
 			last := rs[len(rs)-1]
-			if h := <-hellos[len(hellos)-1]; h.err != nil || h.m.AckSeq != 1 {
-				t.Fatalf("the newest connection's hello: %+v %v", h.m, h.err)
+			if h := <-hellos[len(hellos)-1]; h.err != nil || h.m.AckSeq != stored {
+				t.Fatalf("the newest connection's hello: %+v %v, stored %d", h.m, h.err, stored)
 			}
-			last.send(msg(2, line(2, adapter.EvNote)))
-			if last.ack() != 2 {
-				t.Error("the newest connection's record")
+			for seq := stored + 1; seq <= 2; seq++ { // the runner resends from the hello
+				last.send(msg(seq, line(seq, adapter.EvNote)))
+				if last.ack() != seq {
+					t.Errorf("the newest connection's record %d", seq)
+				}
 			}
 			if got := len(f.records(t)); got != 2 {
 				t.Errorf("%d records", got)
@@ -968,5 +974,48 @@ func TestReplacingAListedConnectionWakes(t *testing.T) {
 	eventually(t, "woken", func() bool { return f.wakes.Load() > before })
 	if n := len(f.gw.Connected()); n != 0 {
 		t.Errorf("%d listed", n)
+	}
+}
+
+// cut holds the first store of a record until released, then fails it the
+// way a store does whose context has ended.
+type cut struct {
+	Records
+	held          atomic.Bool
+	hold, release chan struct{}
+}
+
+func (c *cut) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) > 0 && c.held.CompareAndSwap(false, true) {
+		close(c.hold)
+		<-c.release
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return c.Records.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// A replaced connection whose store was cut does not close with a reason:
+// Close would wait for its peer, up to five seconds, and the new
+// connection's hello with it. This peer reads nothing, so it never answers.
+func TestReplacedConnectionDoesNotWaitForItsPeer(t *testing.T) {
+	f := newFixture(t)
+	c := &cut{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	f.gw.st = c
+	r1 := f.connect(t)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	<-c.hold
+	r2 := f.open(t)
+	hello := r2.first()
+	time.Sleep(50 * time.Millisecond) // r2 has cancelled r1
+	start := time.Now()
+	close(c.release)
+	h := <-hello
+	if h.err != nil || h.m.Type != runnerwire.TypeAck || h.m.AckSeq != 0 {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the hello came %v after the cut store: the old handler waited for its peer", d)
 	}
 }
