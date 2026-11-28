@@ -142,10 +142,13 @@ func TestPrepare(t *testing.T) {
 	if got, err := Prepare(filepath.Join(root, "link")); err != nil || got != filepath.Join(root, "a", "b") {
 		t.Errorf("link: %q, %v", got, err)
 	}
-	if got, err := Prepare(filepath.Join(root, "link", "..", "c")); err != nil {
-		t.Errorf("link/..: %v", err)
-	} else if _, err := os.Stat(got); err != nil {
-		t.Errorf("link/..: %q is not there: %v", got, err)
+	// Not filepath.Join, which would clean "link/.." away as text: the
+	// system reads it as a/b/.., so c goes in a.
+	if got, err := Prepare(root + "/link/../c"); err != nil || got != filepath.Join(root, "a", "c") {
+		t.Errorf("link/..: %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "c")); !os.IsNotExist(err) {
+		t.Errorf("made c beside the link: %v", err)
 	}
 	// A directory that cannot be written is refused at once.
 	if os.Geteuid() != 0 {

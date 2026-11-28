@@ -82,23 +82,23 @@ func Put(dir, name string, r io.Reader, max int64) (int64, error) {
 
 // Prepare readies dir for Put and returns the path to give Put: absolute and
 // with its links resolved, so the directory checked here is the one written
-// later. dir's parent must exist (only dir itself is made, with its entry
-// synced, so that nothing above it can vanish in a crash), and dir must be
-// writable: Prepare makes and removes a file in it.
+// later. The path is read the way the system reads it (a ".." after a link
+// leaves the link's target), never cleaned as text first. dir's parent must
+// exist (only dir itself is made, and its parent synced, so that nothing
+// above it can vanish in a crash), and dir must be writable: Prepare makes
+// and removes a file in it.
 func Prepare(dir string) (string, error) {
-	abs, err := filepath.Abs(dir)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return "", err
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
-	if err != nil {
-		return "", fmt.Errorf("blobfile: the parent of %s: %w", abs, err)
-	}
-	if err := mkdirSynced(filepath.Join(parent, filepath.Base(abs))); err != nil {
+	if real, err = filepath.Abs(real); err != nil { // no links or ".." left to misread
 		return "", err
 	}
-	real, err := filepath.EvalSymlinks(filepath.Join(parent, filepath.Base(abs))) // dir may be a link
-	if err != nil {
+	if err := syncDir(filepath.Dir(real)); err != nil {
 		return "", err
 	}
 	f, err := os.CreateTemp(real, ".prepare-*")
