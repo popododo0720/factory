@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,3 +269,48 @@ func (c *countingStore) AddBlob(ctx context.Context, agent domain.AgentID, run d
 type zeros struct{}
 
 func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+// Wait returns only after every upload's handler has, also one that is still
+// in the store when the server stops: the caller closes the store after Wait.
+func TestBlobsWait(t *testing.T) {
+	f := newBlobFixture(t)
+	in, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free) // before the server's Close, which waits for the handler
+	f.b.st = blockingStore{f.cs, in, release}
+	b := []byte("a screenshot")
+	go func() {
+		req, _ := http.NewRequest(http.MethodPut, f.url+"/blobs/"+sum(b), bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer tok")
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+		}
+	}()
+	<-in
+	waited := make(chan struct{})
+	go func() { f.b.Wait(); close(waited) }()
+	select {
+	case <-waited:
+		t.Fatal("Wait returned while a handler was in the store")
+	case <-time.After(100 * time.Millisecond):
+	}
+	free()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return")
+	}
+}
+
+// blockingStore holds AddBlob until release is closed.
+type blockingStore struct {
+	BlobStore
+	in, release chan struct{}
+}
+
+func (s blockingStore) AddBlob(ctx context.Context, agent domain.AgentID, run domain.PodRunID, sha256 string, n int64) (bool, error) {
+	close(s.in)
+	<-s.release
+	return s.BlobStore.AddBlob(ctx, agent, run, sha256, n)
+}

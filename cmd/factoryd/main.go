@@ -1,6 +1,6 @@
 // Command factoryd is the factory server.
 //
-//	factoryd serve   --db PATH --api-addr ADDR --runner-addr ADDR --config FILE [--public-url URL]
+//	factoryd serve   --db PATH --api-addr ADDR --runner-addr ADDR --blob-dir DIR --config FILE [--public-url URL]
 //	factoryd pair    --db PATH [--public-url URL]
 //	factoryd pod-run --db PATH --agent ID
 //
@@ -36,10 +36,11 @@ import (
 const usage = `usage: factoryd <command> [flags]
 
 commands:
-  serve --db PATH --api-addr ADDR --runner-addr ADDR --config FILE [--public-url URL]
+  serve --db PATH --api-addr ADDR --runner-addr ADDR --blob-dir DIR --config FILE [--public-url URL]
       run the server: the HTTP API on --api-addr, the runner port (agent
-      pods only, cluster-internal) on --runner-addr, and the control loop;
-      FILE holds the harnesses and limits (JSON, rendered by the chart)
+      pods only, cluster-internal: the runners' WebSocket and their blob
+      uploads, kept in DIR) on --runner-addr, and the control loop; FILE
+      holds the harnesses and limits (JSON, rendered by the chart)
   pair --db PATH [--public-url URL]
       print a one-time code (ten minutes) to pair a device
   pod-run --db PATH --agent ID
@@ -66,11 +67,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	db := fs.String("db", "", "SQLite database file")
 	publicURL := fs.String("public-url", "", "the address clients type in, for pairing links (api.CheckPublicURL says which)")
-	var addr, runnerAddr, config, agent *string
+	var addr, runnerAddr, blobDir, config, agent *string
 	switch args[0] {
 	case "serve":
 		addr = fs.String("api-addr", "", "address of the api port, e.g. :8080")
 		runnerAddr = fs.String("runner-addr", "", "address of the runner port, e.g. :8081")
+		blobDir = fs.String("blob-dir", "", "directory of the blobs runners upload (made if missing)")
 		config = fs.String("config", "", "JSON file with the harnesses and limits")
 	case "pair":
 	case "pod-run":
@@ -85,7 +87,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if *db == "" || fs.NArg() > 0 || addr != nil && (*addr == "" || *runnerAddr == "" || *config == "") || agent != nil && *agent == "" {
+	if *db == "" || fs.NArg() > 0 || addr != nil && (*addr == "" || *runnerAddr == "" || *blobDir == "" || *config == "") || agent != nil && *agent == "" {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -110,7 +112,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	svc := api.New(st, rules, nil, nil)
 	switch {
 	case addr != nil:
-		err = serve(ctx, st, svc, rules.Limits, *addr, *runnerAddr, *publicURL, stderr)
+		err = serve(ctx, st, svc, rules.Limits, *addr, *runnerAddr, *blobDir, *publicURL, stderr)
 	case agent != nil:
 		err = podRun(ctx, svc, domain.AgentID(*agent), stdout)
 	default:
@@ -163,7 +165,12 @@ func podRun(ctx context.Context, svc *api.Service, agent domain.AgentID, stdout 
 // serve runs until ctx ends, then lets running calls finish for a few seconds.
 // Every commit of this process wakes the streams and the loop; a runner that
 // connects or goes wakes the loop.
-func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, publicURL string, stderr io.Writer) error {
+func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, blobDir, publicURL string, stderr io.Writer) error {
+	// Made now, so that a wrong path stops the server instead of failing
+	// every upload (blobfile.Put makes only the last directory).
+	if err := os.MkdirAll(blobDir, 0o700); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -177,22 +184,30 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
 	loop = control.New(st, gw, svc, control.Config{Limits: limits, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
 	st.AfterCommit(func() { svc.Wake(); loop.Wake() })
-	// The runner port's connections are hijacked, so neither Shutdown nor
-	// Close waits for them: their requests' context is rctx, and gw.Wait
-	// waits for their handlers.
+	blobs := gateway.NewBlobs(st, podAuth(svc), blobDir)
+	// The runner port: blob uploads under /blobs/, the runners' WebSocket on
+	// every other path. ServeMux hands net/http's own ResponseWriter on, so
+	// the read deadlines Blobs sets reach the connection.
+	rmux := http.NewServeMux()
+	rmux.Handle("/blobs/", blobs)
+	rmux.Handle("/", gw)
+	// The runner port's WebSocket connections are hijacked, and Close does not
+	// wait for any handler: their requests' context is rctx, and gw.Wait and
+	// blobs.Wait wait for the handlers, which use the store.
 	rctx, rcancel := context.WithCancel(context.Background())
-	rsrv := &http.Server{Handler: gw, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
+	rsrv := &http.Server{Handler: rmux, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
 	lctx, lcancel := context.WithCancel(ctx)
 	loopDone := make(chan struct{})
 	go func() { loop.Run(lctx); close(loopDone) }()
 	go rsrv.Serve(rln)
 	// On the way out, before the caller closes the store: no new runner
-	// connection, the open ones end and their handlers return, then the
-	// loop stops.
+	// connection, the open ones end and their handlers return (uploads are
+	// cut off; runners send them again), then the loop stops.
 	defer func() {
 		rsrv.Close()
 		rcancel()
 		gw.Wait()
+		blobs.Wait()
 		lcancel()
 		<-loopDone
 	}()
