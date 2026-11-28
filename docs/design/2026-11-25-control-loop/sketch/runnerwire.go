@@ -39,7 +39,8 @@ type ToRunner struct {
 //      else {outcome: failed}.
 //  R4. An adapter line whose turn_id is not the running turn's is a
 //      violation of the adapter spec (rule turn.id). The runner does not
-//      spool it and ends the turn as failed. The server ends the pod run on
+//      spool it and ends the turn as failed, also when it was told to stop
+//      that turn: R4 comes before R3. The server ends the pod run on
 //      a record of a turn that is not the agent's Running turn (changed
 //      2026-11-26, store_turns.go: stored, sent again, or the run is over).
 //
