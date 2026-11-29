@@ -3,11 +3,13 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -508,11 +510,18 @@ func TestSpoolBlobDir(t *testing.T) {
 	if !slices.Contains(synced, filepath.Join(root, "pr_1")) {
 		t.Errorf("synced %v: not the spool with its blob/ already there", synced)
 	}
+	sp, _ = openSpool(root, "pr_1", nil)
+	sp.Append(time.Now(), []byte(stepLine)) // a record of an old runner, not sent yet
+	sp.close()
 	os.Remove(d)
-	if sp, err = openSpool(root, "pr_1", nil); err != nil {
+	var said bytes.Buffer
+	if sp, err = openSpool(root, "pr_1", log.New(&said, "", 0)); err != nil {
 		t.Fatalf("an old spool: %v", err)
 	}
 	sp.close()
+	if !strings.Contains(said.String(), "made before blob uploads") {
+		t.Errorf("an old spool with records opened without a word: %q", said.String())
+	}
 	if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
 		t.Fatalf("blob/: %v", err)
 	}
