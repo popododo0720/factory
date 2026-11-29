@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,6 +136,9 @@ func line(seq int64, typ string) json.RawMessage {
 	if typ == adapter.EvDelta {
 		return json.RawMessage(fmt.Sprintf(`{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x%d"}`, seq))
 	}
+	if typ == adapter.EvNote {
+		return json.RawMessage(fmt.Sprintf(`{"type":"note","turn_id":"tu_1","kind":"retry","detail":"n%d"}`, seq))
+	}
 	return json.RawMessage(fmt.Sprintf(`{"type":%q,"turn_id":"tu_1","step":%d}`, typ, seq))
 }
 
@@ -175,6 +179,15 @@ func (r *runner) ack() int64 {
 		r.t.Fatalf("want an ack, got %+v %v", m, err)
 	}
 	return m.AckSeq
+}
+
+// gone: the connection ends, with or without a close frame, and delivers
+// nothing more.
+func (r *runner) gone() {
+	r.t.Helper()
+	if m, err := r.next(); err == nil {
+		r.t.Fatalf("want the connection gone, got %+v", m)
+	}
 }
 
 // closed: the server closes with code, and sends no ack before.
@@ -433,35 +446,46 @@ func TestRecord(t *testing.T) {
 		payload string // "" = refused
 	}{
 		{"step_start", ok(1, `{"type":"step_start","turn_id":"tu_1","step":1}`), false, `{"step":1}`},
-		{"every other field kept, known or not, zero or not",
-			ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"},"future":null,"input":0}`),
-			false, `{"call_id":"c1","future":null,"input":0,"is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"}}`},
-		{"context with an empty prompt", ok(1, `{"type":"context","turn_id":"tu_1","system_prompt":"","tools":[]}`), false, `{"system_prompt":"","tools":[]}`},
+		{"every field kept as sent, zero or not",
+			ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"}}`),
+			false, `{"call_id":"c1","is_error":false,"result":{"n":1.50,"e":1e3,"s":"<a&b>"}}`},
+		{"context with an empty prompt", ok(1, `{"type":"context","turn_id":"tu_1","model":"m1","system_prompt":"","tools":[]}`), false, `{"model":"m1","system_prompt":"","tools":[]}`},
+		// SPEC.md 2: no field the spec does not give the type. A newer spec's
+		// field is refused, not kept: the server is upgraded first.
+		{"a field no spec has", ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","future":null}`), false, ""},
+		{"a field of another type", ok(3, `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","input":0}`), false, ""},
+		{"a required field missing", ok(1, `{"type":"step_start","turn_id":"tu_1"}`), false, ""},
+		{"context without its model", ok(1, `{"type":"context","turn_id":"tu_1","system_prompt":"","tools":[]}`), false, ""},
+		{"a field of the wrong type", ok(1, `{"type":"step_start","turn_id":"tu_1","step":"1"}`), false, ""},
+		{"not UTF-8", ok(1, "{\"type\":\"note\",\"turn_id\":\"tu_1\",\"kind\":\"retry\",\"detail\":\"\xff\"}"), false, ""},
+		{"an outcome the spec does not have", ok(1, `{"type":"turn_end","turn_id":"tu_1","outcome":"done"}`), false, ""},
+		{"failed without an error", ok(1, `{"type":"turn_end","turn_id":"tu_1","outcome":"failed"}`), false, ""},
+		{"delta without its channel", ok(0, `{"type":"delta","turn_id":"tu_1","step":1,"text":"x"}`), false, ""},
 		{"turn_end", ok(9, `{"type":"turn_end","turn_id":"t.41_a-b","outcome":"completed"}`), false, `{"outcome":"completed"}`},
-		{"delta", ok(0, `{"type":"delta","turn_id":"tu_1","step":1,"text":"x"}`), true, ""},
-		{"other pod run", runnerwire.FromRunner{PodRun: "pr_8", Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
-		{"no pod run", runnerwire.FromRunner{Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
+		{"delta", ok(0, `{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`), true, ""},
+		{"other pod run", runnerwire.FromRunner{PodRun: "pr_8", Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
+		{"no pod run", runnerwire.FromRunner{Seq: 1, At: t0, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
 		{"no event", ok(1, ``), false, ""},
 		{"event null", ok(1, `null`), false, ""},
-		{"event an array", ok(1, `[{"type":"note","turn_id":"tu_1"}]`), false, ""},
+		{"event an array", ok(1, `[{"type":"note","turn_id":"tu_1","kind":"retry"}]`), false, ""},
 		{"event a string", ok(1, `"note"`), false, ""},
 		{"no type", ok(1, `{"turn_id":"tu_1"}`), false, ""},
 		{"type not a string", ok(1, `{"type":1,"turn_id":"tu_1"}`), false, ""},
 		{"type null", ok(1, `{"type":null,"turn_id":"tu_1"}`), false, ""},
 		{"no turn_id", ok(1, `{"type":"note"}`), false, ""},
 		{"turn_id null", ok(1, `{"type":"note","turn_id":null}`), false, ""},
-		{"turn_id not an id", ok(1, `{"type":"note","turn_id":"../x"}`), false, ""},
-		{"turn_id too long", ok(1, `{"type":"note","turn_id":"`+strings.Repeat("a", adapter.MaxIDLen+1)+`"}`), false, ""},
-		{"ready", ok(1, `{"type":"ready","turn_id":"tu_1","protocol":1}`), false, ""},
+		{"turn_id not an id", ok(1, `{"type":"note","turn_id":"../x","kind":"retry"}`), false, ""},
+		{"turn_id too long", ok(1, `{"type":"note","turn_id":"`+strings.Repeat("a", adapter.MaxIDLen+1)+`","kind":"retry"}`), false, ""},
+		{"ready", ok(1, `{"type":"ready","protocol":1}`), false, ""},
 		{"unknown type", ok(1, `{"type":"turn","turn_id":"tu_1"}`), false, ""},
-		{"delta with a seq", ok(4, `{"type":"delta","turn_id":"tu_1"}`), false, ""},
-		{"record without a seq", ok(0, `{"type":"note","turn_id":"tu_1"}`), false, ""},
-		{"negative seq", ok(-1, `{"type":"note","turn_id":"tu_1"}`), false, ""},
-		{"negative seq, delta", ok(-1, `{"type":"delta","turn_id":"tu_1"}`), false, ""},
-		{"type twice", ok(1, `{"type":"delta","type":"note","turn_id":"tu_1"}`), false, ""},
-		{"turn_id twice", ok(1, `{"type":"note","turn_id":"tu_1","turn_id":"tu_2"}`), false, ""},
-		{"no time", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
-		{"time not storable", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), Event: json.RawMessage(`{"type":"note","turn_id":"tu_1"}`)}, false, ""},
+		{"delta with a seq", ok(4, `{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`), false, ""},
+		{"record without a seq", ok(0, `{"type":"note","turn_id":"tu_1","kind":"retry"}`), false, ""},
+		{"negative seq", ok(-1, `{"type":"note","turn_id":"tu_1","kind":"retry"}`), false, ""},
+		{"negative seq, delta", ok(-1, `{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}`), false, ""},
+		{"type twice", ok(1, `{"type":"delta","type":"note","turn_id":"tu_1","kind":"retry"}`), false, ""},
+		{"turn_id twice", ok(1, `{"type":"note","turn_id":"tu_1","turn_id":"tu_2","kind":"retry"}`), false, ""},
+		{"no time", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
+		{"time not storable", runnerwire.FromRunner{PodRun: string(pod.Run), Seq: 1, At: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), Event: json.RawMessage(`{"type":"note","turn_id":"tu_1","kind":"retry"}`)}, false, ""},
 	} {
 		e, live, err := record(pod, c.m)
 		switch {
@@ -489,7 +513,7 @@ func TestRecord(t *testing.T) {
 
 // decode takes each envelope key once, spelled exactly, and nothing else.
 func TestDecode(t *testing.T) {
-	const ev = `{"type":"note","turn_id":"tu_1"}`
+	const ev = `{"type":"note","turn_id":"tu_1","kind":"retry"}`
 	good := `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`
 	if m, err := decode([]byte(good)); err != nil || m.Seq != 1 || m.PodRun != "pr_9" || string(m.Event) != ev || !m.At.Equal(t0) {
 		t.Fatalf("%+v %v", m, err)
@@ -504,8 +528,8 @@ func TestDecode(t *testing.T) {
 		"not an object":    `[1]`,
 		"two objects":      good + good,
 		"broken":           `{"pod_run":`,
-		"seq null":         `{"pod_run":"pr_9","seq":null,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","turn_id":"tu_1"}}`,
-		"at null":          `{"pod_run":"pr_9","seq":0,"at":null,"event":{"type":"delta","turn_id":"tu_1"}}`,
+		"seq null":         `{"pod_run":"pr_9","seq":null,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}}`,
+		"at null":          `{"pod_run":"pr_9","seq":0,"at":null,"event":{"type":"delta","turn_id":"tu_1","step":1,"channel":"text","text":"x"}}`,
 		"event null":       `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":null}`,
 		"pod_run null":     `{"pod_run":null,"seq":1,"at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
 		"seq not a number": `{"pod_run":"pr_9","seq":"1","at":"2026-11-25T08:00:00Z","event":` + ev + `}`,
@@ -520,10 +544,10 @@ func TestDecode(t *testing.T) {
 // stores nothing.
 func TestDuplicateKeysAreRefused(t *testing.T) {
 	for name, data := range map[string]string{
-		"two seqs":         `{"pod_run":"pr_9","seq":2,"seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1"}}`,
-		"two types":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","type":"note","turn_id":"tu_1"}}`,
-		"two turns":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_2","turn_id":"tu_1"}}`,
-		"two other fields": `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1","text":"a","text":"b"}}`,
+		"two seqs":         `{"pod_run":"pr_9","seq":2,"seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1","kind":"retry"}}`,
+		"two types":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"delta","type":"note","turn_id":"tu_1","kind":"retry"}}`,
+		"two turns":        `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_2","turn_id":"tu_1","kind":"retry"}}`,
+		"two other fields": `{"pod_run":"pr_9","seq":1,"at":"2026-11-25T08:00:00Z","event":{"type":"note","turn_id":"tu_1","kind":"retry","detail":"a","detail":"b"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
@@ -665,12 +689,14 @@ func TestTell(t *testing.T) {
 	// A new connection replaces the old one, which is closed, and has been
 	// told nothing.
 	r2 := f.connect(t)
-	r.closed(websocket.StatusPolicyViolation)
+	r.gone()
 	eventually(t, "replaced", func() bool {
 		f.gw.mu.Lock()
 		defer f.gw.mu.Unlock()
 		c := f.gw.conns[pod.Run]
-		return c != nil && c.want == (runnerwire.ToRunner{})
+		// listed too: the runner reads its hello before the gateway lists
+		// it, and a Tell before that is dropped (Tell, listedConn).
+		return c != nil && c.ready && c.want == (runnerwire.ToRunner{})
 	})
 	f.gw.Tell(pod.Run, stop)
 	if m, err := r2.next(); err != nil || m != stop {
@@ -716,10 +742,7 @@ func TestReplacedConnectionStopsFirst(t *testing.T) {
 	hello := r2.first()
 	none(t, "the new connection's hello", hello)
 	close(release)
-	if m, err := r1.next(); err != nil || m != turnMsg("tu_1") {
-		t.Fatalf("the write in flight: %+v %v", m, err)
-	}
-	r1.closed(websocket.StatusPolicyViolation)
+	r1.gone() // the work in flight was cut: the old connection is told nothing
 	if h := <-hello; h.err != nil || h.m.Type != runnerwire.TypeAck || h.m.AckSeq != 0 {
 		t.Fatalf("hello %+v %v", h.m, h.err)
 	}
@@ -768,36 +791,50 @@ func TestReplacedConnectionStoresFirst(t *testing.T) {
 				// for that, so the next one replaces this one.
 				time.Sleep(50 * time.Millisecond)
 			}
-			for i, ch := range hellos {
-				none(t, fmt.Sprintf("connection %d's hello", i+2), ch)
+			// The middle ones are replaced while they wait: cut at once,
+			// with no hello. The newest gets nothing yet.
+			cut := make([]bool, len(hellos))
+			for i, ch := range hellos[:len(hellos)-1] {
+				select {
+				case h := <-ch:
+					if h.err == nil {
+						t.Fatalf("connection %d's hello came too early: %+v", i+2, h.m)
+					}
+					cut[i] = true
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
+			none(t, fmt.Sprintf("connection %d's hello", len(hellos)+1), hellos[len(hellos)-1])
 			if stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil); err != nil || stored != 0 {
 				t.Fatalf("stored %d %v while the old store was held", stored, err)
 			}
 			close(h.release)
-			if r1.ack() != 1 {
-				t.Error("the store in flight")
+			r1.gone() // its store in flight was cut or finished; either way it works no more
+			stored, err := f.st.AppendAdapterEvents(context.Background(), pod.Agent, pod.Run, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			r1.closed(websocket.StatusPolicyViolation)
-			// The middle ones are replaced: closed, maybe after their hello.
+			// The middle ones are replaced: gone, maybe after their hello.
 			for i, ch := range hellos[:len(hellos)-1] {
-				h := <-ch
-				if h.err == nil {
-					if h.m.AckSeq != 1 {
-						t.Errorf("connection %d: hello %+v", i+2, h.m)
+				if cut[i] {
+					continue
+				}
+				if h := <-ch; h.err == nil {
+					if h.m.AckSeq != stored {
+						t.Errorf("connection %d: hello %+v, stored %d", i+2, h.m, stored)
 					}
-					rs[i].closed(websocket.StatusPolicyViolation)
-				} else if websocket.CloseStatus(h.err) != websocket.StatusPolicyViolation {
-					t.Errorf("connection %d: %v", i+2, h.err)
+					rs[i].gone()
 				}
 			}
 			last := rs[len(rs)-1]
-			if h := <-hellos[len(hellos)-1]; h.err != nil || h.m.AckSeq != 1 {
-				t.Fatalf("the newest connection's hello: %+v %v", h.m, h.err)
+			if h := <-hellos[len(hellos)-1]; h.err != nil || h.m.AckSeq != stored {
+				t.Fatalf("the newest connection's hello: %+v %v, stored %d", h.m, h.err, stored)
 			}
-			last.send(msg(2, line(2, adapter.EvNote)))
-			if last.ack() != 2 {
-				t.Error("the newest connection's record")
+			for seq := stored + 1; seq <= 2; seq++ { // the runner resends from the hello
+				last.send(msg(seq, line(seq, adapter.EvNote)))
+				if last.ack() != seq {
+					t.Errorf("the newest connection's record %d", seq)
+				}
 			}
 			if got := len(f.records(t)); got != 2 {
 				t.Errorf("%d records", got)
@@ -969,4 +1006,156 @@ func TestReplacingAListedConnectionWakes(t *testing.T) {
 	if n := len(f.gw.Connected()); n != 0 {
 		t.Errorf("%d listed", n)
 	}
+}
+
+// cut holds the first store of a record until released, then fails it the
+// way a store does whose context has ended.
+type cut struct {
+	Records
+	held          atomic.Bool
+	hold, release chan struct{}
+}
+
+func (c *cut) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) > 0 && c.held.CompareAndSwap(false, true) {
+		close(c.hold)
+		<-c.release
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return c.Records.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// A replaced connection whose store was cut does not close with a reason:
+// Close would wait for its peer, up to five seconds, and the new
+// connection's hello with it. This peer reads nothing, so it never answers.
+func TestReplacedConnectionDoesNotWaitForItsPeer(t *testing.T) {
+	f := newFixture(t)
+	c := &cut{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	f.gw.st = c
+	r1 := f.connect(t)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	<-c.hold
+	r2 := f.open(t)
+	hello := r2.first()
+	time.Sleep(50 * time.Millisecond) // r2 has cancelled r1
+	start := time.Now()
+	close(c.release)
+	h := <-hello
+	if h.err != nil || h.m.Type != runnerwire.TypeAck || h.m.AckSeq != 0 {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the hello came %v after the cut store: the old handler waited for its peer", d)
+	}
+}
+
+// Review #40 r1 (repeat: encode, the replacement order of 35-r2): a
+// connection that its runner closed is still the run's until it has
+// stopped. Its Tell is held in the token check when the runner drops it; the
+// runner dials again, and the new connection gets no hello until that Tell
+// has returned. It leaves Connected at once.
+func TestReconnectWaitsForADroppedConnection(t *testing.T) {
+	f := newFixture(t)
+	inTell, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	f.gw.beforeTell = func() {
+		once.Do(func() { close(inTell); <-release })
+	}
+	r1 := f.connect(t)
+	eventually(t, "listed", func() bool { _, ok := f.gw.Connected()[pod.Run]; return ok })
+	f.gw.Tell(pod.Run, turnMsg("tu_1"))
+	<-inTell
+	r1.c.CloseNow()
+	eventually(t, "the dropped connection unlisted", func() bool { _, ok := f.gw.Connected()[pod.Run]; return !ok })
+	r2 := f.open(t)
+	hello := r2.first()
+	none(t, "the new connection's hello", hello)
+	close(release)
+	if h := <-hello; h.err != nil || h.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+}
+
+// Review #40 r1: a connection waiting for the one it replaces does not ping
+// yet. Nothing reads its pongs until the hello, so a ping would time out and
+// drop it before it could work.
+func TestNoPingBeforeTheHello(t *testing.T) {
+	f := newFixture(t)
+	f.gw.pingEvery, f.gw.pingTimeout = 20*time.Millisecond, 20*time.Millisecond
+	h := &holding{Records: f.st, hold: make(chan struct{}), release: make(chan struct{})}
+	f.gw.st = h
+	r1 := f.connect(t)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	<-h.hold // r1's store is in flight
+	r2 := f.open(t)
+	hello := r2.first()
+	none(t, "the new connection's hello", hello) // many ping periods
+	close(h.release)
+	if m := <-hello; m.err != nil || m.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", m.m, m.err)
+	}
+}
+
+// Review #40 r1 should-fix: a close handshake that has already begun does
+// not hold the next connection. r1's store fails, so its handler closes with
+// 1011 and waits for an answer that this peer, reading nothing, never sends.
+// r2 replaces it meanwhile and gets its hello at once, not after the
+// library's five seconds.
+func TestReplacingCutsACloseInFlight(t *testing.T) {
+	f := newFixture(t)
+	f.gw.st = failing{f.st}
+	r1 := f.open(t) // reads nothing: not the hello, not the close
+	time.Sleep(100 * time.Millisecond)
+	r1.send(msg(1, line(1, adapter.EvNote)))
+	time.Sleep(200 * time.Millisecond) // the 1011 close is in flight
+	start := time.Now()
+	r2 := f.open(t)
+	if h := <-r2.first(); h.err != nil || h.m.Type != runnerwire.TypeAck {
+		t.Fatalf("hello %+v %v", h.m, h.err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the hello came %v after the replacement: the old close waited for its peer", d)
+	}
+}
+
+// failing stores nothing: every batch with records fails.
+type failing struct{ Records }
+
+func (f failing) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, evs []domain.Event) (int64, error) {
+	if len(evs) > 0 {
+		return 0, errors.New("test: not now")
+	}
+	return f.Records.AppendAdapterEvents(ctx, agent, run, evs)
+}
+
+// plainWriter hides every method of the server's writer but these: it cannot
+// hand over its connection.
+type plainWriter struct{ http.ResponseWriter }
+
+// unwrapping hides Hijack too, but leads to a writer that has it.
+type unwrapping struct{ w http.ResponseWriter }
+
+func (u unwrapping) Header() http.Header         { return u.w.Header() }
+func (u unwrapping) Write(b []byte) (int, error) { return u.w.Write(b) }
+func (u unwrapping) WriteHeader(code int)        { u.w.WriteHeader(code) }
+func (u unwrapping) Unwrap() http.ResponseWriter { return u.w }
+
+// Review #44 r2: behind a writer that cannot hand over its connection, the
+// upgrade is refused (501), not answered with a 101 that leads nowhere. One
+// that leads to a writer that can, through Unwrap, is upgraded.
+func TestUpgradeNeedsAWriterThatHijacks(t *testing.T) {
+	f := newFixture(t)
+	wrap := func(w http.ResponseWriter) http.ResponseWriter { return plainWriter{w} }
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.gw.ServeHTTP(wrap(w), r) })
+	c, resp, err := f.dial(t, http.Header{"Authorization": {"Bearer tok"}})
+	if err == nil {
+		c.CloseNow()
+	}
+	if err == nil || resp == nil || resp.StatusCode != http.StatusNotImplemented {
+		t.Errorf("a writer that cannot hijack: %v %v", resp, err)
+	}
+	wrap = func(w http.ResponseWriter) http.ResponseWriter { return unwrapping{w} }
+	f.connect(t) // the hello comes
 }

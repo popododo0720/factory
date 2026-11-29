@@ -113,3 +113,62 @@ func onlyBlobs(t *testing.T, dir string) {
 		return nil
 	})
 }
+
+func TestPrepare(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	var synced []string
+	real := syncDir
+	syncDir = func(d string) error { synced = append(synced, d); return real(d) }
+	defer func() { syncDir = real }()
+	// Made, its parent synced, and the same path given back.
+	if got, err := Prepare(filepath.Join(root, "blobs")); err != nil || got != filepath.Join(root, "blobs") {
+		t.Fatalf("%q, %v", got, err)
+	}
+	if len(synced) != 1 || synced[0] != root {
+		t.Errorf("synced %q, want the parent", synced)
+	}
+	// Only the last directory is made: a missing parent is an error.
+	if _, err := Prepare(filepath.Join(root, "var", "blobs")); err == nil {
+		t.Error("made a directory under a missing parent")
+	}
+	if _, err := os.Stat(filepath.Join(root, "var")); !os.IsNotExist(err) {
+		t.Errorf("var: %v", err)
+	}
+	// Links are resolved: a link, and a link followed by "..", give the
+	// directory Put will write.
+	os.Mkdir(filepath.Join(root, "a"), 0o700)
+	os.Mkdir(filepath.Join(root, "a", "b"), 0o700)
+	os.Symlink(filepath.Join(root, "a", "b"), filepath.Join(root, "link"))
+	if got, err := Prepare(filepath.Join(root, "link")); err != nil || got != filepath.Join(root, "a", "b") {
+		t.Errorf("link: %q, %v", got, err)
+	}
+	// Not filepath.Join, which would clean "link/.." away as text: the
+	// system reads it as a/b/.., so c goes in a.
+	if got, err := Prepare(root + "/link/../c"); err != nil || got != filepath.Join(root, "a", "c") {
+		t.Errorf("link/..: %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "c")); !os.IsNotExist(err) {
+		t.Errorf("made c beside the link: %v", err)
+	}
+	// Relative, from a working directory entered through a link: ".." is
+	// the parent of the link's target, also with a blobs beside the link.
+	os.Mkdir(filepath.Join(root, "vol"), 0o700)
+	os.Mkdir(filepath.Join(root, "vol", "deep"), 0o700)
+	os.Symlink(filepath.Join(root, "vol", "deep"), filepath.Join(root, "in"))
+	os.Mkdir(filepath.Join(root, "blobs2"), 0o700)
+	t.Chdir(filepath.Join(root, "in")) // sets $PWD, through the link
+	if got, err := Prepare("../blobs2"); err != nil || got != filepath.Join(root, "vol", "blobs2") {
+		t.Errorf("relative: %q, %v", got, err)
+	}
+	// A directory that cannot be written is refused at once.
+	if os.Geteuid() != 0 {
+		ro := filepath.Join(root, "ro")
+		os.Mkdir(ro, 0o500)
+		if _, err := Prepare(ro); err == nil {
+			t.Error("a read-only directory was taken")
+		}
+	}
+	if m, _ := filepath.Glob(filepath.Join(root, "*", ".prepare-*")); len(m) > 0 {
+		t.Errorf("left %q", m)
+	}
+}
