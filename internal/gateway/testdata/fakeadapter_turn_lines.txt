@@ -1,0 +1,11 @@
+{"type":"ready","protocol":1}
+{"type":"context","turn_id":"tu_1","system_prompt":"You are the reference fake adapter.\n\nx","tools":[{"name":"echo","description":"repeat the input"}],"model":"m1"}
+{"type":"step_start","turn_id":"tu_1","step":1}
+{"type":"delta","turn_id":"tu_1","step":1,"channel":"reasoning","text":"Echo the input first."}
+{"type":"tool_start","turn_id":"tu_1","step":1,"call_id":"tu_1-call-1","name":"echo","args":{"text":"\u003chi\u003e \u0026 bye"}}
+{"type":"tool_end","turn_id":"tu_1","call_id":"tu_1-call-1","result":{"saved":{"blob_file":"echo-tu_1.txt","media_type":"text/plain"}}}
+{"type":"step_end","turn_id":"tu_1","step":1,"reasoning":"Echo the input first.","usage":{"input":10,"output":5},"model":"m1"}
+{"type":"step_start","turn_id":"tu_1","step":2}
+{"type":"delta","turn_id":"tu_1","step":2,"channel":"text","text":"Seen in this session: \u003chi\u003e \u0026 bye"}
+{"type":"step_end","turn_id":"tu_1","step":2,"text":"Seen in this session: \u003chi\u003e \u0026 bye","usage":{"input":20,"output":8},"model":"m1"}
+{"type":"turn_end","turn_id":"tu_1","outcome":"completed","final_text":"Seen in this session: \u003chi\u003e \u0026 bye"}

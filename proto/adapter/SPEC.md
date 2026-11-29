@@ -105,6 +105,10 @@ reads it, and that time is stored with the record.
 
 Commands from the runner may gain fields in later versions; the adapter
 ignores fields it does not know. Events may not carry unknown fields.
+The runner checks each line against this section and section 4 before it
+gets a seq, and the server checks it again before it stores it: a line that
+fails ends the pod run. So a field that a later version adds needs the
+server upgraded first.
 
 ## 3. Commands (runner → adapter)
 
