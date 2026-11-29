@@ -46,11 +46,11 @@ import (
 //	                  there" is the whole upload state, also across a
 //	                  restart. A crash between the move and the record
 //	                  leaves a blob no record names; it is never sent
-//	
-//	A spool made before blob/ (ensureBlobDir) sends its records as they were
-//	spooled: a blob_file reference in one not sent yet goes unrewritten. Give
-//	a runner that is upgraded past blobs a new pod run when its spool still
-//	has records to send.
+//
+// A spool made before blob/ (ensureBlobDir) sends its records as they were
+// spooled: a blob_file reference in one not sent yet goes unrewritten. Give
+// a runner that is upgraded past blobs a new pod run when its spool still
+// has records to send.
 //
 // Two rules carry the design:
 //

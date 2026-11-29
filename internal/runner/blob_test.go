@@ -292,9 +292,9 @@ func TestBlobsOf(t *testing.T) {
 	ref := func(n string) string { return `{"blob":"` + n + `","media_type":"m","bytes":1}` }
 	for in, want := range map[string]string{
 		`{"args":` + ref(a) + `,"result":[{"x":` + ref(b) + `},` + ref(a) + `]}`: a + b,
-		`{"args":{"blob":"` + a + `","media_type":"m","bytes":1,"x":1}}`:            "", // not exactly the three
-		`{"args":{"blob":"AB` + a[2:] + `","media_type":"m","bytes":1}}`:            "", // not a sha256 as named
-		`{"args":{"blob":"../x","media_type":"m","bytes":1}}`:                       "",
+		`{"args":{"blob":"` + a + `","media_type":"m","bytes":1,"x":1}}`:         "", // not exactly the three
+		`{"args":{"blob":"AB` + a[2:] + `","media_type":"m","bytes":1}}`:         "", // not a sha256 as named
+		`{"args":{"blob":"../x","media_type":"m","bytes":1}}`:                    "",
 		`not json`: "",
 	} {
 		got := blobsOf([]byte(in))
