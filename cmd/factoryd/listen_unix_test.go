@@ -82,6 +82,72 @@ func TestServeOnGivenSockets(t *testing.T) {
 	}
 }
 
+// given is an fd:N for a copy of ln's socket, for serve to take.
+func given(t *testing.T, ln *net.TCPListener) string {
+	t.Helper()
+	f, err := ln.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fd, err := syscall.Dup(int(f.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "fd:" + strconv.Itoa(fd)
+}
+
+// serveOn runs serve on the two addresses and returns its exit code and
+// what it printed, once it exits; it fails the test if serve says it serves.
+func serveOn(t *testing.T, api, runner string) (int, string) {
+	t.Helper()
+	var errb strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // one that serves stops
+	defer cancel()
+	code := run(ctx, []string{"serve", "--db", filepath.Join(t.TempDir(), "factory.db"), "--api-addr", api, "--runner-addr", runner,
+		"--blob-dir", t.TempDir(), "--config", config(t, goodConfig)}, io.Discard, &errb)
+	if strings.Contains(errb.String(), " on ") {
+		t.Errorf("serve said it serves: %s", errb.String())
+	}
+	return code, errb.String()
+}
+
+func tcpListen(t *testing.T) *net.TCPListener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln.(*net.TCPListener)
+}
+
+// Review #47 r3: a socket that is bound and does not listen is refused,
+// before serve says it serves.
+func TestServeRefusesASocketThatDoesNotListen(t *testing.T) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		syscall.Close(fd)
+		t.Fatal(err)
+	}
+	if code, out := serveOn(t, given(t, tcpListen(t)), "fd:"+strconv.Itoa(fd)); code == 0 || !strings.Contains(out, "does not listen") {
+		t.Errorf("exit %d: %s", code, out)
+	}
+}
+
+// Review #47 r3: one socket given as both ports is refused: the public API
+// and the pods' port would answer on one address. Two copies of it have two
+// fd numbers.
+func TestServeRefusesOneSocketForBothPorts(t *testing.T) {
+	ln := tcpListen(t)
+	if code, out := serveOn(t, given(t, ln), given(t, ln)); code == 0 || !strings.Contains(out, "one socket") {
+		t.Errorf("exit %d: %s", code, out)
+	}
+}
+
 func TestServeRefusesABadFD(t *testing.T) {
 	var errb strings.Builder
 	code := run(context.Background(), []string{"serve", "--db", filepath.Join(t.TempDir(), "factory.db"), "--api-addr", "fd:x", "--runner-addr", "127.0.0.1:0",

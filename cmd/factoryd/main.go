@@ -186,6 +186,11 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 		ln.Close()
 		return err
 	}
+	if ln.Addr().String() == rln.Addr().String() { // one socket given twice: the public API and the pods' port would share it
+		ln.Close()
+		rln.Close()
+		return fmt.Errorf("--api-addr and --runner-addr are one socket, %s", ln.Addr())
+	}
 	var loop *control.Loop
 	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
 	loop = control.New(st, gw, svc, control.Config{Limits: limits, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
@@ -200,7 +205,8 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	lctx, lcancel := context.WithCancel(ctx)
 	loopDone := make(chan struct{})
 	go func() { loop.Run(lctx); close(loopDone) }()
-	go rsrv.Serve(rln)
+	rdone := make(chan error, 1)
+	go func() { rdone <- rsrv.Serve(rln) }()
 	// On the way out, before the caller closes the store: no new runner
 	// connection, the open ones end and their handlers return (uploads are
 	// cut off; runners send them again), then the loop stops.
@@ -228,6 +234,9 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	select {
 	case err := <-done:
 		return err
+	case err := <-rdone: // the runner port stopped by itself
+		srv.Close()
+		return fmt.Errorf("runner port: %w", err)
 	case <-ctx.Done():
 	}
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -266,7 +275,13 @@ func listen(addr string) (net.Listener, error) {
 	f := os.NewFile(uintptr(n), addr)
 	defer f.Close() // FileListener has its own copy
 	ln, err := net.FileListener(f)
+	if err == nil {
+		err = accepting(ln)
+	}
 	if err != nil {
+		if ln != nil {
+			ln.Close()
+		}
 		return nil, fmt.Errorf("%s: %w", addr, err)
 	}
 	return ln, nil

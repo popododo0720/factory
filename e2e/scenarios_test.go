@@ -397,7 +397,7 @@ func TestE8PodToken(t *testing.T) {
 	}
 	req, _ := http.NewRequest("GET", "http://"+w.runnerPort+"/", nil)
 	req.Header.Set("Authorization", "Bearer "+a.token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := calls.Do(req)
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("device token on the runner port: %v %v", resp, err)
 	}

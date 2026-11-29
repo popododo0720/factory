@@ -302,6 +302,15 @@ func (w *world) stopServer(sig syscall.Signal) time.Duration {
 
 func (w *world) killServer() { w.stopServer(syscall.SIGKILL) }
 
+// A call has a deadline as a whole; a stream only until its answer starts,
+// so that one open for long is not cut. Without them a call to a server
+// that died would wait in the world's socket queue until the whole test
+// binary times out, and no dump would show why.
+var (
+	calls   = &http.Client{Timeout: 15 * time.Second}
+	streams = &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 10 * time.Second}}
+)
+
 // client is one paired device.
 type client struct {
 	w      *world
@@ -354,7 +363,7 @@ func (c *client) raw(method, path string, body any) (int, []byte) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := calls.Do(req)
 	if err != nil {
 		c.w.t.Fatalf("%s %s: %v", method, path, err)
 	}
@@ -442,7 +451,7 @@ func (c *client) open(path, lastID string) *sse {
 	if lastID != "" {
 		req.Header.Set("Last-Event-ID", lastID)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := streams.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		c.w.t.Fatalf("open %s: %v %v", path, resp, err)
 	}
