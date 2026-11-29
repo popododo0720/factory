@@ -31,8 +31,10 @@ import (
 // dialed again while the gateway still held the old socket). The pass then
 // tells "turn T" to the run, not to the connection it saw. Tell is keyed by
 // the run on purpose; what must hold is that the run converges: T ends once,
-// with one turn_end, its outcome the one of whatever ended it first (the
-// stop: aborted; the adapter on its own: completed), and the run lives on
+// with one turn_end, its outcome domain.OnTurnEnd of the first turn_end
+// stored (the stop makes it aborted only if the adapter answers so; one that
+// finishes first, or answers the abort with completed, makes it completed),
+// and the run lives on
 // and runs the next queued turn. The real store, gateway, control loop and
 // runner, with the interleaving forced at the pass's Tell.
 func TestStaleTellConverges(t *testing.T) {
@@ -51,6 +53,9 @@ func TestStaleTellConverges(t *testing.T) {
 		{"replacement pending, stop first", true, "wait", false, domain.Aborted},
 		{"replacement done, stop first", false, "wait", false, domain.Aborted},
 		{"replacement done, adapter first", false, "quick", true, domain.Completed},
+		// The stop reaches the adapter, and it answers "completed": the
+		// outcome is the adapter's, not the stop's.
+		{"replacement done, stop first, adapter completes", false, "finish-on-abort", false, domain.Completed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const tu, next = domain.TurnID("tu_1"), domain.TurnID("tu_2")
