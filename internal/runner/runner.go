@@ -307,8 +307,15 @@ func (a *agent) fromAdapter(l line) error {
 		a.run, a.graceC = nil, nil
 		return a.sp.End(ev.TurnID, l.at, l.raw)
 	}
+	var kept []keptBlob
+	defer func() { a.sp.Discard(kept) }() // a no-op for the ones Append moved
 	out, err := rewriteBlobs(l.raw, ev.Type, func(name, mediaType string) (domain.BlobRef, error) {
-		return keepBlob(a.sp, a.cfg.BlobDir, name, mediaType)
+		k, err := keepBlob(a.sp, a.cfg.BlobDir, name)
+		if err != nil {
+			return domain.BlobRef{}, err
+		}
+		kept = append(kept, k)
+		return domain.BlobRef{Blob: k.name, MediaType: mediaType, Bytes: k.n}, nil
 	})
 	switch {
 	case errors.Is(err, errBlob):
@@ -318,7 +325,7 @@ func (a *agent) fromAdapter(l line) error {
 	case len(out) > adapter.MaxLineBytes: // the gateway would refuse it and end the run
 		return a.broke(adapter.RuleBlobFile, fmt.Sprintf("with its blob references rewritten the line is %d bytes, more than %d", len(out), adapter.MaxLineBytes))
 	}
-	_, err = a.sp.Append(l.at, out)
+	_, err = a.sp.Append(l.at, out, kept...)
 	return err
 }
 

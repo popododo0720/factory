@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -188,22 +191,118 @@ func TestBlobUploadRefusedEndsTheRunner(t *testing.T) {
 }
 
 // A reference that breaks blob.file fails the turn (R4): the line is not
-// sent and nothing of it is kept.
+// sent and nothing of it is kept. Also when an earlier reference of the line
+// was copied: its copy does not hold back the turn_end, even with every
+// upload failing.
 func TestBadBlobFailsTheTurn(t *testing.T) {
+	for _, input := range []string{"blob-symlink", "blob-half"} {
+		t.Run(input, func(t *testing.T) {
+			srv := newFakeServer(t)
+			srv.blobStatus = func() int { return http.StatusServiceUnavailable }
+			p := newPod(t, srv.url())
+			p.start()
+			srv.tell(turn("tu_1", input))
+			if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "adapter broke blob.file") {
+				t.Fatalf("turn_end %+v", end)
+			}
+			if got := types(srv.events()); len(got) != 1 {
+				t.Fatalf("records %q: the broken line was sent", got)
+			}
+			if b := spoolBlobs(t, p); len(b) != 0 {
+				t.Fatalf("spool blobs %v", b)
+			}
+			if ents, _ := os.ReadDir(filepath.Join(p.spool, "pr_9", "tmp")); len(ents) != 0 {
+				t.Fatalf("tmp/ holds %d files", len(ents))
+			}
+			srv.noRefusals()
+		})
+	}
+}
+
+// A record goes out when the blobs it names are up, whatever the blobs of
+// later records do.
+func TestBlobHoldsBackOnlyItsRecord(t *testing.T) {
 	srv := newFakeServer(t)
+	srv.blobStatus = func() int { return http.StatusServiceUnavailable }
 	p := newPod(t, srv.url())
+	sp, err := openSpool(p.spool, "pr_9", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
+	k, _ := sp.KeepBlob(strings.NewReader("x"), 9)
+	sp.Append(time.Now(), []byte(`{"type":"tool_start","turn_id":"tu_1","step":1,"call_id":"c","name":"n","args":{"blob":"`+k.name+`","media_type":"m","bytes":1}}`), k)
+	sp.close()
 	p.start()
-	srv.tell(turn("tu_1", "blob-symlink"))
-	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "adapter broke blob.file") {
-		t.Fatalf("turn_end %+v", end)
-	}
+	eventually(t, "the record without blobs", func() bool { return len(srv.events()) == 1 })
+	eventually(t, "two tries of the blob", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.puts >= 2
+	})
 	if got := types(srv.events()); len(got) != 1 {
-		t.Fatalf("records %q: the broken line was sent", got)
+		t.Fatalf("records %q", got)
 	}
-	if b := spoolBlobs(t, p); len(b) != 0 {
-		t.Fatalf("spool blobs %v", b)
-	}
+	srv.mu.Lock()
+	srv.blobStatus = nil
+	srv.mu.Unlock()
+	eventually(t, "the record with the blob", func() bool { return len(srv.events()) == 2 })
 	srv.noRefusals()
+}
+
+// An upload is a 2xx to the PUT itself: a redirect is not followed (it
+// would be a GET), and the spool keeps its copy.
+func TestBlobUploadRedirectIsAFailure(t *testing.T) {
+	var puts, gets int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPut {
+			puts++
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+			return
+		}
+		gets++
+	}))
+	defer srv.Close()
+	sp, err := openSpool(filepath.Join(t.TempDir(), "spool"), "pr_1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	k, _ := sp.KeepBlob(strings.NewReader("x"), 9)
+	sp.Append(time.Now(), []byte(stepLine), k)
+	l := newLink(Config{RunnerURL: "ws" + strings.TrimPrefix(srv.URL, "http"), Token: "tok"}, sp, nil)
+	if sent, err := l.put(context.Background(), k.name); err == nil || sent {
+		t.Fatalf("put: %v %v", sent, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if puts != 1 || gets != 0 {
+		t.Errorf("%d PUTs, %d GETs", puts, gets)
+	}
+	if _, err := os.Stat(filepath.Join(sp.dir, "blob", k.name)); err != nil {
+		t.Errorf("the spool's copy: %v", err)
+	}
+}
+
+func TestBlobsOf(t *testing.T) {
+	a, b := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	ref := func(n string) string { return `{"blob":"` + n + `","media_type":"m","bytes":1}` }
+	for in, want := range map[string]string{
+		`{"args":` + ref(a) + `,"result":[{"x":` + ref(b) + `},` + ref(a) + `]}`: a + b,
+		`{"args":{"blob":"` + a + `","media_type":"m","bytes":1,"x":1}}`:            "", // not exactly the three
+		`{"args":{"blob":"AB` + a[2:] + `","media_type":"m","bytes":1}}`:            "", // not a sha256 as named
+		`{"args":{"blob":"../x","media_type":"m","bytes":1}}`:                       "",
+		`not json`: "",
+	} {
+		got := blobsOf([]byte(in))
+		slices.Sort(got)
+		if strings.Join(got, "") != want {
+			t.Errorf("%s: %v", in, got)
+		}
+	}
 }
 
 func spoolBlobs(t *testing.T, p *pod) []string {
@@ -232,7 +331,12 @@ func TestRewriteBlobs(t *testing.T) {
 		// a reference, either order, at any depth; the rest as written
 		{adapter.EvToolStart, `{"type":"tool_start","args":{"blob_file":"a.png","media_type":"image/png"}}`, `{"type":"tool_start","args":` + ref + `}`},
 		{adapter.EvToolEnd, `{"z":1e400, "result":[[{"media_type":"image/png","blob_file":"a.png"}], "\ud800"],"a" : "<&>"}`,
-			`{"z":1e400,"result":[[` + ref + `],"\ud800"],"a":"<&>"}`},
+			`{"z":1e400, "result":[[` + ref + `], "\ud800"],"a" : "<&>"}`},
+		{adapter.EvToolStart, `{"args" : { "f" : {"blob_file":"a.png","media_type":"image/png"} , "g":[ {"blob_file":"a.png", "media_type":"image/png"} ]} }`,
+			`{"args" : { "f" : ` + ref + ` , "g":[ ` + ref + ` ]} }`},
+		// keys as written: these two decode to the same U+FFFD
+		{adapter.EvToolStart, `{"args":{"\ud800":1,"\ufffd":2,"f":{"blob_file":"a.png","media_type":"image/png"}}}`,
+			`{"args":{"\ud800":1,"\ufffd":2,"f":` + ref + `}}`},
 	} {
 		got, err := rewriteBlobs([]byte(c.in), c.typ, keep)
 		if c.want == "" {
@@ -276,19 +380,19 @@ func TestKeepBlob(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "big"), nil, 0o600)
 	os.Truncate(filepath.Join(dir, "big"), adapter.MaxBlobBytes+1)
 
-	ref, err := keepBlob(sp, dir, "ok", "text/plain")
-	if want := (domain.BlobRef{Blob: sum([]byte("bytes")), MediaType: "text/plain", Bytes: 5}); err != nil || ref != want {
-		t.Fatalf("%+v %v", ref, err)
+	k, err := keepBlob(sp, dir, "ok")
+	if err != nil || k.name != sum([]byte("bytes")) || k.n != 5 {
+		t.Fatalf("%+v %v", k, err)
 	}
-	if b, err := os.ReadFile(filepath.Join(sp.dir, "blob", ref.Blob)); err != nil || string(b) != "bytes" {
+	if b, err := os.ReadFile(k.tmp); err != nil || string(b) != "bytes" {
 		t.Fatalf("the copy: %q %v", b, err)
 	}
-	if ref, err := keepBlob(sp, dir, "max", "x/y"); err != nil || ref.Bytes != adapter.MaxBlobBytes {
-		t.Fatalf("max: %+v %v", ref, err)
+	if k, err := keepBlob(sp, dir, "max"); err != nil || k.n != adapter.MaxBlobBytes {
+		t.Fatalf("max: %+v %v", k, err)
 	}
 	for _, name := range []string{"missing", "link", "dir", "fifo", "big"} {
 		done := make(chan error, 1)
-		go func() { _, err := keepBlob(sp, dir, name, "text/plain"); done <- err }()
+		go func() { _, err := keepBlob(sp, dir, name); done <- err }()
 		select {
 		case err := <-done:
 			if !errors.Is(err, errBlob) {
@@ -298,14 +402,38 @@ func TestKeepBlob(t *testing.T) {
 			t.Fatalf("%s: keepBlob hangs", name)
 		}
 	}
-	if _, _, err := sp.KeepBlob(strings.NewReader("abc"), 2); !errors.Is(err, errBlobTooBig) { // grew while read
+	if _, err := sp.KeepBlob(strings.NewReader("abc"), 2); !errors.Is(err, errBlobTooBig) { // grew while read
 		t.Errorf("past max: %v", err)
 	}
-	if b, _ := sp.Blobs(); len(b) != 2 {
-		t.Errorf("spool blobs %v, want the two kept", b)
+	if ents, _ := os.ReadDir(filepath.Join(sp.dir, "tmp")); len(ents) != 2 {
+		t.Errorf("tmp/ holds %d files, want the two kept", len(ents))
 	}
-	if ents, _ := os.ReadDir(filepath.Join(sp.dir, "tmp")); len(ents) != 0 {
-		t.Errorf("tmp/ holds %d files", len(ents))
+	if ents, _ := os.ReadDir(filepath.Join(sp.dir, "blob")); len(ents) != 0 {
+		t.Errorf("blob/ holds %d files before any Append", len(ents))
+	}
+}
+
+// Append moves the copies of its line into blob/ before the record; Discard
+// drops those of a line that is not appended.
+func TestAppendMovesItsBlobs(t *testing.T) {
+	sp, err := openSpool(filepath.Join(t.TempDir(), "spool"), "pr_1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	a, _ := sp.KeepBlob(strings.NewReader("a"), 9)
+	b, _ := sp.KeepBlob(strings.NewReader("b"), 9)
+	if _, err := sp.Append(time.Now(), []byte(stepLine), a); err != nil {
+		t.Fatal(err)
+	}
+	sp.Discard([]keptBlob{a, b})
+	if got, err := os.ReadFile(filepath.Join(sp.dir, "blob", sum([]byte("a")))); err != nil || string(got) != "a" {
+		t.Errorf("blob/: %q %v", got, err)
+	}
+	for sub, want := range map[string]int{"blob": 1, "tmp": 0} {
+		if ents, _ := os.ReadDir(filepath.Join(sp.dir, sub)); len(ents) != want {
+			t.Errorf("%s/ holds %d files, want %d", sub, len(ents), want)
+		}
 	}
 }
 
@@ -359,7 +487,8 @@ func TestBlobURL(t *testing.T) {
 }
 
 // A spool made before blobs gets blob/; one whose blob is not a directory is
-// refused.
+// refused. The spool directory is synced at every open, so that a blob/
+// made by a runner that stopped before the sync is durable too.
 func TestSpoolBlobDir(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "spool")
 	sp, err := openSpool(root, "pr_1", nil)
@@ -368,6 +497,17 @@ func TestSpoolBlobDir(t *testing.T) {
 	}
 	sp.close()
 	d := filepath.Join(root, "pr_1", "blob")
+	real := syncDir
+	var synced []string
+	syncDir = func(d string) error { synced = append(synced, d); return real(d) }
+	defer func() { syncDir = real }()
+	if sp, err = openSpool(root, "pr_1", nil); err != nil {
+		t.Fatal(err)
+	}
+	sp.close()
+	if !slices.Contains(synced, filepath.Join(root, "pr_1")) {
+		t.Errorf("synced %v: not the spool with its blob/ already there", synced)
+	}
 	os.Remove(d)
 	if sp, err = openSpool(root, "pr_1", nil); err != nil {
 		t.Fatalf("an old spool: %v", err)

@@ -39,10 +39,18 @@ import (
 //	    rec/<seq>     one record: the runnerwire.FromRunner message as sent,
 //	                  seq as 20 digits. Written as tmp/<seq>, then renamed.
 //	    tmp/          emptied at open
-//	    blob/<sha256> a blob a record names, not uploaded yet (KeepBlob). The
-//	                  link uploads every one before it sends a record and
-//	                  deletes it after: "the file is there" is the whole
-//	                  upload state, also across a restart
+//	    blob/<sha256> a blob a record names, not uploaded yet: kept in tmp/
+//	                  (KeepBlob) and moved here by the Append of its record.
+//	                  The link uploads the ones a record names before it
+//	                  sends the record and deletes them after: "the file is
+//	                  there" is the whole upload state, also across a
+//	                  restart. A crash between the move and the record
+//	                  leaves a blob no record names; it is never sent
+//	
+//	A spool made before blob/ (ensureBlobDir) sends its records as they were
+//	spooled: a blob_file reference in one not sent yet goes unrewritten. Give
+//	a runner that is upgraded past blobs a new pod run when its spool still
+//	has records to send.
 //
 // Two rules carry the design:
 //
@@ -119,7 +127,8 @@ func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := ensureBlobDir(d); err != nil {
+	made, err := ensureBlobDir(d)
+	if err != nil {
 		lock.Close()
 		return nil, fmt.Errorf("spool %s: %w", d, err)
 	}
@@ -127,6 +136,9 @@ func openSpool(dir, podRun string, logger *log.Logger) (*spool, error) {
 	if err := s.load(); err != nil {
 		s.close()
 		return nil, fmt.Errorf("spool %s: %w", d, err)
+	}
+	if made && s.last > 0 {
+		logger.Printf("spool %s was made before blob uploads: its records are sent as they were spooled, blob_file references unrewritten", d)
 	}
 	return s, nil
 }
@@ -236,21 +248,25 @@ func makeSpool(dir, podRun string) error {
 	return syncDir(dir)
 }
 
-// ensureBlobDir makes d/blob in a spool made before blobs, and refuses one
-// that is not a directory (a symlink is not followed).
-func ensureBlobDir(d string) error {
+// ensureBlobDir makes d/blob in a spool made before blobs (made), and
+// refuses one that is not a directory (a symlink is not followed). d is
+// synced either way: a runner that stopped between the Mkdir and the sync
+// left a blob/ that is there but not yet durable.
+func ensureBlobDir(d string) (made bool, err error) {
 	p := filepath.Join(d, "blob")
 	fi, err := os.Lstat(p)
-	if errors.Is(err, os.ErrNotExist) {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
 		if err := os.Mkdir(p, 0o700); err != nil {
-			return err
+			return false, err
 		}
-		return syncDir(d)
+		made = true
+	case err != nil:
+		return false, err
+	case !fi.IsDir():
+		return false, errors.New("blob is not a directory")
 	}
-	if err == nil && !fi.IsDir() {
-		err = errors.New("blob is not a directory")
-	}
-	return err
+	return made, syncDir(d)
 }
 
 // takeLock flocks d/lock, which must exist and not be a symlink.
@@ -446,13 +462,25 @@ func (s *spool) Unended() []turnMark {
 	return append(noted, open...)
 }
 
-// Append stores one adapter line as the next record. line is the adapter's
-// bytes without the newline.
-func (s *spool) Append(at time.Time, line []byte) (seq int64, err error) {
+// Append stores one line as the next record, after it has moved the blobs
+// the line names into blob/ (rename, fsync of blob/). line is the adapter's
+// bytes without the newline, its references rewritten.
+func (s *spool) Append(at time.Time, line []byte, blobs ...keptBlob) (seq int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pending != "" {
 		return 0, fmt.Errorf("spool: the turn_end of %s must be written first", s.pending)
+	}
+	if len(blobs) > 0 {
+		dir := filepath.Join(s.dir, "blob")
+		for _, b := range blobs {
+			if err := os.Rename(b.tmp, filepath.Join(dir, b.name)); err != nil {
+				return 0, fmt.Errorf("spool: %w", err)
+			}
+		}
+		if err := syncDir(dir); err != nil {
+			return 0, fmt.Errorf("spool: %w", err)
+		}
 	}
 	seq = s.last + 1
 	return seq, s.put(seq, at, line)
@@ -530,7 +558,8 @@ func writeSynced(path string, b []byte) error {
 	return err
 }
 
-func syncDir(d string) error {
+// syncDir fsyncs directory d. A var for the tests.
+var syncDir = func(d string) error {
 	f, err := os.Open(d)
 	if err != nil {
 		return err
@@ -542,20 +571,26 @@ func syncDir(d string) error {
 // errBlobTooBig: KeepBlob read more than max bytes.
 var errBlobTooBig = errors.New("spool: the blob is too big")
 
-// KeepBlob copies r, at most max bytes, into blob/<sha256 of the bytes> and
-// returns that name and the size: a temporary file in tmp/ while it is
-// hashed, fsync, rename, fsync of blob/. So a record that names the blob,
-// spooled after this returns, never finds it missing after a crash. The
-// copy is the runner's: what the adapter does to its own file afterwards
-// changes nothing. A blob already there is replaced by the same bytes.
-func (s *spool) KeepBlob(r io.Reader, max int64) (name string, n int64, err error) {
+// keptBlob is a copy KeepBlob made in tmp/, for the Append of the record
+// that names it. One that is not appended is deleted by Discard, or at the
+// next open with the rest of tmp/.
+type keptBlob struct {
+	tmp  string // tmp/blob-*
+	name string // the sha256 of the bytes
+	n    int64
+}
+
+// KeepBlob copies r, at most max bytes, into a file in tmp/ while it hashes
+// it, and fsyncs that file. The copy is the runner's: what the adapter does
+// to its own file afterwards changes nothing. Append moves it into
+// blob/<sha256>, replacing one already there with the same bytes.
+func (s *spool) KeepBlob(r io.Reader, max int64) (keptBlob, error) {
 	f, err := os.CreateTemp(filepath.Join(s.dir, "tmp"), "blob-*")
 	if err != nil {
-		return "", 0, fmt.Errorf("spool: %w", err)
+		return keptBlob{}, fmt.Errorf("spool: %w", err)
 	}
-	defer os.Remove(f.Name()) // a no-op once renamed
 	h := sha256.New()
-	n, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(r, max+1))
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, max+1))
 	if err == nil && n > max {
 		err = errBlobTooBig
 	}
@@ -566,36 +601,22 @@ func (s *spool) KeepBlob(r io.Reader, max int64) (name string, n int64, err erro
 		err = cerr
 	}
 	if err != nil {
-		return "", 0, err
+		os.Remove(f.Name())
+		return keptBlob{}, err
 	}
-	name = hex.EncodeToString(h.Sum(nil))
-	blobs := filepath.Join(s.dir, "blob")
-	if err := os.Rename(f.Name(), filepath.Join(blobs, name)); err != nil {
-		return "", 0, fmt.Errorf("spool: %w", err)
-	}
-	if err := syncDir(blobs); err != nil {
-		return "", 0, fmt.Errorf("spool: %w", err)
-	}
-	return name, n, nil
+	return keptBlob{tmp: f.Name(), name: hex.EncodeToString(h.Sum(nil)), n: n}, nil
 }
 
-// Blobs lists the blobs not uploaded yet: the names in blob/ that are a
-// sha256. Anything else there is not the runner's and is left alone.
-func (s *spool) Blobs() ([]string, error) {
-	ents, err := os.ReadDir(filepath.Join(s.dir, "blob"))
-	if err != nil {
-		return nil, fmt.Errorf("spool: %w", err)
+// Discard deletes the copies of a line that was not appended. Those of one
+// that was are gone from tmp/ already.
+func (s *spool) Discard(blobs []keptBlob) {
+	for _, b := range blobs {
+		os.Remove(b.tmp)
 	}
-	var out []string
-	for _, e := range ents {
-		if isSHA256(e.Name()) && e.Type().IsRegular() {
-			out = append(out, e.Name())
-		}
-	}
-	return out, nil
 }
 
-// OpenBlob opens blob name for its upload, not following a symlink.
+// OpenBlob opens blob name for its upload, not following a symlink. An
+// error wrapping os.ErrNotExist: it is not in blob/ (uploaded already).
 func (s *spool) OpenBlob(name string) (*os.File, error) {
 	return os.OpenFile(filepath.Join(s.dir, "blob", name), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 }

@@ -52,6 +52,8 @@ func TestMain(m *testing.M) {
 //	blob          write b-<turn>.txt (the turn id as bytes) in FACTORY_BLOB_DIR and
 //	              refer to it in a tool_start and its tool_end, then complete
 //	blob-symlink  the same with b-<turn>.txt a symlink
+//	blob-half     write b-<turn>.txt and print a tool_start that refers to it
+//	              and then to a file that is not there
 //	anything else one step that answers the input, completed; with input
 //	              "pause ..." it waits 100ms before and after the delta
 //
@@ -137,6 +139,12 @@ func testAdapter(mode, cmdLog string) {
 				fmt.Printf(`{"type":"tool_end","turn_id":%q,"call_id":"c1","result":[{"saved":%s},{"blob_file":"x","size":3}]}`+"\n", id, ref)
 				mu.Unlock()
 				emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeCompleted, FinalText: "saved"})
+			case "blob-half":
+				name := "b-" + id + ".txt"
+				os.WriteFile(filepath.Join(os.Getenv(adapter.EnvBlobDir), name), []byte(id), 0o600)
+				mu.Lock()
+				fmt.Printf(`{"type":"tool_start","turn_id":%q,"step":1,"call_id":"c1","name":"shot","args":{"f":{"blob_file":%q,"media_type":"text/plain"},"g":{"blob_file":"missing.txt","media_type":"text/plain"}}}`+"\n", id, name)
+				mu.Unlock()
 			case "twice":
 				mu.Lock()
 				fmt.Printf(`{"type":"step_start","turn_id":%q,"step":1,"step":2}`+"\n", id)

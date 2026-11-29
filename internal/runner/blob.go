@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -26,113 +27,79 @@ var errBlob = errors.New("blob reference")
 // keep has copied the file into the spool. Every other line comes back as
 // it is.
 //
-// Only the objects on the way to a reference are written again, in their
-// key order; every other value stays byte for byte as the adapter wrote it.
-// An error wrapping errBlob is the adapter's: the line breaks blob.file.
+// The references are spliced into raw: every other byte, keys and spaces
+// included, stays as the adapter wrote it. An error wrapping errBlob is the
+// adapter's: the line breaks blob.file.
 func rewriteBlobs(raw []byte, typ string, keep func(name, mediaType string) (domain.BlobRef, error)) ([]byte, error) {
 	if typ != adapter.EvToolStart && typ != adapter.EvToolEnd {
 		return raw, nil
 	}
 	w := rewriter{keep: keep}
-	return w.object(raw, func(key string) bool { return key == "args" || key == "result" })
+	return w.value(raw, func(key string) bool { return key == "args" || key == "result" })
 }
 
 type rewriter struct {
 	keep func(name, mediaType string) (domain.BlobRef, error)
 }
 
-// value rewrites the references in one JSON value.
-func (w rewriter) value(raw []byte) ([]byte, error) {
-	switch t := bytes.TrimLeft(raw, " \t\r\n"); {
-	case len(t) > 0 && t[0] == '{':
-		return w.object(raw, func(string) bool { return true })
-	case len(t) > 0 && t[0] == '[':
-		var elems []json.RawMessage
-		if err := json.Unmarshal(raw, &elems); err != nil {
-			return nil, err
-		}
-		changed := false
-		for i, e := range elems {
-			out, err := w.value(e)
+func all(string) bool { return true }
+
+// value rewrites the references in one JSON value: in the members of an
+// array, in the values of an object's keys that deep says, or the object
+// itself when it is a reference.
+func (w rewriter) value(raw []byte, deep func(key string) bool) ([]byte, error) {
+	if t := bytes.TrimLeft(raw, " \t\r\n"); len(t) == 0 || t[0] != '{' && t[0] != '[' {
+		return raw, nil
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	open, err := d.Token()
+	if err != nil {
+		return nil, err
+	}
+	object := open == json.Delim('{')
+	type member struct {
+		key string          // decoded, for objects
+		val json.RawMessage // as written
+		end int             // offset in raw just past val
+	}
+	var ms []member
+	for d.More() {
+		var m member
+		if object {
+			k, err := d.Token()
 			if err != nil {
 				return nil, err
 			}
-			if !bytes.Equal(out, e) {
-				elems[i], changed = out, true
-			}
+			m.key = k.(string)
 		}
-		if !changed {
-			return raw, nil
-		}
-		var b bytes.Buffer
-		b.WriteByte('[')
-		for i, e := range elems {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.Write(e)
-		}
-		b.WriteByte(']')
-		return b.Bytes(), nil
-	}
-	return raw, nil
-}
-
-// object rewrites the references in the values of the keys deep says, or
-// keeps a reference in place of raw when raw is one.
-func (w rewriter) object(raw []byte, deep func(key string) bool) ([]byte, error) {
-	d := json.NewDecoder(bytes.NewReader(raw))
-	if _, err := d.Token(); err != nil { // {
-		return nil, err
-	}
-	type field struct {
-		key string
-		val json.RawMessage
-	}
-	var fields []field
-	for d.More() {
-		k, err := d.Token()
-		if err != nil {
+		if err := d.Decode(&m.val); err != nil {
 			return nil, err
 		}
-		var v json.RawMessage
-		if err := d.Decode(&v); err != nil {
-			return nil, err
-		}
-		fields = append(fields, field{k.(string), v})
+		m.end = int(d.InputOffset())
+		ms = append(ms, m)
 	}
-	if len(fields) == 2 && fields[0].key != fields[1].key && isRefKey(fields[0].key) && isRefKey(fields[1].key) {
-		return w.reference(fields[0].key, fields[0].val, fields[1].val)
+	if object && len(ms) == 2 && ms[0].key != ms[1].key && isRefKey(ms[0].key) && isRefKey(ms[1].key) {
+		return w.reference(ms[0].key, ms[0].val, ms[1].val)
 	}
-	changed := false
-	for i, f := range fields {
-		if !deep(f.key) {
+	var out []byte
+	done := 0 // raw[:done] is in out
+	for _, m := range ms {
+		if object && !deep(m.key) {
 			continue
 		}
-		out, err := w.value(f.val)
+		v, err := w.value(m.val, all)
 		if err != nil {
 			return nil, err
 		}
-		if !bytes.Equal(out, f.val) {
-			fields[i].val, changed = out, true
+		if !bytes.Equal(v, m.val) {
+			out = append(append(out, raw[done:m.end-len(m.val)]...), v...)
+			done = m.end
 		}
 	}
-	if !changed {
+	if out == nil {
 		return raw, nil
 	}
-	var b bytes.Buffer
-	b.WriteByte('{')
-	for i, f := range fields {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		k, _ := marshal(f.key)
-		b.Write(k)
-		b.WriteByte(':')
-		b.Write(f.val)
-	}
-	b.WriteByte('}')
-	return b.Bytes(), nil
+	return append(out, raw[done:]...), nil
 }
 
 func isRefKey(k string) bool { return k == "blob_file" || k == "media_type" }
@@ -159,35 +126,73 @@ func (w rewriter) reference(firstKey string, first, second json.RawMessage) ([]b
 	return marshal(ref)
 }
 
-// keepBlob copies the adapter's file name in dir into the spool. The file
-// must be a regular one, not a symlink, of at most adapter.MaxBlobBytes.
+// keepBlob copies the adapter's file name in dir into the spool's tmp/. The
+// file must be a regular one, not a symlink, of at most adapter.MaxBlobBytes.
 // O_NONBLOCK: opening a FIFO put in its place does not wait for a writer.
-func keepBlob(sp *spool, dir, name, mediaType string) (domain.BlobRef, error) {
+func keepBlob(sp *spool, dir, name string) (keptBlob, error) {
 	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return domain.BlobRef{}, fmt.Errorf("%w: blob %s: %v", errBlob, name, err)
+		return keptBlob{}, fmt.Errorf("%w: blob %s: %v", errBlob, name, err)
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	switch {
 	case err != nil:
-		return domain.BlobRef{}, fmt.Errorf("%w: blob %s: %v", errBlob, name, err)
+		return keptBlob{}, fmt.Errorf("%w: blob %s: %v", errBlob, name, err)
 	case !fi.Mode().IsRegular():
-		return domain.BlobRef{}, fmt.Errorf("%w: blob %s is not a regular file", errBlob, name)
+		return keptBlob{}, fmt.Errorf("%w: blob %s is not a regular file", errBlob, name)
 	case fi.Size() > adapter.MaxBlobBytes:
-		return domain.BlobRef{}, fmt.Errorf("%w: blob %s is %d bytes, more than %d", errBlob, name, fi.Size(), adapter.MaxBlobBytes)
+		return keptBlob{}, fmt.Errorf("%w: blob %s is %d bytes, more than %d", errBlob, name, fi.Size(), adapter.MaxBlobBytes)
 	}
 	r := &readOf{r: f}
-	sum, n, err := sp.KeepBlob(r, adapter.MaxBlobBytes)
+	k, err := sp.KeepBlob(r, adapter.MaxBlobBytes)
 	switch {
 	case errors.Is(err, errBlobTooBig):
-		return domain.BlobRef{}, fmt.Errorf("%w: blob %s grew past %d bytes while it was read", errBlob, name, adapter.MaxBlobBytes)
+		return keptBlob{}, fmt.Errorf("%w: blob %s grew past %d bytes while it was read", errBlob, name, adapter.MaxBlobBytes)
 	case r.err != nil:
-		return domain.BlobRef{}, fmt.Errorf("%w: blob %s: %v", errBlob, name, r.err)
+		return keptBlob{}, fmt.Errorf("%w: blob %s: %v", errBlob, name, r.err)
 	case err != nil:
-		return domain.BlobRef{}, err // the spool's: fatal
+		return keptBlob{}, err // the spool's: fatal
 	}
-	return domain.BlobRef{Blob: sum, MediaType: mediaType, Bytes: n}, nil
+	return k, nil
+}
+
+// blobsOf lists the blobs a record's event names: the blob of every server
+// reference in it, an object of exactly blob (a sha256), media_type and
+// bytes. Only the runner writes those (rewriteBlobs); one the adapter wrote
+// itself names a blob the spool does not have, or has for another record.
+func blobsOf(event []byte) []string {
+	d := json.NewDecoder(bytes.NewReader(event))
+	d.UseNumber()
+	var v any
+	if d.Decode(&v) != nil {
+		return nil
+	}
+	var out []string
+	var walk func(any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			name, _ := t["blob"].(string)
+			_, mt := t["media_type"]
+			_, n := t["bytes"]
+			if len(t) == 3 && mt && n && isSHA256(name) {
+				if !slices.Contains(out, name) {
+					out = append(out, name)
+				}
+				return
+			}
+			for _, c := range t {
+				walk(c)
+			}
+		case []any:
+			for _, c := range t {
+				walk(c)
+			}
+		}
+	}
+	walk(v)
+	return out
 }
 
 // readOf keeps the error of reading the adapter's file apart from the
