@@ -41,6 +41,7 @@ func TestMain(m *testing.M) {
 // so:
 //
 //	wait          start a step, then wait for abort (and end aborted) or stdin EOF
+//	finish-on-abort  as wait, but ends completed when the abort comes
 //	ignore-abort  start a step, then never end
 //	exit          start a step, then exit 3
 //	wrong-id      print a step_start with another turn's id
@@ -106,6 +107,12 @@ func testAdapter(mode, cmdLog string) {
 				go func() {
 					<-ab
 					emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeAborted})
+				}()
+			case "finish-on-abort": // it was done anyway when the abort came
+				step()
+				go func() {
+					<-ab
+					emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeCompleted, FinalText: "done"})
 				}()
 			case "ignore-abort":
 				step()
