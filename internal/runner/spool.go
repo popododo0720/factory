@@ -14,7 +14,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -37,11 +39,13 @@ import (
 //	                    {"turn":"tu_1","stop":true}  told to stop
 //	                    {"turn":"tu_1","end":57}     its turn_end is record 57
 //	    rec/<seq>     one record: the runnerwire.FromRunner message as sent,
+//	                  then, when its line names blobs, a newline and their
+//	                  names, space-separated: what the link uploads first.
 //	                  seq as 20 digits. Written as tmp/<seq>, then renamed.
 //	    tmp/          emptied at open
 //	    blob/<sha256> a blob a record names, not uploaded yet: kept in tmp/
 //	                  (KeepBlob) and moved here by the Append of its record.
-//	                  The link uploads the ones a record names before it
+//	                  The link uploads the ones its record lists before it
 //	                  sends the record and deletes them after: "the file is
 //	                  there" is the whole upload state, also across a
 //	                  restart. A crash between the move and the record
@@ -482,8 +486,14 @@ func (s *spool) Append(at time.Time, line []byte, blobs ...keptBlob) (seq int64,
 			return 0, fmt.Errorf("spool: %w", err)
 		}
 	}
+	var names []string
+	for _, b := range blobs {
+		if !slices.Contains(names, b.name) {
+			names = append(names, b.name)
+		}
+	}
 	seq = s.last + 1
-	return seq, s.put(seq, at, line)
+	return seq, s.put(seq, at, line, names...)
 }
 
 // End stores turn's turn_end: the "end" line in turns.log, then the record.
@@ -508,15 +518,18 @@ func (s *spool) End(turn string, at time.Time, line []byte) error {
 	return s.put(seq, at, line)
 }
 
-// put writes record seq, which must be last+1: tmp/<seq>, fsync, rename into
-// rec/, fsync rec/.
-func (s *spool) put(seq int64, at time.Time, line []byte) error {
+// put writes record seq, which must be last+1, with the names of the blobs
+// it needs uploaded first: tmp/<seq>, fsync, rename into rec/, fsync rec/.
+func (s *spool) put(seq int64, at time.Time, line []byte, blobs ...string) error {
 	if seq != s.last+1 {
 		return fmt.Errorf("spool: record %d after %d", seq, s.last)
 	}
 	msg, err := encode(runnerwire.FromRunner{PodRun: s.podRun, Seq: seq, At: at, Event: line})
 	if err != nil {
 		return fmt.Errorf("spool: record %d: %w", seq, err)
+	}
+	if len(blobs) > 0 { // the message is one JSON line: no newline in it
+		msg = append(append(msg, '\n'), strings.Join(blobs, " ")...)
 	}
 	name := recName(seq)
 	tmp := filepath.Join(s.dir, "tmp", name)
@@ -635,27 +648,37 @@ func isSHA256(name string) bool {
 	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == name
 }
 
-// Message returns the wire message of record seq. ok is false when the spool
-// has no such record (not yet, or not any more).
-func (s *spool) Message(seq int64) (msg []byte, ok bool, err error) {
+// Message returns the wire message of record seq and the blobs it needs
+// uploaded first. ok is false when the spool has no such record (not yet,
+// or not any more).
+func (s *spool) Message(seq int64) (msg []byte, blobs []string, ok bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.first == 0 || seq < s.first || seq > s.last {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	f, err := os.OpenFile(filepath.Join(s.dir, "rec", recName(seq)), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, false, fmt.Errorf("spool: %w", err)
+		return nil, nil, false, fmt.Errorf("spool: %w", err)
 	}
 	defer f.Close()
 	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("spool: record %d is not a regular file", seq)
+		return nil, nil, false, fmt.Errorf("spool: record %d is not a regular file", seq)
 	}
 	b, err := io.ReadAll(f)
 	if err != nil {
-		return nil, false, fmt.Errorf("spool: %w", err)
+		return nil, nil, false, fmt.Errorf("spool: %w", err)
 	}
-	return b, true, nil
+	msg, list, _ := bytes.Cut(b, []byte("\n"))
+	if len(list) > 0 {
+		blobs = strings.Split(string(list), " ")
+		for _, name := range blobs {
+			if !isSHA256(name) {
+				return nil, nil, false, fmt.Errorf("spool: record %d: its blob list is not sha256 names", seq)
+			}
+		}
+	}
+	return msg, blobs, true, nil
 }
 
 // Acked deletes the records up to seq, except the newest.

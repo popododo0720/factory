@@ -221,8 +221,9 @@ func TestBadBlobFailsTheTurn(t *testing.T) {
 	}
 }
 
-// A record goes out when the blobs it names are up, whatever the blobs of
-// later records do.
+// A record goes out when the blobs it lists are up, whatever the blobs of
+// later records do: also when its own data looks like a later record's
+// server reference.
 func TestBlobHoldsBackOnlyItsRecord(t *testing.T) {
 	srv := newFakeServer(t)
 	srv.blobStatus = func() int { return http.StatusServiceUnavailable }
@@ -231,12 +232,13 @@ func TestBlobHoldsBackOnlyItsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp.Append(time.Now(), []byte(`{"type":"step_start","turn_id":"tu_1","step":1}`))
 	k, _ := sp.KeepBlob(strings.NewReader("x"), 9)
-	sp.Append(time.Now(), []byte(`{"type":"tool_start","turn_id":"tu_1","step":1,"call_id":"c","name":"n","args":{"blob":"`+k.name+`","media_type":"m","bytes":1}}`), k)
+	look := `{"type":"tool_start","turn_id":"tu_1","step":1,"call_id":"c","name":"n","args":{"blob":"` + k.name + `","media_type":"m","bytes":1}}`
+	sp.Append(time.Now(), []byte(look)) // the adapter's own data
+	sp.Append(time.Now(), []byte(look), k)
 	sp.close()
 	p.start()
-	eventually(t, "the record without blobs", func() bool { return len(srv.events()) == 1 })
+	eventually(t, "the record that lists no blob", func() bool { return len(srv.events()) == 1 })
 	eventually(t, "two tries of the blob", func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
@@ -249,7 +251,50 @@ func TestBlobHoldsBackOnlyItsRecord(t *testing.T) {
 	srv.blobStatus = nil
 	srv.mu.Unlock()
 	eventually(t, "the record with the blob", func() bool { return len(srv.events()) == 2 })
-	srv.noRefusals()
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if string(srv.blobs[k.name]) != "x" {
+		t.Errorf("server blobs %v", srv.blobs)
+	}
+}
+
+// What is uploaded is what the turn loop kept, not a guess from the line:
+// a reference under a key that decodes like its neighbour, and one inside
+// an object shaped like a server reference, both go up before the record;
+// across a runner restart too, from the spool alone.
+func TestBlobReferencesAnywhereAreUploaded(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.blobStatus = func() int { return http.StatusServiceUnavailable }
+	p := newPod(t, srv.url())
+	stop := p.start()
+	srv.tell(turn("tu_1", "blob-odd"))
+	eventually(t, "a try", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.puts >= 1
+	})
+	time.Sleep(100 * time.Millisecond) // the rest of the turn
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.blobStatus = nil
+	srv.mu.Unlock()
+	p.start()
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeCompleted {
+		t.Fatalf("turn_end %+v", end)
+	}
+	b, c := sum([]byte("tu_1")), sum([]byte("c-tu_1"))
+	srv.mu.Lock()
+	gotB, gotC, start := string(srv.blobs[b]), string(srv.blobs[c]), string(srv.records[0].Event)
+	srv.mu.Unlock()
+	if gotB != "tu_1" || gotC != "c-tu_1" {
+		t.Errorf("uploaded %q %q", gotB, gotC)
+	}
+	if !strings.Contains(start, `"\ud800":{"blob":"`+b+`"`) || !strings.Contains(start, `"media_type":{"blob":"`+c+`"`) {
+		t.Errorf("tool_start %s", start)
+	}
+	eventually(t, "the spool's copies gone", func() bool { return len(spoolBlobs(t, p)) == 0 })
 }
 
 // An upload is a 2xx to the PUT itself: a redirect is not followed (it
@@ -286,24 +331,6 @@ func TestBlobUploadRedirectIsAFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(sp.dir, "blob", k.name)); err != nil {
 		t.Errorf("the spool's copy: %v", err)
-	}
-}
-
-func TestBlobsOf(t *testing.T) {
-	a, b := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
-	ref := func(n string) string { return `{"blob":"` + n + `","media_type":"m","bytes":1}` }
-	for in, want := range map[string]string{
-		`{"args":` + ref(a) + `,"result":[{"x":` + ref(b) + `},` + ref(a) + `]}`: a + b,
-		`{"args":{"blob":"` + a + `","media_type":"m","bytes":1,"x":1}}`:         "", // not exactly the three
-		`{"args":{"blob":"AB` + a[2:] + `","media_type":"m","bytes":1}}`:         "", // not a sha256 as named
-		`{"args":{"blob":"../x","media_type":"m","bytes":1}}`:                    "",
-		`not json`: "",
-	} {
-		got := blobsOf([]byte(in))
-		slices.Sort(got)
-		if strings.Join(got, "") != want {
-			t.Errorf("%s: %v", in, got)
-		}
 	}
 }
 
@@ -429,6 +456,17 @@ func TestAppendMovesItsBlobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	sp.Discard([]keptBlob{a, b})
+	if _, names, ok, err := sp.Message(1); !ok || err != nil || !slices.Equal(names, []string{a.name}) {
+		t.Errorf("the record lists %v (%v %v), want %s", names, ok, err, a.name)
+	}
+	rec := filepath.Join(sp.dir, "rec", recName(1))
+	if got, _ := os.ReadFile(rec); !strings.HasSuffix(string(got), "}\n"+a.name) {
+		t.Errorf("rec/1 %q", got)
+	}
+	os.WriteFile(rec, []byte(`{"seq":1}`+"\n../x"), 0o600)
+	if _, _, _, err := sp.Message(1); err == nil {
+		t.Error("a blob list that is not sha256 names was taken")
+	}
 	if got, err := os.ReadFile(filepath.Join(sp.dir, "blob", sum([]byte("a")))); err != nil || string(got) != "a" {
 		t.Errorf("blob/: %q %v", got, err)
 	}
@@ -465,7 +503,7 @@ func TestRewrittenLineTooLong(t *testing.T) {
 		}
 		m, _ := sp.Turn("tu_1")
 		_, last := sp.Bounds()
-		msg, _, _ := sp.Message(last)
+		msg, _, _, _ := sp.Message(last)
 		if failed := m.End == last && strings.Contains(string(msg), "more than"); failed != c.fail {
 			t.Errorf("pad %d: failed %v, want %v", c.pad, failed, c.fail)
 		}

@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"syscall"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -155,44 +154,6 @@ func keepBlob(sp *spool, dir, name string) (keptBlob, error) {
 		return keptBlob{}, err // the spool's: fatal
 	}
 	return k, nil
-}
-
-// blobsOf lists the blobs a record's event names: the blob of every server
-// reference in it, an object of exactly blob (a sha256), media_type and
-// bytes. Only the runner writes those (rewriteBlobs); one the adapter wrote
-// itself names a blob the spool does not have, or has for another record.
-func blobsOf(event []byte) []string {
-	d := json.NewDecoder(bytes.NewReader(event))
-	d.UseNumber()
-	var v any
-	if d.Decode(&v) != nil {
-		return nil
-	}
-	var out []string
-	var walk func(any)
-	walk = func(v any) {
-		switch t := v.(type) {
-		case map[string]any:
-			name, _ := t["blob"].(string)
-			_, mt := t["media_type"]
-			_, n := t["bytes"]
-			if len(t) == 3 && mt && n && isSHA256(name) {
-				if !slices.Contains(out, name) {
-					out = append(out, name)
-				}
-				return
-			}
-			for _, c := range t {
-				walk(c)
-			}
-		case []any:
-			for _, c := range t {
-				walk(c)
-			}
-		}
-	}
-	walk(v)
-	return out
 }
 
 // readOf keeps the error of reading the adapter's file apart from the

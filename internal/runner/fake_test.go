@@ -55,6 +55,8 @@ func TestMain(m *testing.M) {
 //	blob-symlink  the same with b-<turn>.txt a symlink
 //	blob-half     write b-<turn>.txt and print a tool_start that refers to it
 //	              and then to a file that is not there
+//	blob-odd      write b-<turn>.txt and c-<turn>.txt and refer to them where a
+//	              guess from the line would miss them, then complete
 //	anything else one step that answers the input, completed; with input
 //	              "pause ..." it waits 100ms before and after the delta
 //
@@ -152,6 +154,16 @@ func testAdapter(mode, cmdLog string) {
 				mu.Lock()
 				fmt.Printf(`{"type":"tool_start","turn_id":%q,"step":1,"call_id":"c1","name":"shot","args":{"f":{"blob_file":%q,"media_type":"text/plain"},"g":{"blob_file":"missing.txt","media_type":"text/plain"}}}`+"\n", id, name)
 				mu.Unlock()
+			case "blob-odd":
+				dir := os.Getenv(adapter.EnvBlobDir)
+				os.WriteFile(filepath.Join(dir, "b-"+id+".txt"), []byte(id), 0o600)
+				os.WriteFile(filepath.Join(dir, "c-"+id+".txt"), []byte("c-"+id), 0o600)
+				mu.Lock()
+				// b under a key that decodes as the next one does (U+FFFD);
+				// c inside an object shaped like a server reference.
+				fmt.Printf(`{"type":"tool_start","turn_id":%q,"step":1,"call_id":"c1","name":"shot","args":{"\ud800":{"blob_file":"b-%s.txt","media_type":"text/plain"},"\ufffd":1,"o":{"blob":"%s","media_type":{"blob_file":"c-%s.txt","media_type":"text/plain"},"bytes":1}}}`+"\n", id, id, strings.Repeat("ab", 32), id)
+				mu.Unlock()
+				emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeCompleted, FinalText: "saved"})
 			case "twice":
 				mu.Lock()
 				fmt.Printf(`{"type":"step_start","turn_id":%q,"step":1,"step":2}`+"\n", id)

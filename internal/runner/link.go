@@ -40,7 +40,7 @@ import (
 //	            else spool.Acked(S); cursor = S
 //	          No hello within handshakeWait: drop the connection.
 //	send      while the spool has cursor+1: upload the blobs that record
-//	          names and the spool still has, then write that message,
+//	          lists and the spool still has, then write that message,
 //	          cursor++. An upload is PUT /blobs/<sha256> on the runner port
 //	          with the same token, within uploadWait, redirects not
 //	          followed; a 2xx deletes the spool's file, 401 -> ErrRunEnded,
@@ -281,12 +281,12 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 	defer func() { l.conn.Store(0); l.sent.Store(-1) }()
 	for ctx.Err() == nil {
 		grew := l.sp.Wait()
-		msg, ok, err := l.sp.Message(cursor + 1)
+		msg, blobs, ok, err := l.sp.Message(cursor + 1)
 		if err != nil {
 			return err
 		}
 		if ok {
-			if err := l.upload(ctx, msg); errors.Is(err, ErrRunEnded) {
+			if err := l.upload(ctx, blobs); errors.Is(err, ErrRunEnded) {
 				return err
 			} else if err != nil {
 				if ctx.Err() == nil {
@@ -322,16 +322,12 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 	}
 }
 
-// upload puts the blobs that record msg names on the server, so that the
-// record finds them there: the turn loop moves a record's blobs into the
-// spool before it spools the record. A blob the spool no longer has is on
-// the server already: the link deletes one only after its upload.
-func (l *link) upload(ctx context.Context, msg []byte) error {
-	var m runnerwire.FromRunner
-	if err := json.Unmarshal(msg, &m); err != nil {
-		return fmt.Errorf("spool: a record: %w", err)
-	}
-	for _, name := range blobsOf(m.Event) {
+// upload puts the blobs a record lists (spool.Append wrote the names of its
+// line's references with it) on the server, so that the record finds them
+// there. A blob the spool no longer has is on the server already: the link
+// deletes one only after its upload.
+func (l *link) upload(ctx context.Context, names []string) error {
+	for _, name := range names {
 		if sent, err := l.put(ctx, name); err != nil {
 			return err
 		} else if !sent {
