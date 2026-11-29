@@ -77,6 +77,18 @@ func TestAwkwardAdaptersPass(t *testing.T) {
 	}
 }
 
+// A slow adapter (a model that thinks) is legal: -step-wait pauses each
+// turn twice for that long, and it still passes; a turn takes at least the
+// two pauses.
+func TestSlowAdapterPasses(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	wantPass(t, []string{fakeBin, "-step-wait=200ms"}, testOptions(t))
+	if d := time.Since(start); d < 400*time.Millisecond {
+		t.Errorf("took %s: the pauses did not happen", d)
+	}
+}
+
 // The exit timeout counts from closing stdin, so a short one still passes
 // a prompt adapter.
 func TestShortExitTimeout(t *testing.T) {

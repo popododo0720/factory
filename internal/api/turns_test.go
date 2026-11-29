@@ -246,3 +246,56 @@ func TestKeyPatternIsTheServers(t *testing.T) {
 		}
 	}
 }
+
+// Abort: a queued turn ends aborted at once, with turn_abort (who) and
+// turn_state; again, nothing more. A running turn is marked only. Human
+// only; an unknown turn is not found. Over HTTP: POST, 200 with the turn.
+func TestAbort(t *testing.T) {
+	f, by, a := lead(t)
+	tu, _, err := f.svc.Send(ctx, by, a.ID, domain.CurrentSession{}, "hi", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clk.add(1)
+	got, err := f.svc.Abort(ctx, by, tu.ID)
+	if err != nil || got.State != domain.TurnState(domain.Done{Outcome: domain.Aborted, EndedAt: t0.Add(1)}) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	evs := f.records(t)
+	ab, st := evs[len(evs)-2], evs[len(evs)-1]
+	if want := fmt.Sprintf(`{"by":{"type":"user","device":"%s"},"reason":"requested"}`, mustDevice(t, by)); ab.Type != wire.RecordTurnAbort || string(ab.Payload) != want || ab.Turn != tu.ID {
+		t.Errorf("turn_abort %+v %s", ab, ab.Payload)
+	}
+	if st.Type != "turn_state" || st.Turn != tu.ID {
+		t.Errorf("turn_state %+v", st)
+	}
+	if again, err := f.svc.Abort(ctx, by, tu.ID); err != nil || !reflect.DeepEqual(again, got) || len(f.records(t)) != len(evs) {
+		t.Errorf("again: %+v %v", again, err)
+	}
+	if _, err := f.svc.Abort(ctx, by, "tu_nope"); code(t, err) != wire.ErrNotFound {
+		t.Errorf("unknown: %v", err)
+	}
+	_, pod, err := f.svc.NewPodRun(ctx, a.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	podBy, _ := f.svc.Authenticate(ctx, pod)
+	if _, err := f.svc.Abort(ctx, podBy, tu.ID); code(t, err) != wire.ErrForbidden {
+		t.Errorf("pod token: %v", err)
+	}
+
+	c := f.serve(t)
+	run, _, _ := f.svc.Send(ctx, by, a.ID, domain.CurrentSession{}, "again", "")
+	if _, err := f.st.Schedule(ctx, t0.Add(2), func(domain.Snapshot) domain.Plan { return domain.Plan{Dispatch: []domain.TurnID{run.ID}} }); err != nil {
+		t.Fatal(err)
+	}
+	_, tok, _ := f.first(t, "phone")
+	var w wire.Turn
+	read(t, c.do("POST", "/api/v1/turns/"+string(run.ID)+"/abort", "", bearer(tok)...), http.StatusOK, &w)
+	if w.ID != string(run.ID) || w.State.Type != "running" {
+		t.Errorf("running turn after abort: %+v", w)
+	}
+	failure(t, c.do("POST", "/api/v1/turns/tu_nope/abort", "", bearer(tok)...), http.StatusNotFound, wire.ErrNotFound)
+	failure(t, c.do("POST", "/api/v1/turns/"+string(run.ID)+"/abort", "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	failure(t, c.do("GET", "/api/v1/turns/"+string(run.ID)+"/abort", "", bearer(tok)...), http.StatusMethodNotAllowed, wire.ErrInvalid)
+}

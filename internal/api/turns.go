@@ -79,6 +79,25 @@ func (s *Service) Turn(ctx context.Context, by domain.Principal, id domain.TurnI
 	return t, err
 }
 
+// Abort asks a turn to end, and returns it as it is now. Human only. A Queued
+// turn ends Aborted at once. A Running one stays Running until its runner
+// has stopped it (the control loop tells it; at worst its pod run ends after
+// a grace period). Asked again, or of a Done turn: nothing changes.
+func (s *Service) Abort(ctx context.Context, by domain.Principal, id domain.TurnID) (domain.Turn, error) {
+	if err := humanOnly(by); err != nil {
+		return domain.Turn{}, err
+	}
+	payload, err := json.Marshal(wire.TurnAbortPayload{By: towire.Principal(by), Reason: "requested"})
+	if err != nil {
+		return domain.Turn{}, err
+	}
+	t, err := s.st.AbortTurn(ctx, id, s.now(), payload)
+	if errors.Is(err, store.ErrNotFound) {
+		return domain.Turn{}, refuse(wire.ErrNotFound, "no such turn")
+	}
+	return t, err
+}
+
 // sendRequestFrom reads the body of POST /api/v1/agents/{id}/turns
 // (wire.SendRequest): input a non-empty string, taken as it is; session
 // absent (current) or {"type": current|new|this}, this with an id; key
