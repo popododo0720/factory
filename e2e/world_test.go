@@ -302,13 +302,17 @@ func (w *world) stopServer(sig syscall.Signal) time.Duration {
 
 func (w *world) killServer() { w.stopServer(syscall.SIGKILL) }
 
-// A call has a deadline as a whole; a stream only until its answer starts,
-// so that one open for long is not cut. Without them a call to a server
-// that died would wait in the world's socket queue until the whole test
-// binary times out, and no dump would show why.
+// A call has a deadline as a whole; a stream only until its answer starts
+// (its dial, then its headers), so that one open for long is not cut.
+// Without them a call to a server that died would wait in the world's
+// socket queue until the whole test binary times out, and no dump would
+// show why.
 var (
 	calls   = &http.Client{Timeout: 15 * time.Second}
-	streams = &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 10 * time.Second}}
+	streams = &http.Client{Transport: &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}}
 )
 
 // client is one paired device.
@@ -368,7 +372,10 @@ func (c *client) raw(method, path string, body any) (int, []byte) {
 		c.w.t.Fatalf("%s %s: %v", method, path, err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(resp.Body) // a body cut off (the deadline) fails, whatever the status said
+	if err != nil {
+		c.w.t.Fatalf("%s %s: %d, reading the body: %v", method, path, resp.StatusCode, err)
+	}
 	return resp.StatusCode, b
 }
 

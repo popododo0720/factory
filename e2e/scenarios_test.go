@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -398,11 +399,12 @@ func TestE8PodToken(t *testing.T) {
 	req, _ := http.NewRequest("GET", "http://"+w.runnerPort+"/", nil)
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	resp, err := calls.Do(req)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("device token on the runner port: %v %v", resp, err)
+	if err != nil {
+		t.Fatalf("device token on the runner port: %v", err)
 	}
-	if resp != nil {
-		resp.Body.Close()
+	defer resp.Body.Close()
+	if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("device token on the runner port: %d, %v", resp.StatusCode, err)
 	}
 }
 
