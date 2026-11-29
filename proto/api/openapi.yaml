@@ -260,6 +260,32 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/turns/{id}/abort:
+    post:
+      operationId: abortTurn
+      summary: Ask a turn to end. Human only.
+      description: |
+        A queued turn ends aborted at once. A running turn is only marked:
+        its turn_abort record comes at once, and it stays running until it
+        ends, at worst when its pod run is ended after a grace period. Its
+        outcome is set by what ends it, not by the abort. Asking again, or
+        for a done turn, changes nothing. No body. Answers the turn as it
+        is now.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The turn, as it is now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Turn" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /api/v1/turns/{id}/stream:
     get:
       operationId: streamTurn
