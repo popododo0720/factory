@@ -268,10 +268,9 @@ paths:
         A queued turn ends aborted at once. A running turn is only marked:
         its turn_abort record comes at once, and it stays running until it
         ends, at worst when its pod run is ended after a grace period. Its
-        outcome is not decided by the abort but by whatever ends it first:
-        aborted if its runner stops it, completed or failed if it finished
-        first. Asking again, or for a done turn, changes nothing. No body.
-        Answers the turn as it is now.
+        outcome is set by what ends it, not by the abort. Asking again, or
+        for a done turn, changes nothing. No body. Answers the turn as it
+        is now.
       parameters:
         - name: id
           in: path

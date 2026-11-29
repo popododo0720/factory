@@ -14,7 +14,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -55,25 +54,21 @@ func TestMain(m *testing.M) {
 
 const config = `{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}`
 
-// world is one server with its database. Every start of factoryd binds
-// 127.0.0.1:0 and the world reads the ports it got from its "api on" and
-// "runner port on" lines: no port is picked here and closed before
-// factoryd binds it, which a parallel test could take in between.
-//
-// The runners keep one address across a restart: they dial the world's own
-// listener (runnerPort), open from start to cleanup, which forwards each
-// connection to the runner port of the server that is up, and closes it at
-// once, like a refused dial, while none is. Clients read api afresh.
+// world is one server with its database. It listens on both of the
+// server's ports itself, from start to cleanup, and hands the sockets to
+// each factoryd it starts (fd:3, fd:4): the addresses never change and are
+// never free, so nothing else can take them between a stop and a start,
+// and a runner or client never reaches another world's server. While no
+// server is up, a connection waits in the socket's queue.
 type world struct {
-	t            *testing.T
-	dir, db, cfg string
-	api          string // the server's api port, while it is up
-	runnerPort   string // the world's listener for the runner port
-	front        *front
-	server       *exec.Cmd
-	serverDone   chan struct{}
-	mu           sync.Mutex
-	log          bytes.Buffer
+	t               *testing.T
+	dir, db, cfg    string
+	api, runnerPort string
+	apiLn, runnerLn *net.TCPListener
+	server          *exec.Cmd
+	serverDone      chan struct{}
+	mu              sync.Mutex
+	log             bytes.Buffer
 }
 
 func start(t *testing.T) *world {
@@ -85,8 +80,8 @@ func start(t *testing.T) *world {
 	if err := os.WriteFile(w.cfg, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	w.front = newFront(t)
-	w.runnerPort = w.front.ln.Addr().String()
+	w.apiLn, w.api = listen(t)
+	w.runnerLn, w.runnerPort = listen(t)
 	t.Cleanup(func() { // before the first start: a start that fails is dumped too
 		w.killServer()
 		if t.Failed() {
@@ -100,29 +95,30 @@ func start(t *testing.T) *world {
 	return w
 }
 
-// front is the world's listener for the runner port. to is the runner
-// port of the server that is up, "" while none is.
-type front struct {
-	ln   net.Listener
-	dial func(addr string) (net.Conn, error) // net.Dial's; a test holds it
-	mu   sync.Mutex
-	to   string
-	// deaf: what the server sends on the connections is dropped, until
-	// cut. The runner hears nothing; the server thinks it was heard.
-	deaf  bool
-	conns map[net.Conn]bool
-}
-
-func newFront(t *testing.T) *front {
+func listen(t *testing.T) (*net.TCPListener, string) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &front{ln: ln, conns: map[net.Conn]bool{}, dial: func(addr string) (net.Conn, error) { return net.Dial("tcp", addr) }}
-	t.Cleanup(func() {
-		ln.Close()
-		f.cut()
-	})
+	t.Cleanup(func() { ln.Close() })
+	return ln.(*net.TCPListener), ln.Addr().String()
+}
+
+// front is a way to the runner port that can go deaf: what the server sends
+// on its connections is dropped, until cut. The runner hears nothing; the
+// server thinks it was heard.
+type front struct {
+	ln, to string
+	mu     sync.Mutex
+	deaf   bool
+	conns  map[net.Conn]bool
+}
+
+func (w *world) front() *front {
+	ln, addr := listen(w.t)
+	f := &front{ln: addr, to: w.runnerPort, conns: map[net.Conn]bool{}}
+	w.t.Cleanup(f.cut)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -133,16 +129,6 @@ func newFront(t *testing.T) *front {
 		}
 	}()
 	return f
-}
-
-// point sets where new connections go. It waits for a dial in flight, so
-// after point("") returns no connection is made to the old address: a stop
-// calls it before the server goes, and a port the stopped server freed is
-// never reached, whoever took it since.
-func (f *front) point(to string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.to = to
 }
 
 // deafen drops, from now until cut, what the server sends to the runners.
@@ -163,28 +149,23 @@ func (f *front) cut() {
 	f.deaf = false
 }
 
-// forward pipes c to the server's runner port until either side ends, then
-// closes both: a killed server closes its side, so the runner sees its
-// connection drop.
+// forward pipes c to the runner port until either side ends, then closes
+// both.
 func (f *front) forward(c net.Conn) {
 	defer c.Close()
-	f.mu.Lock() // held across the dial (point)
-	u, err := net.Conn(nil), error(nil)
-	if f.to == "" {
-		err = errors.New("no server")
-	} else if u, err = f.dial(f.to); err == nil {
-		f.conns[c], f.conns[u] = true, true
-	}
-	f.mu.Unlock()
+	u, err := net.DialTimeout("tcp", f.to, 5*time.Second)
 	if err != nil {
 		return
 	}
+	defer u.Close()
+	f.mu.Lock()
+	f.conns[c], f.conns[u] = true, true
+	f.mu.Unlock()
 	defer func() {
 		f.mu.Lock()
 		delete(f.conns, c)
 		delete(f.conns, u)
 		f.mu.Unlock()
-		u.Close()
 	}()
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(u, c); done <- struct{}{} }()
@@ -254,27 +235,33 @@ func (l logw) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// startServer starts factoryd and returns once both its ports listen: it
-// prints each address after its listen succeeds.
+// startServer starts factoryd on the world's sockets and returns once it
+// serves: it prints its runner port line after both are its own.
 func (w *world) startServer() {
 	w.t.Helper()
-	cmd := exec.Command(bin.factoryd, "serve", "--db", w.db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0",
+	var files []*os.File
+	for _, ln := range []*net.TCPListener{w.apiLn, w.runnerLn} {
+		f, err := ln.File() // a copy of the socket, for the child
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		defer f.Close()
+		files = append(files, f)
+	}
+	cmd := exec.Command(bin.factoryd, "serve", "--db", w.db, "--api-addr", "fd:3", "--runner-addr", "fd:4",
 		"--blob-dir", filepath.Join(w.dir, "blobs"), "--config", w.cfg)
+	cmd.ExtraFiles = files
 	cmd.Stdout = logw{w, "factoryd: "}
 	pr, pw := io.Pipe()
 	cmd.Stderr = pw
-	addrs := make(chan [2]string, 1)
+	up := make(chan struct{}, 1)
 	go func() {
-		var got [2]string
 		sc := bufio.NewScanner(pr)
 		for sc.Scan() {
 			line := sc.Text()
 			logw{w, "factoryd: "}.Write([]byte(line + "\n"))
-			if v, ok := strings.CutPrefix(line, "factoryd: api on "); ok {
-				got[0] = v
-			} else if v, ok := strings.CutPrefix(line, "factoryd: runner port on "); ok {
-				got[1] = v
-				addrs <- got
+			if strings.HasPrefix(line, "factoryd: runner port on ") {
+				up <- struct{}{}
 			}
 		}
 		io.Copy(io.Discard, pr)
@@ -283,20 +270,13 @@ func (w *world) startServer() {
 		w.t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() {
-		cmd.Wait()
-		w.front.point("") // a server that died by itself: its ports are free
-		pw.Close()
-		close(done)
-	}()
+	go func() { cmd.Wait(); pw.Close(); close(done) }()
 	w.server, w.serverDone = cmd, done
 	select {
-	case got := <-addrs:
-		w.api = got[0]
-		w.front.point(got[1])
+	case <-up:
 	case <-done:
 		w.server = nil
-		w.t.Fatal("the server exited before it listened (see the log)")
+		w.t.Fatal("the server exited before it served (see the log)")
 	case <-time.After(10 * time.Second):
 		w.t.Fatal("the server did not come up")
 	}
@@ -308,7 +288,6 @@ func (w *world) stopServer(sig syscall.Signal) time.Duration {
 		return 0
 	}
 	start := time.Now()
-	w.front.point("") // before it goes (point)
 	w.server.Process.Signal(sig)
 	select {
 	case <-w.serverDone:

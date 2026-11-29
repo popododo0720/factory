@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,7 +43,9 @@ commands:
       run the server: the HTTP API on --api-addr, the runner port (agent
       pods only, cluster-internal: the runners' WebSocket and their blob
       uploads, kept in DIR) on --runner-addr, and the control loop; FILE
-      holds the harnesses and limits (JSON, rendered by the chart)
+      holds the harnesses and limits (JSON, rendered by the chart). An
+      ADDR fd:N is a listening socket the server was started with, as file
+      descriptor N
   pair --db PATH [--public-url URL]
       print a one-time code (ten minutes) to pair a device
   pod-run --db PATH --agent ID
@@ -173,11 +177,11 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	if err != nil {
 		return fmt.Errorf("--blob-dir: %w", err)
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listen(addr)
 	if err != nil {
 		return err
 	}
-	rln, err := net.Listen("tcp", runnerAddr)
+	rln, err := listen(runnerAddr)
 	if err != nil {
 		ln.Close()
 		return err
@@ -245,4 +249,25 @@ func podAuth(svc *api.Service) gateway.PodAuth {
 		agent, run, err := svc.PodOf(ctx, bearer)
 		return gateway.Pod{Agent: agent, Run: run}, err
 	}
+}
+
+// listen listens on addr, a TCP address, or takes over the listening socket
+// it names, fd:N: the starter keeps the socket open across restarts, so the
+// address is never free for another process to take.
+func listen(addr string) (net.Listener, error) {
+	fd, ok := strings.CutPrefix(addr, "fd:")
+	if !ok {
+		return net.Listen("tcp", addr)
+	}
+	n, err := strconv.Atoi(fd)
+	if err != nil || n < 0 {
+		return nil, fmt.Errorf("%q: want fd:N, N a file descriptor", addr)
+	}
+	f := os.NewFile(uintptr(n), addr)
+	defer f.Close() // FileListener has its own copy
+	ln, err := net.FileListener(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", addr, err)
+	}
+	return ln, nil
 }

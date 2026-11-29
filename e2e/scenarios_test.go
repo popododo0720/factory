@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -312,6 +313,12 @@ func TestE6ServerRestart(t *testing.T) {
 	for state(t, f.next()).Type != "running" {
 	}
 	w.killServer()
+	for _, addr := range []string{w.api, w.runnerPort} { // still the world's (world)
+		if ln, err := net.Listen("tcp", addr); err == nil {
+			ln.Close()
+			t.Errorf("%s was free while the server was down", addr)
+		}
+	}
 	down := 3 * time.Second // FACTORY_E2E_DOWN=5m for the by-hand run of the design (inside LostAfter)
 	if d, err := time.ParseDuration(os.Getenv("FACTORY_E2E_DOWN")); err == nil {
 		down = d
@@ -450,11 +457,14 @@ func TestE11AbortNeverReceived(t *testing.T) {
 	w := start(t)
 	a := w.pair("laptop")
 	ag := a.spawn("lead")
-	r := w.runner(ag)
+	f := w.front()
+	r := w.podRun(ag)
+	r.setEnv("FACTORY_RUNNER_URL", "ws://"+f.ln)
+	r.start()
 	if first := a.waitDone(a.send(ag, "first", "").ID); first.State.Outcome != "completed" {
 		t.Fatalf("first %+v", first.State)
 	}
-	w.front.deafen()
+	f.deafen()
 	tu := a.send(ag, "secret input", "")
 	for deadline := time.Now().Add(10 * time.Second); a.turn(tu.ID).State.Type != wire.TurnRunning; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -463,7 +473,7 @@ func TestE11AbortNeverReceived(t *testing.T) {
 	}
 	asked := time.Now()
 	a.abort(tu.ID)
-	w.front.cut()
+	f.cut()
 	done := a.waitDone(tu.ID)
 	if done.State.Outcome != "aborted" || time.Since(asked) > 10*time.Second {
 		t.Errorf("%+v after %v", done.State, time.Since(asked))
