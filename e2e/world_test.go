@@ -3,8 +3,10 @@
 // Package e2e runs the step 2 scenarios end to end (Shared
 // factory-arch/factory/2026-11-26-runner/e2e.md): real processes (factoryd
 // serve, factoryd pod-run, factory-runner with the fake adapter), seen over
-// HTTP only. Like the CLI, it imports the standard library and proto/api
-// only: it uses what the documents promise, nothing else.
+// HTTP only. Like the CLI, its checks use the standard library and
+// proto/api only: what the documents promise, nothing else. The one
+// exception is the dump of a failed test, which reads the database
+// (internal/store) to show every record.
 package e2e
 
 import (
@@ -52,25 +54,25 @@ func TestMain(m *testing.M) {
 
 const config = `{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}`
 
-// world is one server with its database and fixed ports: a server killed and
-// started again has the same addresses, so its runners find it again.
+// world is one server with its database. Every start of factoryd binds
+// 127.0.0.1:0 and the world reads the ports it got from its "api on" and
+// "runner port on" lines: no port is picked here and closed before
+// factoryd binds it, which a parallel test could take in between.
 //
-// The first start lets factoryd pick its ports (127.0.0.1:0) and reads them
-// from its "api on"/"runner port on" lines. Picking a free port here and
-// handing it over would race: the port is free between the close and
-// factoryd's bind, and a parallel test's connection or server can take it,
-// so factoryd fails to bind and this world talks to another world's server.
-// For the same reason a stopped server's ports are held (accepted and
-// closed at once, like a refused dial) until it starts again.
+// The runners keep one address across a restart: they dial the world's own
+// listener (runnerPort), open from start to cleanup, which forwards each
+// connection to the runner port of the server that is up, and closes it at
+// once, like a refused dial, while none is. Clients read api afresh.
 type world struct {
-	t               *testing.T
-	dir, db, cfg    string
-	api, runnerPort string
-	server          *exec.Cmd
-	serverDone      chan struct{}
-	held            []net.Listener
-	mu              sync.Mutex
-	log             bytes.Buffer
+	t            *testing.T
+	dir, db, cfg string
+	api          string // the server's api port, while it is up
+	runnerPort   string // the world's listener for the runner port
+	front        *front
+	server       *exec.Cmd
+	serverDone   chan struct{}
+	mu           sync.Mutex
+	log          bytes.Buffer
 }
 
 func start(t *testing.T) *world {
@@ -82,10 +84,11 @@ func start(t *testing.T) *world {
 	if err := os.WriteFile(w.cfg, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	w.front = newFront(t)
+	w.runnerPort = w.front.ln.Addr().String()
 	w.startServer()
 	t.Cleanup(func() {
 		w.killServer()
-		w.release()
 		if t.Failed() {
 			w.mu.Lock()
 			t.Logf("log (factoryd, runners, adapters):\n%s", w.log.String())
@@ -96,32 +99,76 @@ func start(t *testing.T) *world {
 	return w
 }
 
-// hold keeps the stopped server's ports until it starts again.
-func (w *world) hold() {
-	for _, addr := range []string{w.api, w.runnerPort} {
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			w.t.Errorf("hold %s while the server is down: %v", addr, err)
-			continue
-		}
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				c.Close()
-			}
-		}()
-		w.held = append(w.held, ln)
-	}
+// front is the world's listener for the runner port. to is the runner
+// port of the server that is up, "" while none is.
+type front struct {
+	ln    net.Listener
+	mu    sync.Mutex
+	to    string
+	conns map[net.Conn]bool
 }
 
-func (w *world) release() {
-	for _, ln := range w.held {
-		ln.Close()
+func newFront(t *testing.T) *front {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	w.held = nil
+	f := &front{ln: ln, conns: map[net.Conn]bool{}}
+	t.Cleanup(func() {
+		ln.Close()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for c := range f.conns {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go f.forward(c)
+		}
+	}()
+	return f
+}
+
+func (f *front) point(to string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.to = to
+}
+
+// forward pipes c to the server's runner port until either side ends, then
+// closes both: a killed server closes its side, so the runner sees its
+// connection drop.
+func (f *front) forward(c net.Conn) {
+	defer c.Close()
+	f.mu.Lock()
+	to := f.to
+	f.mu.Unlock()
+	if to == "" {
+		return
+	}
+	u, err := net.Dial("tcp", to)
+	if err != nil {
+		return
+	}
+	defer u.Close()
+	f.mu.Lock()
+	f.conns[c], f.conns[u] = true, true
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.conns, c)
+		delete(f.conns, u)
+		f.mu.Unlock()
+	}()
+	done := make(chan struct{}, 2)
+	go func() { io.Copy(u, c); done <- struct{}{} }()
+	go func() { io.Copy(c, u); done <- struct{}{} }()
+	<-done
 }
 
 // records is every record in the database, in order: what each turn and
@@ -173,12 +220,8 @@ func (l logw) Write(p []byte) (int, error) {
 // prints each address after its listen succeeds.
 func (w *world) startServer() {
 	w.t.Helper()
-	api, runnerPort := w.api, w.runnerPort
-	if api == "" {
-		api, runnerPort = "127.0.0.1:0", "127.0.0.1:0"
-	}
-	w.release()
-	cmd := exec.Command(bin.factoryd, "serve", "--db", w.db, "--api-addr", api, "--runner-addr", runnerPort, "--blob-dir", filepath.Join(w.dir, "blobs"), "--config", w.cfg)
+	cmd := exec.Command(bin.factoryd, "serve", "--db", w.db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0",
+		"--blob-dir", filepath.Join(w.dir, "blobs"), "--config", w.cfg)
 	cmd.Stdout = logw{w, "factoryd: "}
 	pr, pw := io.Pipe()
 	cmd.Stderr = pw
@@ -206,11 +249,8 @@ func (w *world) startServer() {
 	w.server, w.serverDone = cmd, done
 	select {
 	case got := <-addrs:
-		if w.api == "" {
-			w.api, w.runnerPort = got[0], got[1]
-		} else if got != [2]string{w.api, w.runnerPort} {
-			w.t.Fatalf("the server came up on %v, not %s %s", got, w.api, w.runnerPort)
-		}
+		w.api = got[0]
+		w.front.point(got[1])
 	case <-done:
 		w.server = nil
 		w.t.Fatal("the server exited before it listened (see the log)")
@@ -234,9 +274,8 @@ func (w *world) stopServer(sig syscall.Signal) time.Duration {
 		w.t.Errorf("the server did not stop on %v", sig)
 	}
 	w.server = nil
-	took := time.Since(start)
-	w.hold()
-	return took
+	w.front.point("")
+	return time.Since(start)
 }
 
 func (w *world) killServer() { w.stopServer(syscall.SIGKILL) }
