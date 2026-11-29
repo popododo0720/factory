@@ -80,9 +80,9 @@ func (s *Service) Turn(ctx context.Context, by domain.Principal, id domain.TurnI
 }
 
 // Abort asks a turn to end, and returns it as it is now. Human only. A Queued
-// turn ends Aborted at once. A Running one stays Running until its runner
-// has stopped it (the control loop tells it; at worst its pod run ends after
-// a grace period). Asked again, or of a Done turn: nothing changes.
+// turn ends Aborted at once. A Running one is only marked; how it ends is
+// not Abort's to say (openapi.yaml, abortTurn; the control loop tells its
+// runner "stop"). Asked again, or of a Done turn: nothing changes.
 func (s *Service) Abort(ctx context.Context, by domain.Principal, id domain.TurnID) (domain.Turn, error) {
 	if err := humanOnly(by); err != nil {
 		return domain.Turn{}, err

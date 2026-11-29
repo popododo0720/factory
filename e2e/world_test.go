@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -86,8 +87,7 @@ func start(t *testing.T) *world {
 	}
 	w.front = newFront(t)
 	w.runnerPort = w.front.ln.Addr().String()
-	w.startServer()
-	t.Cleanup(func() {
+	t.Cleanup(func() { // before the first start: a start that fails is dumped too
 		w.killServer()
 		if t.Failed() {
 			w.mu.Lock()
@@ -96,15 +96,20 @@ func start(t *testing.T) *world {
 			t.Logf("records:\n%s", w.records())
 		}
 	})
+	w.startServer()
 	return w
 }
 
 // front is the world's listener for the runner port. to is the runner
 // port of the server that is up, "" while none is.
 type front struct {
-	ln    net.Listener
-	mu    sync.Mutex
-	to    string
+	ln   net.Listener
+	dial func(addr string) (net.Conn, error) // net.Dial's; a test holds it
+	mu   sync.Mutex
+	to   string
+	// deaf: what the server sends on the connections is dropped, until
+	// cut. The runner hears nothing; the server thinks it was heard.
+	deaf  bool
 	conns map[net.Conn]bool
 }
 
@@ -113,14 +118,10 @@ func newFront(t *testing.T) *front {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &front{ln: ln, conns: map[net.Conn]bool{}}
+	f := &front{ln: ln, conns: map[net.Conn]bool{}, dial: func(addr string) (net.Conn, error) { return net.Dial("tcp", addr) }}
 	t.Cleanup(func() {
 		ln.Close()
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		for c := range f.conns {
-			c.Close()
-		}
+		f.cut()
 	})
 	go func() {
 		for {
@@ -134,10 +135,32 @@ func newFront(t *testing.T) *front {
 	return f
 }
 
+// point sets where new connections go. It waits for a dial in flight, so
+// after point("") returns no connection is made to the old address: a stop
+// calls it before the server goes, and a port the stopped server freed is
+// never reached, whoever took it since.
 func (f *front) point(to string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.to = to
+}
+
+// deafen drops, from now until cut, what the server sends to the runners.
+func (f *front) deafen() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deaf = true
+}
+
+// cut closes every connection, both sides, as a network that dropped, and
+// ends deaf: the runners dial again and hear the server.
+func (f *front) cut() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for c := range f.conns {
+		c.Close()
+	}
+	f.deaf = false
 }
 
 // forward pipes c to the server's runner port until either side ends, then
@@ -145,30 +168,45 @@ func (f *front) point(to string) {
 // connection drop.
 func (f *front) forward(c net.Conn) {
 	defer c.Close()
-	f.mu.Lock()
-	to := f.to
-	f.mu.Unlock()
-	if to == "" {
-		return
+	f.mu.Lock() // held across the dial (point)
+	u, err := net.Conn(nil), error(nil)
+	if f.to == "" {
+		err = errors.New("no server")
+	} else if u, err = f.dial(f.to); err == nil {
+		f.conns[c], f.conns[u] = true, true
 	}
-	u, err := net.Dial("tcp", to)
+	f.mu.Unlock()
 	if err != nil {
 		return
 	}
-	defer u.Close()
-	f.mu.Lock()
-	f.conns[c], f.conns[u] = true, true
-	f.mu.Unlock()
 	defer func() {
 		f.mu.Lock()
 		delete(f.conns, c)
 		delete(f.conns, u)
 		f.mu.Unlock()
+		u.Close()
 	}()
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(u, c); done <- struct{}{} }()
-	go func() { io.Copy(c, u); done <- struct{}{} }()
+	go func() { io.Copy(toRunner{f, c}, u); done <- struct{}{} }()
 	<-done
+}
+
+// toRunner writes to the runner what the server sends, or drops it while
+// the front is deaf.
+type toRunner struct {
+	f *front
+	c net.Conn
+}
+
+func (w toRunner) Write(p []byte) (int, error) {
+	w.f.mu.Lock()
+	deaf := w.f.deaf
+	w.f.mu.Unlock()
+	if deaf {
+		return len(p), nil
+	}
+	return w.c.Write(p)
 }
 
 // records is every record in the database, in order: what each turn and
@@ -245,7 +283,12 @@ func (w *world) startServer() {
 		w.t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { cmd.Wait(); pw.Close(); close(done) }()
+	go func() {
+		cmd.Wait()
+		w.front.point("") // a server that died by itself: its ports are free
+		pw.Close()
+		close(done)
+	}()
 	w.server, w.serverDone = cmd, done
 	select {
 	case got := <-addrs:
@@ -265,6 +308,7 @@ func (w *world) stopServer(sig syscall.Signal) time.Duration {
 		return 0
 	}
 	start := time.Now()
+	w.front.point("") // before it goes (point)
 	w.server.Process.Signal(sig)
 	select {
 	case <-w.serverDone:
@@ -274,7 +318,6 @@ func (w *world) stopServer(sig syscall.Signal) time.Duration {
 		w.t.Errorf("the server did not stop on %v", sig)
 	}
 	w.server = nil
-	w.front.point("")
 	return time.Since(start)
 }
 

@@ -321,8 +321,9 @@ type TurnStatePayload struct {
 
 // TurnAbortPayload is the payload of turn_abort: someone asked a turn to
 // end. The record's agent and turn are the turn's. A Queued turn's
-// turn_state done follows in the same commit; a Running turn's follows when
-// its runner has stopped it.
+// turn_state done (aborted) follows in the same commit. A Running turn's
+// follows when it ends, with the outcome of whatever ended it first: the
+// abort does not decide it (openapi.yaml, abortTurn).
 type TurnAbortPayload struct {
 	By     Principal `json:"by"`
 	Reason string    `json:"reason"` // "requested"

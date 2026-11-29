@@ -258,17 +258,27 @@ func TestE5Resume(t *testing.T) {
 	if got, want := append(ids(head), ids(tail)...), ids(whole); !equal(got, want) {
 		t.Errorf("resumed %v, whole %v", got, want)
 	}
+	var after []int64 // what f saw after its first record, up to the turn's done
 	first := f.next()
-	f.close()
-	rest := b.follow("turn_state", itoa(first.ID))
 	for {
-		r := rest.next()
-		if r.ID <= first.ID {
-			t.Fatalf("follow repeated %d", r.ID)
-		}
+		r := f.next()
+		after = append(after, r.ID)
 		if state(t, r).Type == "done" {
 			break
 		}
+	}
+	f.close()
+	rest := b.follow("turn_state", itoa(first.ID))
+	var resumed []int64
+	for {
+		r := rest.next()
+		resumed = append(resumed, r.ID)
+		if state(t, r).Type == "done" {
+			break
+		}
+	}
+	if !equal(resumed, after) {
+		t.Errorf("follow resumed %v, want %v", resumed, after)
 	}
 }
 
@@ -430,11 +440,51 @@ func TestE10AbortRunning(t *testing.T) {
 	}
 }
 
-// E11: a turn aborted before any runner took it never reaches the adapter.
-// (A turn runs only when its runner is connected, so a Running turn the
-// runner never received cannot be made from outside; the runner's R2 tests
-// cover that case.)
-func TestE11AbortBeforeTheRunner(t *testing.T) {
+// E11: a Running turn its runner never received is aborted (R2): the
+// runner ends it itself, aborted, with one turn_end, without waiting for the
+// grace; the adapter never sees it. A turn runs only while its runner is
+// connected, so the runner is made deaf: what the server sends it is
+// dropped, the turn is told and lost; after the abort the connection is
+// cut, and the runner dials again and is told "stop".
+func TestE11AbortNeverReceived(t *testing.T) {
+	w := start(t)
+	a := w.pair("laptop")
+	ag := a.spawn("lead")
+	r := w.runner(ag)
+	if first := a.waitDone(a.send(ag, "first", "").ID); first.State.Outcome != "completed" {
+		t.Fatalf("first %+v", first.State)
+	}
+	w.front.deafen()
+	tu := a.send(ag, "secret input", "")
+	for deadline := time.Now().Add(10 * time.Second); a.turn(tu.ID).State.Type != wire.TurnRunning; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never running: %+v", a.turn(tu.ID).State)
+		}
+	}
+	asked := time.Now()
+	a.abort(tu.ID)
+	w.front.cut()
+	done := a.waitDone(tu.ID)
+	if done.State.Outcome != "aborted" || time.Since(asked) > 10*time.Second {
+		t.Errorf("%+v after %v", done.State, time.Since(asked))
+	}
+	recs := a.stream(tu.ID).all()
+	if got, want := types(recs), "turn_input turn_state turn_state turn_abort turn_end turn_state"; got != want {
+		t.Errorf("records %s, want %s (one turn_end, nothing from the adapter)", got, want)
+	}
+	if next := a.waitDone(a.send(ag, "next", "").ID); next.State.Outcome != "completed" || strings.Contains(finalText(next), "secret") {
+		t.Errorf("next %+v %q", next.State, finalText(next))
+	}
+	select {
+	case <-r.done:
+		t.Errorf("the runner exited (%d)", r.exit)
+	default:
+	}
+}
+
+// E11, Queued: a turn aborted before any runner connected never reaches
+// the adapter.
+func TestE11AbortQueued(t *testing.T) {
 	w := start(t)
 	a := w.pair("laptop")
 	ag := a.spawn("lead")
