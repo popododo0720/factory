@@ -22,7 +22,6 @@ import (
 	"github.com/popododo0720/factory/internal/api"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/store"
-	"github.com/popododo0720/factory/internal/towire"
 	"github.com/popododo0720/factory/proto/adapter"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -267,16 +266,12 @@ func TestAuditRefusals(t *testing.T) {
 	}
 }
 
-// fakeAPI answers /api/v1/agents with agents, /api/v1/agents/<id> with the
-// agent of that id in it or fakeGone (else not_found), and /api/v1/records with the
-// pages in turn; a page "" is a 502 from a proxy. It notes what it was
-// asked: "list" for the list of agents, the agent of each GET /records.
-func fakeAPI(t *testing.T, agents string, asked *[]string, pages ...string) string {
-	var l wire.AgentList
-	json.Unmarshal([]byte(agents), &l)
-	var gone wire.Agent
-	json.Unmarshal([]byte(fakeGone), &gone)
-	l.Agents = append(l.Agents, gone)
+// fakeAPI answers GET /api/v1/agents?name= with one last page of the live
+// agents of that name, /api/v1/agents/<id> with the agent of that id, live
+// or fakeGone (else not_found), and /api/v1/records with the pages in turn;
+// a page "" is a 502 from a proxy. It notes what it was asked: "name=<n>"
+// for a page of agents, the agent of each GET /records.
+func fakeAPI(t *testing.T, agents []string, asked *[]string, pages ...string) string {
 	n := 0
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -285,12 +280,23 @@ func fakeAPI(t *testing.T, agents string, asked *[]string, pages ...string) stri
 		case path.Clean(r.URL.Path) != r.URL.Path: // as a Go proxy does
 			http.Redirect(w, r, path.Clean(r.URL.Path), http.StatusTemporaryRedirect)
 		case r.URL.Path == "/api/v1/agents":
-			*asked = append(*asked, "list")
-			io.WriteString(w, agents)
+			name := r.URL.Query().Get("name")
+			*asked = append(*asked, "name="+name)
+			var named []string
+			for _, a := range agents {
+				var x wire.Agent
+				json.Unmarshal([]byte(a), &x)
+				if x.Name == name {
+					named = append(named, a)
+				}
+			}
+			io.WriteString(w, lastPage(name, named...))
 		case one:
-			for _, a := range l.Agents {
-				if a.ID == id && id != fakeStale {
-					json.NewEncoder(w).Encode(a)
+			for _, a := range append(slices.Clone(agents), fakeGone) {
+				var x wire.Agent
+				json.Unmarshal([]byte(a), &x)
+				if x.ID == id {
+					io.WriteString(w, a)
 					return
 				}
 			}
@@ -323,20 +329,18 @@ func fakeAgent(id, name, deleted string) string {
 }
 
 var (
-	fakeAgents = `{"agents":[` + fakeAgent("ag_1", "twin", "") + `,` + fakeAgent("ag_2", "twin", "") + `,` + fakeAgent("ag_3", "solo", "") + `,` +
-		fakeAgent("ag_5", "late", "") + `,` + fakeAgent("ag_6", "ag_5", "") + `,` + fakeAgent("ag_7", ".", "") + `]}`
-	// fakeStale is an agent in the list whose GET /agents/{id} is a 404 (an
-	// older read); another agent has its id as a name.
-	fakeStale = "ag_5"
-	// fakeGone is a deleted agent: GET /agents/ag_4 has it, the list does not.
+	// The live agents. No agent has the id ag_5; ag_6 has it as a name.
+	fakeAgents = []string{fakeAgent("ag_1", "twin", ""), fakeAgent("ag_2", "twin", ""), fakeAgent("ag_3", "solo", ""),
+		fakeAgent("ag_6", "ag_5", ""), fakeAgent("ag_7", ".", "")}
+	// fakeGone is a deleted agent: GET /agents/ag_4 has it, ?name= does not.
 	fakeGone = fakeAgent("ag_4", "gone", `,"deleted_at":"2026-11-30T01:00:00Z"`)
 )
 
 // A server's answer that would read on forever, skip records or is out of
 // order is not the API's: 4, nothing printed, never a loop. A page lost
 // midway: what came stands, and stderr gives the command that goes on, with
-// the agent's id. A name two agents have: 1 and their ids. An agent named
-// by its id is found without the list of agents, a deleted one with it.
+// the agent's id. A name two agents have: 1 and their ids. An id is read
+// by id only (a deleted agent's too), never as a name; a name by ?name=.
 func TestAuditAgainstBadAnswers(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -345,7 +349,7 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 		code   int
 		stdout string
 		stderr string
-		asked  string // what the server was asked, when it matters
+		asked  string // what the server was asked, when it matters; "-" nothing
 	}{
 		{"stuck", []string{`{"records":[],"next":0,"end":false}`}, nil, exitNoAnswer, "", "not the API's answer", ""},
 		{"backwards", []string{`{"records":[` + rec(2) + `,` + rec(1) + `],"next":2,"end":true}`}, nil, exitNoAnswer, "", "not the API's answer", ""},
@@ -364,13 +368,13 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 		{"subtree, a server record", []string{`{"records":[` + rec(1) + `],"next":1,"end":true}`}, []string{"solo", "--subtree"}, exitNoAnswer, "", "not the API's answer", ""},
 		{"types, records left out", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":5,"end":true}`}, []string{"--types", "x"}, exitOK, "1  ", "", ""},
 		{"subtree, a record below", []string{`{"records":[` + recBy(1, "ag_9") + `],"next":1,"end":true}`}, []string{"solo", "--subtree"}, exitOK, "1  ", "", ""},
-		{"an id the single GET has not seen yet", []string{`{"records":[],"next":0,"end":true}`}, []string{"ag_5"}, exitOK, "", "", "list records?agent=ag_5"},
-		{"the name .", []string{`{"records":[],"next":0,"end":true}`}, []string{"."}, exitOK, "", "", "list records?agent=ag_7"},
+		{"an id no agent has, another's name", nil, []string{"ag_5"}, exitNo, "", `"ag_5" was read as an id`, "-"},
+		{"the name .", []string{`{"records":[],"next":0,"end":true}`}, []string{"."}, exitOK, "", "", "name=. records?agent=ag_7"},
 		{"by an id", []string{`{"records":[],"next":0,"end":true}`}, []string{"ag_3"}, exitOK, "", "", "records?agent=ag_3"},
-		{"by a deleted agent's id", []string{`{"records":[],"next":0,"end":true}`}, []string{"ag_4"}, exitOK, "", "", "list records?agent=ag_4"},
-		{"by a name", []string{`{"records":[],"next":0,"end":true}`}, []string{"solo"}, exitOK, "", "", "list records?agent=ag_3"},
-		{"a name two agents have", nil, []string{"twin"}, exitNo, "", "2 agents are named \"twin\": ag_1, ag_2; use an id", ""},
-		{"no such agent", nil, []string{"nope"}, exitNo, "", "factory: not_found: no such agent", ""},
+		{"by a deleted agent's id", []string{`{"records":[],"next":0,"end":true}`}, []string{"ag_4"}, exitOK, "", "", "records?agent=ag_4"},
+		{"by a name", []string{`{"records":[],"next":0,"end":true}`}, []string{"solo"}, exitOK, "", "", "name=solo records?agent=ag_3"},
+		{"a name two agents have", nil, []string{"twin"}, exitNo, "", "2 agents are named \"twin\": ag_1, ag_2; use an id", "name=twin"},
+		{"no such agent", nil, []string{"nope"}, exitNo, "", `factory: not_found: no live agent is named "nope"`, "name=nope"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var asked []string
@@ -379,7 +383,7 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 			if code != c.code || !strings.HasPrefix(out, c.stdout) || (c.stdout == "" && out != "") || !strings.Contains(errs, c.stderr) {
 				t.Errorf("exit %d, want %d; stdout %q; stderr %q, want %q", code, c.code, out, errs, c.stderr)
 			}
-			if got := strings.Join(asked, " "); c.asked != "" && got != c.asked {
+			if got := strings.Join(asked, " "); c.asked != "" && got != strings.TrimPrefix(c.asked, "-") {
 				t.Errorf("asked %q, want %q", got, c.asked)
 			}
 		})
@@ -467,73 +471,25 @@ func TestAuditTakesOnlyWholeRecords(t *testing.T) {
 	}
 }
 
-// Review #64 r1 and r2: the largest record, a context_change between two
-// context lines of adapter.MaxLineBytes, each with one tool of a name all
-// "<", made as the store makes it (DiffContext, json.Marshal: every "<" is
-// \u003c), is read, and so is the record after it, in both modes. That it
-// is the largest, within api.MaxRecordBytes, is the gateway's
-// TestTheLargestRecordFitsMaxRecordBytes.
+// Review #64 r1 and r2, rationale 4-6: the largest record the server
+// writes (an adapter line of adapter.MaxLineBytes all U+2028, which JSON
+// writes as six bytes for three: near api.MaxRecordBytes) is read, and so is
+// the record after it, in both modes. That it is the largest, within
+// MaxRecordBytes, is the gateway's TestTheLargestRecordFitsMaxRecordBytes.
 func TestAuditReadsTheLargestRecord(t *testing.T) {
 	w := newAuditWorld(t)
-	line := func(name string) []byte {
-		l := `{"type":"context","model":"m1","system_prompt":"","tools":[{"name":"` + name + strings.Repeat("<", adapter.MaxLineBytes-256) + `"}]}`
-		if len(l) > adapter.MaxLineBytes {
-			t.Fatalf("a line of %d bytes", len(l))
-		}
-		return []byte(l)
-	}
-	c := domain.DiffContext(line("a"), line("b"))
-	if c == nil {
-		t.Fatal("no context_change")
-	}
-	big, err := json.Marshal(towire.ContextChange(*c))
-	if err != nil || len(big) < 6*2*(adapter.MaxLineBytes-256) {
-		t.Fatalf("a payload of %d bytes: %v", len(big), err)
-	}
-	w.insert(t, 1, "", "", "derived", wire.RecordContextChange, string(big))
+	head := `{"type":"tool_end","turn_id":"tu_1","call_id":"c1","result":"`
+	big := head + strings.Repeat("\u2028", (adapter.MaxLineBytes-len(head)-2)/3) + `"}`
+	w.insert(t, 1, "", "", "server", "huge", big)
 	w.insert(t, 1, "", "", "server", "after_huge", `{}`)
-	out, _ := w.audit(t, exitOK, "--types", "context_change,after_huge")
-	if got := strings.Join(col(lines(out), 5), " "); got != "context_change after_huge" {
+	out, _ := w.audit(t, exitOK, "--types", "huge,after_huge")
+	if got := strings.Join(col(lines(out), 5), " "); got != "huge after_huge" {
 		t.Errorf("audit: %s", got)
 	}
-	js, _ := w.audit(t, exitOK, "--types", "context_change,after_huge", "--json")
+	js, _ := w.audit(t, exitOK, "--types", "huge,after_huge", "--json")
 	ls := strings.Split(strings.TrimSuffix(js, "\n"), "\n")
-	var r wire.ContextChangePayload
-	if len(ls) != 2 || json.Unmarshal([]byte(ls[0]), &struct {
-		Payload *wire.ContextChangePayload `json:"payload"`
-	}{&r}) != nil || len(r.ToolsAdded) != 1 || len(r.ToolsRemoved) != 1 || !strings.Contains(ls[1], `"after_huge"`) {
-		t.Errorf("--json: %d lines", len(ls))
-	}
-}
-
-// Review #64 r1: an agent named by its id is found however long the list
-// of agents is; by its name too, up to maxAgentList.
-func TestAuditWithALongListOfAgents(t *testing.T) {
-	w := newAuditWorld(t)
-	instr := strings.Repeat("<", 62000)
-	var id string
-	for i := range 48 {
-		body := fmt.Sprintf(`{"name":"a%d","harness":"pi","model":"m1","instructions":%q,"lifetime":{"type":"standing","pod":"on_demand"}}`, i, instr)
-		var a wire.Agent
-		w.call(t, "POST", "/api/v1/agents", body, &a)
-		id = a.ID
-	}
-	var l wire.AgentList
-	req, _ := http.NewRequest("GET", w.url+"/api/v1/agents", nil)
-	req.Header.Set("Authorization", "Bearer "+w.tok)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if json.Unmarshal(raw, &l) != nil || len(raw) <= maxAnswer {
-		t.Fatalf("the list is %d bytes, want over %d", len(raw), maxAnswer)
-	}
-	for _, ref := range []string{id, "a47"} {
-		if out, _ := w.audit(t, exitOK, ref); !strings.Contains(out, "  "+id+"  -  agent_created") {
-			t.Errorf("audit %s:\n%s", ref, out)
-		}
+	if len(ls) != 2 || len(ls[0]) < wire.MaxRecordBytes-2<<20 || !strings.Contains(ls[1], `"after_huge"`) {
+		t.Errorf("--json: %d lines, the first %d bytes, want near %d", len(ls), len(ls[0]), wire.MaxRecordBytes)
 	}
 }
 
@@ -547,5 +503,54 @@ func TestRecordLine(t *testing.T) {
 	r.Payload = json.RawMessage(`not json`)
 	if got := recordLine(r); !bytes.HasSuffix([]byte(got), []byte("agent_changed")) {
 		t.Errorf("a payload that does not decode: %q", got)
+	}
+}
+
+// Review #66 follow-up: a context_change the server bounded says what it
+// left out: the names it counts instead of listing, a model too long to
+// repeat.
+func TestRecordLineOfABoundedContextChange(t *testing.T) {
+	r := wire.Record{ID: 9, Source: "derived", At: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC), Type: wire.RecordContextChange}
+	for payload, want := range map[string]string{
+		`{"system_prompt_changed":false,"tools_added":["a"],"tools_added_omitted":3,"tools_removed_omitted":2,"model_omitted":true}`: "model changed (names not shown), tools +a (+3 more) (−2 more)",
+		`{"system_prompt_changed":true,"tools_removed":["b"],"tools_removed_omitted":1}`:                                             "system prompt changed, tools −b (−1 more)",
+		`{"system_prompt_changed":false,"model_from":"m1","model_to":"m2","context_from":3,"context_to":8}`:                          "model m1 → m2",
+	} {
+		r.Payload = json.RawMessage(payload)
+		if got := recordLine(r); !strings.HasSuffix(got, "  context_change  "+want) {
+			t.Errorf("%s:\n%q, want it to end %q", payload, got, want)
+		}
+	}
+}
+
+// Review #66 follow-up (#65 r1): a payload is passed as stored, one with a
+// key twice or half a surrogate pair too: audit prints it, in both modes,
+// and reads on to the next page. Through the real server, and a page at a
+// time.
+func TestAuditPassesAPayloadAsStored(t *testing.T) {
+	odd := []string{`{"a":1,"a":2}`, `{"t":"\ud800"}`}
+	w := newAuditWorld(t)
+	for _, p := range odd {
+		w.insert(t, 1, "", "", "server", "odd", p)
+	}
+	w.insert(t, 1, "", "", "server", "after_odd", `{}`)
+	js, _ := w.audit(t, exitOK, "--types", "odd,after_odd", "--json")
+	ls := strings.Split(strings.TrimSuffix(js, "\n"), "\n")
+	if len(ls) != 3 || !strings.Contains(ls[0], odd[0]) || !strings.Contains(ls[1], odd[1]) || !strings.Contains(ls[2], `"after_odd"`) {
+		t.Errorf("--json:\n%s", js)
+	}
+	out, _ := w.audit(t, exitOK, "--types", "odd,after_odd")
+	if got := strings.Join(col(lines(out), 5), " "); got != "odd odd after_odd" {
+		t.Errorf("audit: %s", got)
+	}
+	recOf := func(id int, payload string) string {
+		return fmt.Sprintf(`{"id":%d,"source":"server","at":"2026-11-30T00:00:00Z","type":"x","payload":%s}`, id, payload)
+	}
+	pages := []string{`{"records":[` + recOf(1, odd[0]) + `,` + recOf(2, odd[1]) + `],"next":2,"end":false}`, `{"records":[` + rec(3) + `],"next":3,"end":true}`}
+	for _, mode := range [][]string{nil, {"--json"}} {
+		code, out, errs := cli(t, connected(t, fakeAPI(t, fakeAgents, new([]string), pages...)), append([]string{"audit"}, mode...)...)
+		if code != exitOK || strings.Count(out, "\n") != 3 {
+			t.Errorf("%v: exit %d\n%s%s", mode, code, out, errs)
+		}
 	}
 }

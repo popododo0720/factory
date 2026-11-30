@@ -186,7 +186,7 @@ func setTurnState(ctx context.Context, tx *sql.Tx, t domain.Turn, to domain.Turn
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("store: turn %s of %s: %d rows, %v", t.ID, t.Agent, n, err)
 	}
-	payload, err := json.Marshal(wire.TurnStatePayload{State: st})
+	payload, err := towire.JSON(wire.TurnStatePayload{State: st})
 	if err != nil {
 		return err
 	}

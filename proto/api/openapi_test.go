@@ -1,8 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -69,5 +71,73 @@ func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 	}
 	if !slices.Equal(enum, ErrorCodes()) {
 		t.Errorf("ErrorCode enum %v, ErrorCodes() %v", enum, ErrorCodes())
+	}
+}
+
+// Review #67 r1: the Error schema says, as JSON Schema, which field always
+// comes with a code (allOf of if code is X then required Y), and a body
+// without it does not validate. This reads those rules from openapi.yaml
+// (its one layout) and holds bodies to them with the property bounds the
+// schema gives (minLength, minimum); a real JSON Schema validator gave the
+// same answers (PR text).
+func TestErrorSchemaSaysWhatComesWithACode(t *testing.T) {
+	block := schemaBlocks(t)["Error"]
+	ifThen := regexp.MustCompile(`^- if: \{ properties: \{ code: \{ const: (\w+) \} \}, required: \[code\] \}$`)
+	then := regexp.MustCompile(`^then: \{ required: \[(\w+)\] \}$`)
+	with := map[ErrorCode]string{}
+	for i, l := range block {
+		if m := ifThen.FindStringSubmatch(strings.TrimSpace(l)); m != nil && i+1 < len(block) {
+			n := then.FindStringSubmatch(strings.TrimSpace(block[i+1]))
+			if n == nil {
+				t.Fatalf("no then after %q", l)
+			}
+			with[ErrorCode(m[1])] = n[1]
+		}
+	}
+	if want := map[ErrorCode]string{ErrRefused: "reason", ErrPairingLocked: "retry_after_s"}; !reflect.DeepEqual(with, want) {
+		t.Fatalf("the schema has %v, want %v", with, want)
+	}
+	valid := func(e map[string]any) bool {
+		for _, k := range []string{"code", "message"} {
+			if _, ok := e[k]; !ok {
+				return false
+			}
+		}
+		if f, ok := with[ErrorCode(e["code"].(string))]; ok {
+			if _, there := e[f]; !there {
+				return false
+			}
+		}
+		if r, ok := e["reason"].(string); ok && r == "" { // minLength: 1
+			return false
+		}
+		if n, ok := e["retry_after_s"].(float64); ok && n < 1 { // minimum: 1
+			return false
+		}
+		return true
+	}
+	for body, want := range map[string]bool{
+		`{"code":"refused","reason":"name_taken","message":"x"}`:     true,
+		`{"code":"refused","message":"no"}`:                          false,
+		`{"code":"refused","reason":"","message":"no"}`:              false,
+		`{"code":"pairing_locked","message":"x","retry_after_s":30}`: true,
+		`{"code":"pairing_locked","message":"x"}`:                    false,
+		`{"code":"pairing_locked","message":"x","retry_after_s":0}`:  false,
+		`{"code":"brand_new","message":"a code this version lacks"}`: true,
+		`{"code":"not_found","message":"x"}`:                         true,
+	} {
+		var e map[string]any
+		if err := json.Unmarshal([]byte(body), &e); err != nil {
+			t.Fatal(err)
+		}
+		if got := valid(e); got != want {
+			t.Errorf("%s: valid %v, want %v", body, got, want)
+		}
+	}
+	// What the server sends keeps to it: every refused names a reason.
+	for _, l := range block {
+		if strings.Contains(l, "reason:") && !strings.Contains(l, "minLength: 1") {
+			t.Errorf("reason without minLength 1: %s", l)
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -305,7 +306,7 @@ func insertAgent(ctx context.Context, tx *sql.Tx, a domain.Agent) error {
 	if !storable(a.CreatedAt) || a.DeletedAt != nil {
 		return errors.New("store: a new agent needs a creation time and no deletion")
 	}
-	refs, err := json.Marshal(append([]string{}, a.Grants.SecretRefs...))
+	refs, err := towire.JSON(append([]string{}, a.Grants.SecretRefs...))
 	if err != nil {
 		return err
 	}
@@ -332,9 +333,71 @@ func (s *Store) Agent(ctx context.Context, id domain.AgentID) (domain.Agent, err
 	return a, err
 }
 
-// Agents returns the live agents, oldest first (created_at, then id).
-func (s *Store) Agents(ctx context.Context) ([]domain.Agent, error) {
-	return scanAgents(s.db.QueryContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE deleted_at IS NULL ORDER BY created_at, id`))
+// AgentPage asks for one page of the live agents, oldest first (created_at,
+// then id).
+type AgentPage struct {
+	After domain.AgentID // "" = from the first; else after that agent, a deleted one too
+	Name  string         // "" = any; else exactly that name
+	Limit int            // the most agents in the page, 1 and up
+	// Fits is asked of each agent before it is put in the page: false ends
+	// the page before it, unless the page is empty (an agent alone is a
+	// page). nil = every agent fits.
+	Fits func(domain.Agent) bool
+}
+
+// agentPageQuery is Agents' read: by name (?), after (?, ?), limit (?).
+// Migration 8's indexes serve each of its four shapes: a page reads its
+// rows in order from the cursor and stops, it does not sort all live agents
+// (TestAgentPagesUseAnIndex).
+func agentPageQuery(byName, after bool) string {
+	q := `SELECT ` + agentColumns + ` FROM agents WHERE deleted_at IS NULL`
+	if byName {
+		q += ` AND name = ?`
+	}
+	if after {
+		q += ` AND (created_at, id) > (?, ?)`
+	}
+	return q + ` ORDER BY created_at, id LIMIT ?`
+}
+
+// Agents returns a page of the live agents, and end: no live agent after
+// the page passed p when it was read. A page goes on from After by
+// (created_at, id), which a row never changes, so a reader that pages until
+// end sees every agent live all along once, also when After's agent was
+// deleted in between. ErrNotFound for an After that is no agent's id.
+func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, end bool, err error) {
+	args := []any{}
+	if p.Name != "" {
+		args = append(args, p.Name)
+	}
+	if p.After != "" {
+		var at int64
+		err := s.db.QueryRowContext(ctx, `SELECT created_at FROM agents WHERE id = ?`, string(p.After)).Scan(&at)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, ErrNotFound
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		args = append(args, at, string(p.After))
+	}
+	q := agentPageQuery(p.Name != "", p.After != "")
+	rows, err := s.db.QueryContext(ctx, q, append(args, p.Limit+1)...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(page) == p.Limit || (p.Fits != nil && !p.Fits(a) && len(page) > 0) {
+			return page, false, nil
+		}
+		page = append(page, a)
+	}
+	return page, true, rows.Err()
 }
 
 // AgentSet is root and, when below, every live agent under it, with the
@@ -542,7 +605,7 @@ func (s *Store) startPodRun(ctx context.Context, agent domain.AgentID, run domai
 		return "", ErrRunLive
 	default:
 		old = domain.PodRunID(live)
-		stopped, err := json.Marshal(wire.PodStoppedPayload{PodRun: live, Reason: replace})
+		stopped, err := towire.JSON(wire.PodStoppedPayload{PodRun: live, Reason: replace})
 		if err != nil {
 			return "", err
 		}

@@ -55,7 +55,7 @@ type Store interface {
 
 	Spawn(ctx context.Context, now time.Time, on domain.AgentID,
 		decide func(domain.World) (domain.SpawnDecision, json.RawMessage, error)) (domain.SpawnDecision, error)
-	Agents(ctx context.Context) ([]domain.Agent, error)
+	Agents(ctx context.Context, p store.AgentPage) ([]domain.Agent, bool, error)
 	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
 	AgentSet(ctx context.Context, root domain.AgentID, below bool) (store.AgentSet, error)
 	UpdateAgent(ctx context.Context, now time.Time, id domain.AgentID,
@@ -72,6 +72,7 @@ type Store interface {
 	AbortTurn(ctx context.Context, turn domain.TurnID, now time.Time, payload json.RawMessage) (domain.Turn, error)
 
 	EventsAfter(ctx context.Context, afterID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
+	EventsBefore(ctx context.Context, beforeID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
 	LastEventID(ctx context.Context) (int64, error)
 }
 
@@ -229,7 +230,7 @@ func (s *Service) Pair(ctx context.Context, code, deviceName string) (domain.Dev
 			by := towire.Principal(domain.UserPrincipal(issuedBy))
 			p.By = &by
 		}
-		return json.Marshal(p)
+		return towire.JSON(p)
 	})
 	if errors.Is(err, store.ErrCodeInvalid) {
 		return domain.Device{}, "", s.wrongCode()
@@ -265,7 +266,7 @@ func (s *Service) RevokeDevice(ctx context.Context, by domain.Principal, id doma
 	if _, err := human(by); err != nil {
 		return err
 	}
-	payload, err := json.Marshal(wire.DeviceRevokedPayload{Device: string(id), By: towire.Principal(by)})
+	payload, err := towire.JSON(wire.DeviceRevokedPayload{Device: string(id), By: towire.Principal(by)})
 	if err != nil {
 		return err
 	}

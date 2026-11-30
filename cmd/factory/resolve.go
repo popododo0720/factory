@@ -11,75 +11,139 @@ import (
 	"github.com/popododo0720/factory/proto/api"
 )
 
-// resolveAgent turns what the user typed into an agent: an id of a live
-// agent, else the one live agent with that name, else GET /agents/{ref} (a
-// deleted agent's id). No match, or a name several agents have, is an error
-// that lists the ids to use instead.
+// resolveAgent turns what the user typed into an agent. What starts with
+// api.AgentIDPrefix and has more after it (isID) is an id and only an id:
+// GET /agents/{ref}, whose answer must be that id, live or deleted (a write
+// then refuses a deleted one). A 404, stale or not, never falls through to
+// an agent that has the id as its name (review #63 split r1, r2): the error
+// says the text was read as an id. An agent whose name looks like an id is
+// named by its id.
 //
-// The id is asked first, on its own (GET /agents/{ref}), so an id works
-// whatever the size of the list; only a name reads the list. An answer for
-// another id than ref is not the API's.
+// Anything else is a name: GET /agents?name=, the one live agent with it,
+// never the whole list. No match, or a name several agents have, is an
+// error; several lists the ids to use instead.
 func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error) {
-	var byID api.Agent
-	err := refusal(api.ErrNotFound, "no such agent")
-	if ref != "." && ref != ".." { // no id; a path would lose them (a proxy cleans it)
-		err = cl.call(ctx, "GET", "/api/v1/agents/"+url.PathEscape(ref), nil, http.StatusOK, &byID,
-			func() bool { return validAgent(byID) && byID.ID == ref })
+	if isID(ref) {
+		var a api.Agent
+		err := cl.call(ctx, "GET", "/api/v1/agents/"+url.PathEscape(ref), nil, http.StatusOK, &a,
+			func() bool { return validAgent(a) && a.ID == ref })
+		if ae := (*apiError)(nil); errors.As(err, &ae) && ae.Body.Code == api.ErrNotFound {
+			err = fmt.Errorf("%w\nfactory: %q was read as an id (it starts with %s); an agent with a name like that is named by its id (agent ls)", err, ref, api.AgentIDPrefix)
+		}
+		return a, err
 	}
-	var ae *apiError
+	named, err := listAgents(ctx, cl, ref)
 	switch {
-	case err == nil && byID.DeletedAt == nil:
-		return byID, nil
-	case err != nil && !(errors.As(err, &ae) && ae.Body.Code == api.ErrNotFound):
+	case err != nil:
 		return api.Agent{}, err
-	}
-	l, lerr := listAgents(ctx, cl)
-	if lerr != nil {
-		return api.Agent{}, lerr
-	}
-	var named []api.Agent
-	for _, a := range l.Agents {
-		if a.ID == ref { // the list is newer than a 404 before it: an id still comes first
-			return a, nil
-		}
-		if a.Name == ref {
-			named = append(named, a)
-		}
-	}
-	switch len(named) {
-	case 1:
+	case len(named) == 0:
+		return api.Agent{}, refusal(api.ErrNotFound, fmt.Sprintf("no live agent is named %q", ref))
+	case len(named) == 1:
 		return named[0], nil
-	case 0:
-		return byID, err // a deleted agent, or not_found
 	}
-	ids := make([]string, len(named))
-	for i, a := range named {
-		ids[i] = a.ID
-	}
-	return api.Agent{}, fmt.Errorf("%d agents are named %q: %s; use an id", len(named), ref, strings.Join(ids, ", "))
+	return api.Agent{}, fmt.Errorf("%d agents are named %q: %s; use an id", len(named), ref, ids(named))
 }
 
-// maxAgentList bounds GET /agents, which has no paging yet (E3b adds it):
-// the list JSON of all live agents is at most 256 MiB. In agents that is
-// under 700 with the longest instructions JSON escapes the most (65,000
-// bytes, each up to 6 in JSON), more with shorter ones. A var for a test.
-var maxAgentList = 256 << 20
-
-// listAgents reads every live agent. Over maxAgentList it ends with 4 and
-// says what still works: an id, which never needs the list.
-func listAgents(ctx context.Context, cl *client) (api.AgentList, error) {
-	var l api.AgentList
-	err := cl.callUpTo(ctx, maxAgentList, "GET", "/api/v1/agents", nil, http.StatusOK, &l, func() bool { return validAgentList(l) })
-	if errors.Is(err, errTooBig) {
-		return l, fmt.Errorf("%w\nfactory: the agent list is over what this CLI reads (%d MiB); running it again will not help.\n"+
-			"factory: name agents by id: agent create prints it, and every agent's is in its agent_created record (GET /api/v1/records?types=agent_created)", err, maxAgentList>>20)
+func ids(as []api.Agent) string {
+	s := make([]string, len(as))
+	for i, a := range as {
+		s[i] = a.ID
 	}
-	return l, err
+	return strings.Join(s, ", ")
 }
 
+// listAgents reads every live agent ("" = any name), page by page.
+func listAgents(ctx context.Context, cl *client, name string) ([]api.Agent, error) {
+	var all []api.Agent
+	err := agentPages(ctx, cl, name, func(a api.Agent) error {
+		all = append(all, a)
+		return nil
+	})
+	return all, err
+}
+
+// agentPages reads GET /agents (name: only that name; "" = any) until end,
+// and gives each agent to each as its page comes. A page is the API's
+// answer only when it matches what was asked: the after and the name sent,
+// empty pages too (review #71 r1, r2: a later page passed off as the first,
+// or a page of another filter, would hide a second agent of a name), whole, live agents of that name, next the last one's id (the after
+// sent when empty), more to come only after a page with agents, the agents
+// in the list's order ((created_at, id) only grows, across pages too), and
+// no id twice in the whole read (an id again with a later created_at).
+func agentPages(ctx context.Context, cl *client, name string, each func(api.Agent) error) error {
+	var last *api.Agent
+	seen := map[string]bool{}
+	q := url.Values{}
+	if name != "" {
+		q.Set("name", name)
+	}
+	for {
+		path := "/api/v1/agents"
+		if len(q) > 0 {
+			path += "?" + q.Encode()
+		}
+		var l api.AgentList
+		after := q.Get("after")
+		err := cl.call(ctx, "GET", path, nil, http.StatusOK, &l, func() bool {
+			next := after
+			if len(l.Agents) > 0 {
+				next = l.Agents[len(l.Agents)-1].ID
+			}
+			return validAgentList(l) && l.After == after && l.Name == name && l.Next == next && (l.End || len(l.Agents) > 0) &&
+				inOrder(last, l.Agents, name) && unseen(seen, l.Agents)
+		})
+		if err != nil {
+			return err
+		}
+		for _, a := range l.Agents {
+			if err := each(a); err != nil {
+				return err
+			}
+		}
+		if l.End {
+			return nil
+		}
+		last = &l.Agents[len(l.Agents)-1]
+		q.Set("after", l.Next)
+	}
+}
+
+// unseen: no agent of as is in seen, nor twice in as; it adds them.
+func unseen(seen map[string]bool, as []api.Agent) bool {
+	for _, a := range as {
+		if seen[a.ID] {
+			return false
+		}
+		seen[a.ID] = true
+	}
+	return true
+}
+
+// inOrder: each agent after the one before it (last: the previous page's,
+// nil for none) by (created_at, id), and of that name when name is not "".
+func inOrder(last *api.Agent, as []api.Agent, name string) bool {
+	for i := range as {
+		a := &as[i]
+		if (name != "" && a.Name != name) || (last != nil && !(last.CreatedAt.Before(a.CreatedAt) ||
+			(last.CreatedAt.Equal(a.CreatedAt) && last.ID < a.ID))) {
+			return false
+		}
+		last = a
+	}
+	return true
+}
+
+// validAgent: whole, and its ids are ids (api.AgentIDPrefix): an id that
+// is not would be read as a name when the user types it back (review #63
+// split r3).
 func validAgent(a api.Agent) bool {
-	return a.ID != "" && a.Name != "" && a.Harness != "" && a.Model != "" && a.Lifetime.Type != "" && !a.CreatedAt.IsZero() &&
-		(a.Parent == nil || *a.Parent != "") && (a.DeletedAt == nil || !a.DeletedAt.IsZero())
+	return isID(a.ID) && a.Name != "" && a.Harness != "" && a.Model != "" && a.Lifetime.Type != "" && !a.CreatedAt.IsZero() &&
+		(a.Parent == nil || isID(*a.Parent)) && (a.DeletedAt == nil || !a.DeletedAt.IsZero())
+}
+
+// isID: what resolveAgent takes for an id and only an id.
+func isID(s string) bool {
+	return strings.HasPrefix(s, api.AgentIDPrefix) && len(s) > len(api.AgentIDPrefix)
 }
 
 // validAgentList: every agent whole and live (the list has no deleted ones).

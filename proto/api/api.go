@@ -97,12 +97,28 @@ type DeviceList struct {
 // ---- Agents ------------------------------------------------------------------------
 //
 //	POST  /api/v1/agents        SpawnRequest -> Agent (201)   the human only, for now
-//	GET   /api/v1/agents        AgentList                     live agents, oldest first
+//	GET   /api/v1/agents        AgentList                     live agents, oldest first, a page at a time
 //	GET   /api/v1/agents/{id}   Agent                         a deleted one too
 //	PATCH /api/v1/agents/{id}   AgentPatch -> Agent (200)     the human only, for now
 //
 // A refusal by the creation rules is 409 refused, with reason one of the
 // RefuseReason values of internal/domain (name_taken, depth_limit, ...).
+//
+// The list comes a page at a time, as records do:
+//
+//	GET /api/v1/agents?after=ag_…&limit=N&name=…   -> AgentList
+//
+//	after  the agents after that one; absent = from the first. Any agent's
+//	       id, a deleted one's too (it may be deleted while you read); the
+//	       id of no agent is 400 invalid.
+//	limit  1 to 500; absent = 100. A page also ends before the agent that
+//	       would bring the answer over 1 MiB.
+//	name   only the agents of exactly that name (several parents may each
+//	       have one). A name an agent may have (SpawnRequest's name: UTF-8,
+//	       1 to 64 characters, ...); another is 400 invalid.
+//
+// No parameter is the first page, not every agent. An agent live all
+// through a read until End is in it once.
 //
 // A PATCH is one commit: the agent and its agent_changed record. It touches
 // no turn: none is stopped, started again or put back in the queue. The
@@ -184,6 +200,11 @@ type AgentConfig struct {
 	Spawn        SpawnPolicy `json:"spawn"`
 }
 
+// AgentIDPrefix starts every agent id the server makes.
+// A client tells an id from a name by it (cmd/factory resolveAgent): an
+// agent whose name starts with it is named there by its id.
+const AgentIDPrefix = "ag_"
+
 // Agent answers POST /agents and GET /agents/{id}, and is each item of GET
 // /agents: the config, flat, and its times. Its state (status, children,
 // current turn) is added to this same object with turns.
@@ -201,9 +222,22 @@ type Agent struct {
 	DeletedAt    *time.Time  `json:"deleted_at,omitempty"`
 }
 
-// AgentList answers GET /api/v1/agents: the live agents, oldest first.
+// AgentList answers GET /api/v1/agents: a page of the live agents, oldest
+// first (created, then id).
 type AgentList struct {
-	Agents []Agent `json:"agents"`
+	Agents []Agent `json:"agents"` // [] for none
+	// After is the after this page was read from, as asked ("" for the
+	// first page): a reader takes a page only for the cursor it sent.
+	After string `json:"after"`
+	// Name is the name filter this page was read with, as asked ("" for
+	// none): an empty page has no agent to tell it by.
+	Name string `json:"name"`
+	// Next is the after of the next page: the last agent's id, or the
+	// after asked when the page is empty ("" for none).
+	Next string `json:"next"`
+	// End is true when no live agent came after this page when it was
+	// read. A reader that wants all of them asks again until End.
+	End bool `json:"end"`
 }
 
 // SpawnRequest is the body of POST /api/v1/agents, and the request as asked
@@ -338,12 +372,13 @@ type Record struct {
 // far below this, so a reader that takes MaxRecordBytes + 1 MiB per answer
 // reads every page.
 //
-// It is a promise of the server, not something a client works out: the
-// largest record is a context_change, with the tool names of two context
-// lines, and the server's JSON writes a byte of them as up to six ("<" is
-// \u003c). The gateway's TestTheLargestRecordFitsMaxRecordBytes makes one and
-// holds it to this. The value may go down in a later version, never up.
-const MaxRecordBytes = 192 << 20
+// It is a promise of the server, not something a client works out. The
+// largest record is an adapter line (proto/adapter MaxLineBytes) of U+2028,
+// which JSON writes as six bytes for three; the server's JSON does not
+// escape for HTML, and a context_change carries a bounded summary. The
+// gateway's TestTheLargestRecordFitsMaxRecordBytes holds the server to it.
+// The value may go down in a later version, never up.
+const MaxRecordBytes = 33 << 20
 
 // Reading records back, with an end, where /follow has none:
 //
@@ -358,23 +393,35 @@ const MaxRecordBytes = 192 << 20
 //	          false is the same as absent.
 //	types     as /follow: up to 32 record types, comma separated.
 //	after     read the records with an id above it; absent = from the first.
+//	before    read the records with an id below it, NEWEST FIRST; 0 = from
+//	          the newest. Not together with after (400 invalid). Same limit,
+//	          same 1 MiB, same bounded span of ids as after. Records added
+//	          later have higher ids and do not come this way: /follow has
+//	          them, or a new read from before=0. A server older than
+//	          before ignores it: a client reading down stops on a page
+//	          whose ids do not go down below its before, whose next is not
+//	          from 1 to below its before, or whose end is not next == 1.
 //	limit     1 to 500; absent = 100. A page also ends before the record
 //	          that would bring its payloads over 1 MiB; a record larger than
 //	          that is a page alone.
 //
-// Records come oldest first. With agent, a page looks at no record newer
+// Records come oldest first, unless before is given. With agent, a page looks at no record newer
 // than the agents it read: an agent made below during the read has its
 // records come on reading again from next.
 
 // RecordPage answers GET /api/v1/records.
 type RecordPage struct {
-	Records []Record `json:"records"` // in id order; [] for none
+	Records []Record `json:"records"` // in id order (with before: highest id first); [] for none
 	// Next is the id to pass as after for the next page. It may move on
 	// while Records is empty: a read with types or agent looks at a bounded
 	// span of ids each time.
+	//
+	// With before: the id to pass as before for the next, older page. It is
+	// never below 1: 0 would mean "from the newest" again.
 	Next int64 `json:"next"`
 	// End is true once every record that existed when this read began has
 	// been looked at. A reader that wants "all of it" asks again until End.
+	// With before: no id below Next is left to look at (Next is 1).
 	End bool `json:"end"`
 }
 
@@ -466,12 +513,30 @@ type Change struct {
 // change or not at all; a tool whose description or parameters change under
 // the same name shows as none; and a conversation's first turn has nothing
 // to compare with.
+//
+// It is a line to read, not a copy: the server lists tool names up to a
+// size it chooses and counts the rest (tools_added_omitted,
+// tools_removed_omitted), and leaves out model names it finds too long
+// (model_omitted). Whether anything changed is decided on the whole
+// difference, so a record may list nothing and only count. Where an
+// omitted field is present, the line is partial; the two "context" records
+// have all of it.
 type ContextChangePayload struct {
 	SystemPromptChanged bool     `json:"system_prompt_changed"`
 	ToolsAdded          []string `json:"tools_added,omitempty"`   // names, sorted
 	ToolsRemoved        []string `json:"tools_removed,omitempty"` // names, sorted
 	ModelFrom           string   `json:"model_from,omitempty"`    // both absent when the model is the same
 	ModelTo             string   `json:"model_to,omitempty"`
+	// What this record leaves out; the two "context" records have all of it.
+	ToolsAddedOmitted   int  `json:"tools_added_omitted,omitempty"`   // added names not in tools_added
+	ToolsRemovedOmitted int  `json:"tools_removed_omitted,omitempty"` // removed names not in tools_removed
+	ModelOmitted        bool `json:"model_omitted,omitempty"`         // the model changed; its names are too long to repeat here
+	// The two "context" records compared, by id: ContextTo is the one this
+	// record follows, ContextFrom the one before it in the same
+	// conversation (it may be of the same turn). Absent in a record from
+	// before they were written. Read one with GET /records?after=<id-1>&limit=1.
+	ContextFrom int64 `json:"context_from,omitempty"`
+	ContextTo   int64 `json:"context_to,omitempty"`
 }
 
 // SpawnRefusedPayload is the payload of spawn_refused: a request the creation
@@ -530,8 +595,9 @@ type ErrorResponse struct {
 }
 
 // Error: code is closed (ErrorCode). message is English, for logs; a client
-// shows its own text per code. reason is set with ErrRefused (a refuse reason,
-// or "one_task_target" for a Send to a disposable agent); retry_after_s with
+// shows its own text per code. reason is set with ErrRefused, always and
+// never empty (a refuse reason, or "agent_deleted", "one_task_target",
+// "key_reused" for a Send); retry_after_s with
 // ErrPairingLocked: the time left, rounded UP to whole seconds, so it is
 // always at least 1 and never omitted.
 type Error struct {

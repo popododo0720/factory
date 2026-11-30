@@ -25,7 +25,7 @@ func Object(data []byte) (map[string]json.RawMessage, error) {
 	if !utf8.Valid(data) {
 		return nil, errors.New("not valid UTF-8")
 	}
-	if err := surrogates(data); err != nil {
+	if err := Surrogates(data); err != nil {
 		return nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -103,10 +103,12 @@ func noDuplicateKeys(v json.RawMessage) error {
 	return walk()
 }
 
-// surrogates refuses a \uD800-\uDFFF escape that is not a high one followed
+// Surrogates refuses a \uD800-\uDFFF escape that is not a high one followed
 // at once by a low one: encoding/json would decode it as U+FFFD. Strings are
 // found by their quotes; data that is not JSON is the decoder's to refuse.
-func surrogates(data []byte) error {
+// Exported for a reader that checks only some strings of a value (the CLI:
+// not the adapter's own lines a record carries as they came).
+func Surrogates(data []byte) error {
 	bad := errors.New("a string holds half of a surrogate pair")
 	in := false
 	for i := 0; i < len(data); i++ {

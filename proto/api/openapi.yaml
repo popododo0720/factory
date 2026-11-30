@@ -168,13 +168,42 @@ paths:
         "503": { $ref: "#/components/responses/Error" }
     get:
       operationId: listAgents
-      summary: The live agents, oldest first. Human only.
+      summary: The live agents, oldest first (created, then id), a page at a time, with an end. Human only.
+      description: |
+        Read pages with after = the last page's next until end is true; an
+        agent live all through that read is in it once. No parameter is the
+        first page, not every agent. Unknown parameters are ignored.
+
+        This answer had no pages before E3b, which changed it with no new
+        version: nothing was released and the only client is this
+        repository's CLI (Shared agent-update-cli rationale 4-5). Update the
+        server and the CLI together. A CLI from before reads the first page
+        only: it misses agents in ls, and an agent named twice with the
+        other one on a later page looks named once, so a command by that
+        name acts on the one on the first page.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: The agents after that one. Absent = from the first. Any agent's id, a deleted one's too; the id of no agent is 400 invalid.
+          schema: { type: string, minLength: 1 }
+        - name: limit
+          in: query
+          required: false
+          description: Agents in a page, 1 to 500; absent = 100. A page also ends before the agent that would bring the answer over 1 MiB.
+          schema: { type: string, pattern: '^[1-9][0-9]*$' }
+        - name: name
+          in: query
+          required: false
+          description: Only the agents of exactly that name (several parents may each have one). A name an agent may have (SpawnRequest name, UTF-8); another is 400 invalid.
+          schema: { type: string, minLength: 1, maxLength: 64 }
       responses:
         "200":
-          description: The agents.
+          description: A page of agents.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AgentList" }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
@@ -412,7 +441,7 @@ paths:
   /api/v1/records:
     get:
       operationId: records
-      summary: Records read back, oldest first, a page at a time, with an end. Human only.
+      summary: Records read back, oldest first (newest first with before), a page at a time, with an end. Human only.
       description: |
         Read pages with after = the last page's next until end is true; then
         every record that existed when that read began has been looked at.
@@ -423,6 +452,15 @@ paths:
         skipped; an agent made below the one asked for during the read has
         its records come on reading again from next. Unknown parameters are
         ignored.
+
+        Newest first: before=0, then before = the last page's next, until
+        end is true (next is then 1). The same limit, 1 MiB and span of ids
+        as after; a page may be empty with end false. Records added since
+        have higher ids and do not come this way: /follow has them, or a
+        new read from before=0. A server older than before ignores it and
+        reads oldest first, so a client reading down checks every page:
+        ids going down and below its before, next at least 1 and below its
+        before, and end exactly when next is 1. Otherwise it stops.
       parameters:
         - name: agent
           in: query
@@ -443,6 +481,11 @@ paths:
           in: query
           required: false
           description: Read the records with an id above it. Absent = from the first.
+          schema: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        - name: before
+          in: query
+          required: false
+          description: Read the records with an id below it, newest first (also within a page); 0 = from the newest. Not with after (400 invalid). Then next is the before of the next, older page, and never below 1.
           schema: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
         - name: limit
           in: query
@@ -584,17 +627,22 @@ components:
         pod: { type: string, enum: [always, on_demand] }
     AgentList:
       type: object
-      required: [agents]
+      required: [agents, after, name, next, end]
       properties:
         agents:
           type: array
+          description: Oldest first; [] for none.
           items: { $ref: "#/components/schemas/Agent" }
+        after: { type: string, description: 'The after this page was read from, as asked ("" for the first page).' }
+        name: { type: string, description: 'The name filter this page was read with, as asked ("" for none).' }
+        next: { type: string, description: 'The after of the next page: the last agent''s id, or the after asked when agents is empty ("" for none).' }
+        end: { type: boolean, description: 'No live agent came after this page when it was read.' }
     Agent:
       type: object
       required: [id, name, harness, model, instructions, lifetime, grants, spawn, created_at]
       description: The agent's state (status, children, current turn) is added to this object later.
       properties:
-        id: { type: string, description: '"ag_…"' }
+        id: { type: string, description: 'Starts with "ag_" (proto/api AgentIDPrefix).' }
         parent: { type: string, description: Absent for a root. }
         name: { type: string }
         harness: { type: string }
@@ -712,7 +760,7 @@ components:
         id: { type: integer, minimum: 1 }
         agent: { type: string, description: Absent for a server-level record. }
         turn: { type: string, description: Absent for a record of no turn. }
-        source: { type: string, enum: [server, adapter, derived], description: 'derived: context_change, computed by the server from two adapter context records of one conversation (ContextChangePayload in api.go).' }
+        source: { type: string, enum: [server, adapter, derived], description: 'derived: context_change, computed by the server from two adapter context records of one conversation (ContextChangePayload in api.go: tool and model names up to a size the server chooses, the rest counted or marked omitted; context_from and context_to are the ids of the two context records compared).' }
         pod_run: { type: string, description: With source adapter. }
         seq: { type: integer, minimum: 1, description: With source adapter. }
         at: { type: string, format: date-time }
@@ -724,10 +772,10 @@ components:
       properties:
         records:
           type: array
-          description: In id order; [] for none.
+          description: In id order (with before, highest id first); [] for none.
           items: { $ref: "#/components/schemas/Record" }
-        next: { type: integer, minimum: 0, description: 'The after of the next page. It may move on while records is empty.' }
-        end: { type: boolean, description: 'Every record that existed when this read began has been looked at.' }
+        next: { type: integer, minimum: 0, description: 'The after of the next page (with before, the before of the next, older page, never below 1). It may move on while records is empty.' }
+        end: { type: boolean, description: 'Every record that existed when this read began has been looked at (with before, no id below next is left: next is 1).' }
     ErrorResponse:
       type: object
       required: [error]
@@ -744,11 +792,18 @@ components:
             server may send a code this client does not know, and the
             response must still decode (see "Reading failures").
         message: { type: string, description: English, for logs. }
-        reason: { type: string, description: 'With refused: why (for POST /agents, a creation rule such as name_taken; for a send, agent_deleted, one_task_target or key_reused).' }
+        reason: { type: string, minLength: 1, description: 'With refused, always: why (for POST /agents, a creation rule such as name_taken; for a send, agent_deleted, one_task_target or key_reused).' }
         retry_after_s:
           type: integer
           minimum: 1
           description: With pairing_locked, always; the time left rounded up to whole seconds.
+      # The fields that always come with a code (proto/api Error). A code
+      # this version does not know needs neither.
+      allOf:
+        - if: { properties: { code: { const: refused } }, required: [code] }
+          then: { required: [reason] }
+        - if: { properties: { code: { const: pairing_locked } }, required: [code] }
+          then: { required: [retry_after_s] }
     ErrorCode:
       type: string
       description: The codes this version sends. Only ever added to; Error.code is a plain string so that a new one still decodes.

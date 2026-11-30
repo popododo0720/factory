@@ -284,7 +284,12 @@ if on change; then
 	check change-context-first-none eq "$(must "$fv" record "$t1" context_change | grep -c .)" 0
 	cc2=$(must "$fv" record "$t2" context_change)
 	check change-context-one eq "$(grep -c . <<<"$cc2")" 1
-	check change-context-payload eq "$(jq -c .payload <<<"$cc2")" '{"system_prompt_changed":true,"model_from":"m2","model_to":"m3"}'
+	check change-context-payload eq "$(jq -c '.payload | del(.context_from, .context_to)' <<<"$cc2")" '{"system_prompt_changed":true,"model_from":"m2","model_to":"m3"}'
+	check change-context-to eq "$(jq -r .payload.context_to <<<"$cc2")" "$(jq -r .id <<<"$c2")"
+	check change-context-from eq "$(jq -r .payload.context_from <<<"$cc2")" "$(jq -r .id <<<"$c1")"
+	for id in $(jq -r '.payload | "\(.context_from) \(.context_to)"' <<<"$cc2"); do
+		check "change-context-by-id $id" eq "$(must "$fv" call GET "/api/v1/records?after=$((id - 1))&limit=1" | jq -r '.records[0] | "\(.id) \(.type)"')" "$id context"
+	done
 	check change-context-derived eq "$(jq -r '.source + " " + .turn + " " + .at' <<<"$cc2")" "derived $t2 $(jq -r .at <<<"$c2")"
 	check change-context-right-after eq "$(jq -r .id <<<"$cc2")" "$(($(jq -r .id <<<"$c2") + 1))"
 	"$fv" runner "$ag" -step-wait 5s >/dev/null
@@ -301,7 +306,9 @@ if on change; then
 	check change-running-next-completed has "$(must "$fv" wait "$t4" 30)" '"outcome":"completed"'
 	check change-running-next-model eq "$(must "$fv" record "$t4" context | jq -r .payload.model)" m4
 	check change-context-same-none eq "$(must "$fv" record "$t3" context_change | grep -c .)" 0
-	check change-context-model eq "$(must "$fv" record "$t4" context_change | jq -c .payload)" '{"system_prompt_changed":false,"model_from":"m3","model_to":"m4"}'
+	cc4=$(must "$fv" record "$t4" context_change)
+	check change-context-model eq "$(jq -c '.payload | del(.context_from, .context_to)' <<<"$cc4")" '{"system_prompt_changed":false,"model_from":"m3","model_to":"m4"}'
+	check change-context-from-last eq "$(jq -r .payload.context_from <<<"$cc4")" "$(jq -r .id <<<"$c3")"
 	check change-running-no-server-bug lacks "$(must "$fv" log "runner-$ag")" 'server bug'
 	out=$("$fv" call PATCH "/api/v1/agents/$ag" '{"name":"x"}' 2>&1)
 	check change-refuse-name has "$out" 'HTTP 400'
@@ -350,6 +357,21 @@ if on records; then
 	check records-refusals-no-agent has "$("$fv" call GET '/api/v1/records?agent=ag_nope' 2>&1)" 'HTTP 404'
 	check records-refusals-limit has "$("$fv" call GET '/api/v1/records?limit=501' 2>&1)" 'HTTP 400'
 	check records-refusals-subtree has "$("$fv" call GET '/api/v1/records?subtree=true' 2>&1)" 'HTTP 400'
+	# down QUERY: every id read with before=next from 0 until end (E1b)
+	down() {
+		local before=0 p
+		while :; do
+			p=$("$fv" call GET "/api/v1/records?$1&before=$before" 2>/dev/null) || return 1
+			jq -r '.records[].id' <<<"$p"
+			before=$(jq .next <<<"$p")
+			[ "$before" -ge 1 ] || return 1
+			[ "$(jq .end <<<"$p")" = true ] && return 0
+		done
+	}
+	check records-before-all eq "$(must down limit=10)" "$(sort -rn <<<"$ids")"
+	check records-before-subtree eq "$(must down "agent=$lead&subtree=true&limit=3")" "$(jq -r '.records[].id' <<<"$tree" | sort -rn)"
+	check records-before-with-after has "$("$fv" call GET '/api/v1/records?before=5&after=1' 2>&1)" 'HTTP 400'
+	check records-before-none eq "$(must "$fv" call GET '/api/v1/records?before=1' | jq -c .)" '{"records":[],"next":1,"end":true}'
 	# More than one span (4096 ids) of records nothing matches, from another
 	# connection, as another process would.
 	python3 -c '
@@ -361,6 +383,10 @@ with db:
 	empty=$(must "$fv" call GET "/api/v1/records?types=nope&after=$last")
 	check records-empty-page eq "$(jq -c '[.records, .next - '"$last"', .end]' <<<"$empty")" '[[],4096,false]'
 	check records-empty-page-then-end eq "$(must "$fv" call GET "/api/v1/records?types=nope&after=$(jq .next <<<"$empty")" | jq -c '[.records, .end]')" '[[],true]'
+	top=$(must "$fv" call GET '/api/v1/records?before=0&limit=1' | jq '.records[0].id')
+	empty=$(must "$fv" call GET "/api/v1/records?types=nope&before=0")
+	check records-before-empty-page eq "$(jq -c '[.records, '"$top"' - .next, .end]' <<<"$empty")" '[[],4095,false]'
+	check records-before-empty-page-then-end eq "$(must "$fv" call GET "/api/v1/records?types=nope&before=$(jq .next <<<"$empty")" | jq -c .)" '{"records":[],"next":1,"end":true}'
 fi
 
 if on guards; then
@@ -684,6 +710,48 @@ if on cli; then
 	check cli-plain-http-2 eq "$?" 2
 	"$fv" cli laptop device pair --code x >/dev/null 2>&1
 	check cli-code-on-command-line-refused eq "$?" 1
+	# agent create | ls | set (E3)
+	out=$(must "$fv" cli laptop agent create cli-lead --harness pi --model m1 --instructions 'be brief')
+	check cli-agent-create has "$(head -n 1 <<<"$out")" '^ag_[^ ]* cli-lead$'
+	must "$fv" cli laptop agent create cli-kid --parent cli-lead >/dev/null
+	must "$fv" cli laptop agent create cli-other --harness pi --model m1 >/dev/null
+	ls=$(must "$fv" cli laptop agent ls)
+	check cli-agent-ls-tree eq "$(awk 'NR == 1 { c = index($0, "NAME") } / cli-kid / { print substr($0, c, 9) }' <<<"$ls")" '  cli-kid'
+	check cli-agent-set has "$(must "$fv" cli laptop agent set cli-lead --model m2)" '^model m2$'
+	agentjs() { must "$fv" cli laptop agent ls --json | jq -r --arg n "$1" "select(.name == \$n) | $2"; }
+	check cli-agent-set-server eq "$(agentjs cli-lead .model)" m2
+	"$fv" cli laptop agent set cli-lead >/dev/null 2>&1
+	check cli-agent-set-no-flag-2 eq "$?" 2
+	printf 'be long\nand kind\n' >"$FV_DIR/tmp/instr.md"
+	must "$fv" cli laptop agent set cli-lead --instructions "@$FV_DIR/tmp/instr.md" >/dev/null
+	check cli-agent-set-file eq "$(agentjs cli-lead .instructions)" "$(cat "$FV_DIR/tmp/instr.md")"
+	must "$fv" cli laptop agent create cli-kid --parent cli-other >/dev/null
+	"$fv" cli laptop agent set cli-kid --model m3 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-agent-two-named-1 eq "$rc" 1
+	check cli-agent-two-named-ids eq "$(grep -o 'ag_[A-Za-z0-9_-]*' "$FV_DIR/tmp/cli.err" | sort | tr '\n' ' ')" "$(agentjs cli-kid .id | sort | tr '\n' ' ')"
+	"$fv" cli laptop agent set cli-nope --model m3 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-agent-unknown-1 eq "$rc" 1
+	check cli-agent-unknown-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	# An id the server does not know never reaches the agent that has it as
+	# its name (review #63 split r2).
+	must "$fv" cli laptop agent create ag_nope --harness pi --model m1 >/dev/null
+	"$fv" cli laptop agent set ag_nope --model m3 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-agent-id-only-1 eq "$rc" 1
+	check cli-agent-id-only-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	check cli-agent-id-only-hint has "$(cat "$FV_DIR/tmp/cli.err")" 'was read as an id'
+	# E3b: GET /agents comes a page at a time, to the end; ls --json is an
+	# Agent a line (rationale 4-5).
+	p1=$("$fv" call GET '/api/v1/agents?limit=1' 2>/dev/null)
+	check cli-agent-page-one eq "$(jq -r '[(.agents|length), .after, .name, (.next == .agents[0].id), .end] | @tsv' <<<"$p1")" "$(printf '1\t\t\ttrue\tfalse')"
+	p2=$("$fv" call GET "/api/v1/agents?limit=1&after=$(jq -r .next <<<"$p1")" 2>/dev/null)
+	check cli-agent-page-goes-on eq "$(jq -r '.agents[0].id != null and .after == $a' --arg a "$(jq -r .next <<<"$p1")" <<<"$p2")" true
+	check cli-agent-page-after-unknown has "$("$fv" call GET '/api/v1/agents?after=ag_nope' 2>&1)" 'HTTP 400'
+	check cli-agent-page-name-not-utf8 has "$("$fv" call GET '/api/v1/agents?name=x%FF' 2>&1)" 'HTTP 400'
+	check cli-agent-ls-json-lines eq "$(must "$fv" cli laptop agent ls --json | jq -s 'length')" "$(must "$fv" cli laptop agent ls | tail -n +2 | wc -l | tr -d ' ')"
+	check cli-agent-id-only-untouched eq "$(agentjs ag_nope .model)" m1
 	# audit: E16 through the CLI (a changed instruction, a turn in the same
 	# conversation), then read to the end on a live server.
 	ag=$("$fv" spawn auditee)

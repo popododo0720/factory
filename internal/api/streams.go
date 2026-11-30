@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -81,16 +80,21 @@ func (s *Service) Wake() {
 // end on its own. Safe to call more than once.
 func (s *Service) CloseStreams() { s.feed.close() }
 
-// RecordQuery asks for the records after After that the caller may see.
+// RecordQuery asks for the records after After that the caller may see,
+// or, with Back, those below Before (0: from the newest), newest first
+// (GET /records?before=, rationale 4-8).
 type RecordQuery struct {
 	After  int64
+	Before int64
+	Back   bool
 	Turn   domain.TurnID   // "" = of every agent (Follow); set = that turn's (Stream)
 	Agents *store.AgentSet // nil = any; else its agents', up to its AsOf (Service.AgentSet)
 	Types  []string        // empty = all
 }
 
 // Records is one page: up to limit records after q.After that pass
-// domain.CanSeeRecord, in id order, and next, where to read on. The one read
+// domain.CanSeeRecord, in id order (with q.Back: below q.Before, newest
+// first), and next, where to read on. The one read
 // rule of Stream, Follow and GET /records. The human only for now, who may
 // see every record, so the World it is checked against is empty; an agent's
 // read brings the tree.
@@ -98,7 +102,11 @@ func (s *Service) Records(ctx context.Context, by domain.Principal, q RecordQuer
 	if err := humanOnly(by); err != nil {
 		return nil, 0, err
 	}
-	evs, next, err := s.st.EventsAfter(ctx, q.After, store.EventFilter{Turn: q.Turn, Agents: q.Agents, Types: q.Types}, limit)
+	read, from := s.st.EventsAfter, q.After
+	if q.Back {
+		read, from = s.st.EventsBefore, q.Before
+	}
+	evs, next, err := read(ctx, from, store.EventFilter{Turn: q.Turn, Agents: q.Agents, Types: q.Types}, limit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -296,10 +304,10 @@ func afterFunc(ctx context.Context, f func()) (stop func()) {
 	}
 }
 
-// sseRecord is one record as an SSE event. json.Marshal writes no line
+// sseRecord is one record as an SSE event. towire.JSON writes no line
 // break (a RawMessage is compacted), so data is one line.
 func sseRecord(e domain.Event) string {
-	b, err := json.Marshal(towire.Record(e))
+	b, err := towire.JSON(towire.Record(e))
 	if err != nil { // a payload that is no JSON: the store refuses those
 		b = []byte(`{}`)
 	}

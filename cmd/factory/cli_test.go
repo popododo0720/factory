@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/store"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -60,18 +62,22 @@ func cliCtx(ctx context.Context, p *testProc, args ...string) (int, string, stri
 type server struct {
 	url string
 	svc *api.Service
+	db  string // the SQLite file
 }
 
 func newServer(t *testing.T) *server {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "f.db"))
+	db := filepath.Join(t.TempDir(), "f.db")
+	st, err := store.Open(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := api.New(st, api.Rules{}, nil, nil)
+	rules := api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true},
+		Limits: domain.Limits{MaxDepth: 3, MaxChildren: 5, MaxRunningPods: 2, MaxAlwaysOnPods: 1}}
+	svc := api.New(st, rules, nil, nil)
 	hs := httptest.NewServer(api.NewHandler(svc, ""))
 	t.Cleanup(func() { hs.Close(); st.Close() })
-	return &server{url: hs.URL, svc: svc}
+	return &server{url: hs.URL, svc: svc, db: db}
 }
 
 func (s *server) code(t *testing.T) string {
@@ -232,6 +238,8 @@ func TestExitCodes(t *testing.T) {
 	good, goodCalls := fake(t, http.StatusOK, "application/json", `{"devices":[]}`)
 	redirect := httptest.NewServer(http.RedirectHandler(good+"/api/v1/devices", http.StatusFound)).URL
 	far, farCalls := fake(t, http.StatusOK, "application/json", `{}`)
+	nullAgents, _ := fake(t, http.StatusOK, "application/json", `{"agents":null}`)
+	halfAgent, _ := fake(t, http.StatusOK, "application/json", `{"agents":[{"id":"ag_1","name":"lead"}]}`)
 
 	for _, c := range []struct {
 		name   string
@@ -272,6 +280,10 @@ func TestExitCodes(t *testing.T) {
 		{"a proxy's HTML", connected(t, html), []string{"device", "ls"}, exitNoAnswer, "502 Bad Gateway from something that is not factoryd"},
 		{"a proxy's HTML with 200", connected(t, html200), []string{"device", "pair"}, exitNoAnswer, "200 OK from something that is not factoryd"},
 		{"unavailable", connected(t, unavailable), []string{"device", "ls"}, exitNoAnswer, "factory: unavailable: starting"},
+		{"agents answer null", connected(t, nullAgents), []string{"agent", "ls"}, exitNoAnswer, "not the API's answer"},
+		{"an agent that is not whole", connected(t, halfAgent), []string{"agent", "set", "lead", "--model", "m"}, exitNoAnswer, "not the API's answer"},
+		{"agent set with nothing to change", connected(t, far), []string{"agent", "set", "lead"}, exitUsage, "usage: factory agent set"},
+		{"agent create, bad --pod", connected(t, far), []string{"agent", "create", "x", "--pod", "never"}, exitUsage, "usage: factory agent create"},
 		{"unknown code, 5xx", connected(t, new5xx), []string{"device", "ls"}, exitNoAnswer, "factory: brand_new: x"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -348,11 +360,15 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 	var c conn
 	raw, _ := os.ReadFile(a.configFile())
 	json.Unmarshal(raw, &c)
+	n := 0
 	args := map[string]func() []string{
 		"connect":       func() []string { return []string{s.url, "--code", s.code(t)} },
 		"device pair":   func() []string { return nil },
 		"device ls":     func() []string { return nil },
 		"device revoke": func() []string { return []string{c.Device} },
+		"agent create":  func() []string { n++; return []string{fmt.Sprint("a", n), "--harness", "pi", "--model", "m"} },
+		"agent ls":      func() []string { return nil },
+		"agent set":     func() []string { n++; return []string{"a1", "--model", fmt.Sprint("m", n)} },
 		"audit":         func() []string { return nil },
 		"adapter-test": func() []string {
 			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}

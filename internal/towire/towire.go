@@ -11,7 +11,10 @@
 package towire
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/popododo0720/factory/internal/domain"
 	wire "github.com/popododo0720/factory/proto/api"
@@ -76,11 +79,93 @@ func optTurn(id *domain.TurnID) *string {
 // ContextChange is the payload of a derived context_change record.
 func ContextChange(c domain.ContextChange) wire.ContextChangePayload {
 	return wire.ContextChangePayload{SystemPromptChanged: c.SystemPromptChanged, ToolsAdded: c.ToolsAdded, ToolsRemoved: c.ToolsRemoved,
-		ModelFrom: c.ModelFrom, ModelTo: c.ModelTo}
+		ModelFrom: c.ModelFrom, ModelTo: c.ModelTo,
+		ToolsAddedOmitted: c.ToolsAddedOmitted, ToolsRemovedOmitted: c.ToolsRemovedOmitted, ModelOmitted: c.ModelOmitted}
 }
 
-// Record is a stored record as Stream and Follow send it.
+// Record is a stored record as Stream, Follow and GET /records send it.
 func Record(e domain.Event) wire.Record {
+	p := e.Payload
+	switch {
+	case e.Source == domain.SourceDerived && e.Type == domain.DerivedContextChange:
+		p = boundedContextChange(p)
+	case e.Source != domain.SourceAdapter:
+		p = unescapeHTML(p)
+	}
 	return wire.Record{ID: e.ID, Agent: string(e.Agent), Turn: string(e.Turn), Source: string(e.Source), PodRun: string(e.PodRun),
-		Seq: e.Seq, At: e.At.UTC(), Type: e.Type, Payload: e.Payload}
+		Seq: e.Seq, At: e.At.UTC(), Type: e.Type, Payload: p}
+}
+
+// unescapeHTML is a stored payload of the server's own with the escapes
+// for HTML an earlier factoryd wrote (json.Marshal: "<" as \u003c, six
+// bytes) back to the characters: the same JSON text, at most its size. A
+// final text of "<" stored as 44 MB in a turn_state goes out as 7 MB, within
+// api.MaxRecordBytes (review #66 r2). Records are append-only, so this is
+// done on the way out. An escaped backslash before "u003c" is left as it
+// is. An adapter's payload is sent as the adapter wrote it.
+func unescapeHTML(p json.RawMessage) json.RawMessage {
+	if !bytes.Contains(p, []byte(`\u00`)) {
+		return p
+	}
+	out := make([]byte, 0, len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] != '\\' || i+1 == len(p) {
+			out = append(out, p[i])
+			continue
+		}
+		if i+5 < len(p) && p[i+1] == 'u' {
+			switch strings.ToLower(string(p[i+2 : i+6])) {
+			case "003c":
+				out, i = append(out, '<'), i+5
+				continue
+			case "003e":
+				out, i = append(out, '>'), i+5
+				continue
+			case "0026":
+				out, i = append(out, '&'), i+5
+				continue
+			}
+		}
+		out, i = append(out, p[i], p[i+1]), i+1 // any other escape, kept
+	}
+	return out
+}
+
+// boundedContextChange is a stored context_change payload as it is sent:
+// bounded (domain.Bound) and written by JSON. One stored before there was a
+// bound (or with HTML escaping) may hold every tool name of two snapshots,
+// over api.MaxRecordBytes; records are append-only, so it is bounded here,
+// on the way out, and the two "context" records keep all of it. A bounded
+// one comes out the same, context_from and context_to too (one stored
+// without them is sent without them). A payload that does not decode is
+// sent as stored.
+func boundedContextChange(p json.RawMessage) json.RawMessage {
+	var w wire.ContextChangePayload
+	if json.Unmarshal(p, &w) != nil {
+		return p
+	}
+	c := domain.Bound(domain.ContextChange{SystemPromptChanged: w.SystemPromptChanged, ToolsAdded: w.ToolsAdded, ToolsRemoved: w.ToolsRemoved,
+		ModelFrom: w.ModelFrom, ModelTo: w.ModelTo, ToolsAddedOmitted: w.ToolsAddedOmitted, ToolsRemovedOmitted: w.ToolsRemovedOmitted, ModelOmitted: w.ModelOmitted})
+	out := ContextChange(c)
+	out.ContextFrom, out.ContextTo = w.ContextFrom, w.ContextTo
+	b, err := JSON(out)
+	if err != nil {
+		return p
+	}
+	return b
+}
+
+// JSON is json.Marshal without the escaping for HTML: "<", ">" and "&" are
+// written as they are, not as six bytes each (\u003c). The API's JSON never
+// goes into HTML, and a record of them would otherwise take six times its
+// size (Shared agent-update-cli rationale 4-6). Every JSON the server
+// writes, stored or sent, is written with it.
+func JSON(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +27,18 @@ func contextRec(seq int64, turn domain.TurnID, at time.Time, model, prompt strin
 		panic(err)
 	}
 	return adapterRec(seq, turn, at, string(b))
+}
+
+// contextID is the id of ag_1's adapter record seq.
+func contextID(t *testing.T, s *Store, seq int64) int64 {
+	t.Helper()
+	for _, e := range all(t, s) {
+		if e.Source == domain.SourceAdapter && e.Seq == seq {
+			return e.ID
+		}
+	}
+	t.Fatalf("no adapter record %d", seq)
+	return 0
 }
 
 func changes(t *testing.T, s *Store) []domain.Event {
@@ -52,7 +65,9 @@ func next(t *testing.T, s *Store, seq int64, turn domain.TurnID, at time.Time) {
 // Rationale 3-4 (D2): a "context" that differs from the one before it in the
 // same conversation gets one context_change right after it: same agent,
 // turn and time, source derived, tool names sorted. A conversation's first,
-// the same again, a replay and a new conversation's first get none.
+// the same again, a replay and a new conversation's first get none. Its
+// context_from and context_to are the ids of the two contexts compared
+// (rationale 4-8, D2b), here of the same turn.
 func TestContextChange(t *testing.T) {
 	s, t1, _ := running(t) // tu_1 and tu_2 in se_1, tu_1 running
 	at := t1.Add(time.Second)
@@ -82,7 +97,8 @@ func TestContextChange(t *testing.T) {
 	if err := json.Unmarshal(c[0].Payload, &p); err != nil {
 		t.Fatal(err)
 	}
-	want := wire.ContextChangePayload{SystemPromptChanged: true, ToolsAdded: []string{"bash", "zap"}, ToolsRemoved: []string{"edit"}, ModelFrom: "m1", ModelTo: "m2"}
+	want := wire.ContextChangePayload{SystemPromptChanged: true, ToolsAdded: []string{"bash", "zap"}, ToolsRemoved: []string{"edit"}, ModelFrom: "m1", ModelTo: "m2",
+		ContextFrom: contextID(t, s, 2), ContextTo: ctxRec.ID} // the same one, 2, not 1
 	if !jsonEqual(p, want) {
 		t.Errorf("payload %s, want %+v", c[0].Payload, want)
 	}
@@ -95,7 +111,8 @@ func TestContextChange(t *testing.T) {
 		t.Fatalf("same context in the next turn: %d context_change", len(c))
 	}
 	appendOK(t, s, "ag_1", "pr_1", []domain.Event{contextRec(6, "tu_2", changed, "m2", "p3", "read", "zap", "bash")}, 6)
-	if c := changes(t, s); len(c) != 2 || c[1].Turn != "tu_2" || string(c[1].Payload) != `{"system_prompt_changed":true}` {
+	if c := changes(t, s); len(c) != 2 || c[1].Turn != "tu_2" ||
+		string(c[1].Payload) != fmt.Sprintf(`{"system_prompt_changed":true,"context_from":%d,"context_to":%d}`, contextID(t, s, 5), contextID(t, s, 6)) {
 		t.Fatalf("%+v", c)
 	}
 
@@ -126,7 +143,8 @@ func TestContextChangeBeforeAMismatch(t *testing.T) {
 	if !errors.Is(err, ErrRunEnded) {
 		t.Fatalf("%v, want ErrRunEnded", err)
 	}
-	if c := changes(t, s); len(c) != 1 || string(c[0].Payload) != `{"system_prompt_changed":false,"model_from":"m1","model_to":"m2"}` {
+	if c := changes(t, s); len(c) != 1 ||
+		string(c[0].Payload) != fmt.Sprintf(`{"system_prompt_changed":false,"model_from":"m1","model_to":"m2","context_from":%d,"context_to":%d}`, contextID(t, s, 1), contextID(t, s, 2)) {
 		t.Fatalf("%+v", c)
 	}
 	var adapter int
@@ -165,7 +183,7 @@ func TestContextMigration(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT context_event FROM sessions WHERE id = 'se_1'`).Scan(&last); err != nil || last.Valid {
 		t.Errorf("context_event %v, %v; want NULL", last, err)
 	}
-	if v := userVersion(t, path); v != 7 {
+	if v := userVersion(t, path); v != len(migrations) {
 		t.Errorf("version %d", v)
 	}
 	// It points at a record, never at none.

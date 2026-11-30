@@ -19,6 +19,7 @@ import (
 
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/jsonin"
+	"github.com/popododo0720/factory/internal/store"
 	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -211,16 +212,92 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	as, err := h.svc.ListAgents(r.Context(), by)
+	// Who may comes before what: a pod token is refused whatever it asks.
+	if err := humanOnly(by); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	p, err := agentPageFrom(r)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	out := wire.AgentList{Agents: make([]wire.Agent, 0, len(as))}
+	out := wire.AgentList{Agents: []wire.Agent{}, After: string(p.After), Name: p.Name, Next: string(p.After)}
+	used := 0
+	p.Fits = func(a domain.Agent) bool {
+		b, err := towire.JSON(wireAgent(a))
+		n := len(b) + 1 // and a comma
+		if err != nil || (used > 0 && used+n > agentPageBytes) {
+			return false
+		}
+		used += n
+		return true
+	}
+	as, end, err := h.svc.ListAgents(r.Context(), by, p)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
 	for _, a := range as {
 		out.Agents = append(out.Agents, wireAgent(a))
 	}
+	if len(as) > 0 {
+		out.Next = string(as[len(as)-1].ID)
+	}
+	out.End = end
 	writeJSON(w, http.StatusOK, out)
+}
+
+const (
+	defaultAgentLimit = 100
+	maxAgentLimit     = 500
+	// agentPageBytes bounds the agents of a page as JSON, so that the whole
+	// answer is at most 1 MiB: what is left is for {"agents":[],"after":…,
+	// "name":…,"next":…,"end":false} with two ids and a name (64
+	// characters, each 6 bytes at the most in JSON). One agent is far below it (maxBody bounds
+	// its instructions; JSON makes a byte six at the most).
+	agentPageBytes = 1<<20 - 1<<10
+)
+
+// agentPageFrom reads the query of GET /api/v1/agents: after (an agent id),
+// limit (1 to 500; absent = 100) and name, each once at most. Parameters it
+// does not know are ignored.
+func agentPageFrom(r *http.Request) (store.AgentPage, error) {
+	p := store.AgentPage{Limit: defaultAgentLimit}
+	vs, err := query(r)
+	if err != nil {
+		return p, err
+	}
+	after, set, err := oneParam(vs, "after")
+	switch {
+	case err != nil:
+		return p, err
+	case set && after == "":
+		return p, invalid("after: an agent id")
+	}
+	p.After = domain.AgentID(after)
+	limit, set, err := numParam(vs, "limit", 1, maxAgentLimit)
+	if err != nil {
+		return p, err
+	}
+	if set {
+		p.Limit = int(limit)
+	}
+	// The name is one an agent may have, by the rule POST /agents uses
+	// (checkAgentName): so the name the answer carries back is the one the
+	// store looked for, not a bad byte turned U+FFFD, and it is small
+	// (review #71 r3).
+	name, set, err := oneParam(vs, "name")
+	switch {
+	case err != nil:
+		return p, err
+	case set:
+		if _, err := checkAgentName(name); err != nil {
+			return p, err
+		}
+	}
+	p.Name = name
+	return p, nil
 }
 
 func (h *handler) getAgent(w http.ResponseWriter, r *http.Request) {
@@ -366,8 +443,13 @@ func noStore(w http.ResponseWriter) { w.Header().Set("Cache-Control", "no-store"
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	// The JSON is not escaped for HTML (towire.JSON): no browser may sniff
+	// it as HTML instead.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false) // towire.JSON: "<" as it is
+	enc.Encode(v)
 }
 
 // statusOf is the HTTP status of each error code.

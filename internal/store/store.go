@@ -11,7 +11,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -205,6 +204,10 @@ var migrations = []string{
 	// key. NULL = none yet, so a session from before this version starts
 	// again from its next "context".
 	`ALTER TABLE sessions ADD COLUMN context_event INTEGER REFERENCES events (id);`,
+	// 8: Agents reads a page of the live agents in order, by name or not,
+	// from the cursor (agentPageQuery).
+	`CREATE INDEX agents_live_order ON agents (created_at, id) WHERE deleted_at IS NULL;
+	CREATE INDEX agents_live_name_order ON agents (name, created_at, id) WHERE deleted_at IS NULL;`,
 }
 
 // migrationHints[v] is added to the error when the migration to version v
@@ -388,7 +391,7 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 		}
 		if running == nil || e.Turn != running.ID { // never storable: the run ends
 			why := fmt.Sprintf("the runner sent a record of turn %q, which is not running", e.Turn)
-			payload, err := json.Marshal(wire.PodStoppedPayload{PodRun: string(run), Reason: podStoppedTurnMismatch})
+			payload, err := towire.JSON(wire.PodStoppedPayload{PodRun: string(run), Reason: podStoppedTurnMismatch})
 			if err != nil {
 				return 0, err
 			}
@@ -443,12 +446,15 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 // becomes the session's last. A session's first has nothing to compare with.
 func contextChange(ctx context.Context, tx *sql.Tx, t domain.Turn, e domain.Event, id int64) error {
 	var prev []byte // nil: no context before
+	var prevID int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT e.payload FROM sessions s JOIN events e ON e.id = s.context_event WHERE s.id = ?`, string(t.Session)).Scan(&prev); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		`SELECT e.id, e.payload FROM sessions s JOIN events e ON e.id = s.context_event WHERE s.id = ?`, string(t.Session)).Scan(&prevID, &prev); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if c := domain.DiffContext(prev, e.Payload); c != nil {
-		payload, err := json.Marshal(towire.ContextChange(*c))
+		p := towire.ContextChange(*c)
+		p.ContextFrom, p.ContextTo = prevID, id // what it was computed from (rationale 4-8)
+		payload, err := towire.JSON(p)
 		if err != nil {
 			return err
 		}
@@ -521,17 +527,63 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	if (len(f.Types) > 0 || f.Agents != nil) && hi-afterID > scanSpan {
 		hi = afterID + scanSpan
 	}
-	q, args := eventsAfter(afterID, hi, f, limit)
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	out, full, err := s.page(ctx, afterID, hi, f, limit, "")
 	if err != nil {
 		return nil, 0, err
 	}
+	next := max(afterID, hi)
+	if full {
+		next = out[len(out)-1].ID
+	}
+	return out, next, nil
+}
+
+// EventsBefore is EventsAfter the other way (Shared agent-update-cli
+// rationale 4-8, E1b): up to limit records with an id below beforeID (0:
+// from the newest) that pass f, highest id first, with the same bounds, and
+// next, the id to read below the next time: the last one returned when the
+// page is full, else the lowest id it looked at. next is never below 1, as
+// 0 would mean "from the newest" again; at 1 there is nothing left below.
+// Records committed after the read began have higher ids and never come
+// this way.
+func (s *Store) EventsBefore(ctx context.Context, beforeID int64, f EventFilter, limit int) ([]domain.Event, int64, error) {
+	var hi int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&hi); err != nil {
+		return nil, 0, err
+	}
+	if f.Agents != nil {
+		hi = min(hi, f.Agents.asOf)
+	}
+	if beforeID > 0 {
+		hi = min(hi, beforeID-1)
+	}
+	lo := int64(1)
+	if (len(f.Types) > 0 || f.Agents != nil) && hi-lo+1 > scanSpan {
+		lo = hi - scanSpan + 1
+	}
+	out, full, err := s.page(ctx, lo-1, hi, f, limit, " DESC")
+	if err != nil {
+		return nil, 0, err
+	}
+	next := lo
+	if full {
+		next = out[len(out)-1].ID
+	}
+	return out, next, nil
+}
+
+// page reads the records in (above, hi] that pass f, in id order (order "" or
+// " DESC"), up to limit records or pageBytes of payloads: a page ends before
+// the record that would bring it over (a larger record is a page alone).
+// full: it ended for limit or size, not for want of records.
+func (s *Store) page(ctx context.Context, above, hi int64, f EventFilter, limit int, order string) (out []domain.Event, full bool, err error) {
+	q, args := eventsIn(above, hi, f, limit, order)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, false, err
+	}
 	defer rows.Close()
-	var (
-		out  []domain.Event
-		size int
-		full bool
-	)
+	var size int
 	for !full && rows.Next() {
 		var (
 			e                           domain.Event
@@ -540,7 +592,7 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 			payload                     []byte
 		)
 		if err := rows.Scan(&e.ID, &agent, &turn, &source, &podRun, &e.Seq, &at, &e.Type, &payload); err != nil {
-			return nil, 0, err
+			return nil, false, err
 		}
 		e.Agent, e.Turn, e.Source, e.PodRun = domain.AgentID(agent), domain.TurnID(turn), domain.EventSource(source), domain.PodRunID(podRun)
 		e.At, e.Payload = time.Unix(0, at).UTC(), payload
@@ -552,22 +604,15 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 		size += len(payload)
 		full = len(out) == limit || size >= pageBytes // a record that fills the page ends it: the next is not read
 	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	next := max(afterID, hi)
-	if full {
-		next = out[len(out)-1].ID
-	}
-	return out, next, nil
+	return out, full, rows.Err()
 }
 
-// eventsAfter is EventsAfter's read: the records in (afterID, hi] that pass
-// f, in id order, at most limit.
-func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
+// eventsIn is page's read: the records in (above, hi] that pass f, in id
+// order (order "" or " DESC"), at most limit.
+func eventsIn(above, hi int64, f EventFilter, limit int, order string) (string, []any) {
 	q := `SELECT id, agent, turn, source, COALESCE(pod_run, ''), COALESCE(seq, 0), at, type, payload
 	FROM events WHERE id > ? AND id <= ?`
-	args := []any{afterID, hi}
+	args := []any{above, hi}
 	if f.Turn != "" {
 		q += ` AND turn = ? AND turn <> ''` // the partial index events_turn
 		args = append(args, string(f.Turn))
@@ -575,7 +620,7 @@ func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
 	if f.Agents != nil {
 		// One bound value however many agents a subtree holds: SQLite caps
 		// the number of bound values in one statement.
-		ids, _ := json.Marshal(f.Agents.ids)
+		ids, _ := towire.JSON(f.Agents.ids)
 		q += ` AND agent IN (SELECT value FROM json_each(?))`
 		args = append(args, string(ids))
 	}
@@ -585,7 +630,7 @@ func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
 			args = append(args, t)
 		}
 	}
-	return q + ` ORDER BY id LIMIT ?`, append(args, limit)
+	return q + ` ORDER BY id` + order + ` LIMIT ?`, append(args, limit)
 }
 
 // LastEventID is the newest record id, 0 for none: where a Follow without

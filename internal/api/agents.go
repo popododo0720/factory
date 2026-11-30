@@ -45,7 +45,7 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 	if err != nil {
 		return domain.Agent{}, err
 	}
-	id, now := domain.AgentID("ag_"+rnd), s.now()
+	id, now := domain.AgentID(wire.AgentIDPrefix+rnd), s.now()
 	var on domain.AgentID
 	if req.Parent != nil {
 		on = *req.Parent
@@ -55,10 +55,10 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 		switch d := domain.DecideSpawn(by, req, w).(type) {
 		case domain.SpawnAllowed:
 			d.Resolved.ID, d.Resolved.CreatedAt = id, now
-			p, err := json.Marshal(wire.AgentCreatedPayload{By: towire.Principal(by), Agent: wireAgentConfig(d.Resolved)})
+			p, err := towire.JSON(wire.AgentCreatedPayload{By: towire.Principal(by), Agent: wireAgentConfig(d.Resolved)})
 			return d, p, err
 		case domain.SpawnRefused:
-			p, err := json.Marshal(wire.SpawnRefusedPayload{By: towire.Principal(by), Request: wireSpawnRequest(req), Why: string(d.Why), Detail: d.Detail})
+			p, err := towire.JSON(wire.SpawnRefusedPayload{By: towire.Principal(by), Request: wireSpawnRequest(req), Why: string(d.Why), Detail: d.Detail})
 			return d, p, err
 		default:
 			return d, nil, nil // the store refuses it: approvals do not exist yet
@@ -77,12 +77,17 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 	return domain.Agent{}, fmt.Errorf("api: unexpected spawn decision %T", d)
 }
 
-// ListAgents returns the live agents, oldest first. Human only.
-func (s *Service) ListAgents(ctx context.Context, by domain.Principal) ([]domain.Agent, error) {
+// ListAgents returns a page of the live agents, oldest first, and end
+// (store Agents). Human only. An After that is no agent's id is invalid.
+func (s *Service) ListAgents(ctx context.Context, by domain.Principal, p store.AgentPage) ([]domain.Agent, bool, error) {
 	if err := humanOnly(by); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return s.st.Agents(ctx)
+	as, end, err := s.st.Agents(ctx, p)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, false, invalid("after: no such agent")
+	}
+	return as, end, err
 }
 
 // GetAgent answers for a deleted agent too (DeletedAt set). Human only.
@@ -137,7 +142,7 @@ func (s *Service) UpdateAgent(ctx context.Context, by domain.Principal, id domai
 		if c.Model == nil && c.Instructions == nil {
 			return model, instructions, nil, nil
 		}
-		payload, err := json.Marshal(c)
+		payload, err := towire.JSON(c)
 		return model, instructions, payload, err
 	})
 	if errors.Is(err, store.ErrNotFound) {
@@ -369,10 +374,16 @@ func optName(f map[string]json.RawMessage, name string) (string, error) {
 
 func invalid(msg string) error { return refuse(wire.ErrInvalid, msg) }
 
-// checkAgentName: 1 to 64 characters, no control characters, and no space
-// at either end (refused, not trimmed, so the name stored is the name sent
-// and the openapi pattern says the same).
+// checkAgentName is the one rule of an agent's name, for a name to store
+// (POST /agents) and a name to look for (GET /agents?name=): valid UTF-8,
+// 1 to 64 characters, no control characters, and no space at either end
+// (refused, not trimmed, so the name stored is the name sent and the
+// openapi pattern says the same). UTF-8 first: a bad byte counts as one
+// character and JSON writes it back as U+FFFD, another name (review #71 r3).
 func checkAgentName(name string) (string, error) {
+	if !utf8.ValidString(name) {
+		return "", invalid("name: not UTF-8")
+	}
 	n := utf8.RuneCountInString(name)
 	r0, _ := utf8.DecodeRuneInString(name)
 	r1, _ := utf8.DecodeLastRuneInString(name)

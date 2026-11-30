@@ -32,9 +32,8 @@ const maxRecordsAnswer = api.MaxRecordBytes + 1<<20
 // gives (RecordPage.End). Each page's end is the newest record when that
 // page was read: on a live server audit ends once it has caught up with
 // what is written, which it does unless records come faster than it reads
-// them. An agent is an id, always found, or a name, found while the list of
-// live agents is within maxAgentList (resolveAgent); a deleted agent by its
-// id only. One line a record: recordLine, or with --json the Record as the API
+// them. An agent is an id (a deleted agent's too) or the name of one live
+// agent (resolveAgent: GET /agents?name=). One line a record: recordLine, or with --json the Record as the API
 // sends it. It only reads: when a page gets no answer (4), what was printed
 // stands, and stderr gives the command that goes on, with the agent's id.
 func audit(ctx context.Context, e env, cl *client, args []string) error {
@@ -239,20 +238,31 @@ func summary(r api.Record) string {
 			return ""
 		}
 		var parts []string
-		if p.ModelFrom != "" || p.ModelTo != "" {
+		switch {
+		case p.ModelOmitted:
+			parts = append(parts, "model changed (names not shown)")
+		case p.ModelFrom != "" || p.ModelTo != "":
 			parts = append(parts, fmt.Sprintf("model %s → %s", p.ModelFrom, p.ModelTo))
 		}
 		if p.SystemPromptChanged {
 			parts = append(parts, "system prompt changed")
 		}
-		if len(p.ToolsAdded) > 0 || len(p.ToolsRemoved) > 0 {
-			var t []string
-			for _, n := range p.ToolsAdded {
-				t = append(t, "+"+n)
-			}
-			for _, n := range p.ToolsRemoved {
-				t = append(t, "−"+n)
-			}
+		// Names the server left out of the summary are counted: the two
+		// context records (context_from, context_to) have them.
+		var t []string
+		for _, n := range p.ToolsAdded {
+			t = append(t, "+"+n)
+		}
+		if p.ToolsAddedOmitted > 0 {
+			t = append(t, fmt.Sprintf("(+%d more)", p.ToolsAddedOmitted))
+		}
+		for _, n := range p.ToolsRemoved {
+			t = append(t, "−"+n)
+		}
+		if p.ToolsRemovedOmitted > 0 {
+			t = append(t, fmt.Sprintf("(−%d more)", p.ToolsRemovedOmitted))
+		}
+		if len(t) > 0 {
 			parts = append(parts, "tools "+strings.Join(t, " "))
 		}
 		return strings.Join(parts, ", ")
