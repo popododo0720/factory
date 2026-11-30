@@ -20,10 +20,14 @@ type conn struct {
 	Token  string `json:"token"`
 	Device string `json:"device,omitempty"` // "dv_…"; empty for a pod token
 	Name   string `json:"name,omitempty"`   // the device name given at connect
-	// from is the file loadConn read it from, made absolute against the
-	// working directory (not cleaned: a symlink above stays as it was);
-	// "" for FACTORY_SERVER_URL and FACTORY_TOKEN. Not saved.
-	from string
+	// byPair: loadConn took FACTORY_SERVER_URL and FACTORY_TOKEN. Else
+	// from is the file it read, absolute: a relative path is put after the
+	// working directory's physical path (its symlinks resolved, so a link
+	// changed later does not move it), the user's part as written (not
+	// cleaned). "" when that could not be found out: the file was read all
+	// the same. Neither is saved.
+	byPair bool
+	from   string
 }
 
 // configPath: $FACTORY_CONFIG, else <user config dir>/factory/config.json
@@ -53,7 +57,7 @@ func loadConn(e env) (conn, error) {
 	server, token := e.getenv("FACTORY_SERVER_URL"), e.getenv("FACTORY_TOKEN")
 	switch {
 	case server != "" && token != "":
-		return conn{Server: strings.TrimRight(server, "/"), Token: token}, nil
+		return conn{Server: strings.TrimRight(server, "/"), Token: token, byPair: true}, nil
 	case server != "":
 		return conn{}, errors.New("FACTORY_SERVER_URL is set and FACTORY_TOKEN is not: set both (a pod's connection) or neither (the saved one)")
 	case token != "":
@@ -76,11 +80,12 @@ func loadConn(e env) (conn, error) {
 	}
 	c.from = p
 	if !filepath.IsAbs(p) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return conn{}, err
+		c.from = ""
+		if wd, err := os.Getwd(); err == nil {
+			if phys, err := filepath.EvalSymlinks(wd); err == nil {
+				c.from = joinRaw(phys, p)
+			}
 		}
-		c.from = joinRaw(wd, p)
 	}
 	return c, nil
 }

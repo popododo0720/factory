@@ -181,15 +181,26 @@ func validRecord(r api.Record) bool {
 
 // goOn is what stderr says when audit read up to record cur and lost the
 // next page: cmd, on a line of its own that a POSIX shell runs as it is, on
-// the connection this process used (c, as loadConn chose it). Read from a
-// file, the line names that file (c.from) and empties FACTORY_SERVER_URL
-// and FACTORY_TOKEN, which would come first. By the pair, the line above
-// says to keep the same pair set: the token is never printed.
+// the connection this process used (c, as loadConn chose it). By the pair,
+// the line above says to keep the same pair set (the token is never
+// printed). Read from a file, the line names that file (c.from) and empties
+// FACTORY_SERVER_URL and FACTORY_TOKEN, which would come first, and the
+// line above names the server: the file must still hold the connection to
+// it (connect again writes another). When no such line can be given (the
+// file's path is not known, or a word holds a line break or another
+// control character), it says so and gives the cursor only.
 func goOn(c conn, cur int64, cmd string) string {
-	if c.from == "" {
-		return fmt.Sprintf("factory: read up to record %d; go on, with the same FACTORY_SERVER_URL and FACTORY_TOKEN set, with:\n  %s\n", cur, cmd)
+	line := cmd
+	if !c.byPair {
+		line = "FACTORY_SERVER_URL= FACTORY_TOKEN= FACTORY_CONFIG=" + shellWords([]string{c.from}) + " " + cmd
 	}
-	return fmt.Sprintf("factory: read up to record %d; go on with:\n  FACTORY_SERVER_URL= FACTORY_TOKEN= FACTORY_CONFIG=%s %s\n", cur, shellWords([]string{c.from}), cmd)
+	if (!c.byPair && c.from == "") || strings.ContainsFunc(line, unicode.IsControl) {
+		return fmt.Sprintf("factory: read up to record %d; no line to copy is given here: go on with --after %d, on the same connection (%s)\n", cur, cur, oneLine(c.Server))
+	}
+	if c.byPair {
+		return fmt.Sprintf("factory: read up to record %d; go on, with the same FACTORY_SERVER_URL and FACTORY_TOKEN set, with:\n  %s\n", cur, line)
+	}
+	return fmt.Sprintf("factory: read up to record %d; go on with (the file must still connect to %s):\n  %s\n", cur, oneLine(c.Server), line)
 }
 
 // shellWords joins args into one line a POSIX shell splits back into args:

@@ -659,3 +659,59 @@ func TestConnFromIsTheFileRead(t *testing.T) {
 		t.Errorf("the pair: from %q, %v", c.from, err)
 	}
 }
+
+// Review #74 r2: a relative FACTORY_CONFIG is put after the working
+// directory's physical path, so a link it was reached by, changed later,
+// does not move it; from a working directory that is gone the file is still
+// read, and no path is claimed.
+func TestConnFromIsPhysical(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a/work", "b/work"} {
+		if err := os.MkdirAll(root+"/"+d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(root+"/a/profile.json", []byte(`{"server":"http://a","token":"t"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root+"/a/work", root+"/current"); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root + "/current")
+	t.Setenv("PWD", root+"/current") // the logical path, as a shell sets it
+	p := testEnv(t)
+	p.vars["FACTORY_CONFIG"] = "../profile.json"
+	c, err := loadConn(p.env)
+	phys, _ := filepath.EvalSymlinks(root + "/a/work")
+	if err != nil || c.Server != "http://a" || c.from != phys+"/../profile.json" {
+		t.Errorf("from %q, %v; want %q", c.from, err, phys+"/../profile.json")
+	}
+	// The working directory removed: the file is read, from is not known.
+	if err := os.MkdirAll(root+"/a/gone", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root + "/a/gone")
+	os.Remove(root + "/a/gone")
+	if c, err := loadConn(p.env); err != nil || c.Server != "http://a" || c.from != "" || c.byPair {
+		t.Errorf("from a removed directory: %+v, %v", c, err)
+	}
+}
+
+// Review #74 r2: the line names the server the file must still connect to;
+// a path the line cannot carry (unknown, or with a line break) gives the
+// cursor only, never half a command.
+func TestGoOn(t *testing.T) {
+	for _, c := range []struct {
+		c    conn
+		want string
+	}{
+		{conn{Server: "http://a", from: "/x/c.json"}, "go on with (the file must still connect to http://a):\n  FACTORY_SERVER_URL= FACTORY_TOKEN= FACTORY_CONFIG=/x/c.json factory audit --after 5\n"},
+		{conn{Server: "http://a", byPair: true}, "go on, with the same FACTORY_SERVER_URL and FACTORY_TOKEN set, with:\n  factory audit --after 5\n"},
+		{conn{Server: "http://a"}, "no line to copy is given here: go on with --after 5, on the same connection (http://a)\n"},
+		{conn{Server: "http://a", from: "/x/a\nb.json"}, "no line to copy is given here: go on with --after 5, on the same connection (http://a)\n"},
+	} {
+		if got := goOn(c.c, 5, "factory audit --after 5"); got != "factory: read up to record 5; "+c.want {
+			t.Errorf("%+v:\n%q", c.c, got)
+		}
+	}
+}
