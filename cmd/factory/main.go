@@ -15,10 +15,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/popododo0720/factory/proto/api"
 )
@@ -44,8 +41,9 @@ const (
 	// and says what to do (pairUnknown). Each new command that writes says
 	// here what running it again does.
 	exitNoAnswer = 4
-	// exitInterrupted: SIGINT or SIGTERM, in a command that can stop on
-	// them (all but adapter-test, which the signal ends as it always did).
+	// exitInterrupted: the command's context ended. Today nothing ends it
+	// but a test: SIGINT and SIGTERM end the process as the OS does, and
+	// turning them into this code comes with its own change.
 	exitInterrupted = 130
 )
 
@@ -58,17 +56,11 @@ type env struct {
 	getenv         func(string) string
 	configDir      func() (string, error) // os.UserConfigDir
 	http           *http.Client
-	// interrupts turns SIGINT and SIGTERM into ctx's end while a command
-	// runs; nil = leave the signals alone (a test cancels ctx instead).
-	interrupts func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 func main() {
 	os.Exit(run(context.Background(), os.Args[1:], env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
-		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{},
-		interrupts: func(ctx context.Context) (context.Context, context.CancelFunc) {
-			return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-		}}))
+		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{}}))
 }
 
 // command is one entry of the table: "connect", "device pair", ...
@@ -81,11 +73,7 @@ type command struct {
 	// command line is told as such with no connection; else the client is
 	// nil.
 	needsConn bool
-	// keepSignals: the command cannot stop on ctx (adapter-test waits in
-	// proto/adapter, which takes none), so run leaves SIGINT and SIGTERM to
-	// end the process.
-	keepSignals bool
-	run         func(ctx context.Context, e env, cl *client, args []string) error
+	run       func(ctx context.Context, e env, cl *client, args []string) error
 }
 
 var commands []command // set in init: the commands refer to usage, which reads the table
@@ -96,8 +84,7 @@ func init() {
 		{name: "device pair", short: "a pairing code for the next device", needsConn: true, run: devicePair},
 		{name: "device ls", short: "the devices, revoked ones too", needsConn: true, run: deviceList},
 		{name: "device revoke", args: "<device id>", short: "revoke a device (this one too)", needsConn: true, run: deviceRevoke},
-		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)",
-			keepSignals: true, run: adapterTest},
+		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)", run: adapterTest},
 	}
 }
 
@@ -141,14 +128,6 @@ func run(ctx context.Context, args []string, e env) int {
 	if c.needsConn {
 		cl = &client{load: func() (conn, error) { return loadConn(e) }, http: e.http}
 	}
-	if e.interrupts != nil && !c.keepSignals {
-		var stop context.CancelFunc
-		ctx, stop = e.interrupts(ctx)
-		defer stop()
-		// A write to a pipe nobody reads blocks; the interrupt must still
-		// end the command.
-		e.stdout, e.stderr = cancelWriter{ctx, e.stdout}, cancelWriter{ctx, e.stderr}
-	}
 	err := c.run(ctx, e, cl, rest)
 	if err != nil {
 		if q := (quiet{}); !errors.As(err, &q) {
@@ -159,37 +138,6 @@ func run(ctx context.Context, args []string, e env) int {
 		}
 	}
 	return exitCode(err)
-}
-
-// cancelWriter is w for a command that stops on ctx: a write that is still
-// blocked a second after ctx ends gives up with ctx's error (the process is
-// about to exit; the write is left behind).
-type cancelWriter struct {
-	ctx context.Context
-	w   io.Writer
-}
-
-func (c cancelWriter) Write(b []byte) (int, error) {
-	type result struct {
-		n   int
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		n, err := c.w.Write(b)
-		done <- result{n, err}
-	}()
-	select {
-	case r := <-done:
-		return r.n, r.err
-	case <-c.ctx.Done():
-	}
-	select {
-	case r := <-done:
-		return r.n, r.err
-	case <-time.After(time.Second):
-		return 0, c.ctx.Err()
-	}
 }
 
 // Errors a command returns. exitCode maps them; nothing else decides an

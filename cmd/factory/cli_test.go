@@ -220,6 +220,8 @@ func TestExitCodes(t *testing.T) {
 	nullPair, _ := fake(t, http.StatusCreated, "application/json", `null`)
 	const dev = `{"id":"dv_9","name":"x","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z"}`
 	blankToken, _ := fake(t, http.StatusCreated, "application/json", `{"device":`+dev+`,"token":" "}`)
+	revokedPair, _ := fake(t, http.StatusCreated, "application/json",
+		`{"device":{"id":"dv_9","name":"x","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z","revoked_at":"2026-11-30T00:00:01Z"},"token":"t0k"}`)
 	noTime, _ := fake(t, http.StatusCreated, "application/json", `{"device":{"id":"dv_9","name":"x"},"token":"t0k"}`)
 	nullDevice, _ := fake(t, http.StatusOK, "application/json", `{"devices":[null]}`)
 	huge, _ := fake(t, http.StatusOK, "application/json", strings.Repeat(" ", maxAnswer)+`{"devices":[]}`)
@@ -256,6 +258,7 @@ func TestExitCodes(t *testing.T) {
 		{"pair answers null", testEnv(t), []string{"connect", nullPair, "--code", "C"}, exitNoAnswer, "may be used up"},
 		{"pair answers unavailable", testEnv(t), []string{"connect", unavailable, "--code", "C"}, exitNoAnswer, "may be used up"},
 		{"pair answers a blank token", testEnv(t), []string{"connect", blankToken, "--code", "C"}, exitNoAnswer, "not the API's answer"},
+		{"pair answers a revoked device", testEnv(t), []string{"connect", revokedPair, "--code", "C"}, exitNoAnswer, "not the API's answer"},
 		{"pair answers a device with no time", testEnv(t), []string{"connect", noTime, "--code", "C"}, exitNoAnswer, "not the API's answer"},
 		{"devices answer [null]", connected(t, nullDevice), []string{"device", "ls"}, exitNoAnswer, "not the API's answer"},
 		{"an answer over the limit", connected(t, huge), []string{"device", "ls"}, exitNoAnswer, "an answer over"},

@@ -114,7 +114,10 @@ func validDevice(d api.Device) bool {
 	return d.ID != "" && d.Name != "" && !d.CreatedAt.IsZero() && !d.LastSeen.IsZero() && (d.RevokedAt == nil || !d.RevokedAt.IsZero())
 }
 
-func validPaired(p api.Paired) bool { return bearer.MatchString(p.Token) && validDevice(p.Device) }
+// validPaired: a new device is not revoked; a list may show revoked ones.
+func validPaired(p api.Paired) bool {
+	return bearer.MatchString(p.Token) && validDevice(p.Device) && p.Device.RevokedAt == nil
+}
 
 func validPairing(p api.Pairing) bool { return p.Code != "" && !p.ExpiresAt.IsZero() }
 
