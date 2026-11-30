@@ -364,23 +364,35 @@ const MaxRecordBytes = 33 << 20
 //	          false is the same as absent.
 //	types     as /follow: up to 32 record types, comma separated.
 //	after     read the records with an id above it; absent = from the first.
+//	before    read the records with an id below it, NEWEST FIRST; 0 = from
+//	          the newest. Not together with after (400 invalid). Same limit,
+//	          same 1 MiB, same bounded span of ids as after. Records added
+//	          later have higher ids and do not come this way: /follow has
+//	          them, or a new read from before=0. A server older than
+//	          before ignores it: a client reading down stops on a page
+//	          whose ids do not go down below its before, whose next is not
+//	          from 1 to below its before, or whose end is not next == 1.
 //	limit     1 to 500; absent = 100. A page also ends before the record
 //	          that would bring its payloads over 1 MiB; a record larger than
 //	          that is a page alone.
 //
-// Records come oldest first. With agent, a page looks at no record newer
+// Records come oldest first, unless before is given. With agent, a page looks at no record newer
 // than the agents it read: an agent made below during the read has its
 // records come on reading again from next.
 
 // RecordPage answers GET /api/v1/records.
 type RecordPage struct {
-	Records []Record `json:"records"` // in id order; [] for none
+	Records []Record `json:"records"` // in id order (with before: highest id first); [] for none
 	// Next is the id to pass as after for the next page. It may move on
 	// while Records is empty: a read with types or agent looks at a bounded
 	// span of ids each time.
+	//
+	// With before: the id to pass as before for the next, older page. It is
+	// never below 1: 0 would mean "from the newest" again.
 	Next int64 `json:"next"`
 	// End is true once every record that existed when this read began has
 	// been looked at. A reader that wants "all of it" asks again until End.
+	// With before: no id below Next is left to look at (Next is 1).
 	End bool `json:"end"`
 }
 
