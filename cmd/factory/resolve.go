@@ -59,13 +59,21 @@ func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error
 	return api.Agent{}, fmt.Errorf("%d agents are named %q: %s; use an id", len(named), ref, strings.Join(ids, ", "))
 }
 
-// maxAgentList bounds GET /agents, whose size is the agents' instructions
-// (up to 65,000 bytes each) and has no paging yet: 4,000 agents at the most.
-const maxAgentList = 256 << 20
+// maxAgentList bounds GET /agents, which has no paging yet (E3b adds it):
+// the list JSON of all live agents is at most 256 MiB. In agents that is
+// under 700 with the longest instructions JSON escapes the most (65,000
+// bytes, each up to 6 in JSON), more with shorter ones. A var for a test.
+var maxAgentList = 256 << 20
 
+// listAgents reads every live agent. Over maxAgentList it ends with 4 and
+// says what still works: an id, which never needs the list.
 func listAgents(ctx context.Context, cl *client) (api.AgentList, error) {
 	var l api.AgentList
 	err := cl.callUpTo(ctx, maxAgentList, "GET", "/api/v1/agents", nil, http.StatusOK, &l, func() bool { return validAgentList(l) })
+	if errors.Is(err, errTooBig) {
+		return l, fmt.Errorf("%w\nfactory: the agent list is over what this CLI reads (%d MiB); running it again will not help.\n"+
+			"factory: name agents by id: agent create prints it, and every agent's is in its agent_created record (GET /api/v1/records?types=agent_created)", err, maxAgentList>>20)
+	}
 	return l, err
 }
 

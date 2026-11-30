@@ -336,6 +336,17 @@ func TestAgentRefs(t *testing.T) {
 		}
 	}
 
+	// Over the limit: 4, why, and what to do (Kiln, #63 r2).
+	defer func(n int) { maxAgentList = n }(maxAgentList)
+	maxAgentList = maxAnswer
+	for _, args := range [][]string{{"agent", "ls"}, {"agent", "ls", "--json"}, {"agent", "set", "a1", "--model", "m"}} {
+		code, out, errs := cli(t, connected(t, large), args...)
+		if code != exitNoAnswer || out != "" || !strings.Contains(errs, "will not help") || !strings.Contains(errs, "by id") || !strings.Contains(errs, "agent_created") {
+			t.Errorf("%v over the limit: exit %d, %q", args, code, errs)
+		}
+	}
+	maxAgentList = 256 << 20
+
 	f := filepath.Join(t.TempDir(), "bad")
 	os.WriteFile(f, []byte("a\xffb"), 0o600)
 	far, farWrites := script(t, nil)

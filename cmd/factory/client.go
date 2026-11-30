@@ -93,7 +93,7 @@ func (cl *client) callUpTo(ctx context.Context, limit int, method, path string, 
 		return fmt.Errorf("%w: %s %s: %v", errNoAnswer, method, path, err)
 	}
 	if len(raw) > limit {
-		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errNoAnswer, method, path, limit)
+		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errTooBig, method, path, limit)
 	}
 	if resp.StatusCode == want {
 		if want == http.StatusNoContent || (out != nil && json.Unmarshal(raw, out) == nil && whole(raw, reflect.TypeOf(out)) && (ok == nil || ok())) {
@@ -111,6 +111,9 @@ func (cl *client) callUpTo(ctx context.Context, limit int, method, path string, 
 // errUnreached: the request never got to a server (no connection was made),
 // so nothing happened there. It is errNoAnswer too.
 var errUnreached = fmt.Errorf("%w (the server was not reached)", errNoAnswer)
+
+// errTooBig: the answer was over the call's limit. It is errNoAnswer too.
+var errTooBig = fmt.Errorf("%w (too big)", errNoAnswer)
 
 var unmarshaler = reflect.TypeFor[json.Unmarshaler]()
 
