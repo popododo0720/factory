@@ -27,7 +27,7 @@ Preconditions:
 - **두 번째 중단.** `$fv abort $t | jq -c .state` 가 같은 done/aborted, `$fv stream $t` 의 `turn_abort` 는 여전히 한 줄.
 - **파드 토큰.** `$fv --as pod:$ag abort $t2` 가 `HTTP 403`.
 - **러너가 못 읽은 턴.** 새 에이전트 `ag3=$($fv spawn deaf)`, `$fv runner $ag3`, 한 턴을 끝내 둔다(`$fv wait "$($fv ask $ag3 warm | jq -r .id)"`). 그다음 `$fv runner-pause $ag3`, `t4=$($fv ask $ag3 "never received" | jq -r .id)`, 1.5초 뒤 `$fv turn $t4 | jq -r .state.type` 이 `running`, `$fv abort $t4 | jq -r .state.type` 도 `running`. `$fv runner-kill $ag3`, `$fv runner-again $ag3`. `$fv wait $t4` 가 `aborted`, `$fv stream $t4` 에 `turn_end` 하나이고 adapter 기록은 그것뿐.
-- **받기 전 턴.** 새 에이전트 `ag2=$($fv spawn early)` 에 러너 없이 `t3=$($fv ask $ag2 hi | jq -r .id)`, `$fv abort $t3 | jq -c .state` 가 바로 `done/aborted`. 그 뒤 `$fv runner $ag2`, 2초 뒤 `$fv stream $t3` 에 `source` 가 adapter 인 기록이 없다.
+- **받기 전 턴.** 새 에이전트 `ag2=$($fv spawn early)` 에 러너 없이 `t3=$($fv ask $ag2 hi | jq -r .id)`, `$fv abort $t3 | jq -c .state` 가 바로 `done/aborted`. 그 뒤 `$fv runner $ag2`, 2초 뒤 `$fv stream $t3` 가 exit 0(서버가 닫음)이고 마지막 줄이 `done/aborted`, `source` 가 adapter 인 기록이 없다. 스트림이 실패하면 "없다" 는 증명이 아니다.
 - **증거.** transcript 의 abort·wait 줄과 시각, `evidence/streams/$t.*.sse`.
 
 ## Gotchas

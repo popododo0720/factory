@@ -26,10 +26,10 @@ Preconditions:
 
 - **파드.** `$fv runner $ag -step-wait 1s`. `pr_…` 가 나오고 `$fv doctor` 에 `runner-$ag: running`.
 - **보내기.** `t=$($fv ask $ag "code word is plum" --key k1 | jq -r .id)`. stderr `HTTP 201`, transcript 의 답에 `"state":{"type":"queued"`.
-- **스트림.** `$fv stream $t`. 기록이 `turn_input`, `turn_state … queued`, `turn_state … running`, `context`, `step_start`, `tool_start`, `tool_end`, `step_end`, `step_start`, `step_end`, `turn_end`, `turn_state … done/completed` 순이고, 어댑터 기록의 seq 가 1 부터 하나씩 는다. exit 0 (서버가 닫음). 생기는 대로 오는지는 `-step-wait 1s` 로 `evidence/streams/$t.1.sse` 를 보면서 다른 셸에서 `$fv stream-until $t step_end` 가 `turn_end` 전에 끝나는 것으로 본다.
+- **스트림.** `$fv stream $t`. 기록이 `turn_input`, `turn_state … queued`, `turn_state … running`, `context`, `step_start`, `tool_start`, `tool_end`, `step_end`, `step_start`, `step_end`, `turn_end`, `turn_state … done/completed` 순이고, 어댑터 기록의 seq 가 1 부터 하나씩 는다. exit 0 (서버가 닫음). 생기는 대로 오는지는 `-step-wait 1s` 로, 다른 셸에서 `$fv stream-until $t step_end` 가 exit 0 으로 끝난 시각이 `$fv stream $t` 가 끝난 시각보다 앞인 것으로 본다(`stream-until` 이 실패하면 시각이 없으니 증명도 없다).
 - **결과.** `$fv wait $t` 가 `"outcome":"completed","final_text":"Seen in this session: code word is plum"`.
 - **같은 key.** `$fv ask $ag "code word is plum" --key k1` 은 `HTTP 200` 이고 id 가 `$t`. `$fv ask $ag "other" --key k1` 은 `HTTP 409` 와 `key_reused`.
-- **대화 잇기.** `t2=$($fv ask $ag "what was it?" | jq -r .id)`, `$fv wait $t2` 의 `final_text` 에 `code word is plum | what was it?`. `t3=$($fv ask $ag "anything?" --new | jq -r .id)`, `$fv wait $t3` 의 `final_text` 에 `plum` 이 없고 `$fv turn $t3 | jq -r .session` 이 `$t` 의 세션과 다르다.
+- **대화 잇기.** `t2=$($fv ask $ag "what was it?" | jq -r .id)`, `$fv wait $t2` 의 `final_text` 에 `code word is plum | what was it?`. `t3=$($fv ask $ag "anything?" --new | jq -r .id)`, `$fv wait $t3` 가 completed 이고 그 `final_text` 에 `plum` 이 없고 `$fv turn $t3 | jq -r .session` 이 `$t` 의 세션과 다르다.
 - **이어 읽기.** `mid=$($fv stream $t | sed -n 4p | cut -d' ' -f1)`, `$fv stream $t $mid` 의 첫 줄 id 가 `mid` 다음 기록이고, 두 출력의 id 를 합치면 처음 출력과 같다.
 - **blob.** `$fv blob $t` 가 `<sha256>: held, 17 bytes, hash ok` (입력 글자 수만큼).
 - **증거.** `evidence/streams/$t.*.sse`, transcript 의 보내기·wait 줄.

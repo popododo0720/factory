@@ -11,18 +11,19 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `internal/api/devices.go`, 페어링 (`cmd/factoryd` 의 `pair`) | E9, E7, E8 | `pair-code`, `pair-once`, `device-revoke`, `pod-token` |
 | `internal/api/turns.go` 보내기·key | E1, E2, E4 | `turns-send`, `turns-key`, `turns-session` |
 | `internal/api/turns.go` 중단 (`Service.Abort`) | E10, E11 | `abort-running`, `abort-queued`, `abort-never-received`, `abort-twice`, `abort-human-only` |
-| `internal/api/streams.go` 턴 스트림·Follow·Last-Event-ID | E1, E3, E5, E7 | `turns-stream`, `turns-resume`, `follow-turn`, `follow-resume`, `device-revoke` |
+| `internal/api/streams.go` 턴 스트림·Follow·Last-Event-ID | E1, E3, E5, E7 | `turns-stream`, `turns-resume`, `follow-turn`, `follow-from-now`, `follow-resume`, `device-revoke` |
 | `internal/api/http.go` 라우트·인증 (`domain/authz.go`) | E8, E7 + 해당 기능 | `pod-token`, `device-revoke` |
-| `internal/gateway/gateway.go` 러너 연결·hello·저장·교체·`CheckLine` | E1, E6, E12, E13, E14 | `turns-stream`, `server-restart`, `runner-restart`, `adapter-bad-line`, `runner-other-spool` |
+| `internal/gateway/gateway.go` 러너 연결·hello·저장·교체 | E1, E6, E12, E14 | `turns-stream`, `server-restart`, `runner-restart`, `runner-other-spool` |
+| `internal/gateway/gateway.go` 저장 전 줄 검사(`CheckLine`) | 없음: `TestRecord` (`go test ./internal/gateway`). E13 과 `adapter-bad-line` 의 잘못된 줄은 러너가 거르고 게이트웨이는 유효한 `turn_end` 만 받는다 | 없음 |
 | `internal/gateway/blobs.go`, `internal/blobfile` | 없음 (e2e 는 blob 을 안 봄) | `turns-blob` |
 | `internal/control/control.go` 루프 (Tell run/stop) | E2, E10, E11, E12 | `turns-session`, `abort-running`, `abort-queued`, `abort-never-received`, `runner-restart` |
 | `internal/control/control.go` 기한 (중단 기한, 연결 잃은 run) | 없음: `TestAbortGrace`, `TestAbortGraceLosesToTurnEnd`, `TestLostRunEnds` (`go test ./internal/control`) | 없음 (기다림이 김) |
 | `internal/runner/*` (spool, link, 어댑터 프로세스, blob 올리기) | E6, E11, E12, E13, E14 | `server-restart`, `runner-restart`, `runner-other-spool`, `adapter-bad-line`, `turns-blob` |
 | `internal/store/*` | E1–E14 전부 (저장 없이 되는 시나리오 없음) | 바뀐 테이블을 쓰는 feature |
 | `cmd/factoryd` serve (`fd:N`, 종료, `--config`, `--blob-dir`) | E6 (재시작·SIGTERM) + 전부 (띄우기) | `server-restart`, `server-sigterm` |
-| `cmd/factoryd` pod-run | E8, E12, E14 + 전부 | `runner-replace` |
+| `cmd/factoryd` pod-run | E8, E12, E14 + 전부, 옛 run 의 `pod_stopped/replaced` 는 `TestPodRun` | `runner-replace` |
 | `cmd/factory-runner` (환경, exit 코드) | E12, E14 | `runner-restart`, `runner-other-spool` |
-| `proto/adapter` 규격·적합성 검사, `fakeadapter` | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |
+| `proto/adapter` 규격·적합성 검사, `fakeadapter`, 러너의 줄 거르기 | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |
 | `cmd/factory` (CLI) | 없음 (`go test ./cmd/factory`) | `adapter-test` |
 | `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
 
