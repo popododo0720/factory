@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/popododo0720/factory/proto/api"
 )
@@ -57,28 +58,37 @@ func aborted(t api.Turn, id string) bool {
 }
 
 // readTurn reads a Turn answer into t: readAnswer, validTurn, and its
-// state has the keys of its type and no other (validState cannot tell a key
-// left out from an empty value, and "reason":null from no reason; review
-// #73 r1).
+// state has the keys of its type and none of another type's (validState
+// cannot tell a key left out from an empty value, and "reason":null from no
+// reason; review #73 r1). A key the CLI does not know is taken: /api/v1 may
+// add fields (openapi.yaml; review #73 r2).
 func readTurn(raw []byte, t *api.Turn) bool {
 	var keys struct{ State map[string]json.RawMessage }
 	return readAnswer(raw, t) && validTurn(*t) && json.Unmarshal(raw, &keys) == nil && stateKeys(t.State.Type, keys.State)
 }
 
-// stateKeys: keys are exactly those of a state of type typ (proto/api
-// TurnState).
+// stateKeys: keys has every key of a state of type typ and no key of the
+// other two (proto/api TurnState, openapi.yaml TurnState).
 func stateKeys(typ string, keys map[string]json.RawMessage) bool {
-	want := map[string][]string{
+	own := map[string][]string{
 		api.TurnQueued:  {"type", "reason"},
 		api.TurnRunning: {"type", "started_at"},
 		api.TurnDone:    {"type", "outcome", "final_text", "error", "ended_at"},
-	}[typ]
-	if len(keys) != len(want) {
+	}
+	mine := own[typ]
+	if mine == nil {
 		return false
 	}
-	for _, k := range want {
-		if _, ok := keys[k]; !ok {
+	for _, k := range mine {
+		if _, there := keys[k]; !there {
 			return false
+		}
+	}
+	for _, ks := range own {
+		for _, k := range ks {
+			if _, there := keys[k]; there && !slices.Contains(mine, k) {
+				return false
+			}
 		}
 	}
 	return true

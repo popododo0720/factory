@@ -191,8 +191,7 @@ func run(ctx context.Context, args []string, e env) int {
 		}
 	case <-sigs:
 	}
-	stop()
-	cancel()
+	cancel() // the signals stay hooked: one more in the grace does not end the process (review #73 r2)
 	select {
 	case <-done:
 	case <-time.After(signalGrace):
