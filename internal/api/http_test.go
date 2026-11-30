@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/openapidoc"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -286,25 +287,16 @@ func TestUnauthorizedSaysBearer(t *testing.T) {
 
 // Every route the handler serves is a path of openapi.yaml.
 func TestRoutesAreInOpenAPI(t *testing.T) {
-	b, err := os.ReadFile("../../proto/api/openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	paths := openapidoc.Load(t)["paths"]
 	for route, methods := range map[string][]string{
 		"/api/v1/pairings": {"post"}, "/api/v1/pair": {"post"}, "/api/v1/devices": {"get"}, "/api/v1/devices/{id}": {"delete"},
 		"/api/v1/agents": {"post", "get"}, "/api/v1/agents/{id}": {"get", "patch"},
 		"/api/v1/agents/{id}/turns": {"post"}, "/api/v1/turns/{id}": {"get"},
 		"/api/v1/turns/{id}/stream": {"get"}, "/api/v1/turns/{id}/abort": {"post"}, "/api/v1/follow": {"get"},
+		"/api/v1/records": {"get"},
 	} {
-		_, block, ok := strings.Cut(string(b), "\n  "+route+":\n")
-		if i := strings.Index(block, "\n  /"); i >= 0 {
-			block = block[:i]
-		}
-		if i := strings.Index(block, "\ncomponents:"); i >= 0 {
-			block = block[:i]
-		}
 		for _, m := range methods {
-			if !ok || !strings.HasPrefix(block, "    "+m+":\n") && !strings.Contains(block, "\n    "+m+":\n") {
+			if _, ok := openapidoc.At(paths, route, m).(map[string]any); !ok {
 				t.Errorf("openapi.yaml has no %s %s", m, route)
 			}
 		}

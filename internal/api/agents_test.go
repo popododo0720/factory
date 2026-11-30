@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -18,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/openapidoc"
 	"github.com/popododo0720/factory/internal/store"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -338,15 +338,13 @@ func TestAgentsOverHTTP(t *testing.T) {
 // The name pattern in openapi.yaml (ECMAScript) and checkAgentName agree.
 // The pattern uses only escapes Go reads the same once \uXXXX is \x{XXXX}.
 func TestNamePatternIsTheServers(t *testing.T) {
-	b, err := os.ReadFile("../../proto/api/openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
+	name, _ := openapidoc.At(openapidoc.Schema(t, openapidoc.Load(t), "SpawnRequest"), "properties", "name").(map[string]any)
+	openapidoc.Only(t, "SpawnRequest.name", name, "type", "minLength", "maxLength", "pattern", "description")
+	pattern, _ := name["pattern"].(string)
+	if pattern == "" || name["minLength"] != 1 || name["maxLength"] != 64 {
+		t.Fatalf("name %v: want a pattern, minLength 1, maxLength 64", name)
 	}
-	m := regexp.MustCompile(`(?m)^          pattern: '(.*)'$`).FindSubmatch(b)
-	if m == nil {
-		t.Fatal("no name pattern")
-	}
-	re := regexp.MustCompile(regexp.MustCompile(`\\u([0-9a-f]{4})`).ReplaceAllString(string(m[1]), `\x{$1}`))
+	re := regexp.MustCompile(regexp.MustCompile(`\\u([0-9a-f]{4})`).ReplaceAllString(pattern, `\x{$1}`))
 	names := []string{"lead", "a", "le ad", "ü", "日本", strings.Repeat("a", 64), "a\u2028b", "a\ufeffb", "a\u00a0b"}
 	for _, r := range []rune{' ', '\t', '\n', '\v', '\f', '\r', 0x85, 0xa0, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff, 0x200b, 0x180e, 0, 0x1f, 0x7f, 0x9f} {
 		c := string(r)
