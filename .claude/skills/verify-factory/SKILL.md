@@ -9,7 +9,7 @@ description: Drive a real factory stack (factoryd serve, factoryd pair and pod-r
 
 도구는 이 디렉터리의 `fv` 하나다. 레포 안 어디서든 `.claude/skills/verify-factory/fv` 로 부른다. 아래에서는 `fv=.claude/skills/verify-factory/fv` 로 줄여 쓴다.
 
-자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E14 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다.
+자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E14 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다. 무엇이 어느 시나리오로 증명되는지는 [features/README.md](features/README.md) 의 표가 원본이다.
 
 ## Launch
 
@@ -97,7 +97,7 @@ $fv down
 - 행동과 결과를 둘 다: 보낸 요청(transcript)과 그 뒤 상태(턴 JSON, 스트림 기록)를 같이 낸다. "200 이 왔다" 만으로는 증명이 아니다. 두 번째 보기로 확인한다: 중단은 `abort` 의 답이 아니라 `wait` 의 outcome 과 스트림의 `turn_end` 로.
 - 부수 효과도: 대화가 이어졌는지는 다음 턴의 `final_text` 로(가짜 어댑터는 세션이 본 입력을 다 나열한다), blob 은 `fv blob` 으로 서버 디스크에, 러너 종료는 exit 코드로.
 - 흉내는 어댑터 하나뿐이다. 그건 규격 경계라 괜찮다. 진짜 pi 하네스(`harness/pi`, Node)는 이 스킬이 안 돈다.
-- 보고에는 run 디렉터리, 쓴 명령, 증거 파일 경로를 적는다. 못 돈 길은 못 돈 이유와 함께 적고, 다른 길로 돈 것을 그 길로 돈 것처럼 적지 않는다.
+- 보고에는 run 디렉터리, 지도의 feature id(예: `turns-abort`), 쓴 명령, 증거 파일 경로를 적는다. 못 돈 길은 못 돈 이유와 함께 적고, 다른 길로 돈 것을 그 길로 돈 것처럼 적지 않는다.
 
 ## Cleanup
 
@@ -110,13 +110,14 @@ $fv down
 ## Helpers
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
-- `selftest` (실행 파일): 한 run 에서 `fv` 자체를 본다(`guards`): 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 없는 턴의 스트림·blob 실패, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 같은 디렉터리의 `up` 둘, python3 세션 길(`FV_NO_SETSID=1`)의 `down`. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 없는 턴의 스트림·blob 실패, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 같은 디렉터리의 `up` 둘, python3 세션 길(`FV_NO_SETSID=1`)의 `down`. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
-.claude/skills/verify-factory/selftest                # 로컬에서 약 15초
+.claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 1분 10초
+.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort adapter guards restarts
 ```
 
-`fv` 를 고쳤으면 `selftest` 를 돌린다.
+지도나 `fv` 를 고쳤으면 `selftest` 를 돌려 지도가 아직 참인지 본다. 코드를 고쳤으면 그 기능의 이름으로 돌린다. `selftest` 의 확인은 지도 문장과 하나씩 맞는다: 지도를 고치면 같은 PR 에서 `selftest` 도 고친다.
 
 ## Gotchas
 
@@ -131,3 +132,7 @@ $fv down
 - 가짜 어댑터 턴은 기본 0.1초 정도라 중간에 멈추려면 `-step-wait` 를 길게.
 - 페어링 코드는 10분, 한 번만.
 - `--as pod:AGENT` 는 그 에이전트를 `fv runner` 로 띄운 뒤에만 된다(토큰이 `pods/AGENT/env` 에 있음).
+
+## 지도 고치기
+
+지도(`features/`)는 이 레포의 검증 원본이다. 사용자 길이 바뀌면(새 API, 새 명령, 바뀐 상태) 같은 PR 에서 그 feature 파일과 README 의 표를 고친다. 지도가 코드와 맞는지 주기적으로 보려면 `$pstack-maintain-verification-skill`.
