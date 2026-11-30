@@ -379,6 +379,9 @@ cmd_up() {
 			[ -d "$FV_DIR" ] && [ -z "$(ls -A "$FV_DIR")" ] || die "$FV_DIR exists and is not an empty directory: give a new path"
 		fi
 		mkdir -p "$FV_DIR"
+		# Absolute from here on: the build runs in the repo root, and the
+		# printed FV_DIR is used from other directories and shells.
+		FV_DIR=$(cd "$FV_DIR" && pwd -P)
 	else
 		FV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-XXXXXX")
 	fi
@@ -522,15 +525,23 @@ cmd_runner_again() { # AGENT [--spool DIR]: the same pod run's runner again
 	need_run
 	local ag=${1:?usage: $me runner-again AGENT [--spool DIR]}
 	shift
-	local home="$FV_DIR/pods/$ag" spool=""
+	local home="$FV_DIR/pods/$ag" spool="" l t
 	[ "${1:-}" = --spool ] && spool=${2:?--spool DIR}
 	stop "runner-$ag" KILL
 	if [ -n "$spool" ]; then
 		mkdir -p "$spool"
-		sed -i.bak "s|^FACTORY_SPOOL_DIR=.*|FACTORY_SPOOL_DIR=$spool|" "$home/env" && rm -f "$home/env.bak"
+		# The path as given, byte for byte (no sed: & and | in it are not
+		# replacement syntax); written aside, then renamed (it holds the token).
+		t=$(umask 077 && tmpfile env)
+		while IFS= read -r l; do
+			case $l in
+			FACTORY_SPOOL_DIR=*) printf 'FACTORY_SPOOL_DIR=%s\n' "$spool" ;;
+			*) printf '%s\n' "$l" ;;
+			esac
+		done <"$home/env" >"$t"
+		mv -f "$t" "$home/env"
 	fi
 	local -a args=()
-	local l
 	if [ -s "$home/adapter-args" ]; then while IFS= read -r l; do args+=("$l"); done <"$home/adapter-args"; fi
 	start_runner "$ag" ${args[@]+"${args[@]}"}
 	note "- $(stamp) runner $ag started again${spool:+ on spool $spool}"

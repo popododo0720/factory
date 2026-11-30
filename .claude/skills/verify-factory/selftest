@@ -46,6 +46,13 @@ for _ in range(int(float(sys.argv[2]) * 5)):
     except socket.timeout: pass
 print("accepted", n, flush=True)' "$1" "$2"
 }
+# within SECONDS CMD...: CMD, killed after SECONDS (exit 1 then); python3,
+# which selftest needs anyway, instead of timeout (not on every system).
+within() {
+	python3 -c 'import subprocess, sys
+try: sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired: sys.exit(1)' "$@"
+}
 waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 
 unset FV_DIR
@@ -139,7 +146,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	chmod +x "$shim/$lister"
 	d=$(mktemp -d)/run
 	rc=0 t0=$(now)
-	out=$(PATH="$shim:$PATH" timeout 90 "$fv" up "$d" 2>/dev/null) || rc=$?
+	out=$(PATH="$shim:$PATH" within 90 "$fv" up "$d" 2>/dev/null) || rc=$?
 	check guard-up-ready-failed-exit eq "$rc" 1
 	check guard-up-ready-failed-at-once lt "$(awk -v a="$t0" -v b="$(now)" 'BEGIN{print b-a}')" 60
 	check guard-up-ready-failed-after-pairing grep -q "POST /api/v1/pair .*-> 201" "$d/evidence/transcript.md"
@@ -148,6 +155,22 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-up-ready-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
 	check guard-up-ready-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ]' _ "$d"
 	rm -rf "$(dirname "$d")" "$shim"
+	# A relative run path, from a directory that is not the repo root: the
+	# run is made there, the build goes into it (not into the repo root),
+	# and the printed FV_DIR works from another directory, up to down.
+	base=$(mktemp -d)
+	mkdir "$base/sub"
+	rel=fv-rel-$$
+	root=$(git -C "$here" rev-parse --show-toplevel)
+	out=$(cd "$base/sub" && "$fv" up "$rel" 2>/dev/null)
+	check guard-relative-up-ok has "$out" "export FV_DIR="
+	check guard-relative-absolute eq "$(eval "$out"; echo "$FV_DIR")" "$(cd "$base/sub" && pwd -P)/$rel"
+	check guard-relative-built-there test -x "$base/sub/$rel/bin/factoryd"
+	check guard-relative-not-in-repo test ! -e "$root/$rel"
+	check guard-relative-doctor-elsewhere bash -c 'eval "$1"; cd / && "$2" doctor' _ "$out" "$fv"
+	check guard-relative-down-elsewhere bash -c 'eval "$1"; cd / && "$2" down' _ "$out" "$fv"
+	check guard-relative-nothing-runs eq "$(ps -eo args | grep -F "$base/" | grep -v grep | grep -c .)" 0
+	rm -rf "$base" "${root:?}/$rel"
 	# Two ups on one empty directory: one claims it and runs; the other
 	# stops before it touches anything of the winner's.
 	d=$(mktemp -d)
@@ -207,6 +230,18 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-stream-concurrent-full eq "$(cat "$FV_DIR/.s1")" "$full"
 	check guard-stream-concurrent-resume eq "$(cat "$FV_DIR/.s2")" "$alone"
 	rm -f "$FV_DIR/.s1" "$FV_DIR/.s2"
+	# runner-again --spool takes the path as given (space, & and | in it):
+	# the settings hold it byte for byte, and the runner made its spool there
+	# (.factory-spool), then stopped on it (exit 4: not this run's spool).
+	ag=$("$fv" spawn spooled)
+	"$fv" runner "$ag" >/dev/null
+	"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null
+	"$fv" runner-kill "$ag"
+	sp="$FV_DIR/pods/$ag/pads & notes|x"
+	check guard-spool-path-exit4 eq "$("$fv" runner-again "$ag" --spool "$sp")" "exited 4"
+	check guard-spool-path-settings eq "$(grep '^FACTORY_SPOOL_DIR=' "$FV_DIR/pods/$ag/env")" "FACTORY_SPOOL_DIR=$sp"
+	check guard-spool-path-used test -f "$sp/.factory-spool"
+	check guard-spool-path-why has "$("$fv" log "runner-$ag")" 'the spool is not the one this pod run has been writing'
 	# curl goes straight to the checked address: no proxy from the
 	# environment or a .curlrc gets a token.
 	taker 127.0.0.1:0 3 >"$FV_DIR/.proxy" 2>&1 &
@@ -232,7 +267,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# free number (which never ends).
 	chmod a-w "$FV_DIR/evidence/streams"
 	rc=0
-	err=$(timeout 10 "$fv" stream "$tg" 2>&1 >/dev/null) || rc=$?
+	err=$(within 10 "$fv" stream "$tg" 2>&1 >/dev/null) || rc=$?
 	chmod u+w "$FV_DIR/evidence/streams"
 	check guard-capture-unwritable-fails eq "$rc" 1
 	check guard-capture-unwritable-says has "$err" 'cannot create'
