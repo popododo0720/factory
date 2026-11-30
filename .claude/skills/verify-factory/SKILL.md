@@ -9,7 +9,7 @@ description: Drive a real factory stack (factoryd serve, factoryd pair and pod-r
 
 도구는 이 디렉터리의 `fv` 하나다. 레포 안 어디서든 `.claude/skills/verify-factory/fv` 로 부른다. 아래에서는 `fv=.claude/skills/verify-factory/fv` 로 줄여 쓴다.
 
-자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E14 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다.
+자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E14 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다. 무엇이 어느 시나리오로 증명되는지는 [features/README.md](features/README.md) 의 표가 원본이다.
 
 ## Launch
 
@@ -97,7 +97,7 @@ $fv down
 - 행동과 결과를 둘 다: 보낸 요청(transcript)과 그 뒤 상태(턴 JSON, 스트림 기록)를 같이 낸다. "200 이 왔다" 만으로는 증명이 아니다. 두 번째 보기로 확인한다: 중단은 `abort` 의 답이 아니라 `wait` 의 outcome 과 스트림의 `turn_end` 로.
 - 부수 효과도: 대화가 이어졌는지는 다음 턴의 `final_text` 로(가짜 어댑터는 세션이 본 입력을 다 나열한다), blob 은 `fv blob` 으로 서버 디스크에, 러너 종료는 exit 코드로.
 - 흉내는 어댑터 하나뿐이다. 그건 규격 경계라 괜찮다. 진짜 pi 하네스(`harness/pi`, Node)는 이 스킬이 안 돈다.
-- 보고에는 run 디렉터리, 쓴 명령, 증거 파일 경로를 적는다. 못 돈 길은 못 돈 이유와 함께 적고, 다른 길로 돈 것을 그 길로 돈 것처럼 적지 않는다.
+- 보고에는 run 디렉터리, 지도의 feature id(예: `turns-abort`), 쓴 명령, 증거 파일 경로를 적는다. 못 돈 길은 못 돈 이유와 함께 적고, 다른 길로 돈 것을 그 길로 돈 것처럼 적지 않는다.
 
 ## Cleanup
 
@@ -132,3 +132,7 @@ $fv down
 - 가짜 어댑터 턴은 기본 0.1초 정도라 중간에 멈추려면 `-step-wait` 를 길게.
 - 페어링 코드는 10분, 한 번만.
 - `--as pod:AGENT` 는 그 에이전트를 `fv runner` 로 띄운 뒤에만 된다(토큰이 `pods/AGENT/env` 에 있음).
+
+## 지도 고치기
+
+지도(`features/`)는 이 레포의 검증 원본이다. 사용자 길이 바뀌면(새 API, 새 명령, 바뀐 상태) 같은 PR 에서 그 feature 파일과 README 의 표를 고친다. 지도가 코드와 맞는지 주기적으로 보려면 `$pstack-maintain-verification-skill`.
