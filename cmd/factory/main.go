@@ -45,7 +45,9 @@ const (
 	// and says what to do (pairUnknown); agent create never makes a second
 	// agent, but is refused (name_taken, children_limit, ...) if the first
 	// one happened: agent ls tells, and it says so; agent set and abort end
-	// the same. Each new command that writes says here what running it
+	// the same; ask sends again with its key by itself, and when that is
+	// not enough says the key: run with --key K, it makes no second turn
+	// (a run without it has a new key). Each new command that writes says here what running it
 	// again does.
 	exitNoAnswer = 4
 	// exitInterrupted: SIGINT or SIGTERM came while a command ran (run), or
