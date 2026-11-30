@@ -187,19 +187,19 @@ func agentList(ctx context.Context, e env, cl *client, args []string) error {
 	if err != nil {
 		return err
 	}
-	l, err := listAgents(ctx, cl)
+	if asJSON { // one Agent a line, as the pages come
+		return agentPages(ctx, cl, "", func(a api.Agent) error { return printJSON(e.stdout, a) })
+	}
+	as, err := listAgents(ctx, cl, "")
 	if err != nil {
 		return err
 	}
-	if asJSON {
-		return printJSON(e.stdout, l)
-	}
 	live := map[string]bool{}
-	for _, a := range l.Agents {
+	for _, a := range as {
 		live[a.ID] = true
 	}
 	children := map[string][]api.Agent{} // "" = the roots
-	for _, a := range l.Agents {
+	for _, a := range as {
 		p := ""
 		if a.Parent != nil && live[*a.Parent] {
 			p = *a.Parent

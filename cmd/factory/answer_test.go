@@ -70,10 +70,10 @@ func TestReadAnswer(t *testing.T) {
 			t.Errorf("%s: took %v, want %v", name, got, c.take)
 		}
 	}
-	if readAnswer([]byte(`{"agents":[`+good+`,null]}`), &wire.AgentList{}) {
+	if readAnswer([]byte(`{"agents":[`+good+`,null],"next":"ag_1","end":true}`), &wire.AgentList{}) {
 		t.Error("a null agent in a list")
 	}
-	if !readAnswer([]byte(`{"agents":[`+good+`,`+good+`]}`), &wire.AgentList{}) {
+	if !readAnswer([]byte(`{"agents":[`+good+`,`+good+`],"next":"ag_1","end":true}`), &wire.AgentList{}) {
 		t.Error("a list of two")
 	}
 	type inner struct {

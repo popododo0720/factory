@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/popododo0720/factory/internal/domain"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -38,18 +40,32 @@ func do(t *testing.T, p *testProc, code int, args ...string) (string, string) {
 	return out, errs
 }
 
-// agents is GET /agents through the CLI, by name; a name two agents have
-// keeps the last.
+// agents is GET /agents through the CLI (ls --json: an Agent a line), by
+// name; a name two agents have keeps the last.
 func agents(t *testing.T, p *testProc) map[string]wire.Agent {
 	t.Helper()
 	out, _ := do(t, p, exitOK, "agent", "ls", "--json")
-	var l wire.AgentList
-	strict(t, out, &l)
 	m := map[string]wire.Agent{}
-	for _, a := range l.Agents {
+	for _, line := range strings.SplitAfter(out, "\n") {
+		if line == "" {
+			continue
+		}
+		var a wire.Agent
+		strict(t, line, &a)
 		m[a.Name] = a
 	}
 	return m
+}
+
+// lastPage is an AgentList that is the last page, of these agents (JSON).
+func lastPage(agents ...string) string {
+	next := ""
+	if len(agents) > 0 {
+		var a wire.Agent
+		json.Unmarshal([]byte(agents[len(agents)-1]), &a)
+		next = a.ID
+	}
+	return fmt.Sprintf(`{"agents":[%s],"next":%q,"end":true}`, strings.Join(agents, ","), next)
 }
 
 // E3 (rationale §9, cli.md §1): create, then ls shows the tree; set
@@ -130,9 +146,9 @@ func TestAgentCreateListSet(t *testing.T) {
 	// A name two live agents have (siblings may not share one; cousins may).
 	do(t, p, exitOK, "agent", "create", "w", "--parent", "solo")
 	_, errs = do(t, p, exitNo, "agent", "set", "w", "--model", "m3")
-	l, _ := listAgents(t.Context(), &client{c: mustConn(t, p), http: http.DefaultClient})
+	l, _ := listAgents(t.Context(), &client{c: mustConn(t, p), http: http.DefaultClient}, "")
 	var ws []string
-	for _, a := range l.Agents {
+	for _, a := range l {
 		if a.Name == "w" {
 			ws = append(ws, a.ID)
 			if a.Model == "m3" {
@@ -187,15 +203,6 @@ func TestAgentCreateListSet(t *testing.T) {
 	}
 	if got := agents(t, p); got[xid].Model != twin.Model || got["kid"].ID != "" {
 		t.Errorf("a deleted id reached %+v", got[xid])
-	}
-	// Over the list limit the id still answers for itself.
-	func() {
-		defer func(n int) { maxAgentList = n }(maxAgentList)
-		maxAgentList = 64
-		_, errs = do(t, p, exitNo, "agent", "set", xid, "--model", "m7")
-	}()
-	if !strings.HasPrefix(errs, "factory: refused/agent_deleted: ") {
-		t.Errorf("deleted id over the list limit: %q", errs)
 	}
 
 	// Review #63 split r1: an empty --harness or --model is not left out:
@@ -258,8 +265,8 @@ type answer struct {
 	body   string
 }
 
-// script is a server that answers "METHOD path" from routes (else 404
-// not_found) and counts the requests that are not GET.
+// script is a server that answers "METHOD path?query", else "METHOD path",
+// from routes (else 404 not_found) and counts the requests that are not GET.
 func script(t *testing.T, routes map[string]answer) (string, *atomic.Int32) {
 	var writes atomic.Int32
 	mux := http.NewServeMux() // it cleans a path as a proxy may: /x/.. is a redirect
@@ -268,7 +275,10 @@ func script(t *testing.T, routes map[string]answer) (string, *atomic.Int32) {
 		if r.Method != "GET" {
 			writes.Add(1)
 		}
-		a, ok := routes[r.Method+" "+r.URL.Path]
+		a, ok := routes[r.Method+" "+r.URL.RequestURI()] // with its query first
+		if !ok {
+			a, ok = routes[r.Method+" "+r.URL.Path]
+		}
 		if !ok {
 			a = answer{http.StatusNotFound, `{"error":{"code":"not_found","message":"no such agent"}}`}
 		}
@@ -333,14 +343,13 @@ func TestEveryWriteChecksItsAnswer(t *testing.T) {
 }
 
 // Review #63 r1: an id of another agent's answer is not taken, and then
-// nothing is written; an id does not need the list (which may be over any
-// limit or broken); a list over 16 MiB is read; a value that is not UTF-8
-// is 2 before anything is sent.
+// nothing is written; an id does not need the list (which may be broken); a
+// value that is not UTF-8 is 2 before anything is sent.
 func TestAgentRefs(t *testing.T) {
 	other := agentJSON("ag_real", "real", "m1", "")
 	srv, writes := script(t, map[string]answer{
 		"GET /api/v1/agents/ag_none": {200, other},
-		"GET /api/v1/agents":         {200, `{"agents":[]}`},
+		"GET /api/v1/agents":         {200, lastPage()},
 	})
 	p := connected(t, srv)
 	for _, args := range [][]string{
@@ -363,42 +372,6 @@ func TestAgentRefs(t *testing.T) {
 	if code, out, errs := cli(t, connected(t, noList), "agent", "set", "ag_1", "--model", "m2"); code != exitOK || out != "ag_1 lead\nmodel m2\napplies from the next turn\n" {
 		t.Errorf("set by id without the list: exit %d, %q %q", code, out, errs)
 	}
-
-	big := strings.Repeat("x", 65000)
-	var b strings.Builder
-	b.WriteString(`{"agents":[`)
-	for i := range 270 {
-		if i > 0 {
-			b.WriteString(",")
-		}
-		b.WriteString(agentJSON(fmt.Sprint("ag_", i), fmt.Sprint("a", i), "m", big))
-	}
-	b.WriteString(`]}`)
-	if b.Len() <= maxAnswer {
-		t.Fatalf("the list is %d bytes, not over %d", b.Len(), maxAnswer)
-	}
-	large, _ := script(t, map[string]answer{"GET /api/v1/agents": {200, b.String()}})
-	for _, asJSON := range []string{"", "--json"} {
-		args := []string{"agent", "ls"}
-		if asJSON != "" {
-			args = append(args, asJSON)
-		}
-		code, out, errs := cli(t, connected(t, large), args...)
-		if code != exitOK || strings.Count(out, "ag_") < 270 {
-			t.Errorf("agent ls %s of %d bytes: exit %d, %q", asJSON, b.Len(), code, errs)
-		}
-	}
-
-	// Over the limit: 4, why, and what to do (Kiln, #63 r2).
-	defer func(n int) { maxAgentList = n }(maxAgentList)
-	maxAgentList = maxAnswer
-	for _, args := range [][]string{{"agent", "ls"}, {"agent", "ls", "--json"}, {"agent", "set", "a1", "--model", "m"}} {
-		code, out, errs := cli(t, connected(t, large), args...)
-		if code != exitNoAnswer || out != "" || !strings.Contains(errs, "will not help") || !strings.Contains(errs, "by id") || !strings.Contains(errs, "agent_created") {
-			t.Errorf("%v over the limit: exit %d, %q", args, code, errs)
-		}
-	}
-	maxAgentList = 256 << 20
 
 	f := filepath.Join(t.TempDir(), "bad")
 	os.WriteFile(f, []byte("a\xffb"), 0o600)
@@ -430,7 +403,7 @@ func TestAgentRefs(t *testing.T) {
 // with the list down, the write is still the server's refusal.
 func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 	stale, writes := script(t, map[string]answer{
-		"GET /api/v1/agents":        {200, `{"agents":[` + agentJSON("ag_2", "ag_1", "m1", "") + `]}`},
+		"GET /api/v1/agents":        {200, lastPage(agentJSON("ag_2", "ag_1", "m1", ""))},
 		"PATCH /api/v1/agents/ag_2": {200, agentJSON("ag_2", "ag_1", "m2", "")},
 	})
 	p := connected(t, stale)
@@ -445,6 +418,11 @@ func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 	if n := writes.Load(); n != 0 {
 		t.Errorf("%d writes for an id the server did not know", n)
 	}
+	// Kiln, #63: the 1 says the text was read as an id, and how to name an
+	// agent whose name looks like one.
+	if _, _, errs := cli(t, p, "agent", "set", "ag_1", "--model", "m2"); !strings.Contains(errs, `"ag_1" was read as an id`) || !strings.Contains(errs, "named by its id") {
+		t.Errorf("no word on reading it as an id: %q", errs)
+	}
 
 	// Review #63 split r3: a list with an id, or a parent, that is no id is
 	// not the API's answer: 4, nothing written.
@@ -453,7 +431,7 @@ func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 		strings.Replace(agentJSON("ag_9", "x", "m1", ""), `"id":"ag_9",`, `"id":"ag_9","parent":"lead",`, 1),
 	} {
 		bad, badWrites := script(t, map[string]answer{
-			"GET /api/v1/agents":         {200, `{"agents":[` + l + `]}`},
+			"GET /api/v1/agents":         {200, lastPage(l)},
 			"PATCH /api/v1/agents/lead2": {200, agentJSON("lead2", "x", "m2", "")},
 			"PATCH /api/v1/agents/ag_9":  {200, agentJSON("ag_9", "x", "m2", "")},
 		})
@@ -484,7 +462,7 @@ func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 func TestDotNames(t *testing.T) {
 	for _, name := range []string{".", ".."} {
 		srv, _ := script(t, map[string]answer{
-			"GET /api/v1/agents":        {200, `{"agents":[` + agentJSON("ag_d", name, "m1", "") + `]}`},
+			"GET /api/v1/agents":        {200, lastPage(agentJSON("ag_d", name, "m1", ""))},
 			"PATCH /api/v1/agents/ag_d": {200, agentJSON("ag_d", name, "m2", "")},
 		})
 		if code, _, errs := cli(t, connected(t, srv), "agent", "set", name, "--model", "m2"); code != exitOK {
@@ -610,5 +588,90 @@ func TestCreateChecksWhatTheServerFillsIn(t *testing.T) {
 		if code, _, errs := cli(t, connected(t, srv), append([]string{"agent", "create"}, c.args...)...); code != c.want {
 			t.Errorf("%s: exit %d, %q; want %d", c.name, code, errs, c.want)
 		}
+	}
+}
+
+// E3b (Shared agent-update-cli 4-5): the list is read page by page to the
+// end, ls --json is an Agent a line, and a page is the API's answer only
+// when it matches what was asked (#63 r2: a mismatch fails before any
+// write): next is its last id, more comes only after agents, no agent comes
+// twice or out of order, a name query gives that name only. A server that
+// repeats a page ends with 4, not a loop.
+func TestAgentPagesMustMatch(t *testing.T) {
+	a1, a2 := agentJSON("ag_1", "x", "m1", ""), agentJSON("ag_2", "y", "m1", "")
+	page := func(next string, end bool, as ...string) answer {
+		return answer{200, fmt.Sprintf(`{"agents":[%s],"next":%q,"end":%v}`, strings.Join(as, ","), next, end)}
+	}
+	good, _ := script(t, map[string]answer{
+		"GET /api/v1/agents":            page("ag_1", false, a1),
+		"GET /api/v1/agents?after=ag_1": page("ag_2", true, a2),
+	})
+	if code, out, errs := cli(t, connected(t, good), "agent", "ls", "--json"); code != exitOK || out != compact(t, a1)+"\n"+compact(t, a2)+"\n" {
+		t.Errorf("ls --json of two pages: exit %d, %q %q", code, out, errs)
+	}
+	if code, out, _ := cli(t, connected(t, good), "agent", "ls"); code != exitOK || !strings.Contains(out, "ag_1") || !strings.Contains(out, "ag_2") {
+		t.Errorf("ls of two pages: exit %d, %q", code, out)
+	}
+	for name, routes := range map[string]map[string]answer{
+		"next is not the last id": {"GET /api/v1/agents": page("ag_9", false, a1), "GET /api/v1/agents?after=ag_9": page("ag_9", true)},
+		"more after no agents":    {"GET /api/v1/agents": page("", false)},
+		"a page again": {"GET /api/v1/agents": page("ag_1", false, a1),
+			"GET /api/v1/agents?after=ag_1": page("ag_1", false, a1)},
+		"out of order":    {"GET /api/v1/agents": page("ag_2", false, a2), "GET /api/v1/agents?after=ag_2": page("ag_1", true, a1)},
+		"twice in a page": {"GET /api/v1/agents": page("ag_1", true, a1, a1)},
+		"no next and end": {"GET /api/v1/agents": {200, `{"agents":[]}`}},
+	} {
+		srv, _ := script(t, routes)
+		for _, args := range [][]string{{"agent", "ls"}, {"agent", "ls", "--json"}} {
+			if code, _, errs := cli(t, connected(t, srv), args...); code != exitNoAnswer || !strings.Contains(errs, "not the API's answer") {
+				t.Errorf("%s, %v: exit %d, %q; want 4", name, args, code, errs)
+			}
+		}
+	}
+	other, writes := script(t, map[string]answer{
+		"GET /api/v1/agents?name=x": page("ag_2", true, a2), // y, asked for x
+		"PATCH /api/v1/agents/ag_2": {200, agentJSON("ag_2", "y", "m2", "")},
+	})
+	if code, _, errs := cli(t, connected(t, other), "agent", "set", "x", "--model", "m2"); code != exitNoAnswer || writes.Load() != 0 {
+		t.Errorf("a name page of another name: exit %d, %d writes, %q", code, writes.Load(), errs)
+	}
+}
+
+// compact is JSON on one line, as printJSON writes it.
+func compact(t *testing.T, s string) string {
+	var b bytes.Buffer
+	if err := json.Compact(&b, []byte(s)); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// Rationale 4-5: Quench's 725 roots with 62,000 bytes of instructions that
+// JSON makes six times longer (a list of 270 MB, over E3's 256 MiB) are
+// read: agent ls shows all of them, and agent set by name is 0 (it asks
+// ?name=, one small page). The list comes a page at a time, each at most 1
+// MiB (internal/api TestAgentListPagesOverHTTP).
+func TestAgentListAtQuenchsScale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("270 MB of list")
+	}
+	s := newServer(t)
+	p := paired(t, s)
+	by := domain.UserPrincipal(domain.DeviceID(mustConn(t, p).Device))
+	long := strings.Repeat("\x01", 62000)
+	for i := range 725 {
+		_, err := s.svc.Spawn(t.Context(), by, domain.SpawnRequest{Name: fmt.Sprint("r", i), Harness: "pi", Model: "m1", Instructions: long,
+			Lifetime: domain.Standing{Pod: domain.OnDemand}})
+		if err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	out, _ := do(t, p, exitOK, "agent", "ls") // through listAgents, as ls --json goes through agentPages
+	if n := strings.Count(out, "\n"); n != 726 {
+		t.Errorf("ls: %d lines", n)
+	}
+	out, _ = do(t, p, exitOK, "agent", "set", "r700", "--model", "m2")
+	if !strings.HasPrefix(out, "ag_") || !strings.Contains(out, " r700\nmodel m2\n") {
+		t.Errorf("set r700 printed %q", out)
 	}
 }

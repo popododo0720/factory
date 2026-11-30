@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"reflect"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/store"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -96,7 +98,7 @@ func TestSpawnAChild(t *testing.T) {
 		len(sub.Grants.SecretRefs) != 1 || sub.Spawn != lead.Spawn {
 		t.Errorf("child %+v", sub)
 	}
-	list, err := f.svc.ListAgents(ctx, by)
+	list, _, err := f.svc.ListAgents(ctx, by, store.AgentPage{Limit: 500})
 	if err != nil || len(list) != 2 || list[0].ID != lead.ID || list[1].ID != sub.ID {
 		t.Errorf("list %+v, %v", list, err)
 	}
@@ -155,7 +157,7 @@ func TestSpawnRefusals(t *testing.T) {
 	if got := reason(t, mustErr(f.svc.Spawn(ctx, by, spawnReq(t, child("sub3", ""))))); got != string(domain.RefuseChildrenLimit) {
 		t.Errorf("children: %s", got)
 	}
-	if list, _ := f.svc.ListAgents(ctx, by); len(list) != 3 {
+	if list, _, _ := f.svc.ListAgents(ctx, by, store.AgentPage{Limit: 500}); len(list) != 3 {
 		t.Errorf("%d agents", len(list))
 	}
 }
@@ -170,7 +172,7 @@ func TestOnlyTheHumanSpawns(t *testing.T) {
 		if _, err := f.svc.Spawn(ctx, by, spawnReq(t, rootBody)); code(t, err) != wire.ErrForbidden {
 			t.Errorf("%+v spawn: %v", by, err)
 		}
-		if _, err := f.svc.ListAgents(ctx, by); code(t, err) != wire.ErrForbidden {
+		if _, _, err := f.svc.ListAgents(ctx, by, store.AgentPage{Limit: 500}); code(t, err) != wire.ErrForbidden {
 			t.Errorf("%+v list: %v", by, err)
 		}
 		if _, err := f.svc.GetAgent(ctx, by, "ag_1"); code(t, err) != wire.ErrForbidden {
@@ -204,7 +206,7 @@ func TestSameNameAtOnceMakesOne(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if list, _ := f.svc.ListAgents(ctx, by); made != 1 || len(list) != 1 {
+	if list, _, _ := f.svc.ListAgents(ctx, by, store.AgentPage{Limit: 500}); made != 1 || len(list) != 1 {
 		t.Errorf("%d made, %d listed", made, len(list))
 	}
 }
@@ -548,5 +550,111 @@ func TestUpdateAgentOverHTTP(t *testing.T) {
 	}
 	if changed != 1 {
 		t.Errorf("%d agent_changed records, want 1", changed)
+	}
+}
+
+// GET /agents a page at a time (Shared agent-update-cli 4-5): pages until
+// end give every live agent once, in the unpaged order; a page is at most 1
+// MiB however long the instructions; no parameter is the first page; name
+// finds that name under every parent; a bad parameter is 400; a pod token
+// is 403 whatever it asks.
+func TestAgentListPagesOverHTTP(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	_, tok, by := f.first(t, "laptop")
+	long := strings.Repeat(" ", 21000) // 63 KB in, 126 KB out: JSON writes it as
+	spawn := func(body string) wire.Agent {
+		var a wire.Agent
+		read(t, c.do("POST", "/api/v1/agents", body, bearer(tok)...), http.StatusCreated, &a)
+		return a
+	}
+	var roots []wire.Agent
+	for i := range 12 {
+		roots = append(roots, spawn(fmt.Sprintf(`{"name":"big%d","harness":"pi","model":"m1","instructions":"%s","lifetime":{"type":"standing","pod":"on_demand"}}`, i, long)))
+	}
+	for i := range 3 {
+		spawn(fmt.Sprintf(`{"parent":%q,"name":"kid","lifetime":{"type":"standing","pod":"on_demand"}}`, roots[i].ID))
+	}
+	f.clk.add(time.Second)
+	for i := range 101 {
+		spawn(fmt.Sprintf(`{"name":"small%d","harness":"pi","model":"m1","lifetime":{"type":"standing","pod":"on_demand"}}`, i))
+	}
+	var want []string
+	all, _, err := f.svc.ListAgents(ctx, by, store.AgentPage{Limit: 500})
+	for _, a := range all {
+		want = append(want, string(a.ID))
+	}
+	if err != nil || len(want) != 116 {
+		t.Fatalf("%d agents, %v", len(want), err)
+	}
+	page := func(query string) (wire.AgentList, int) {
+		t.Helper()
+		resp := c.do("GET", "/api/v1/agents"+query, "", bearer(tok)...)
+		b, _ := io.ReadAll(resp.Body)
+		var l wire.AgentList
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &l) != nil {
+			t.Fatalf("%s: %d %.200s", query, resp.StatusCode, b)
+		}
+		return l, len(b)
+	}
+	readAll := func(query string) (ids []string, pages int) {
+		after := ""
+		for ; ; pages++ {
+			q := query
+			if after != "" {
+				q += "&after=" + after
+			}
+			l, size := page("?" + q)
+			if size > 1<<20 || pages > 200 || (!l.End && len(l.Agents) == 0) {
+				t.Fatalf("%s: page %d of %d bytes, %d agents, end %v", q, pages, size, len(l.Agents), l.End)
+			}
+			for _, a := range l.Agents {
+				ids = append(ids, a.ID)
+			}
+			if want := after; len(l.Agents) > 0 {
+				want = l.Agents[len(l.Agents)-1].ID
+				if l.Next != want {
+					t.Fatalf("%s: next %q, want %q", q, l.Next, want)
+				}
+			}
+			if l.End {
+				return ids, pages + 1
+			}
+			after = l.Next
+		}
+	}
+	for _, q := range []string{"", "limit=1", "limit=7", "limit=500"} {
+		if got, pages := readAll(q); !slices.Equal(got, want) || (q == "limit=500" && pages < 2) {
+			t.Errorf("%q: %d pages, %v", q, pages, got)
+		}
+	}
+	// No parameter: the first page only, at most 1 MiB; after the long ones,
+	// 100 by default.
+	if l, size := page(""); l.End || size > 1<<20 || len(l.Agents) >= 12 {
+		t.Errorf("first page: %d agents, %d bytes, end %v", len(l.Agents), size, l.End)
+	}
+	if l, _ := page("?after=" + want[14]); len(l.Agents) != 100 || l.End || l.Next != want[114] {
+		t.Errorf("default limit: %d agents, next %q, end %v", len(l.Agents), l.Next, l.End)
+	}
+	if kids, pages := readAll("name=kid&limit=2"); len(kids) != 3 || pages != 2 {
+		t.Errorf("name: %v in %d pages", kids, pages)
+	}
+	if l, _ := page("?name=nobody"); len(l.Agents) != 0 || !l.End || l.Next != "" {
+		t.Errorf("no such name: %+v", l)
+	}
+	// A deleted agent's id goes on; it is in no page.
+	deleteAgent(t, f.path, domain.AgentID(want[20]))
+	if l, _ := page("?limit=1&after=" + want[20]); len(l.Agents) != 1 || l.Agents[0].ID != want[21] {
+		t.Errorf("after a deleted agent: %+v", l.Agents)
+	}
+	for _, q := range []string{"after=ag_nope", "after=", "after=" + want[0] + "&after=" + want[1], "limit=0", "limit=501", "limit=01", "limit=x", "name=", "name=a&name=b"} {
+		failure(t, c.do("GET", "/api/v1/agents?"+q, "", bearer(tok)...), http.StatusBadRequest, wire.ErrInvalid)
+	}
+	_, pod, err := f.svc.NewPodRun(ctx, domain.AgentID(want[0]), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"", "?limit=0", "?after=ag_nope"} {
+		failure(t, c.do("GET", "/api/v1/agents"+q, "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
 	}
 }

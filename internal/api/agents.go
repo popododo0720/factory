@@ -77,12 +77,17 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 	return domain.Agent{}, fmt.Errorf("api: unexpected spawn decision %T", d)
 }
 
-// ListAgents returns the live agents, oldest first. Human only.
-func (s *Service) ListAgents(ctx context.Context, by domain.Principal) ([]domain.Agent, error) {
+// ListAgents returns a page of the live agents, oldest first, and end
+// (store Agents). Human only. An After that is no agent's id is invalid.
+func (s *Service) ListAgents(ctx context.Context, by domain.Principal, p store.AgentPage) ([]domain.Agent, bool, error) {
 	if err := humanOnly(by); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return s.st.Agents(ctx)
+	as, end, err := s.st.Agents(ctx, p)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, false, invalid("after: no such agent")
+	}
+	return as, end, err
 }
 
 // GetAgent answers for a deleted agent too (DeletedAt set). Human only.

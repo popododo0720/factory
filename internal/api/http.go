@@ -19,6 +19,7 @@ import (
 
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/jsonin"
+	"github.com/popododo0720/factory/internal/store"
 	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -211,16 +212,85 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	as, err := h.svc.ListAgents(r.Context(), by)
+	// Who may comes before what: a pod token is refused whatever it asks.
+	if err := humanOnly(by); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	p, err := agentPageFrom(r)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	out := wire.AgentList{Agents: make([]wire.Agent, 0, len(as))}
+	out := wire.AgentList{Agents: []wire.Agent{}, Next: string(p.After)}
+	used := 0
+	p.Fits = func(a domain.Agent) bool {
+		b, err := towire.JSON(wireAgent(a))
+		n := len(b) + 1 // and a comma
+		if err != nil || (used > 0 && used+n > agentPageBytes) {
+			return false
+		}
+		used += n
+		return true
+	}
+	as, end, err := h.svc.ListAgents(r.Context(), by, p)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
 	for _, a := range as {
 		out.Agents = append(out.Agents, wireAgent(a))
 	}
+	if len(as) > 0 {
+		out.Next = string(as[len(as)-1].ID)
+	}
+	out.End = end
 	writeJSON(w, http.StatusOK, out)
+}
+
+const (
+	defaultAgentLimit = 100
+	maxAgentLimit     = 500
+	// agentPageBytes bounds the agents of a page as JSON, so that the whole
+	// answer is at most 1 MiB: what is left is for {"agents":[],"next":…,
+	// "end":false} with an id. One agent is far below it (maxBody bounds
+	// its instructions; JSON makes a byte six at the most).
+	agentPageBytes = 1<<20 - 1<<10
+)
+
+// agentPageFrom reads the query of GET /api/v1/agents: after (an agent id),
+// limit (1 to 500; absent = 100) and name, each once at most. Parameters it
+// does not know are ignored.
+func agentPageFrom(r *http.Request) (store.AgentPage, error) {
+	p := store.AgentPage{Limit: defaultAgentLimit}
+	vs, err := query(r)
+	if err != nil {
+		return p, err
+	}
+	after, set, err := oneParam(vs, "after")
+	switch {
+	case err != nil:
+		return p, err
+	case set && after == "":
+		return p, invalid("after: an agent id")
+	}
+	p.After = domain.AgentID(after)
+	limit, set, err := numParam(vs, "limit", 1, maxAgentLimit)
+	if err != nil {
+		return p, err
+	}
+	if set {
+		p.Limit = int(limit)
+	}
+	name, set, err := oneParam(vs, "name")
+	switch {
+	case err != nil:
+		return p, err
+	case set && name == "":
+		return p, invalid("name: an agent's name")
+	}
+	p.Name = name
+	return p, nil
 }
 
 func (h *handler) getAgent(w http.ResponseWriter, r *http.Request) {
