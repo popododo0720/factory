@@ -737,7 +737,7 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err
 	shift
 	case " $* " in *" --code "* | *" --code="*) die "cli: give the pairing code on stdin: a code on a command line is in ps" ;; esac
-	mkdir -p "$FV_DIR/cli" "$FV_DIR/tmp"
+	mkdir -p "$FV_DIR/tmp" # not cli/: the CLI makes it, 0700, as it would ~/.config/factory
 	err=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
 	out=$(env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" 2>"$err") || rc=$?
 	cat "$err" >&2

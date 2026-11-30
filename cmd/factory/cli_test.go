@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -214,6 +216,13 @@ func TestExitCodes(t *testing.T) {
 	new5xx, _ := fake(t, http.StatusInternalServerError, "application/json", `{"error":{"code":"brand_new","message":"x"}}`)
 	new4xx, _ := fake(t, http.StatusConflict, "application/json", `{"error":{"code":"brand_new","message":"x"}}`)
 	down := closedAddr(t)
+	nullPair, _ := fake(t, http.StatusCreated, "application/json", `null`)
+	okPair, _ := fake(t, http.StatusOK, "application/json", `{"device":{"id":"dv_9","name":"x"},"token":"t"}`)
+	noToken, _ := fake(t, http.StatusCreated, "application/json", `{"device":{"id":"dv_9","name":"x"}}`)
+	emptyPairing, _ := fake(t, http.StatusCreated, "application/json", `{}`)
+	nullList, _ := fake(t, http.StatusOK, "application/json", `null`)
+	good, goodCalls := fake(t, http.StatusOK, "application/json", `{"devices":[]}`)
+	redirect := httptest.NewServer(http.RedirectHandler(good+"/api/v1/devices", http.StatusFound)).URL
 	far, farCalls := fake(t, http.StatusOK, "application/json", `{}`)
 
 	for _, c := range []struct {
@@ -235,10 +244,19 @@ func TestExitCodes(t *testing.T) {
 		{"plain http to another machine", testEnv(t), []string{"connect", "http://10.255.255.1:8080", "--code", "C"}, exitUsage, "--allow-http"},
 		{"no code", testEnv(t), []string{"connect", s.url}, exitUsage, "no pairing code"},
 		{"no connection", testEnv(t), []string{"device", "ls"}, exitNotConnected, "run factory connect"},
+		{"unknown flag, no connection", testEnv(t), []string{"device", "ls", "--bogus"}, exitUsage, "usage: factory device ls"},
+		{"missing argument, no connection", testEnv(t), []string{"device", "revoke"}, exitUsage, "usage: factory device revoke"},
+		{"redirect", connected(t, redirect), []string{"device", "ls"}, exitNoAnswer, "302 Found from something that is not factoryd"},
+		{"pair answers null", testEnv(t), []string{"connect", nullPair, "--code", "C"}, exitNoAnswer, "may be used up"},
+		{"pair answers 200", testEnv(t), []string{"connect", okPair, "--code", "C"}, exitNoAnswer, "200 OK from something that is not factoryd"},
+		{"pair answers no token", testEnv(t), []string{"connect", noToken, "--code", "C"}, exitNoAnswer, "not the API's answer"},
+		{"pairings answer {}", connected(t, emptyPairing), []string{"device", "pair"}, exitNoAnswer, "not the API's answer"},
+		{"devices answer null", connected(t, nullList), []string{"device", "ls"}, exitNoAnswer, "not the API's answer"},
+		{"revoke answers a 200 page", connected(t, html200), []string{"device", "revoke", "dv_2"}, exitNoAnswer, "200 OK from something that is not factoryd"},
 		{"server down, connect", testEnv(t), []string{"connect", down, "--code", "C"}, exitNoAnswer, "factory: no answer: POST /api/v1/pair"},
 		{"server down", connected(t, down), []string{"device", "ls"}, exitNoAnswer, "factory: no answer: GET /api/v1/devices"},
 		{"a proxy's HTML", connected(t, html), []string{"device", "ls"}, exitNoAnswer, "502 Bad Gateway from something that is not factoryd"},
-		{"a proxy's HTML with 200", connected(t, html200), []string{"device", "pair"}, exitNoAnswer, "not the API's answer"},
+		{"a proxy's HTML with 200", connected(t, html200), []string{"device", "pair"}, exitNoAnswer, "200 OK from something that is not factoryd"},
 		{"unavailable", connected(t, unavailable), []string{"device", "ls"}, exitNoAnswer, "factory: unavailable: starting"},
 		{"unknown code, 5xx", connected(t, new5xx), []string{"device", "ls"}, exitNoAnswer, "factory: brand_new: x"},
 	} {
@@ -254,6 +272,135 @@ func TestExitCodes(t *testing.T) {
 	}
 	if n := farCalls.Load(); n != 0 {
 		t.Errorf("a wrong command line sent %d requests", n)
+	}
+	if n := goodCalls.Load(); n != 0 {
+		t.Errorf("the redirect was followed (%d requests)", n)
+	}
+}
+
+// Review #61 r1: an answer that is not a whole device and token leaves the
+// saved connection as it was.
+func TestABadPairAnswerKeepsTheConnection(t *testing.T) {
+	nullPair, _ := fake(t, http.StatusCreated, "application/json", `null`)
+	p := connected(t, "https://old.example")
+	before, _ := os.ReadFile(p.configFile())
+	if code, _, _ := cli(t, p, "connect", nullPair, "--code", "C"); code != exitNoAnswer {
+		t.Errorf("exit %d", code)
+	}
+	if after, _ := os.ReadFile(p.configFile()); string(after) != string(before) {
+		t.Errorf("the connection changed: %s", after)
+	}
+}
+
+// A flag whose value is "--" keeps the flags after it flags.
+func TestConnectWithADashDashName(t *testing.T) {
+	s := newServer(t)
+	p := testEnv(t)
+	var d wire.Device
+	code, out, errs := cli(t, p, "connect", "--name", "--", s.url, "--code", s.code(t), "--json")
+	if code != exitOK {
+		t.Fatalf("exit %d: %s", code, errs)
+	}
+	strict(t, out, &d)
+	if d.Name != "--" {
+		t.Errorf("%+v", d)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// Review #61 r1 (and #37 r1 before it): every command whose output did not
+// get out ends with an error, never 0. A new command gets a line here, or
+// this fails.
+func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
+	s := newServer(t)
+	bin := filepath.Join(t.TempDir(), "fakeadapter")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../proto/adapter/fakeadapter").CombinedOutput(); err != nil {
+		t.Fatalf("build fakeadapter: %v\n%s", err, out)
+	}
+	a := testEnv(t)
+	if code, _, errs := cli(t, a, "connect", s.url, "--code", s.code(t)); code != exitOK {
+		t.Fatal(errs)
+	}
+	var c conn
+	raw, _ := os.ReadFile(a.configFile())
+	json.Unmarshal(raw, &c)
+	args := map[string]func() []string{
+		"connect":       func() []string { return []string{s.url, "--code", s.code(t)} },
+		"device pair":   func() []string { return nil },
+		"device ls":     func() []string { return nil },
+		"device revoke": func() []string { return []string{c.Device} },
+		"adapter-test": func() []string {
+			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}
+		},
+	}
+	// device revoke goes last: it ends a's connection.
+	order := slices.Clone(commands)
+	slices.SortStableFunc(order, func(x, y command) int { return cmpBool(x.name == "device revoke", y.name == "device revoke") })
+	for _, cmd := range order {
+		mk, ok := args[cmd.name]
+		if !ok {
+			t.Errorf("no case for %q: add one", cmd.name)
+			continue
+		}
+		for _, asJSON := range []bool{false, true} {
+			if asJSON && (cmd.name == "adapter-test" || cmd.name == "device revoke") {
+				continue // no --json; revoke --json prints nothing
+			}
+			p := a
+			if cmd.name == "connect" {
+				p = testEnv(t)
+			}
+			argv := append(strings.Fields(cmd.name), mk()...)
+			if asJSON {
+				argv = append(argv, "--json")
+			}
+			e := p.env
+			e.stdout, e.stderr = failingWriter{}, io.Discard
+			if code := run(context.Background(), argv, e); code == exitOK {
+				t.Errorf("%v: exit 0 with stdout failing", argv)
+			}
+		}
+	}
+}
+
+func cmpBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
+}
+
+// Review #61 r1: config paths are used as the OS reads them. Under a
+// symlink, "link/../x" is beside link's target, not beside link.
+func TestSaveConnUnderASymlink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "link")); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	p := testEnv(t)
+	p.vars["FACTORY_CONFIG"] = root + "/link/../new/config.json"
+	want := conn{Server: "https://a.example", Token: "t"}
+	if err := saveConn(p.env, want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadConn(p.env); err != nil || got != want {
+		t.Errorf("load: %+v, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a", "new", "config.json")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "new")); err == nil {
+		t.Error("a directory beside the link")
 	}
 }
 
@@ -396,8 +543,12 @@ func TestParse(t *testing.T) {
 		{[]string{"lead", "--", "--model", "m2"}, []string{"lead", "--model", "m2"}, "", false, false},
 		{[]string{"--subtree", "--", "-1 + 1 is?"}, []string{"-1 + 1 is?"}, "", true, false},
 		{[]string{"lead", "--", "a", "--", "b"}, []string{"lead", "a", "--", "b"}, "", false, false},
-		{[]string{"--model", "--", "lead"}, []string{"lead"}, "--", false, false}, // "--" as a flag's value is that value
-		{[]string{"lead", "-"}, []string{"lead", "-"}, "", false, false},          // "-" is an argument (stdin)
+		{[]string{"--model", "--", "lead"}, []string{"lead"}, "--", false, false},             // "--" as a flag's value is that value
+		{[]string{"--model", "--", "lead", "--subtree"}, []string{"lead"}, "--", true, false}, // review #61 r1: and flags after it are still flags
+		{[]string{"-model", "m", "-subtree=false", "x"}, []string{"x"}, "m", false, false},
+		{[]string{"--subtree=nope"}, nil, "", false, true},
+		{[]string{"---model", "m"}, nil, "", false, true},
+		{[]string{"lead", "-"}, []string{"lead", "-"}, "", false, false}, // "-" is an argument (stdin)
 		{[]string{"lead", "--nope"}, nil, "", false, true},
 		{[]string{"lead", "--model"}, nil, "", false, true},
 		{nil, nil, "", false, false},

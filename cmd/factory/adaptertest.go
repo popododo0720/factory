@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/popododo0720/factory/proto/adapter"
@@ -59,13 +60,20 @@ func adapterTest(_ context.Context, e env, _ *client, args []string) error {
 		fmt.Fprintf(stderr, "factory adapter-test: %s\n", vs[0].Detail)
 		return quiet{errUsage}
 	}
+	var out strings.Builder
 	for _, v := range vs {
-		fmt.Fprintf(stdout, "FAIL %s\n", v)
+		fmt.Fprintf(&out, "FAIL %s\n", v)
 	}
 	if len(vs) > 0 {
-		fmt.Fprintf(stdout, "%d violation(s): %s does not conform to adapter protocol %d\n", len(vs), cmd[0], adapter.ProtocolVersion)
+		fmt.Fprintf(&out, "%d violation(s): %s does not conform to adapter protocol %d\n", len(vs), cmd[0], adapter.ProtocolVersion)
+	} else {
+		fmt.Fprintf(&out, "PASS %s conforms to adapter protocol %d\n", cmd[0], adapter.ProtocolVersion)
+	}
+	if _, err := io.WriteString(stdout, out.String()); err != nil {
+		return err
+	}
+	if len(vs) > 0 {
 		return quiet{errViolations}
 	}
-	fmt.Fprintf(stdout, "PASS %s conforms to adapter protocol %d\n", cmd[0], adapter.ProtocolVersion)
 	return nil
 }

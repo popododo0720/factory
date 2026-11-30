@@ -3,7 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -19,8 +22,9 @@ func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z
 // connect <url> [--code C] [--name N] [--allow-http] [--json]
 //
 // Trades the code for a device token (POST /pair, no token) and saves the
-// connection, over the one there was. Without --code it reads one line from
-// stdin. The token is never printed.
+// connection, over the one there was, only once the answer is a whole
+// device and a token. Without --code it reads one line from stdin. The
+// token is never printed.
 func connect(ctx context.Context, e env, _ *client, args []string) error {
 	fs, asJSON := flags("connect")
 	code := fs.String("code", "", "the pairing code (default: read a line from stdin)")
@@ -38,14 +42,8 @@ func connect(ctx context.Context, e env, _ *client, args []string) error {
 		return fmt.Errorf("%w: %v", errUsage, err)
 	}
 	if *code == "" {
-		if f, ok := e.stdin.(*os.File); ok {
-			if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-				fmt.Fprint(e.stderr, "pairing code: ") // a terminal: someone types it
-			}
-		}
-		line, err := bufio.NewReader(e.stdin).ReadString('\n')
-		if *code = strings.TrimSpace(line); *code == "" {
-			return fmt.Errorf("%w: no pairing code (%v)", errUsage, err)
+		if *code, err = readCode(ctx, e); err != nil {
+			return err
 		}
 	}
 	if *name == "" {
@@ -53,7 +51,13 @@ func connect(ctx context.Context, e env, _ *client, args []string) error {
 	}
 	cl := &client{c: conn{Server: server}, http: e.http}
 	var p api.Paired
-	if err := cl.call(ctx, "POST", "/api/v1/pair", api.PairRequest{Code: *code, Name: *name}, &p); err != nil {
+	err = cl.call(ctx, "POST", "/api/v1/pair", api.PairRequest{Code: *code, Name: *name}, http.StatusCreated, &p,
+		func() bool { return p.Token != "" && p.Device.ID != "" && p.Device.Name != "" })
+	if errors.Is(err, errNoAnswer) {
+		// Not safe to repeat: the server may have used the code.
+		return fmt.Errorf("%w; the code may be used up: if `factory device ls` on another device shows %q, revoke it there, then connect with a new code", err, *name)
+	}
+	if err != nil {
 		return err
 	}
 	if err := saveConn(e, conn{Server: server, Token: p.Token, Device: p.Device.ID, Name: p.Device.Name}); err != nil {
@@ -64,6 +68,38 @@ func connect(ctx context.Context, e env, _ *client, args []string) error {
 	}
 	_, err = fmt.Fprintf(e.stdout, "connected to %s as %s (%s)\n", server, p.Device.ID, p.Device.Name)
 	return err
+}
+
+// readCode reads one line from stdin, asking for it when stdin is a
+// terminal. An interrupt ends the wait (the read is left behind: the
+// process is about to exit).
+func readCode(ctx context.Context, e env) (string, error) {
+	if f, ok := e.stdin.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+			fmt.Fprint(e.stderr, "pairing code: ") // a terminal: someone types it
+		}
+	}
+	type read struct {
+		line string
+		err  error
+	}
+	got := make(chan read, 1)
+	go func() {
+		line, err := bufio.NewReader(e.stdin).ReadString('\n')
+		got <- read{line, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-got:
+		if code := strings.TrimSpace(r.line); code != "" {
+			return code, nil
+		}
+		if r.err == nil || r.err == io.EOF {
+			return "", fmt.Errorf("%w: no pairing code", errUsage)
+		}
+		return "", fmt.Errorf("%w: no pairing code (%v)", errUsage, r.err)
+	}
 }
 
 // defaultName: "<host name> cli", within the API's 64 characters.
@@ -95,17 +131,19 @@ func devicePair(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	var p api.Pairing
-	if err := cl.call(ctx, "POST", "/api/v1/pairings", nil, &p); err != nil {
+	if err := cl.call(ctx, "POST", "/api/v1/pairings", nil, http.StatusCreated, &p,
+		func() bool { return p.Code != "" && !p.ExpiresAt.IsZero() }); err != nil {
 		return err
 	}
 	if asJSON {
 		return printJSON(e.stdout, p)
 	}
-	fmt.Fprintf(e.stdout, "code:    %s\nexpires: %s\n", p.Code, stamp(p.ExpiresAt))
+	out := fmt.Sprintf("code:    %s\nexpires: %s\n", p.Code, stamp(p.ExpiresAt))
 	if p.Link != "" {
-		fmt.Fprintf(e.stdout, "link:    %s\n", p.Link)
+		out += fmt.Sprintf("link:    %s\n", p.Link)
 	}
-	return nil
+	_, err = io.WriteString(e.stdout, out)
+	return err
 }
 
 // device ls [--json]: every device, revoked ones too, oldest first.
@@ -115,13 +153,14 @@ func deviceList(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	var l api.DeviceList
-	if err := cl.call(ctx, "GET", "/api/v1/devices", nil, &l); err != nil {
+	if err := cl.call(ctx, "GET", "/api/v1/devices", nil, http.StatusOK, &l, func() bool { return l.Devices != nil }); err != nil {
 		return err
 	}
 	if asJSON {
 		return printJSON(e.stdout, l)
 	}
-	w := tabwriter.NewWriter(e.stdout, 0, 4, 2, ' ', 0)
+	var b strings.Builder
+	w := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "ID\tNAME\tCREATED\tLAST SEEN\tSTATE")
 	for _, d := range l.Devices {
 		state := ""
@@ -133,7 +172,9 @@ func deviceList(ctx context.Context, e env, cl *client, args []string) error {
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", d.ID, d.Name, stamp(d.CreatedAt), stamp(d.LastSeen), state)
 	}
-	return w.Flush()
+	w.Flush()
+	_, err = io.WriteString(e.stdout, b.String())
+	return err
 }
 
 // device revoke <device id> [--json]: this device too; its saved
@@ -144,13 +185,13 @@ func deviceRevoke(ctx context.Context, e env, cl *client, args []string) error {
 	if err == nil {
 		err = want(pos, 1)
 	}
+	if err == nil && pos[0] == "" {
+		err = fmt.Errorf("%w: an empty device id", errUsage)
+	}
 	if err != nil {
 		return err
 	}
-	if pos[0] == "" {
-		return fmt.Errorf("%w: an empty device id", errUsage)
-	}
-	if err := cl.call(ctx, "DELETE", "/api/v1/devices/"+url.PathEscape(pos[0]), nil, nil); err != nil {
+	if err := cl.call(ctx, "DELETE", "/api/v1/devices/"+url.PathEscape(pos[0]), nil, http.StatusNoContent, nil, nil); err != nil {
 		return err
 	}
 	if *asJSON {

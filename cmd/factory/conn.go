@@ -90,10 +90,11 @@ func saveConn(e env, c conn) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := parentOf(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(p), ".config-*.json") // 0600
+	f, err := os.CreateTemp(dir, ".config-*.json") // 0600
 	if err != nil {
 		return err
 	}
@@ -112,6 +113,21 @@ func saveConn(e env, c conn) error {
 		return err
 	}
 	return os.Rename(f.Name(), p)
+}
+
+// parentOf is the directory p is in as the OS finds it: p up to its last
+// separator, as written. Not filepath.Dir, which cleans the path first and
+// so takes "link/../x" for "x", where the OS goes up from link's target
+// (TestSaveConnUnderASymlink).
+func parentOf(p string) string {
+	i := strings.LastIndexFunc(p, func(r rune) bool { return os.IsPathSeparator(uint8(r)) && r < 0x80 })
+	switch {
+	case i < 0:
+		return "."
+	case i == 0:
+		return p[:1]
+	}
+	return p[:i]
 }
 
 // checkServerURL: http or https, a host, no user, query or fragment; the

@@ -36,10 +36,12 @@ const (
 	exitNotConnected = 3
 	// exitNoAnswer: no ErrorResponse and no success: the server cannot be
 	// reached, answered unavailable, or something else answered (a proxy's
-	// HTML). For a call that writes, whether it happened is not known; the
-	// same command again is safe.
+	// HTML, a redirect). For a call that writes, whether it happened is not
+	// known. Every command but connect may be run again as it is; connect
+	// (the code may be used up) says what to do instead.
 	exitNoAnswer = 4
-	// exitInterrupted: SIGINT or SIGTERM.
+	// exitInterrupted: SIGINT or SIGTERM, in a command that can stop on
+	// them (all but adapter-test, which the signal ends as it always did).
 	exitInterrupted = 130
 )
 
@@ -52,13 +54,17 @@ type env struct {
 	getenv         func(string) string
 	configDir      func() (string, error) // os.UserConfigDir
 	http           *http.Client
+	// interrupts turns SIGINT and SIGTERM into ctx's end while a command
+	// runs; nil = leave the signals alone (a test cancels ctx instead).
+	interrupts func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	os.Exit(run(ctx, os.Args[1:], env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
-		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{}}))
+	os.Exit(run(context.Background(), os.Args[1:], env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
+		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{},
+		interrupts: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		}}))
 }
 
 // command is one entry of the table: "connect", "device pair", ...
@@ -67,20 +73,27 @@ type command struct {
 	args  string // for the usage line: "<device id>"
 	short string
 	// needsConn: the command calls the server with the saved connection.
-	// run loads it first and hands over a client; else the client is nil.
+	// run hands over a client that loads it at the first call, so a wrong
+	// command line is told as such with no connection; else the client is
+	// nil.
 	needsConn bool
-	run       func(ctx context.Context, e env, cl *client, args []string) error
+	// keepSignals: the command cannot stop on ctx (adapter-test waits in
+	// proto/adapter, which takes none), so run leaves SIGINT and SIGTERM to
+	// end the process.
+	keepSignals bool
+	run         func(ctx context.Context, e env, cl *client, args []string) error
 }
 
 var commands []command // set in init: the commands refer to usage, which reads the table
 
 func init() {
 	commands = []command{
-		{"connect", "<url> [--code C] [--name N] [--allow-http]", "connect this device to a server with a pairing code", false, connect},
-		{"device pair", "", "a pairing code for the next device", true, devicePair},
-		{"device ls", "", "the devices, revoked ones too", true, deviceList},
-		{"device revoke", "<device id>", "revoke a device (this one too)", true, deviceRevoke},
-		{"adapter-test", "[flags] -- <adapter command> [args]", "check an adapter against the adapter protocol (proto/adapter/SPEC.md)", false, adapterTest},
+		{name: "connect", args: "<url> [--code C] [--name N] [--allow-http]", short: "connect this device to a server with a pairing code", run: connect},
+		{name: "device pair", short: "a pairing code for the next device", needsConn: true, run: devicePair},
+		{name: "device ls", short: "the devices, revoked ones too", needsConn: true, run: deviceList},
+		{name: "device revoke", args: "<device id>", short: "revoke a device (this one too)", needsConn: true, run: deviceRevoke},
+		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)",
+			keepSignals: true, run: adapterTest},
 	}
 }
 
@@ -121,16 +134,15 @@ func run(ctx context.Context, args []string, e env) int {
 		return exitUsage
 	}
 	var cl *client
-	var err error
 	if c.needsConn {
-		var cn conn
-		if cn, err = loadConn(e); err == nil {
-			cl = &client{c: cn, http: e.http}
-		}
+		cl = &client{load: func() (conn, error) { return loadConn(e) }, http: e.http}
 	}
-	if err == nil {
-		err = c.run(ctx, e, cl, rest)
+	if e.interrupts != nil && !c.keepSignals {
+		var stop context.CancelFunc
+		ctx, stop = e.interrupts(ctx)
+		defer stop()
 	}
+	err := c.run(ctx, e, cl, rest)
 	if err != nil {
 		if q := (quiet{}); !errors.As(err, &q) {
 			fmt.Fprintf(e.stderr, "factory: %v\n", err)
