@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -201,17 +203,173 @@ func TestNameIndex(t *testing.T) {
 	}
 }
 
-func TestAgentsListsTheLiveOldestFirst(t *testing.T) {
+// The proof of Shared agent-update-cli 4-5 (proof/agent_page.py) on the
+// store: paging until end gives every live agent once, in the unpaged order,
+// whatever the limit and the byte budget, with five agents to each
+// created_at (ties across page edges), with a name, and with the cursor's
+// agent deleted between pages.
+func TestAgentsPagesEveryLiveAgentOnce(t *testing.T) {
 	s := newStore(t)
-	for i, id := range []domain.AgentID{"ag_c", "ag_a", "ag_b"} {
-		a := agent(id)
-		a.Name, a.CreatedAt = string(id), t0.Add(time.Duration(min(i, 1))*time.Second) // ag_a and ag_b at the same time, after ag_c
-		createAgent(s, a, created)
+	var want []domain.AgentID
+	byName := map[string][]domain.AgentID{}
+	for i := range 60 {
+		a := agent(domain.AgentID(fmt.Sprintf("ag_%02d", (i*37)%60))) // ids not in made order
+		a.Name, a.CreatedAt = fmt.Sprint("root", i), t0.Add(time.Duration(i/5)*time.Second)
+		a.Instructions = strings.Repeat("x", []int{10, 3000, 9000}[i%3])
+		if i >= 6 {
+			p := domain.AgentID(fmt.Sprintf("ag_%02d", ((i%6)*37)%60))
+			a.Parent, a.Name = &p, fmt.Sprint([]string{"lead", "dev"}[i%2], i/6) // a name under several parents
+		}
+		if err := createAgent(s, a, created); err != nil {
+			t.Fatal(i, err)
+		}
+		byName[a.Name] = append(byName[a.Name], a.ID)
 	}
-	s.db.Exec(`UPDATE agents SET deleted_at = 1 WHERE id = 'ag_b'`)
-	got, err := s.Agents(ctx)
-	if err != nil || len(got) != 2 || got[0].ID != "ag_c" || got[1].ID != "ag_a" {
-		t.Errorf("%+v, %v", got, err)
+	s.db.Exec(`UPDATE agents SET deleted_at = 1 WHERE id = 'ag_37'`)
+	for _, a := range mustAll(t, s, AgentPage{Limit: 1000}) {
+		want = append(want, a.ID)
+	}
+	if len(want) != 59 {
+		t.Fatalf("%d live agents", len(want))
+	}
+	var order []domain.AgentID
+	rows, _ := s.db.Query(`SELECT id FROM agents WHERE deleted_at IS NULL ORDER BY created_at, id`)
+	for rows.Next() {
+		var id domain.AgentID
+		rows.Scan(&id)
+		order = append(order, id)
+	}
+	rows.Close()
+	if !slices.Equal(want, order) {
+		t.Fatalf("one page %v, want %v", want, order)
+	}
+	for _, limit := range []int{1, 4, 5, 7, 100} {
+		for _, budget := range []int{0, 1, 12000} {
+			used := 0
+			fits := func(a domain.Agent) bool {
+				n := len(a.Instructions)
+				if budget > 0 && used > 0 && used+n > budget {
+					return false
+				}
+				used += n
+				return true
+			}
+			var got []domain.AgentID
+			after := domain.AgentID("")
+			for calls := 0; ; calls++ {
+				used = 0
+				page, end, err := s.Agents(ctx, AgentPage{After: after, Limit: limit, Fits: fits})
+				if err != nil || calls > 100 || (!end && len(page) == 0) {
+					t.Fatalf("limit %d budget %d: %d agents, end %v, %v", limit, budget, len(page), end, err)
+				}
+				if len(page) > limit || (budget > 1 && len(page) > 1 && used > budget) {
+					t.Errorf("limit %d budget %d: a page of %d, %d bytes", limit, budget, len(page), used)
+				}
+				for _, a := range page {
+					got = append(got, a.ID)
+				}
+				if end {
+					break
+				}
+				after = page[len(page)-1].ID
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("limit %d budget %d: %v", limit, budget, got)
+			}
+		}
+	}
+	if len(byName["lead1"]) != 3 {
+		t.Fatalf("lead1: %v, want three over two pages", byName["lead1"])
+	}
+	for name, ids := range byName {
+		var live []domain.AgentID
+		for _, id := range want {
+			if slices.Contains(ids, id) {
+				live = append(live, id)
+			}
+		}
+		var got []domain.AgentID
+		for _, a := range mustAll(t, s, AgentPage{Name: name, Limit: 2}) {
+			got = append(got, a.ID)
+		}
+		if !slices.Equal(got, live) {
+			t.Errorf("name %q: %v, want %v", name, got, live)
+		}
+	}
+	// The cursor's agent deleted between pages: the next page goes on.
+	var got []domain.AgentID
+	after := domain.AgentID("")
+	for {
+		page, end, err := s.Agents(ctx, AgentPage{After: after, Limit: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range page {
+			got = append(got, a.ID)
+		}
+		if end {
+			break
+		}
+		after = page[len(page)-1].ID
+		s.db.Exec(`UPDATE agents SET deleted_at = 1 WHERE id = ?`, string(after))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("deleting the cursor: %v", got)
+	}
+	if _, _, err := s.Agents(ctx, AgentPage{After: "ag_none", Limit: 1}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown after: %v", err)
+	}
+}
+
+// Review #71 r1: a page reads from the cursor in an index's order and stops
+// at its limit; it does not scan and sort every live agent.
+func TestAgentPagesUseAnIndex(t *testing.T) {
+	s := newStore(t)
+	for _, c := range []struct {
+		byName, after bool
+		index         string
+	}{{false, false, "agents_live_order"}, {false, true, "agents_live_order"}, {true, false, "agents_live_name_order"}, {true, true, "agents_live_name_order"}} {
+		args := []any{}
+		if c.byName {
+			args = append(args, "n")
+		}
+		if c.after {
+			args = append(args, 1, "ag_1")
+		}
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+agentPageQuery(c.byName, c.after), append(args, 10)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			rows.Scan(&id, &parent, &notused, &detail)
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		p := strings.Join(plan, "; ")
+		if !strings.Contains(p, "USING INDEX "+c.index) || strings.Contains(p, "TEMP B-TREE") || strings.Contains(p, "SCAN") && c.byName {
+			t.Errorf("name %v, after %v: %s", c.byName, c.after, p)
+		}
+		t.Logf("name %v, after %v: %s", c.byName, c.after, p)
+	}
+}
+
+// mustAll pages p until end.
+func mustAll(t *testing.T, s *Store, p AgentPage) []domain.Agent {
+	t.Helper()
+	var all []domain.Agent
+	for {
+		page, end, err := s.Agents(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, page...)
+		if end {
+			return all
+		}
+		p.After = page[len(page)-1].ID
 	}
 }
 

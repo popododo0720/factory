@@ -718,7 +718,7 @@ if on cli; then
 	ls=$(must "$fv" cli laptop agent ls)
 	check cli-agent-ls-tree eq "$(awk 'NR == 1 { c = index($0, "NAME") } / cli-kid / { print substr($0, c, 9) }' <<<"$ls")" '  cli-kid'
 	check cli-agent-set has "$(must "$fv" cli laptop agent set cli-lead --model m2)" '^model m2$'
-	agentjs() { must "$fv" cli laptop agent ls --json | jq -r --arg n "$1" ".agents[] | select(.name == \$n) | $2"; }
+	agentjs() { must "$fv" cli laptop agent ls --json | jq -r --arg n "$1" "select(.name == \$n) | $2"; }
 	check cli-agent-set-server eq "$(agentjs cli-lead .model)" m2
 	"$fv" cli laptop agent set cli-lead >/dev/null 2>&1
 	check cli-agent-set-no-flag-2 eq "$?" 2
@@ -741,6 +741,16 @@ if on cli; then
 	rc=$?
 	check cli-agent-id-only-1 eq "$rc" 1
 	check cli-agent-id-only-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	check cli-agent-id-only-hint has "$(cat "$FV_DIR/tmp/cli.err")" 'was read as an id'
+	# E3b: GET /agents comes a page at a time, to the end; ls --json is an
+	# Agent a line (rationale 4-5).
+	p1=$("$fv" call GET '/api/v1/agents?limit=1' 2>/dev/null)
+	check cli-agent-page-one eq "$(jq -r '[(.agents|length), .after, .name, (.next == .agents[0].id), .end] | @tsv' <<<"$p1")" "$(printf '1\t\t\ttrue\tfalse')"
+	p2=$("$fv" call GET "/api/v1/agents?limit=1&after=$(jq -r .next <<<"$p1")" 2>/dev/null)
+	check cli-agent-page-goes-on eq "$(jq -r '.agents[0].id != null and .after == $a' --arg a "$(jq -r .next <<<"$p1")" <<<"$p2")" true
+	check cli-agent-page-after-unknown has "$("$fv" call GET '/api/v1/agents?after=ag_nope' 2>&1)" 'HTTP 400'
+	check cli-agent-page-name-not-utf8 has "$("$fv" call GET '/api/v1/agents?name=x%FF' 2>&1)" 'HTTP 400'
+	check cli-agent-ls-json-lines eq "$(must "$fv" cli laptop agent ls --json | jq -s 'length')" "$(must "$fv" cli laptop agent ls | tail -n +2 | wc -l | tr -d ' ')"
 	check cli-agent-id-only-untouched eq "$(agentjs ag_nope .model)" m1
 	tok=$(jq -r .token "$FV_DIR/cli/laptop.json")
 	check cli-token-saved has "$tok" .

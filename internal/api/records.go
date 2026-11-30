@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -109,45 +110,24 @@ func recordsRequestFrom(r *http.Request) (recordsRequest, error) {
 	if req.query.Types, err = typesFrom(vs); err != nil {
 		return req, err
 	}
-	one := func(name string) (string, bool, error) {
-		v, ok := vs[name]
-		if ok && len(v) != 1 {
-			return "", false, invalid(name + ": once")
-		}
-		if !ok {
-			return "", false, nil
-		}
-		return v[0], true, nil
-	}
-	num := func(name string, lo, hi int64) (int64, bool, error) {
-		v, ok, err := one(name)
-		if !ok || err != nil {
-			return 0, false, err
-		}
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n < lo || n > hi || strconv.FormatInt(n, 10) != v {
-			return 0, false, invalid(fmt.Sprintf("%s: want a number from %d to %d", name, lo, hi))
-		}
-		return n, true, nil
-	}
 	after := false
-	if req.query.After, after, err = num("after", 0, math.MaxInt64); err != nil {
+	if req.query.After, after, err = numParam(vs, "after", 0, math.MaxInt64); err != nil {
 		return req, err
 	}
-	if req.query.Before, req.query.Back, err = num("before", 0, math.MaxInt64); err != nil {
+	if req.query.Before, req.query.Back, err = numParam(vs, "before", 0, math.MaxInt64); err != nil {
 		return req, err
 	}
 	if after && req.query.Back {
 		return req, invalid("before: not with after")
 	}
-	limit, set, err := num("limit", 1, maxRecordLimit)
+	limit, set, err := numParam(vs, "limit", 1, maxRecordLimit)
 	if err != nil {
 		return req, err
 	}
 	if set {
 		req.limit = int(limit)
 	}
-	agent, set, err := one("agent")
+	agent, set, err := oneParam(vs, "agent")
 	switch {
 	case err != nil:
 		return req, err
@@ -155,7 +135,7 @@ func recordsRequestFrom(r *http.Request) (recordsRequest, error) {
 		return req, invalid("agent: an agent id")
 	}
 	req.agent = domain.AgentID(agent)
-	subtree, set, err := one("subtree")
+	subtree, set, err := oneParam(vs, "subtree")
 	switch {
 	case err != nil:
 		return req, err
@@ -168,4 +148,30 @@ func recordsRequestFrom(r *http.Request) (recordsRequest, error) {
 		req.subtree = true
 	}
 	return req, nil
+}
+
+// oneParam is a query parameter that comes once at most; set says it came.
+func oneParam(vs url.Values, name string) (v string, set bool, err error) {
+	all, ok := vs[name]
+	switch {
+	case !ok:
+		return "", false, nil
+	case len(all) != 1:
+		return "", false, invalid(name + ": once")
+	}
+	return all[0], true, nil
+}
+
+// numParam is a number from lo to hi, in decimal as the server writes it
+// (no sign, no leading zero), once at most.
+func numParam(vs url.Values, name string, lo, hi int64) (int64, bool, error) {
+	v, ok, err := oneParam(vs, name)
+	if !ok || err != nil {
+		return 0, false, err
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < lo || n > hi || strconv.FormatInt(n, 10) != v {
+		return 0, false, invalid(fmt.Sprintf("%s: want a number from %d to %d", name, lo, hi))
+	}
+	return n, true, nil
 }

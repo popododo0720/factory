@@ -183,7 +183,7 @@ func TestContextMigration(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT context_event FROM sessions WHERE id = 'se_1'`).Scan(&last); err != nil || last.Valid {
 		t.Errorf("context_event %v, %v; want NULL", last, err)
 	}
-	if v := userVersion(t, path); v != 7 {
+	if v := userVersion(t, path); v != len(migrations) {
 		t.Errorf("version %d", v)
 	}
 	// It points at a record, never at none.

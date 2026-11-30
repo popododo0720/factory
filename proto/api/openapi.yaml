@@ -168,13 +168,42 @@ paths:
         "503": { $ref: "#/components/responses/Error" }
     get:
       operationId: listAgents
-      summary: The live agents, oldest first. Human only.
+      summary: The live agents, oldest first (created, then id), a page at a time, with an end. Human only.
+      description: |
+        Read pages with after = the last page's next until end is true; an
+        agent live all through that read is in it once. No parameter is the
+        first page, not every agent. Unknown parameters are ignored.
+
+        This answer had no pages before E3b, which changed it with no new
+        version: nothing was released and the only client is this
+        repository's CLI (Shared agent-update-cli rationale 4-5). Update the
+        server and the CLI together. A CLI from before reads the first page
+        only: it misses agents in ls, and an agent named twice with the
+        other one on a later page looks named once, so a command by that
+        name acts on the one on the first page.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: The agents after that one. Absent = from the first. Any agent's id, a deleted one's too; the id of no agent is 400 invalid.
+          schema: { type: string, minLength: 1 }
+        - name: limit
+          in: query
+          required: false
+          description: Agents in a page, 1 to 500; absent = 100. A page also ends before the agent that would bring the answer over 1 MiB.
+          schema: { type: string, pattern: '^[1-9][0-9]*$' }
+        - name: name
+          in: query
+          required: false
+          description: Only the agents of exactly that name (several parents may each have one). A name an agent may have (SpawnRequest name, UTF-8); another is 400 invalid.
+          schema: { type: string, minLength: 1, maxLength: 64 }
       responses:
         "200":
-          description: The agents.
+          description: A page of agents.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AgentList" }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
@@ -598,11 +627,16 @@ components:
         pod: { type: string, enum: [always, on_demand] }
     AgentList:
       type: object
-      required: [agents]
+      required: [agents, after, name, next, end]
       properties:
         agents:
           type: array
+          description: Oldest first; [] for none.
           items: { $ref: "#/components/schemas/Agent" }
+        after: { type: string, description: 'The after this page was read from, as asked ("" for the first page).' }
+        name: { type: string, description: 'The name filter this page was read with, as asked ("" for none).' }
+        next: { type: string, description: 'The after of the next page: the last agent''s id, or the after asked when agents is empty ("" for none).' }
+        end: { type: boolean, description: 'No live agent came after this page when it was read.' }
     Agent:
       type: object
       required: [id, name, harness, model, instructions, lifetime, grants, spawn, created_at]

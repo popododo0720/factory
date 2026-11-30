@@ -97,12 +97,28 @@ type DeviceList struct {
 // ---- Agents ------------------------------------------------------------------------
 //
 //	POST  /api/v1/agents        SpawnRequest -> Agent (201)   the human only, for now
-//	GET   /api/v1/agents        AgentList                     live agents, oldest first
+//	GET   /api/v1/agents        AgentList                     live agents, oldest first, a page at a time
 //	GET   /api/v1/agents/{id}   Agent                         a deleted one too
 //	PATCH /api/v1/agents/{id}   AgentPatch -> Agent (200)     the human only, for now
 //
 // A refusal by the creation rules is 409 refused, with reason one of the
 // RefuseReason values of internal/domain (name_taken, depth_limit, ...).
+//
+// The list comes a page at a time, as records do:
+//
+//	GET /api/v1/agents?after=ag_…&limit=N&name=…   -> AgentList
+//
+//	after  the agents after that one; absent = from the first. Any agent's
+//	       id, a deleted one's too (it may be deleted while you read); the
+//	       id of no agent is 400 invalid.
+//	limit  1 to 500; absent = 100. A page also ends before the agent that
+//	       would bring the answer over 1 MiB.
+//	name   only the agents of exactly that name (several parents may each
+//	       have one). A name an agent may have (SpawnRequest's name: UTF-8,
+//	       1 to 64 characters, ...); another is 400 invalid.
+//
+// No parameter is the first page, not every agent. An agent live all
+// through a read until End is in it once.
 //
 // A PATCH is one commit: the agent and its agent_changed record. It touches
 // no turn: none is stopped, started again or put back in the queue. The
@@ -206,9 +222,22 @@ type Agent struct {
 	DeletedAt    *time.Time  `json:"deleted_at,omitempty"`
 }
 
-// AgentList answers GET /api/v1/agents: the live agents, oldest first.
+// AgentList answers GET /api/v1/agents: a page of the live agents, oldest
+// first (created, then id).
 type AgentList struct {
-	Agents []Agent `json:"agents"`
+	Agents []Agent `json:"agents"` // [] for none
+	// After is the after this page was read from, as asked ("" for the
+	// first page): a reader takes a page only for the cursor it sent.
+	After string `json:"after"`
+	// Name is the name filter this page was read with, as asked ("" for
+	// none): an empty page has no agent to tell it by.
+	Name string `json:"name"`
+	// Next is the after of the next page: the last agent's id, or the
+	// after asked when the page is empty ("" for none).
+	Next string `json:"next"`
+	// End is true when no live agent came after this page when it was
+	// read. A reader that wants all of them asks again until End.
+	End bool `json:"end"`
 }
 
 // SpawnRequest is the body of POST /api/v1/agents, and the request as asked

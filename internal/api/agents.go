@@ -77,12 +77,17 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 	return domain.Agent{}, fmt.Errorf("api: unexpected spawn decision %T", d)
 }
 
-// ListAgents returns the live agents, oldest first. Human only.
-func (s *Service) ListAgents(ctx context.Context, by domain.Principal) ([]domain.Agent, error) {
+// ListAgents returns a page of the live agents, oldest first, and end
+// (store Agents). Human only. An After that is no agent's id is invalid.
+func (s *Service) ListAgents(ctx context.Context, by domain.Principal, p store.AgentPage) ([]domain.Agent, bool, error) {
 	if err := humanOnly(by); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return s.st.Agents(ctx)
+	as, end, err := s.st.Agents(ctx, p)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, false, invalid("after: no such agent")
+	}
+	return as, end, err
 }
 
 // GetAgent answers for a deleted agent too (DeletedAt set). Human only.
@@ -369,10 +374,16 @@ func optName(f map[string]json.RawMessage, name string) (string, error) {
 
 func invalid(msg string) error { return refuse(wire.ErrInvalid, msg) }
 
-// checkAgentName: 1 to 64 characters, no control characters, and no space
-// at either end (refused, not trimmed, so the name stored is the name sent
-// and the openapi pattern says the same).
+// checkAgentName is the one rule of an agent's name, for a name to store
+// (POST /agents) and a name to look for (GET /agents?name=): valid UTF-8,
+// 1 to 64 characters, no control characters, and no space at either end
+// (refused, not trimmed, so the name stored is the name sent and the
+// openapi pattern says the same). UTF-8 first: a bad byte counts as one
+// character and JSON writes it back as U+FFFD, another name (review #71 r3).
 func checkAgentName(name string) (string, error) {
+	if !utf8.ValidString(name) {
+		return "", invalid("name: not UTF-8")
+	}
 	n := utf8.RuneCountInString(name)
 	r0, _ := utf8.DecodeRuneInString(name)
 	r1, _ := utf8.DecodeLastRuneInString(name)
