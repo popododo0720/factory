@@ -749,6 +749,13 @@ components:
           type: integer
           minimum: 1
           description: With pairing_locked, always; the time left rounded up to whole seconds.
+      # The fields that always come with a code (proto/api Error). A code
+      # this version does not know needs neither.
+      allOf:
+        - if: { properties: { code: { const: refused } }, required: [code] }
+          then: { required: [reason] }
+        - if: { properties: { code: { const: pairing_locked } }, required: [code] }
+          then: { required: [retry_after_s] }
     ErrorCode:
       type: string
       description: The codes this version sends. Only ever added to; Error.code is a plain string so that a new one still decodes.
