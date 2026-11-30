@@ -355,7 +355,8 @@ func (s *Store) Agents(ctx context.Context) ([]domain.Agent, error) {
 //
 // It writes no turn and no pod run. The loop's next pass (woken by the
 // commit) reads the new values in RunningTurns and tells them with every
-// "turn" from then on.
+// "turn" from then on. A pass that read before the commit still tells the
+// old ones once (control's TestChangeBetweenReadAndTell).
 //
 // change runs inside the transaction, which holds the store's only
 // connection: it only decides and encodes, and never calls the store.

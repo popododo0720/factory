@@ -105,12 +105,16 @@ type DeviceList struct {
 // RefuseReason values of internal/domain (name_taken, depth_limit, ...).
 //
 // A PATCH is one commit: the agent and its agent_changed record. It touches
-// no turn: none is stopped, started again or put back in the queue. It
-// applies to every turn the agent's pod receives after the commit: the
-// model and the instructions travel with each turn (proto/adapter/SPEC.md,
-// "turn"), read when the turn is sent. A turn the pod has already received
-// runs to its end with what it started with. What a turn really ran with is
-// in its adapter "context" record.
+// no turn: none is stopped, started again or put back in the queue. The
+// model and the instructions travel with each "turn" message the server
+// sends a pod (proto/adapter/SPEC.md, "turn"), read from the agent when the
+// message is made. So a change applies to every turn whose "turn" message
+// is made after the commit; a turn still queued at the commit runs with the
+// new values. A turn whose "turn" message was made before the commit starts
+// with the old values, even when the pod receives it after the commit, and
+// runs to its end with them; the server sends it again with the new values
+// and the runner, which has started it, ignores that. What a turn really
+// ran with is in its adapter "context" record.
 //
 // A PATCH that changes nothing (the same values) answers 200 with the agent
 // and writes nothing, so a resend is safe. Refusals:
@@ -123,9 +127,12 @@ type DeviceList struct {
 //	409 refused     reason agent_deleted
 //
 // Unlike every other request body, a field this server does not know is
-// refused here, by name, not ignored. In a patch each field is an order to
-// change something. A newer client that sends {"name": ...} to this server
-// would otherwise get 200 and an agent that was not renamed.
+// refused here, not ignored. In a patch each field is an order to change
+// something. A newer client that sends {"name": ...} to this server would
+// otherwise get 200 and an agent that was not renamed. A field of Agent
+// that cannot be changed (name, harness, ...) is named in the message; any
+// other key is refused without naming it, as a message never repeats the
+// request.
 
 // Lifetime is closed: {"type":"standing","pod":"always"|"on_demand"} or
 // {"type":"one_task","task":"..."}. A request may only ask for standing yet.

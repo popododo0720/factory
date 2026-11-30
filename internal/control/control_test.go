@@ -552,3 +552,29 @@ func TestWaitsForAPod(t *testing.T) {
 		t.Errorf("tu_1 %+v", st)
 	}
 }
+
+// The boundary of a change to an agent (PATCH /api/v1/agents/{id}): the
+// values go with each "turn" the loop builds, from what RunningTurns read.
+// A change that commits after that read and before the Tell does not reach
+// that Tell: the first "turn" carries the old values, and the next pass
+// tells the same turn again with the new ones, which a runner that has
+// started the turn ignores (R1). So "after the commit" means read after the
+// commit, as proto/api says; what the turn ran with is its context record.
+func TestChangeBetweenReadAndTell(t *testing.T) {
+	f := newFixture(t)
+	f.loop.st = racing{f.st, func() {
+		if _, err := f.st.UpdateAgent(ctx, f.now, "ag_1", func(domain.Agent) (string, string, json.RawMessage, error) {
+			return "m2", "be long", json.RawMessage(`{"by":{"type":"user","device":"dv_1"}}`), nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}}
+	f.tick(t)
+	told(t, f.rn, turn1) // read before the commit: the old values
+	f.loop.st = f.st
+	f.tick(t)
+	told(t, f.rn, strings.Replace(turn1, `"model":"m","instructions":"be brief"`, `"model":"m2","instructions":"be long"`, 1))
+	if st := f.state(t, "tu_1"); st != domain.TurnState(domain.Running{StartedAt: f.now}) {
+		t.Errorf("tu_1 %+v: the change touched the turn", st)
+	}
+}

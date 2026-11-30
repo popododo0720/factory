@@ -37,8 +37,8 @@ info:
     surrogate pair; each field spelled exactly (case counts), with a value
     of its type (not null). Unknown fields are ignored, except in a PATCH:
     there each field is an order to change something, and one the server
-    does not know is invalid, by name. A body of the wrong shape is invalid
-    and, for /pair, does not use up or count as a wrong code.
+    cannot carry out is invalid (see updateAgent). A body of the wrong shape
+    is invalid and, for /pair, does not use up or count as a wrong code.
 
     This part covers pairing, devices, creating agents, sending turns and
     changing an agent's model and instructions, and reading records as
@@ -204,18 +204,25 @@ paths:
         One commit: the agent and its agent_changed record, with the
         fields that changed, before and after in full, and who changed
         them. No turn is touched: none is stopped, started again or put
-        back in the queue. The new values apply to every turn the agent's
-        pod receives after the commit; a turn it has already received runs
-        to its end with what it started with. What a turn ran with is in
-        its adapter "context" record.
+        back in the queue. The model and the instructions go with each
+        "turn" message the server sends the agent's pod, read when the
+        message is made. So the new values apply to every turn whose
+        message is made after the commit (a turn still queued at the
+        commit runs with them). A turn whose message was made before the
+        commit starts with the old values, even when the pod receives it
+        after the commit, and runs to its end with them; it is sent again
+        with the new values and the runner ignores that. What a turn ran
+        with is in its adapter "context" record.
 
         The same values again answer 200 with the agent and write nothing,
         so a request sent again is safe.
 
         Refused: a body that names neither field, a field that is not a
-        string, an empty model, or a field this server cannot change, such
-        as name (400, by name: unlike other bodies, unknown fields are not
-        ignored here); an agent token (403, whatever the body); no such
+        string, an empty model, or a field this server cannot change (400:
+        unlike other bodies, unknown fields are not ignored here; a field
+        of Agent such as name is named in the message, any other key is
+        refused without repeating it); an agent token (403, whatever the
+        body); no such
         agent (404); a deleted agent (409 refused, reason agent_deleted).
       parameters:
         - name: id
