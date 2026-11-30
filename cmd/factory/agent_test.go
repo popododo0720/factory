@@ -174,6 +174,59 @@ func TestAgentCreateListSet(t *testing.T) {
 		t.Error("ls shows a deleted agent")
 	}
 
+	// Review #63 split r1: a deleted agent's id that a live agent has as its
+	// name reaches neither: 1 and the ids, nothing written.
+	xid := m["x"].ID
+	do(t, p, exitOK, "agent", "create", xid, "--parent", "solo")
+	twin := agents(t, p)[xid]
+	for _, args := range [][]string{{"agent", "set", xid, "--model", "m7"}, {"agent", "create", "kid", "--parent", xid}} {
+		_, errs = do(t, p, exitNo, args...)
+		if !strings.Contains(errs, "is the id of a deleted agent and the name of "+twin.ID) {
+			t.Errorf("%v: %q", args, errs)
+		}
+	}
+	if got := agents(t, p); got[xid].Model != twin.Model || got["kid"].ID != "" {
+		t.Errorf("a deleted id reached %+v", got[xid])
+	}
+	// Over the list limit the id still answers for itself.
+	func() {
+		defer func(n int) { maxAgentList = n }(maxAgentList)
+		maxAgentList = 64
+		_, errs = do(t, p, exitNo, "agent", "set", xid, "--model", "m7")
+	}()
+	if !strings.HasPrefix(errs, "factory: refused/agent_deleted: ") {
+		t.Errorf("deleted id over the list limit: %q", errs)
+	}
+
+	// Review #63 split r1: an empty --harness or --model is not left out:
+	// 2, nothing made.
+	for _, args := range [][]string{
+		{"agent", "create", "e1", "--parent", "solo", "--harness", ""},
+		{"agent", "create", "e2", "--parent", "solo", "--model="},
+		{"agent", "create", "e3", "--parent", "solo", "--harness=", "--model", ""},
+	} {
+		do(t, p, exitUsage, args...)
+	}
+	if got := agents(t, p); got["e1"].ID != "" || got["e2"].ID != "" || got["e3"].ID != "" {
+		t.Error("an empty flag made an agent")
+	}
+
+	// A model with a newline and a tab is stored as it is, and printed on one
+	// line, quoted, where people read it.
+	out, _ = do(t, p, exitOK, "agent", "set", "solo", "--model", "m\nx\ty")
+	if out != agents(t, p)["solo"].ID+" solo\nmodel \"m\\nx\\ty\"\napplies from the next turn\n" {
+		t.Errorf("set printed %q", out)
+	}
+	if got := agents(t, p)["solo"].Model; got != "m\nx\ty" {
+		t.Errorf("stored %q", got)
+	}
+	out, _ = do(t, p, exitOK, "agent", "ls")
+	for _, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+		if f := strings.Fields(l); len(f) != 5 {
+			t.Errorf("ls line %q has %d fields", l, len(f))
+		}
+	}
+
 	// Run again after the first one happened: refused, no second agent.
 	_, errs = do(t, p, exitNo, "agent", "create", "lead", "--harness", "pi", "--model", "m1")
 	if !strings.HasPrefix(errs, "factory: refused/name_taken: ") {
@@ -475,5 +528,41 @@ func TestAnswersNeedEveryField(t *testing.T) {
 	})
 	if code, out, errs := cli(t, connected(t, srv), "agent", "set", "ag_1", "--instructions", ""); code != exitOK || !strings.Contains(out, "instructions 0 chars\n") {
 		t.Errorf("empty instructions stored: exit %d, %q %q", code, out, errs)
+	}
+}
+
+// Review #63 split r1: what the server fills in for what a create leaves
+// out is compared too: a root's grants none and spawn no/no; a child's its
+// parent's grants, spawn and harness.
+func TestCreateChecksWhatTheServerFillsIn(t *testing.T) {
+	parent := agentJSON("ag_p", "lead", "m1", "")
+	child := func(grants, spawn string) string {
+		a := strings.Replace(agentJSON("ag_c", "kid", "m1", ""), `"id":"ag_c",`, `"id":"ag_c","parent":"ag_p",`, 1)
+		return strings.Replace(strings.Replace(a, `"grants":{"secret_refs":[]}`, grants, 1), `"spawn":{"disposable":"no","standing":"no"}`, spawn, 1)
+	}
+	root := func(grants, spawn string) string {
+		a := agentJSON("ag_r", "solo", "m1", "")
+		return strings.Replace(strings.Replace(a, `"grants":{"secret_refs":[]}`, grants, 1), `"spawn":{"disposable":"no","standing":"no"}`, spawn, 1)
+	}
+	const none, nono = `"grants":{"secret_refs":[]}`, `"spawn":{"disposable":"no","standing":"no"}`
+	for _, c := range []struct {
+		name, answer string
+		args         []string
+		want         int
+	}{
+		{"root as asked", root(none, nono), []string{"solo", "--harness", "pi", "--model", "m1"}, exitOK},
+		{"root with grants", root(`"grants":{"secret_refs":["s"],"login_group":"g"}`, nono), []string{"solo", "--harness", "pi", "--model", "m1"}, exitNoAnswer},
+		{"root with spawn yes", root(none, `"spawn":{"disposable":"yes","standing":"yes"}`), []string{"solo", "--harness", "pi", "--model", "m1"}, exitNoAnswer},
+		{"child as its parent", child(none, nono), []string{"kid", "--parent", "ag_p"}, exitOK},
+		{"child with other grants", child(`"grants":{"secret_refs":["s"]}`, nono), []string{"kid", "--parent", "ag_p"}, exitNoAnswer},
+		{"child with other spawn", child(none, `"spawn":{"disposable":"yes","standing":"no"}`), []string{"kid", "--parent", "ag_p"}, exitNoAnswer},
+	} {
+		srv, _ := script(t, map[string]answer{
+			"GET /api/v1/agents/ag_p": {200, parent},
+			"POST /api/v1/agents":     {201, c.answer},
+		})
+		if code, _, errs := cli(t, connected(t, srv), append([]string{"agent", "create"}, c.args...)...); code != c.want {
+			t.Errorf("%s: exit %d, %q; want %d", c.name, code, errs, c.want)
+		}
 	}
 }

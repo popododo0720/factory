@@ -10,8 +10,10 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/popododo0720/factory/proto/api"
@@ -108,8 +110,10 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	case set["spawn-disposable"] || set["spawn-standing"]:
 		return fmt.Errorf("%w: --spawn-disposable and --spawn-standing go together", errUsage)
 	}
-	if set["parent"] && *parent == "" {
-		return fmt.Errorf("%w: an empty --parent", errUsage)
+	for _, f := range []string{"parent", "harness", "model"} {
+		if set[f] && fs.Lookup(f).Value.String() == "" {
+			return fmt.Errorf("%w: an empty --%s (leave it out instead)", errUsage, f)
+		}
 	}
 	what := []string{"the name", req.Name, "--harness", req.Harness, "--model", req.Model, "--instructions", req.Instructions,
 		"--login-group", *loginGroup, "--spawn-disposable", *spawnDisposable, "--spawn-standing", *spawnStanding}
@@ -119,15 +123,16 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	if err := texts(what...); err != nil {
 		return err
 	}
+	var from *api.Agent // the parent
 	if set["parent"] {
 		p, err := resolveAgent(ctx, cl, *parent)
 		if err != nil {
 			return err
 		}
-		req.Parent = &p.ID
+		req.Parent, from = &p.ID, &p
 	}
 	var a api.Agent
-	err = cl.call(ctx, "POST", "/api/v1/agents", req, http.StatusCreated, &a, func() bool { return created(a, req) })
+	err = cl.call(ctx, "POST", "/api/v1/agents", req, http.StatusCreated, &a, func() bool { return created(a, req, from) })
 	if exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached) {
 		where := "among the roots"
 		if req.Parent != nil {
@@ -141,7 +146,7 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	if *asJSON {
 		return printJSON(e.stdout, a)
 	}
-	out := fmt.Sprintf("%s %s\nharness %s, model %s, pod %s", a.ID, a.Name, a.Harness, a.Model, a.Lifetime.Pod)
+	out := fmt.Sprintf("%s %s\nharness %s, model %s, pod %s", a.ID, a.Name, cell(a.Harness), cell(a.Model), a.Lifetime.Pod)
 	if a.Parent != nil {
 		out += ", parent " + *a.Parent
 	}
@@ -149,14 +154,30 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	return err
 }
 
-// created: a is a live agent made from req, as far as req says.
-func created(a api.Agent, req api.SpawnRequest) bool {
+// created: a is a live agent made from req, with what the server fills in
+// for what req leaves out (proto/api SpawnRequest): a root gets no grants
+// and spawn no/no; a child its parent's grants, spawn and harness, which
+// no call changes. A child's model left out is its parent's at that moment,
+// which a PATCH may change meanwhile: not compared.
+func created(a api.Agent, req api.SpawnRequest, parent *api.Agent) bool {
+	grants, spawn, harness := api.Grants{SecretRefs: []string{}}, api.SpawnPolicy{Disposable: "no", Standing: "no"}, req.Harness
+	if parent != nil {
+		grants, spawn = parent.Grants, parent.Spawn
+		if harness == "" {
+			harness = parent.Harness
+		}
+	}
+	if req.Grants != nil {
+		grants = *req.Grants
+	}
+	if req.Spawn != nil {
+		spawn = *req.Spawn
+	}
 	return validAgent(a) && a.DeletedAt == nil && a.Name == req.Name &&
 		(a.Parent == nil) == (req.Parent == nil) && (a.Parent == nil || *a.Parent == *req.Parent) &&
-		(req.Harness == "" || a.Harness == req.Harness) && (req.Model == "" || a.Model == req.Model) &&
+		a.Harness == harness && (req.Model == "" || a.Model == req.Model) &&
 		a.Instructions == req.Instructions && a.Lifetime == req.Lifetime &&
-		(req.Grants == nil || (slices.Equal(a.Grants.SecretRefs, req.Grants.SecretRefs) && a.Grants.LoginGroup == req.Grants.LoginGroup)) &&
-		(req.Spawn == nil || a.Spawn == *req.Spawn)
+		slices.Equal(a.Grants.SecretRefs, grants.SecretRefs) && a.Grants.LoginGroup == grants.LoginGroup && a.Spawn == spawn
 }
 
 // agent ls [--json]: the live agents as a tree, each child under its
@@ -191,7 +212,7 @@ func agentList(ctx context.Context, e env, cl *client, args []string) error {
 	var walk func(parent string, depth int)
 	walk = func(parent string, depth int) {
 		for _, a := range children[parent] {
-			fmt.Fprintf(w, "%s\t%s%s\t%s\t%s\t%s\n", a.ID, strings.Repeat("  ", depth), a.Name, a.Harness, a.Model, a.Lifetime.Pod)
+			fmt.Fprintf(w, "%s\t%s%s\t%s\t%s\t%s\n", a.ID, strings.Repeat("  ", depth), a.Name, cell(a.Harness), cell(a.Model), a.Lifetime.Pod)
 			walk(a.ID, depth+1)
 		}
 	}
@@ -256,7 +277,7 @@ func agentSet(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	out := a.ID + " " + a.Name + "\n"
 	if p.Model != nil {
-		out += "model " + a.Model + "\n"
+		out += "model " + cell(a.Model) + "\n"
 	}
 	if p.Instructions != nil {
 		out += fmt.Sprintf("instructions %d chars\n", utf8.RuneCountInString(a.Instructions))
@@ -269,4 +290,14 @@ func agentSet(ctx context.Context, e env, cl *client, args []string) error {
 func patched(a api.Agent, id string, p api.AgentPatch) bool {
 	return validAgent(a) && a.ID == id && a.DeletedAt == nil &&
 		(p.Model == nil || a.Model == *p.Model) && (p.Instructions == nil || a.Instructions == *p.Instructions)
+}
+
+// cell is a value for the human output on one line: one with a control
+// character (a newline, a tab: a model name may have them) is quoted. --json
+// has the value as stored.
+func cell(v string) string {
+	if strings.ContainsFunc(v, unicode.IsControl) {
+		return strconv.Quote(v)
+	}
+	return v
 }

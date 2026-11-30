@@ -13,8 +13,10 @@ import (
 
 // resolveAgent turns what the user typed into an agent: an id of a live
 // agent, else the one live agent with that name, else GET /agents/{ref} (a
-// deleted agent's id). No match, or a name several agents have, is an error
-// that lists the ids to use instead.
+// deleted agent's id). No match, a name several agents have, or a deleted
+// agent's id that is a live agent's name too, is an error that lists the
+// ids to use instead: what was typed never reaches another agent than the
+// one it names (review #63 split r1).
 //
 // The id is asked first, on its own (GET /agents/{ref}), so an id works
 // whatever the size of the list; only a name reads the list. An answer for
@@ -33,8 +35,12 @@ func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error
 	case err != nil && !(errors.As(err, &ae) && ae.Body.Code == api.ErrNotFound):
 		return api.Agent{}, err
 	}
+	deleted := err == nil // byID is a deleted agent
 	l, lerr := listAgents(ctx, cl)
-	if lerr != nil {
+	switch {
+	case lerr != nil && deleted && errors.Is(lerr, errTooBig):
+		return byID, nil // an id needs no list (the way listAgents tells, over the limit)
+	case lerr != nil:
 		return api.Agent{}, lerr
 	}
 	var named []api.Agent
@@ -46,17 +52,25 @@ func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error
 			named = append(named, a)
 		}
 	}
-	switch len(named) {
-	case 1:
+	switch {
+	case deleted && len(named) > 0:
+		// A live name before a deleted id would act on another agent than
+		// the one whose id was typed, with no word: ask for the id.
+		return api.Agent{}, fmt.Errorf("%q is the id of a deleted agent and the name of %s: name the one you mean by its id", ref, ids(named))
+	case len(named) == 1:
 		return named[0], nil
-	case 0:
+	case len(named) == 0:
 		return byID, err // a deleted agent, or not_found
 	}
-	ids := make([]string, len(named))
-	for i, a := range named {
-		ids[i] = a.ID
+	return api.Agent{}, fmt.Errorf("%d agents are named %q: %s; use an id", len(named), ref, ids(named))
+}
+
+func ids(as []api.Agent) string {
+	s := make([]string, len(as))
+	for i, a := range as {
+		s[i] = a.ID
 	}
-	return api.Agent{}, fmt.Errorf("%d agents are named %q: %s; use an id", len(named), ref, strings.Join(ids, ", "))
+	return strings.Join(s, ", ")
 }
 
 // maxAgentList bounds GET /agents, which has no paging yet (E3b adds it):
