@@ -163,12 +163,14 @@ type Service interface {
 	// (nil = a root agent): what may be chosen and how much room is left.
 	SpawnOptions(ctx context.Context, by domain.Principal, parent *domain.AgentID) (SpawnOptions, error)
 	// UpdateAgent changes model or instructions (no name, for now). One
-	// commit: the agent and agent_changed; no turn is touched. It applies to
-	// every turn whose "turn" message is made after the commit (the loop
-	// reads the values for each message); a turn whose message was made
-	// before runs to its end with the old values, even when the pod gets it
-	// after the commit; what a turn ran with is in its adapter "context"
-	// record. No pod restart is needed.
+	// commit: the agent and agent_changed; no turn is touched. The boundary
+	// is the control loop's read of the values (once per pass, with the
+	// running turns): a pass that reads after the commit sends the new
+	// values. A pass that read before may send the old ones after the
+	// commit; the next pass repeats the turn with the new ones, which a
+	// runner that already received the turn ignores (an unwritten message
+	// is replaced instead). What a turn ran with is in its adapter
+	// "context" record. No pod restart is needed.
 	UpdateAgent(ctx context.Context, by domain.Principal, id domain.AgentID, patch AgentPatch) (domain.Agent, error)
 	// RestartPod replaces the agent's pod. Needed for an always-on agent to
 	// pick up a rotated Secret, since env is read at pod start.

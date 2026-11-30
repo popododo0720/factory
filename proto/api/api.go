@@ -107,14 +107,21 @@ type DeviceList struct {
 // A PATCH is one commit: the agent and its agent_changed record. It touches
 // no turn: none is stopped, started again or put back in the queue. The
 // model and the instructions travel with each "turn" message the server
-// sends a pod (proto/adapter/SPEC.md, "turn"), read from the agent when the
-// message is made. So a change applies to every turn whose "turn" message
-// is made after the commit; a turn still queued at the commit runs with the
-// new values. A turn whose "turn" message was made before the commit starts
-// with the old values, even when the pod receives it after the commit, and
-// runs to its end with them; the server sends it again with the new values
-// and the runner, which has started it, ignores that. What a turn really
-// ran with is in its adapter "context" record.
+// sends a pod (proto/adapter/SPEC.md, "turn"). The server's control loop
+// reads them from the agent once per pass, with the running turns, and
+// every "turn" message of that pass carries what it read. So the boundary
+// is that read, not the message or its delivery:
+//
+//   - a pass that reads after the commit sends the new values; a turn still
+//     queued at the commit runs with them;
+//   - a pass that read before the commit may send a turn's message with
+//     the old values after the commit. The next pass sends that turn again
+//     with the new values. A runner that has already received the turn
+//     ignores the repeat, and the turn runs to its end with the old values.
+//     A message not yet written to the runner is replaced by the newer one,
+//     and then the turn starts with the new values.
+//
+// What a turn really ran with is in its adapter "context" record.
 //
 // A PATCH that changes nothing (the same values) answers 200 with the agent
 // and writes nothing, so a resend is safe. Refusals:

@@ -1,6 +1,6 @@
 # 에이전트 바꾸기
 
-사람이 에이전트의 모델과 지시문을 바꾼다 (`PATCH /api/v1/agents/{id}`). 바꾸기는 커밋 하나다: 에이전트 행과 `agent_changed` 기록. 턴은 건드리지 않는다. 모델과 지시문은 서버가 파드에 보내는 `turn` 메시지마다 그때 읽어 실린다. 그래서 커밋 뒤에 만든 `turn` 부터 새 값이고(커밋 때 대기 중이던 턴은 새 값), 커밋 전에 만든 `turn` 의 턴은 파드가 커밋 뒤에 받아도 옛 값으로 시작해 끝까지 간다. 턴이 실제로 무엇으로 돌았는지는 그 턴의 어댑터 `context` 기록이 말한다. 같은 값을 다시 보내면 200 이고 아무것도 안 쓴다.
+사람이 에이전트의 모델과 지시문을 바꾼다 (`PATCH /api/v1/agents/{id}`). 바꾸기는 커밋 하나다: 에이전트 행과 `agent_changed` 기록. 턴은 건드리지 않는다. 모델과 지시문은 제어 루프가 한 바퀴마다 도는 턴과 함께 한 번 읽고, 그 바퀴의 `turn` 메시지가 읽은 값을 싣는다. 경계는 그 읽기다. 커밋 뒤에 읽은 바퀴부터 새 값이고(커밋 때 대기 중이던 턴은 새 값), 커밋 전에 읽은 바퀴는 커밋 뒤에도 옛 값의 `turn` 을 보낼 수 있다. 다음 바퀴가 같은 턴을 새 값으로 다시 보내는데, 이미 받은 러너는 그걸 버려서 턴은 옛 값으로 끝까지 가고, 아직 러너에 안 쓴 메시지면 게이트웨이가 새 것으로 바꿔서 턴이 새 값으로 시작한다. 턴이 실제로 무엇으로 돌았는지는 그 턴의 어댑터 `context` 기록이 말한다. 같은 값을 다시 보내면 200 이고 아무것도 안 쓴다.
 
 ## Sub-features
 
@@ -34,7 +34,7 @@ Preconditions:
 
 - 지워진 에이전트의 409 `agent_deleted` 는 사람의 길이 없다(삭제 API 가 아직 없음). 원본은 `TestUpdateAgentRefusals`, `TestUpdateAgentOverHTTP` (`go test ./internal/api`) 와 `TestUpdateAgentSeesADeletedAgent` (`go test ./internal/store`): SQL 로 `deleted_at` 을 넣는다.
 - 도는 턴에 바꾸면 루프가 같은 턴의 `turn` 을 새 모델로 한 번 더 보내고 러너가 R1 로 버린다. 그 두 번째 `turn` 은 서버와 러너 사이 연결에서만 보인다: fv 로는 못 보고 E17 이 중계(tap)로 센다. fv 로 보는 것은 그 결과(턴 하나가 옛 모델로 끝까지, 러너 생존)다.
-- 루프가 도는 턴을 읽은 뒤 `turn` 을 보내기 전에 PATCH 가 커밋되면, 그 첫 `turn` 은 옛 값이다. 사람 손으로 그 틈을 맞출 수 없어서 원본은 `TestChangeBetweenReadAndTell` (`go test ./internal/control`) 이다.
+- 루프가 값을 읽은 뒤 `turn` 을 보내기 전에 PATCH 가 커밋되면, 그 첫 `turn` 은 옛 값이다. 사람 손으로 그 틈을 맞출 수 없어서 원본은 `TestChangeBetweenReadAndTell` (`go test ./internal/control`) 이다.
 - 같은 값의 PATCH 가 커밋도 안 하는 것(그래서 아무것도 안 깨움)은 `TestUpdateAgentToTheSameValues`, `TestUpdateAgentWithoutAChange` 가 원본이다. fv 로는 기록 수가 그대로인 것만 본다.
 - 기록 쓰기가 실패하면 행도 안 바뀌는 것(한 트랜잭션)은 `TestUpdateAgentIsOneTransaction` (`go test ./internal/store`).
 - `-step-wait` 가 짧으면 PATCH 전에 턴이 끝나서 "도는 중" 이 아니게 된다.

@@ -557,9 +557,10 @@ func TestWaitsForAPod(t *testing.T) {
 // values go with each "turn" the loop builds, from what RunningTurns read.
 // A change that commits after that read and before the Tell does not reach
 // that Tell: the first "turn" carries the old values, and the next pass
-// tells the same turn again with the new ones, which a runner that has
-// started the turn ignores (R1). So "after the commit" means read after the
-// commit, as proto/api says; what the turn ran with is its context record.
+// tells the same turn again with the new ones. The boundary is the read, as
+// proto/api says: a runner that has received the first ignores the repeat
+// (R1); an unwritten first is replaced by the gateway. What the turn ran
+// with is its context record.
 func TestChangeBetweenReadAndTell(t *testing.T) {
 	f := newFixture(t)
 	f.loop.st = racing{f.st, func() {
