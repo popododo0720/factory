@@ -16,11 +16,33 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # ---- the run -------------------------------------------------------------
 
-need_run() {
-	[ -n "${FV_DIR:-}" ] || die "FV_DIR is not set (run: eval \"\$($me up)\")"
-	[ -f "$FV_DIR/.fv-run" ] && [ -f "$FV_DIR/state.env" ] || die "$FV_DIR is not a run of $me (no .fv-run marker)"
+need_marker() { # FV_DIR is a directory `up` made (it may have failed half way)
+	[ -n "${FV_DIR:-}" ] || die "FV_DIR is not set (run: out=\$($me up) && eval \"\$out\")"
+	[ -f "$FV_DIR/.fv-run" ] || die "$FV_DIR is not a run of $me (no .fv-run marker)"
+}
+
+need_run() { # FV_DIR is a run `up` finished
+	need_marker
+	[ -f "$FV_DIR/state.env" ] || die "$FV_DIR: up did not finish (no state.env); clean it with: FV_DIR=$FV_DIR $me down"
 	# shellcheck disable=SC1091
 	. "$FV_DIR/state.env"
+}
+
+# lock: one command at a time starts or stops processes in this run (two
+# `follow ph` at once would each stop the old one and both start). flock on
+# fd 9, or python3's fcntl.flock on the same fd where there is no flock
+# (macOS): the lock belongs to the open file, so it holds until this fv
+# exits, however it exits. What fv starts does not get fd 9 (launch).
+lock() {
+	exec 9>>"$FV_DIR/.lock"
+	if have flock; then
+		flock -w 120 9 || die "another $me command held $FV_DIR/.lock for 120s"
+	elif have python3; then
+		python3 -c 'import fcntl, signal; signal.alarm(120); fcntl.flock(9, fcntl.LOCK_EX)' ||
+			die "another $me command held $FV_DIR/.lock for 120s"
+	else
+		die "need flock or python3 to lock $FV_DIR"
+	fi
 }
 
 note() { # one line into the transcript (FV_NOTE=0: none, for read-only checks)
@@ -129,10 +151,10 @@ launch() {
 	rm -f "$FV_DIR/pids/$name.exit"
 	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
-		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 &
+		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 9>&- &
 	elif have python3; then
 		FV_PIDF="$FV_DIR/pids/$name" python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
-			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 &
+			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 9>&- &
 	else
 		die "need setsid or python3 to give each process a session of its own"
 	fi
@@ -193,32 +215,46 @@ auth_header() {
 		;;
 	esac
 	[ -n "$tok" ] || die "no token for $1 (pair a device: $me pair NAME; a pod: $me runner AGENT)"
-	# Written aside and renamed: a call running at the same time reads the
-	# whole old file or the whole new one, never a half-written one.
-	local t
-	t=$(umask 077 && tmpfile auth)
-	printf 'Authorization: Bearer %s\n' "$tok" >"$t"
-	mv -f "$t" "$f"
+	# Kept while it holds this token (doctor and plain calls change
+	# nothing); else written aside and renamed: a call running at the same
+	# time reads the whole old file or the whole new one, never half.
+	if [ ! -f "$f" ] || [ "$(cat "$f")" != "Authorization: Bearer $tok" ]; then
+		local t
+		t=$(umask 077 && tmpfile auth)
+		printf 'Authorization: Bearer %s\n' "$tok" >"$t"
+		mv -f "$t" "$f"
+	fi
 	echo "$f"
 }
 
+# pairing PATH: a call that carries a pairing code or a fresh token. The
+# path as the server routes it: no query or fragment, any case.
+pairing() {
+	local p=${1%%[?#]*}
+	p=$(tr '[:upper:]' '[:lower:]' <<<"$p")
+	case $p in *pair*) return 0 ;; esac
+	return 1
+}
+
 # shown PATH TEXT: TEXT as the transcript may hold it, at most 400 bytes.
-# JSON is read and its secrets replaced by "(redacted)": "token" anywhere,
-# and on the pairing calls also "code" and "link" (the link holds the
-# code), but not the error object's code. What is not JSON is not written
-# for the pairing calls.
+# A pairing call's body is not written, only its error code if it has one.
+# Other JSON is written with every "token", "code" and "link" (any case)
+# replaced by "(redacted)", except the error object's code. What is not
+# JSON is not written either, only its length.
 shown() {
-	local path=$1 text=$2 keys='^token$' out
+	local path=$1 text=$2 out
 	[ -n "$text" ] || return 0
-	case $path in /api/v1/pair | /api/v1/pairings) keys='^(token|code|link)$' ;; esac
-	if out=$(jq -c --arg k "$keys" '(.error? // null) as $e
-		| walk(if type == "object" then with_entries(if (.key | test($k)) then .value = "(redacted)" else . end) else . end)
+	if pairing "$path"; then
+		out=$(jq -r '.error.code? // empty | strings' <<<"$text" 2>/dev/null | grep -E '^[a-z_]{1,64}$') || out=""
+		printf '%s ' "(pairing body not written${out:+; error $out})"
+		return 0
+	fi
+	if out=$(jq -c '(.error? // null) as $e
+		| walk(if type == "object" then with_entries(if (.key | test("^(token|code|link)$"; "i")) then .value = "(redacted)" else . end) else . end)
 		| if $e != null then .error = $e else . end' <<<"$text" 2>/dev/null) && [ -n "$out" ]; then
 		:
-	elif [ "$keys" != '^token$' ]; then
-		out="(not JSON: not written)"
 	else
-		out=$text
+		out="(not JSON, ${#text} bytes: not written)"
 	fi
 	printf '%s ' "${out:0:400}"
 }
@@ -304,6 +340,10 @@ cmd_up() {
 	fi
 	echo "a run of $me; down deletes bin data pods devices pids tmp config.json here" >"$FV_DIR/.fv-run"
 	mkdir -p "$FV_DIR"/{bin,data,pods,devices,pids,logs,evidence,tmp}
+	lock
+	# From here a failure stops what this up started and deletes what down
+	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
+	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
 	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
 	(cd "$FV_REPO" &&
 		go build -o "$FV_DIR/bin/factoryd" ./cmd/factoryd &&
@@ -320,8 +360,14 @@ EOF
 	# Usable, not only listening: pair the default device and list devices.
 	cmd_pair verify >/dev/null
 	FV_AS=verify http GET /api/v1/devices >/dev/null 2>&1 || die "paired, but GET /api/v1/devices failed"
+	trap - EXIT
 	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2
 	echo "export FV_DIR=$FV_DIR"
+}
+
+up_failed() {
+	echo "$me: up failed; cleaning $FV_DIR (logs and evidence stay)" >&2
+	(cmd_down) || echo "$me: could not clean it: FV_DIR=$FV_DIR $me down" >&2
 }
 
 cmd_doctor() {
@@ -360,7 +406,8 @@ cmd_pair() { # NAME: a code from `factoryd pair`, then POST /api/v1/pair
 	out=$("$FV_DIR/bin/factoryd" pair --db "$FV_DIR/data/factory.db") || die "factoryd pair failed"
 	code=$(printf '%s\n' "$out" | sed -n 's/^code: *//p')
 	note "- $(stamp) factoryd pair -> a code (not written)"
-	paired=$(FV_AS=none http POST /api/v1/pair "$(jq -nc --arg c "$code" --arg n "$name" '{code:$c,name:$n}')" 2>/dev/null) || die "pair: $paired"
+	# The code goes to jq on stdin, never on a command line.
+	paired=$(FV_AS=none http POST /api/v1/pair "$(printf '%s' "$code" | jq -Rc --arg n "$name" '{code: ., name: $n}')" 2>/dev/null) || die "pair: $paired"
 	(umask 077 && printf '%s' "$(jq -r .token <<<"$paired")" >"$FV_DIR/devices/$name.token")
 	jq -r .device.id <<<"$paired" >"$FV_DIR/devices/$name.id"
 	cat "$FV_DIR/devices/$name.id"
@@ -546,7 +593,16 @@ cmd_revoke() { # NAME: revoke that paired device (as $FV_AS)
 	http DELETE "/api/v1/devices/$(cat "$FV_DIR/devices/${1:?usage: $me revoke NAME}.id")"
 }
 
-cmd_call() { need_run; http "${1:?usage: $me call METHOD PATH [BODY]}" "${2:?PATH}" "${3:-}"; }
+cmd_call() { # METHOD PATH [BODY|-]: one call; - reads the body from stdin
+	need_run
+	local method=${1:?usage: $me call METHOD PATH [BODY|-]} path=${2:?PATH} body=${3:-}
+	if [ "$body" = - ]; then
+		body=$(cat)
+	elif pairing "$path" && grep -qi code <<<"$body"; then
+		die "call $path: give the body on stdin (-): a pairing code on a command line is in ps"
+	fi
+	http "$method" "$path" "$body"
+}
 
 cmd_server_restart() { # [KILL|TERM] [DOWN_SECONDS]: stop factoryd, wait, start it on the same ports
 	need_run
@@ -633,13 +689,18 @@ cmd_log() { # [NAME]: the log of factoryd or of runner-AGENT
 }
 
 cmd_down() { # stop what this run started; keep logs/ and evidence/
-	need_run
-	local failed=0
+	need_marker # also a run whose up failed half way
+	# All at once: a runner whose server is gone gives its last flush the
+	# runner's ExitGrace (10s) before it exits, so one after another adds up.
+	local failed=0 f p
+	local -a waits=()
 	for f in "$FV_DIR"/pids/*; do
 		[ -e "$f" ] || continue
 		case $f in *.exit | *.start) continue ;; esac
-		(stop "${f##*/}" TERM) || failed=1
+		(stop "${f##*/}" TERM) &
+		waits+=($!)
 	done
+	for p in ${waits[@]+"${waits[@]}"}; do wait "$p" || failed=1; done
 	[ $failed = 0 ] || die "down: something still runs (see above); nothing deleted"
 	note "- $(stamp) down"
 	# need_run checked the .fv-run marker: this is a directory up made.
@@ -665,4 +726,10 @@ done
 c=${1//-/_}
 shift
 declare -F "cmd_$c" >/dev/null || usage
+case $c in # the commands that start or stop processes, one at a time (lock)
+follow | follow_stop | runner | runner_kill | runner_again | runner_pause | runner_resume | server_restart | server_stop | down)
+	need_marker
+	lock
+	;;
+esac
 "cmd_$c" "$@"

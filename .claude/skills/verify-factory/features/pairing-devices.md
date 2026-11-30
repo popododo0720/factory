@@ -24,11 +24,11 @@ Preconditions:
 - 기기 `phone` 이 아직 없다.
 
 - **페어링.** `$fv pair phone`. 기기 id `dv_…` 가 나오고 transcript 에 `POST /api/v1/pair … -> 201`. `$fv --as phone call GET /api/v1/devices` 가 200 이고 `verify`·`phone` 둘 다 있다.
-- **코드는 한 번.** `code=$($fv code)`, `$fv --as none call POST /api/v1/pair "{\"code\":\"$code\",\"name\":\"one\"}"` 은 201, 같은 코드로 `"name":"two"` 는 400 `pairing_code_invalid`.
+- **코드는 한 번.** `code=$($fv code)`, `printf '{"code":"%s","name":"one"}' "$code" | $fv --as none call POST /api/v1/pair -` 은 201, 같은 코드로 `"name":"two"` 는 400 `pairing_code_invalid`. 코드는 stdin 으로만 넘긴다(`printf` 는 셸 안에서 돌아 `ps` 에 안 보인다). 명령행 본문에 코드를 넣으면 `fv` 가 거절한다.
 - **해지.** `$fv --as phone follow ph device_revoked` 와 `$fv follow v device_revoked` 를 연 뒤 `$fv revoke phone` (204). 1초 안에 `$fv follow-show ph` 는 `(closed: curl exit 0)`, `$fv follow-show v` 는 `device_revoked` 한 줄과 `(open)`. `$fv --as phone call GET /api/v1/agents` 는 401.
 - **파드 토큰.** `ag=$($fv spawn lead)`, `$fv runner $ag`. `$fv --as pod:$ag call GET /api/v1/devices`, `… POST /api/v1/pairings '{}'`, `… POST /api/v1/agents/$ag/turns '{"input":"hi"}'`, `… GET /api/v1/follow` 이 모두 403.
 - **기기 토큰은 러너 포트에 못 붙음.** `$fv --runner-port call GET /` 이 401.
-- **증거.** transcript 의 해당 줄들(토큰·코드는 `(redacted)`), `evidence/streams/follow-ph.*.sse`, `follow-v.*.sse`.
+- **증거.** transcript 의 해당 줄들(페어링 본문은 안 쓰고 오류 코드만, 다른 본문의 토큰은 `(redacted)`), `evidence/streams/follow-ph.*.sse`, `follow-v.*.sse`.
 
 ## Gotchas
 

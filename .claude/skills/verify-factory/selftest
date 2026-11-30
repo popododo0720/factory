@@ -32,7 +32,9 @@ for w in $want; do
 done
 on() { [[ " $want " == *" $1 "* ]]; }
 
-eval "$("$fv" up)" || exit 1
+unset FV_DIR
+run=$("$fv" up) || exit 1 # a failed up cleans itself and prints nothing
+eval "$run"
 trap 'rc=$?; "$fv" down || rc=1; exit $rc' EXIT
 
 if on pairing; then
@@ -41,8 +43,11 @@ if on pairing; then
 	out=$("$fv" --as phone call GET /api/v1/devices 2>/dev/null)
 	check pair-code has "$out" '"name":"phone"'
 	code=$("$fv" code)
-	check pair-once-first "$fv" --as none call POST /api/v1/pair "{\"code\":\"$code\",\"name\":\"one\"}"
-	out=$("$fv" --as none call POST /api/v1/pair "{\"code\":\"$code\",\"name\":\"two\"}" 2>&1)
+	# Codes go on stdin, never on a command line (ps shows those).
+	r=0
+	printf '{"code":"%s","name":"one"}' "$code" | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1 || r=$?
+	check pair-once-first eq "$r" 0
+	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>&1)
 	check pair-once-second has "$out" pairing_code_invalid
 	"$fv" --as phone follow ph device_revoked
 	"$fv" follow v device_revoked
@@ -174,14 +179,29 @@ if on guards; then
 	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
 	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
 	rm -rf "$d"
+	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
 	"$fv" follow g turn_state
 	"$fv" follow g turn_state
-	check guard-follow-reuse-one-curl eq "$(ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-g" | grep -v grep | grep -c '^curl')" 1
+	check guard-follow-reuse-one-curl eq "$(curls g)" 1
 	"$fv" follow-stop g
-	check guard-follow-stop-none-left eq "$(ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-g" | grep -v grep | grep -c .)" 0
+	check guard-follow-stop-none-left eq "$(curls g)" 0
+	"$fv" follow c turn_state & p1=$!
+	"$fv" follow c turn_state & p2=$!
+	r1=0 r2=0
+	wait $p1 || r1=$?
+	wait $p2 || r2=$?
+	check guard-follow-concurrent-both-ok eq "$r1 $r2" "0 0"
+	check guard-follow-concurrent-one-curl eq "$(curls c)" 1
+	"$fv" follow-stop c
+	check guard-follow-concurrent-stop-none-left eq "$(curls c)" 0
 	code=$("$fv" code)
-	"$fv" --as none call POST /api/v1/pair "$(jq -n --arg c "$code" '{code: $c, name: "pretty"}')" >/dev/null 2>&1
-	check guard-pairing-code-not-written bash -c '! grep -qF "'"$code"'" "'"$FV_DIR"'/evidence/transcript.md"'
+	printf '%s' "$code" | jq -R '{code: ., name: "pretty"}' | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1
+	code2=$("$fv" code)
+	printf '%s' "$code2" | jq -Rc '{code: ., name: "query"}' | "$fv" --as none call POST '/api/v1/pair?x=1' - >/dev/null 2>&1
+	found=$(grep -cF -f <(printf '%s\n' "$code" "$code2") "$FV_DIR/evidence/transcript.md")
+	check guard-pairing-code-not-written eq "$found" 0
+	check guard-pairing-query-paired has "$("$fv" call GET /api/v1/devices 2>/dev/null)" '"name":"query"'
+	check guard-pairing-code-argv-refused bash -c '! "$1" --as none call POST /api/v1/pair "{\"code\":\"x\",\"name\":\"y\"}"' _ "$fv"
 	check guard-no-token-in-evidence bash -c '! grep -rhoE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
 	bad=0
 	for _ in $(seq 20); do
@@ -193,10 +213,32 @@ if on guards; then
 	rm -f "$FV_DIR/.guard"
 	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
 	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
-	n=$(wc -l <"$FV_DIR/evidence/transcript.md")
+	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
+	before=$(snap)
 	"$fv" doctor >/dev/null
-	check guard-doctor-writes-nothing eq "$(wc -l <"$FV_DIR/evidence/transcript.md")" "$n"
+	check guard-doctor-writes-nothing eq "$(snap)" "$before"
 	check guard-unknown-feature eq "$("$here/selftest" nosuch >/dev/null 2>&1; echo $?)" 2
+	# An up that fails half way (its api port taken) stops what it started,
+	# prints nothing on stdout, and leaves a directory down still takes.
+	if command -v python3 >/dev/null; then
+		d=$(mktemp -d)/run
+		python3 -c 'import socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
+		holder=$!
+		for _ in $(seq 50); do [ -s "$FV_DIR/.port" ] && break; sleep 0.1; done
+		rc=0
+		out=$(FV_API_PORT=$(cat "$FV_DIR/.port") "$fv" up "$d" 2>/dev/null) || rc=$?
+		kill $holder 2>/dev/null
+		wait $holder 2>/dev/null
+		check guard-up-failed-exit eq "$rc" 1
+		check guard-up-failed-no-stdout eq "$out" ""
+		check guard-up-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+		check guard-up-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ -f "$1/logs/factoryd.log" ]' _ "$d"
+		check guard-up-failed-down-ok env FV_DIR="$d" "$fv" down
+		check guard-up-failed-other-refuse bash -c '! FV_DIR="$1" "$2" doctor' _ "$d" "$fv"
+		rm -rf "$(dirname "$d")" "$FV_DIR/.port"
+	fi
 	# The python3 way of making sessions (no setsid, as on macOS): a run
 	# of its own, up to down, nothing left.
 	if command -v python3 >/dev/null; then

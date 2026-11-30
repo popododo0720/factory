@@ -31,7 +31,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 
 ## 기본 전제
 
-- `eval "$(.claude/skills/verify-factory/fv up)"` 로 이 checkout 에서 빌드해 띄운 run 하나. 빈 DB, 기기 `verify` 페어링됨.
+- `out=$(.claude/skills/verify-factory/fv up) && eval "$out"` 로 이 checkout 에서 빌드해 띄운 run 하나. 빈 DB, 기기 `verify` 페어링됨.
 - `fv=.claude/skills/verify-factory/fv`, `$fv doctor` 가 exit 0.
 - 에이전트는 여정마다 `ag=$($fv spawn NAME)` 로 새로. 다른 여정이 쓰던 에이전트는 큐에 턴이 남았을 수 있다.
 - 이 run 이 띄우지 않은 factoryd 에는 붙지 않는다.
