@@ -38,8 +38,10 @@ const (
 	// writes, whether it happened is not known. Run again: device revoke
 	// ends the same; device pair makes another code (a lost one stays good
 	// until it expires); connect is not safe to repeat with the same code
-	// and says what to do (pairUnknown); agent create is refused name_taken
-	// if the first one happened; agent set ends the same. Each new command
+	// and says what to do (pairUnknown); agent create never makes a second
+	// agent, but is refused (name_taken, children_limit, ...) if the first
+	// one happened: agent ls tells, and it says so; agent set ends the same.
+	// Each new command
 	// that writes says
 	// here what running it again does.
 	exitNoAnswer = 4

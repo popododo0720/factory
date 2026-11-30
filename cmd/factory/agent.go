@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"unicode/utf8"
@@ -22,7 +24,8 @@ func (l *list) String() string     { return strings.Join(*l, ",") }
 func (l *list) Set(v string) error { *l = append(*l, v); return nil }
 
 // instructions reads --instructions: a value that starts with @ is a file
-// path. A file that cannot be read is a wrong command line: nothing is sent.
+// path. A file that cannot be read is a wrong command line: nothing is
+// sent.
 func instructions(v string) (string, error) {
 	path, ok := strings.CutPrefix(v, "@")
 	if !ok {
@@ -33,6 +36,18 @@ func instructions(v string) (string, error) {
 		return "", fmt.Errorf("%w: --instructions: %v", errUsage, err)
 	}
 	return string(b), nil
+}
+
+// texts is errUsage unless every value (an argument, a file's text) is
+// UTF-8: JSON would send another text in its place (U+FFFD for each bad
+// byte).
+func texts(vs ...string) error {
+	for _, v := range vs {
+		if !utf8.ValidString(v) {
+			return fmt.Errorf("%w: %q is not UTF-8 text", errUsage, v)
+		}
+	}
+	return nil
 }
 
 // isSet says which of fs's flags the command line named.
@@ -47,8 +62,10 @@ func isSet(fs *flag.FlagSet) map[string]bool {
 // [--spawn-disposable P --spawn-standing P] [--json]
 //
 // The server decides the rest (a root names its harness and model, a child
-// both or neither, the limits). Run again after a 4, it is refused
-// name_taken if the first one happened: no second agent.
+// both or neither, the limits). Run again after a 4, it never makes a
+// second agent, but the refusal may be any (name_taken, children_limit,
+// ...): whether the first one happened is the name under its parent in
+// agent ls (openapi.yaml, POST /agents).
 func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	fs, asJSON := flags("agent create")
 	harness := fs.String("harness", "", "")
@@ -90,6 +107,12 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	case set["spawn-disposable"] || set["spawn-standing"]:
 		return fmt.Errorf("%w: --spawn-disposable and --spawn-standing go together", errUsage)
 	}
+	if set["parent"] && *parent == "" {
+		return fmt.Errorf("%w: an empty --parent", errUsage)
+	}
+	if err := texts(append([]string{req.Name, req.Harness, req.Model, req.Instructions, *loginGroup, *spawnDisposable, *spawnStanding}, secrets...)...); err != nil {
+		return err
+	}
 	if set["parent"] {
 		p, err := resolveAgent(ctx, cl, *parent)
 		if err != nil {
@@ -98,7 +121,15 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 		req.Parent = &p.ID
 	}
 	var a api.Agent
-	if err := cl.call(ctx, "POST", "/api/v1/agents", req, http.StatusCreated, &a, func() bool { return validAgent(a) }); err != nil {
+	err = cl.call(ctx, "POST", "/api/v1/agents", req, http.StatusCreated, &a, func() bool { return created(a, req) })
+	if exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached) {
+		where := "among the roots"
+		if req.Parent != nil {
+			where = "under " + *req.Parent
+		}
+		return fmt.Errorf("%w\nfactory: the agent may have been made: look for %q %s in factory agent ls before you run this again", err, req.Name, where)
+	}
+	if err != nil {
 		return err
 	}
 	if *asJSON {
@@ -110,6 +141,16 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	_, err = io.WriteString(e.stdout, out+"\n")
 	return err
+}
+
+// created: a is a live agent made from req, as far as req says.
+func created(a api.Agent, req api.SpawnRequest) bool {
+	return validAgent(a) && a.DeletedAt == nil && a.Name == req.Name &&
+		(a.Parent == nil) == (req.Parent == nil) && (a.Parent == nil || *a.Parent == *req.Parent) &&
+		(req.Harness == "" || a.Harness == req.Harness) && (req.Model == "" || a.Model == req.Model) &&
+		a.Instructions == req.Instructions && a.Lifetime == req.Lifetime &&
+		(req.Grants == nil || (slices.Equal(a.Grants.SecretRefs, req.Grants.SecretRefs) && a.Grants.LoginGroup == req.Grants.LoginGroup)) &&
+		(req.Spawn == nil || a.Spawn == *req.Spawn)
 }
 
 // agent ls [--json]: the live agents as a tree, each child under its
@@ -155,8 +196,10 @@ func agentList(ctx context.Context, e env, cl *client, args []string) error {
 }
 
 // agent set <agent> [--model M] [--instructions T|@file] [--json]: one of
-// the two at least. The change applies from the agent's next turn. Run
-// again after a 4, it ends the same: the same values write nothing.
+// the two at least. It prints what the server stored, not what changed: the
+// API does not say, and another change may come between a read and the
+// PATCH. The change applies from the agent's next turn. Run again after a
+// 4, it ends the same: the same values write nothing.
 func agentSet(ctx context.Context, e env, cl *client, args []string) error {
 	fs, asJSON := flags("agent set")
 	model := fs.String("model", "", "")
@@ -180,36 +223,45 @@ func agentSet(ctx context.Context, e env, cl *client, args []string) error {
 		}
 		p.Instructions = &s
 	}
-	if p.Model == nil && p.Instructions == nil {
+	switch {
+	case p.Model == nil && p.Instructions == nil:
 		return fmt.Errorf("%w: nothing to change: --model, --instructions or both", errUsage)
-	}
-	if pos[0] == "" {
+	case pos[0] == "":
 		return fmt.Errorf("%w: an empty agent", errUsage)
 	}
-	before, err := resolveAgent(ctx, cl, pos[0])
+	if err := texts(*model); err != nil {
+		return err
+	}
+	if p.Instructions != nil {
+		if err := texts(*p.Instructions); err != nil {
+			return err
+		}
+	}
+	target, err := resolveAgent(ctx, cl, pos[0])
 	if err != nil {
 		return err
 	}
 	var a api.Agent
-	if err := cl.call(ctx, "PATCH", "/api/v1/agents/"+url.PathEscape(before.ID), p, http.StatusOK, &a,
-		func() bool { return validAgent(a) && a.ID == before.ID }); err != nil {
+	if err := cl.call(ctx, "PATCH", "/api/v1/agents/"+url.PathEscape(target.ID), p, http.StatusOK, &a,
+		func() bool { return patched(a, target.ID, p) }); err != nil {
 		return err
 	}
 	if *asJSON {
 		return printJSON(e.stdout, a)
 	}
 	out := a.ID + " " + a.Name + "\n"
-	if a.Model != before.Model {
-		out += fmt.Sprintf("model %s → %s\n", before.Model, a.Model)
+	if p.Model != nil {
+		out += "model " + a.Model + "\n"
 	}
-	if a.Instructions != before.Instructions {
-		out += fmt.Sprintf("instructions changed (%d → %d chars)\n", utf8.RuneCountInString(before.Instructions), utf8.RuneCountInString(a.Instructions))
+	if p.Instructions != nil {
+		out += fmt.Sprintf("instructions %d chars\n", utf8.RuneCountInString(a.Instructions))
 	}
-	if a.Model == before.Model && a.Instructions == before.Instructions {
-		out += "nothing changed\n"
-	} else {
-		out += "applies from the next turn\n"
-	}
-	_, err = io.WriteString(e.stdout, out)
+	_, err = io.WriteString(e.stdout, out+"applies from the next turn\n")
 	return err
+}
+
+// patched: a is agent id, live, with what p named.
+func patched(a api.Agent, id string, p api.AgentPatch) bool {
+	return validAgent(a) && a.ID == id && a.DeletedAt == nil &&
+		(p.Model == nil || a.Model == *p.Model) && (p.Instructions == nil || a.Instructions == *p.Instructions)
 }

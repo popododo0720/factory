@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -14,16 +15,27 @@ import (
 // agent, else the one live agent with that name, else GET /agents/{ref} (a
 // deleted agent's id). No match, or a name several agents have, is an error
 // that lists the ids to use instead.
+//
+// The id is asked first, on its own (GET /agents/{ref}), so an id works
+// whatever the size of the list; only a name reads the list. An answer for
+// another id than ref is not the API's.
 func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error) {
-	l, err := listAgents(ctx, cl)
-	if err != nil {
+	var byID api.Agent
+	err := cl.call(ctx, "GET", "/api/v1/agents/"+url.PathEscape(ref), nil, http.StatusOK, &byID,
+		func() bool { return validAgent(byID) && byID.ID == ref })
+	var ae *apiError
+	switch {
+	case err == nil && byID.DeletedAt == nil:
+		return byID, nil
+	case err != nil && !(errors.As(err, &ae) && ae.Body.Code == api.ErrNotFound):
 		return api.Agent{}, err
+	}
+	l, lerr := listAgents(ctx, cl)
+	if lerr != nil {
+		return api.Agent{}, lerr
 	}
 	var named []api.Agent
 	for _, a := range l.Agents {
-		if a.ID == ref {
-			return a, nil
-		}
 		if a.Name == ref {
 			named = append(named, a)
 		}
@@ -32,9 +44,7 @@ func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error
 	case 1:
 		return named[0], nil
 	case 0:
-		var a api.Agent
-		err := cl.call(ctx, "GET", "/api/v1/agents/"+url.PathEscape(ref), nil, http.StatusOK, &a, func() bool { return validAgent(a) })
-		return a, err
+		return byID, err // a deleted agent, or not_found
 	}
 	ids := make([]string, len(named))
 	for i, a := range named {
@@ -43,9 +53,13 @@ func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error
 	return api.Agent{}, fmt.Errorf("%d agents are named %q: %s; use an id", len(named), ref, strings.Join(ids, ", "))
 }
 
+// maxAgentList bounds GET /agents, whose size is the agents' instructions
+// (up to 65,000 bytes each) and has no paging yet: 4,000 agents at the most.
+const maxAgentList = 256 << 20
+
 func listAgents(ctx context.Context, cl *client) (api.AgentList, error) {
 	var l api.AgentList
-	err := cl.call(ctx, "GET", "/api/v1/agents", nil, http.StatusOK, &l, func() bool { return validAgentList(l) })
+	err := cl.callUpTo(ctx, maxAgentList, "GET", "/api/v1/agents", nil, http.StatusOK, &l, func() bool { return validAgentList(l) })
 	return l, err
 }
 

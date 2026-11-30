@@ -2,11 +2,15 @@ package main
 
 import (
 	"database/sql"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	wire "github.com/popododo0720/factory/proto/api"
@@ -98,16 +102,13 @@ func TestAgentCreateListSet(t *testing.T) {
 
 	// set --model: the server's value changes.
 	out, _ = do(t, p, exitOK, "agent", "set", "lead", "--model", "m2")
-	if want := lead.ID + " lead\nmodel m1 → m2\napplies from the next turn\n"; out != want {
+	if want := lead.ID + " lead\nmodel m2\napplies from the next turn\n"; out != want {
 		t.Errorf("set printed %q, want %q", out, want)
 	}
 	if got := agents(t, p)["lead"]; got.Model != "m2" || got.Instructions != "be brief" {
 		t.Errorf("after set: %+v", got)
 	}
-	out, _ = do(t, p, exitOK, "agent", "set", "lead", "--model", "m2")
-	if !strings.HasSuffix(out, "nothing changed\n") {
-		t.Errorf("the same value printed %q", out)
-	}
+	do(t, p, exitOK, "agent", "set", "lead", "--model", "m2") // the same again
 	_, errs := do(t, p, exitUsage, "agent", "set", "lead")
 	if !strings.Contains(errs, "usage: factory agent set") {
 		t.Errorf("no flag: %q", errs)
@@ -196,4 +197,157 @@ func mustConn(t *testing.T, p *testProc) conn {
 		t.Fatal(err)
 	}
 	return c
+}
+
+type answer struct {
+	status int
+	body   string
+}
+
+// script is a server that answers "METHOD path" from routes (else 404
+// not_found) and counts the requests that are not GET.
+func script(t *testing.T, routes map[string]answer) (string, *atomic.Int32) {
+	var writes atomic.Int32
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			writes.Add(1)
+		}
+		a, ok := routes[r.Method+" "+r.URL.Path]
+		if !ok {
+			a = answer{http.StatusNotFound, `{"error":{"code":"not_found","message":"no such agent"}}`}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(a.status)
+		io.WriteString(w, a.body)
+	}))
+	t.Cleanup(hs.Close)
+	return hs.URL, &writes
+}
+
+func agentJSON(id, name, model, instructions string) string {
+	return fmt.Sprintf(`{"id":%q,"name":%q,"harness":"pi","model":%q,"instructions":%q,"lifetime":{"type":"standing","pod":"on_demand"},`+
+		`"grants":{"secret_refs":[]},"spawn":{"disposable":"no","standing":"no"},"created_at":"2026-11-30T00:00:00Z"}`, id, name, model, instructions)
+}
+
+// Review #63 r1 (and #61 r3 before it): the success answer of a write is
+// taken only if it is what was asked (repeat:encode). Every command of the
+// table has a line here: an answer that does not match and the 4 it ends
+// with, or why it has none. A new command fails this until it gets one.
+func TestEveryWriteChecksItsAnswer(t *testing.T) {
+	const revoked = `{"device":{"id":"dv_9","name":"x","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z","revoked_at":"2026-11-30T00:00:01Z"},"token":"t0k"}`
+	type mismatch struct {
+		routes map[string]answer
+		args   []string
+		why    string // no answer to compare: why
+	}
+	cases := map[string]mismatch{
+		"connect": {routes: map[string]answer{"POST /api/v1/pair": {201, revoked}}, args: []string{"--code", "C"}},
+		"agent create": {routes: map[string]answer{"POST /api/v1/agents": {201, agentJSON("ag_1", "other", "m", "")}},
+			args: []string{"k", "--harness", "pi", "--model", "m"}},
+		"agent set": {routes: map[string]answer{ // the value before, not the one asked
+			"GET /api/v1/agents/ag_1":   {200, agentJSON("ag_1", "lead", "m1", "")},
+			"PATCH /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m1", "")}},
+			args: []string{"ag_1", "--model", "m2"}},
+		"device pair":   {why: "the request has no field: any whole Pairing is the answer (validPairing)"},
+		"device revoke": {why: "204, no body"},
+		"device ls":     {why: "a read"},
+		"agent ls":      {why: "a read"},
+		"adapter-test":  {why: "no server"},
+	}
+	for _, c := range commands {
+		m, ok := cases[c.name]
+		switch {
+		case !ok:
+			t.Errorf("no line for %q: add one", c.name)
+			continue
+		case m.why != "":
+			continue
+		}
+		srv, _ := script(t, m.routes)
+		args := append(strings.Fields(c.name), m.args...)
+		p := connected(t, srv)
+		if c.name == "connect" {
+			p = testEnv(t)
+			args = []string{"connect", srv, "--code", "C"}
+		}
+		if code, out, errs := cli(t, p, args...); code != exitNoAnswer || out != "" || !strings.Contains(errs, "not the API's answer") {
+			t.Errorf("%v: exit %d, want 4; stdout %q; stderr %q", args, code, out, errs)
+		}
+	}
+}
+
+// Review #63 r1: an id of another agent's answer is not taken, and then
+// nothing is written; an id does not need the list (which may be over any
+// limit or broken); a list over 16 MiB is read; a value that is not UTF-8
+// is 2 before anything is sent.
+func TestAgentRefs(t *testing.T) {
+	other := agentJSON("ag_real", "real", "m1", "")
+	srv, writes := script(t, map[string]answer{
+		"GET /api/v1/agents/ag_none": {200, other},
+		"GET /api/v1/agents":         {200, `{"agents":[]}`},
+	})
+	p := connected(t, srv)
+	for _, args := range [][]string{
+		{"agent", "set", "ag_none", "--model", "m"},
+		{"agent", "create", "k", "--parent", "ag_none", "--harness", "pi", "--model", "m"},
+	} {
+		if code, _, errs := cli(t, p, args...); code != exitNoAnswer || !strings.Contains(errs, "not the API's answer") {
+			t.Errorf("%v: exit %d, %q; want 4", args, code, errs)
+		}
+	}
+	if n := writes.Load(); n != 0 {
+		t.Errorf("%d writes after an answer for another id", n)
+	}
+
+	noList, _ := script(t, map[string]answer{
+		"GET /api/v1/agents":        {502, `<html>bad gateway</html>`},
+		"GET /api/v1/agents/ag_1":   {200, agentJSON("ag_1", "lead", "m1", "")},
+		"PATCH /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m2", "")},
+	})
+	if code, out, errs := cli(t, connected(t, noList), "agent", "set", "ag_1", "--model", "m2"); code != exitOK || out != "ag_1 lead\nmodel m2\napplies from the next turn\n" {
+		t.Errorf("set by id without the list: exit %d, %q %q", code, out, errs)
+	}
+
+	big := strings.Repeat("x", 65000)
+	var b strings.Builder
+	b.WriteString(`{"agents":[`)
+	for i := range 270 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(agentJSON(fmt.Sprint("ag_", i), fmt.Sprint("a", i), "m", big))
+	}
+	b.WriteString(`]}`)
+	if b.Len() <= maxAnswer {
+		t.Fatalf("the list is %d bytes, not over %d", b.Len(), maxAnswer)
+	}
+	large, _ := script(t, map[string]answer{"GET /api/v1/agents": {200, b.String()}})
+	for _, asJSON := range []string{"", "--json"} {
+		args := []string{"agent", "ls"}
+		if asJSON != "" {
+			args = append(args, asJSON)
+		}
+		code, out, errs := cli(t, connected(t, large), args...)
+		if code != exitOK || strings.Count(out, "ag_") < 270 {
+			t.Errorf("agent ls %s of %d bytes: exit %d, %q", asJSON, b.Len(), code, errs)
+		}
+	}
+
+	f := filepath.Join(t.TempDir(), "bad")
+	os.WriteFile(f, []byte("a\xffb"), 0o600)
+	far, farWrites := script(t, nil)
+	q := connected(t, far)
+	for _, args := range [][]string{
+		{"agent", "set", "ag_1", "--instructions", "@" + f},
+		{"agent", "set", "ag_1", "--model", "m\xff"},
+		{"agent", "create", "k", "--harness", "pi", "--model", "m", "--instructions", "@" + f},
+		{"agent", "create", "k\xff", "--harness", "pi", "--model", "m"},
+	} {
+		if code, _, errs := cli(t, q, args...); code != exitUsage || !strings.Contains(errs, "is not UTF-8 text") {
+			t.Errorf("%q: exit %d, %q; want 2", args, code, errs)
+		}
+	}
+	if n := farWrites.Load(); n != 0 {
+		t.Errorf("%d writes for text that is not UTF-8", n)
+	}
 }

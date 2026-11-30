@@ -691,7 +691,7 @@ if on cli; then
 	must "$fv" cli laptop agent create cli-other --harness pi --model m1 >/dev/null
 	ls=$(must "$fv" cli laptop agent ls)
 	check cli-agent-ls-tree eq "$(awk 'NR == 1 { c = index($0, "NAME") } / cli-kid / { print substr($0, c, 9) }' <<<"$ls")" '  cli-kid'
-	check cli-agent-set has "$(must "$fv" cli laptop agent set cli-lead --model m2)" '^model m1 → m2$'
+	check cli-agent-set has "$(must "$fv" cli laptop agent set cli-lead --model m2)" '^model m2$'
 	agentjs() { must "$fv" cli laptop agent ls --json | jq -r --arg n "$1" ".agents[] | select(.name == \$n) | $2"; }
 	check cli-agent-set-server eq "$(agentjs cli-lead .model)" m2
 	"$fv" cli laptop agent set cli-lead >/dev/null 2>&1
