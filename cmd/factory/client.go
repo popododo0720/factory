@@ -95,7 +95,7 @@ func (cl *client) call(ctx context.Context, method, path string, in any, want in
 		return fmt.Errorf("%w: %s %s: %s with a body that is not the API's answer", errNoAnswer, method, path, resp.Status)
 	}
 	var er api.ErrorResponse
-	if resp.StatusCode < 400 || !readAnswer(raw, &er) || er.Error.Code == "" {
+	if resp.StatusCode < 400 || !readAnswer(raw, &er) || !validError(er.Error) {
 		return fmt.Errorf("%w: %s %s: %s from something that is not factoryd", errNoAnswer, method, path, resp.Status)
 	}
 	return &apiError{Status: resp.StatusCode, Body: er.Error}
@@ -106,6 +106,12 @@ func (cl *client) call(ctx context.Context, method, path string, in any, want in
 var errUnreached = fmt.Errorf("%w (the server was not reached)", errNoAnswer)
 
 // Checks of what a command needs from an answer, beyond its decoding.
+
+// validError: a code, and the fields openapi.yaml says come with it
+// (retry_after_s, at least 1, always with pairing_locked).
+func validError(e api.Error) bool {
+	return e.Code != "" && (e.Code != api.ErrPairingLocked || e.RetryAfterS >= 1)
+}
 
 // bearer is a token as RFC 6750 lets it travel in the Authorization header.
 var bearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)

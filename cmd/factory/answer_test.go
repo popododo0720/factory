@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -111,6 +115,70 @@ func TestEveryWriteRefusesAnAnswerThatIsNotText(t *testing.T) {
 			if _, err := os.Stat(c.p.configFile()); c.args[0] == "connect" && err == nil {
 				t.Errorf("%q: connect saved a connection", bad)
 			}
+		}
+	}
+}
+
+// Review #65 r1: a record's payload is the adapter's line as the server
+// stored it (proto/adapter/SPEC.md): a key twice or half a surrogate pair
+// in it is passed on as written, page after page, while the same in a
+// field the CLI reads is refused.
+func TestARawPayloadPassesAsStored(t *testing.T) {
+	const payload = `{"type":"tool_end","args":{"a":1,"a":2},"note":"x\ud800y","A":3}`
+	rec := func(id int64, p string) wire.Record {
+		return wire.Record{ID: id, Agent: "ag_1", Turn: "tu_1", Source: "adapter", At: time.Unix(1, 0).UTC(), Type: "tool_end", Payload: json.RawMessage(p)}
+	}
+	pages := []wire.RecordPage{
+		{Records: []wire.Record{rec(1, payload)}, Next: 1},
+		{Records: []wire.Record{rec(2, `{"ok":true}`)}, Next: 2, End: true},
+	}
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		i := 0
+		if r.URL.Query().Get("after") == "1" {
+			i = 1
+		}
+		json.NewEncoder(w).Encode(pages[i]) // as the server writes it
+	}))
+	t.Cleanup(hs.Close)
+	cl := &client{c: conn{Server: hs.URL, Token: "t"}, http: http.DefaultClient}
+	for i, after := range []string{"0", "1"} {
+		var p wire.RecordPage
+		if err := cl.call(context.Background(), "GET", "/api/v1/records?after="+after, nil, http.StatusOK, &p, nil); err != nil {
+			t.Fatalf("page %d: %v", i, err)
+		}
+		if got, want := string(p.Records[0].Payload), string(pages[i].Records[0].Payload); got != want {
+			t.Errorf("page %d payload %s, want %s as stored", i, got, want)
+		}
+	}
+	b, _ := json.Marshal(pages[0])
+	for name, bad := range map[string]string{
+		"half a pair in a read field": strings.Replace(string(b), `"type":"tool_end","payload"`, `"type":"tool_end\ud800","payload"`, 1),
+		"a read key twice":            strings.Replace(string(b), `"type":"tool_end","payload"`, `"type":"tool_end","type":"note","payload"`, 1),
+		"invalid UTF-8 in a payload":  strings.Replace(string(b), `"note":"x`, "\"note\":\"\xff", 1),
+	} {
+		if bad == string(b) {
+			t.Fatalf("%s: nothing replaced", name)
+		}
+		if readAnswer([]byte(bad), &wire.RecordPage{}) {
+			t.Errorf("%s: taken", name)
+		}
+	}
+}
+
+// Review #65 r1: pairing_locked always has retry_after_s of 1 or more
+// (openapi.yaml); without it the answer is not the server's (4), with it the
+// lock is 1 and says how long.
+func TestPairingLockedNeedsItsWait(t *testing.T) {
+	for body, want := range map[string]int{
+		`{"error":{"code":"pairing_locked","message":"locked","retry_after_s":30}}`: exitNo,
+		`{"error":{"code":"pairing_locked","message":"locked"}}`:                    exitNoAnswer,
+		`{"error":{"code":"pairing_locked","message":"locked","retry_after_s":0}}`:  exitNoAnswer,
+		`{"error":{"code":"pairing_locked","message":"locked","retry_after_s":-5}}`: exitNoAnswer,
+	} {
+		srv, _ := fake(t, http.StatusTooManyRequests, "application/json", body)
+		code, _, errs := cli(t, testEnv(t), "connect", srv, "--code", "C")
+		if code != want || (want == exitNo && !strings.Contains(errs, "try again in 30s")) {
+			t.Errorf("%s: exit %d, %q; want %d", body, code, errs, want)
 		}
 	}
 }
