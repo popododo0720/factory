@@ -172,3 +172,10 @@ func sameSet(a, b []string) bool {
 	slices.Sort(b)
 	return slices.Equal(a, b)
 }
+
+func TestContextChange(t *testing.T) {
+	got := ContextChange(domain.ContextChange{SystemPromptChanged: true, ToolsAdded: []string{"a"}, ToolsRemoved: []string{"b"}, ModelFrom: "m1", ModelTo: "m2"})
+	if b, _ := json.Marshal(got); string(b) != `{"system_prompt_changed":true,"tools_added":["a"],"tools_removed":["b"],"model_from":"m1","model_to":"m2"}` {
+		t.Errorf("%s", b)
+	}
+}

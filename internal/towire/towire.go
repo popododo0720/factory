@@ -73,6 +73,12 @@ func optTurn(id *domain.TurnID) *string {
 	return &s
 }
 
+// ContextChange is the payload of a derived context_change record.
+func ContextChange(c domain.ContextChange) wire.ContextChangePayload {
+	return wire.ContextChangePayload{SystemPromptChanged: c.SystemPromptChanged, ToolsAdded: c.ToolsAdded, ToolsRemoved: c.ToolsRemoved,
+		ModelFrom: c.ModelFrom, ModelTo: c.ModelTo}
+}
+
 // Record is a stored record as Stream and Follow send it.
 func Record(e domain.Event) wire.Record {
 	return wire.Record{ID: e.ID, Agent: string(e.Agent), Turn: string(e.Turn), Source: string(e.Source), PodRun: string(e.PodRun),

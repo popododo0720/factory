@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 
 	"modernc.org/sqlite" // pure Go: no cgo, so the server cross-compiles
@@ -200,6 +201,10 @@ var migrations = []string{
 	// 5: Schedule reads when an agent's last turn ended.
 	`CREATE INDEX turns_ended ON turns (agent, ended_at) WHERE state = 'done';`,
 	blobsSchema,
+	// 7: contextChange finds a session's last "context" record by primary
+	// key. NULL = none yet, so a session from before this version starts
+	// again from its next "context".
+	`ALTER TABLE sessions ADD COLUMN context_event INTEGER REFERENCES events (id);`,
 }
 
 // migrationHints[v] is added to the error when the migration to version v
@@ -325,8 +330,10 @@ const podStoppedTurnMismatch = "turn_mismatch"
 //
 // So "the turn_end is stored" and "the turn is over" never come apart, and
 // no record of a turn comes after its end. A batch that stores nothing
-// (hello, replays) commits nothing. The derived records that follow from
-// adapter records (context_change) are not written yet.
+// (hello, replays) commits nothing. A "context" record that differs from its
+// conversation's one before gets its context_change right after it, in the
+// same transaction (contextChange); a replay is skipped before that, so it
+// is written once.
 func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error) {
 	if agent == "" || run == "" {
 		return 0, errors.New("store: adapter records need an agent and a pod run")
@@ -393,16 +400,26 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			}
 			return 0, fmt.Errorf("%w: seq %d: %s", ErrRunEnded, e.Seq, why)
 		}
-		if _, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(ctx,
 			`INSERT INTO events (agent, turn, source, pod_run, seq, at, type, payload) VALUES (?, ?, 'adapter', ?, ?, ?, ?, ?)`,
-			string(agent), string(e.Turn), string(run), e.Seq, e.At.UTC().UnixNano(), e.Type, []byte(e.Payload)); err != nil {
+			string(agent), string(e.Turn), string(run), e.Seq, e.At.UTC().UnixNano(), e.Type, []byte(e.Payload))
+		if err != nil {
 			return 0, err
 		}
 		if testHookAfterInsert != nil {
 			testHookAfterInsert(e.Seq)
 		}
 		ackedSeq = e.Seq
-		e.Source = domain.SourceAdapter
+		e.Agent, e.Source = agent, domain.SourceAdapter
+		if domain.IsContext(e) {
+			id, err := res.LastInsertId()
+			if err != nil {
+				return 0, err
+			}
+			if err := contextChange(ctx, tx, *running, e, id); err != nil {
+				return 0, err
+			}
+		}
 		if ended, err := endTurn(ctx, tx, *running, e, now); err != nil {
 			return 0, err
 		} else if ended {
@@ -416,6 +433,32 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 		return 0, err
 	}
 	return ackedSeq, nil
+}
+
+// contextChange runs right after the adapter "context" record e, of the
+// Running turn t, was inserted as id. It compares e with the last "context"
+// of t's session (sessions.context_event): when domain.DiffContext finds a
+// difference, one context_change follows, with e's agent, turn and time
+// (when the context changed, not when the server learned it). Either way e
+// becomes the session's last. A session's first has nothing to compare with.
+func contextChange(ctx context.Context, tx *sql.Tx, t domain.Turn, e domain.Event, id int64) error {
+	var prev []byte // nil: no context before
+	if err := tx.QueryRowContext(ctx,
+		`SELECT e.payload FROM sessions s JOIN events e ON e.id = s.context_event WHERE s.id = ?`, string(t.Session)).Scan(&prev); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if c := domain.DiffContext(prev, e.Payload); c != nil {
+		payload, err := json.Marshal(towire.ContextChange(*c))
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, ?, 'derived', ?, ?, ?)`,
+			string(e.Agent), string(e.Turn), e.At.UTC().UnixNano(), domain.DerivedContextChange, payload); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE sessions SET context_event = ? WHERE id = ?`, id, string(t.Session))
+	return err
 }
 
 // EventFilter: the zero value lets every record through.

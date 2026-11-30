@@ -8,12 +8,13 @@
 - `change-same`: 같은 값을 다시 보내면 200 과 같은 에이전트, `agent_changed` 는 안 늘어난다.
 - `change-next-turn`: 끝난 턴 뒤에 모델과 지시문을 바꾸면 다음 턴의 `context` 가 새 모델과 새 지시문이고, pod run 과 러너 프로세스는 그대로다 (E15).
 - `change-while-running`: 턴이 도는 중에 바꾸면 그 턴은 옛 모델로 `completed`, `context` 하나, `turn_end` 하나. 러너는 안 죽고 다음 턴은 새 모델이다 (E17).
+- `change-context`: 그 대화의 앞 `context` 와 다른 `context` 바로 다음 id 에 `context_change` 하나 (출처 `derived`, 같은 턴, 같은 시각). payload 는 바뀐 것만: `system_prompt_changed`, 모델의 `model_from`·`model_to`, 도구의 `tools_added`·`tools_removed`(이름 정렬). 대화의 첫 `context` 와 앞과 같은 `context` 에는 없다. 새 대화(`--new`)의 첫 턴에도 없다 (E16).
 - `change-refusals`: 바꿀 수 없는 필드(`name`)는 그 이름을 댄 400, 빈 객체·빈 모델·`null` 은 400, 파드 토큰은 본문과 상관없이 403, 없는 에이전트는 404.
 
 ## How to get to it (user POV)
 
 - `PATCH /api/v1/agents/{id}` (기기 토큰), 본문 `{"model":"…","instructions":"…"}` 중 하나 이상. 답은 `Agent`.
-- 기록은 `GET /api/v1/follow?types=agent_changed`.
+- 기록은 `GET /api/v1/follow?types=agent_changed,context_change`. `context_change` 는 그 턴의 스트림에도 나온다.
 
 ## Driving it with fv
 
@@ -26,7 +27,8 @@ Preconditions:
 - **기록.** `$fv follow-show ch` 에 `agent_changed server` 한 줄. payload 는 `sed -n 's/^data: //p' "$FV_DIR/evidence/streams/follow-ch.current" | jq -c .payload` 가 `{"by":{"type":"user","device":"dv_…"},"model":{"from":"m1","to":"m2"}}`: `instructions` 키가 없다.
 - **같은 값.** 같은 PATCH 를 다시 하면 `HTTP 200`, `$fv follow-show ch` 의 `agent_changed` 는 여전히 한 줄.
 - **다음 턴.** `$fv runner $ag`, `t1=$($fv ask $ag one | jq -r .id)`, `$fv wait $t1`. `$fv record $t1 context | jq -r '.payload.model + " " + .pod_run'` 가 `m2 pr_…`. `$fv call PATCH /api/v1/agents/$ag '{"model":"m3","instructions":"be long"}'`. `t2=$($fv ask $ag two | jq -r .id)`, `$fv wait $t2` 가 `completed`, `$fv record $t2 context` 의 `.payload.model` 이 `m3`, `.payload.system_prompt` 에 `be long` 이 있고 `be brief` 는 없으며, `.pod_run` 이 첫 턴과 같다. `$FV_DIR/pids/runner-$ag` 의 pid 가 PATCH 전과 같다.
-- **도는 중.** `$fv runner $ag -step-wait 5s` (새 pod run), `t3=$($fv ask $ag three | jq -r .id)`, `$fv stream-until $t3 step_start`, `$fv call PATCH /api/v1/agents/$ag '{"model":"m4"}'`. `$fv wait $t3` 가 `completed`, `$fv record $t3 context` 가 한 줄이고 모델 `m3`, `$fv stream $t3` 에 `turn_end` 한 줄. `t4=$($fv ask $ag four | jq -r .id)` 의 `context` 모델이 `m4` 이고 `completed`. `$fv log runner-$ag` 에 `server bug` 가 없다.
+- **파생 기록.** `$fv record $t1 context_change` 는 빈 출력 (대화의 첫 `context`). `$fv record $t2 context_change` 가 한 줄: `.payload` 가 `{"system_prompt_changed":true,"model_from":"m2","model_to":"m3"}`, `.source` 가 `derived`, `.turn` 이 `$t2`, `.at` 이 `$t2` 의 `context` 와 같고, `.id` 가 그 `context` 의 id + 1.
+- **도는 중.** `$fv runner $ag -step-wait 5s` (새 pod run), `t3=$($fv ask $ag three | jq -r .id)`, `$fv stream-until $t3 step_start`, `$fv call PATCH /api/v1/agents/$ag '{"model":"m4"}'`. `$fv wait $t3` 가 `completed`, `$fv record $t3 context` 가 한 줄이고 모델 `m3`, `$fv stream $t3` 에 `turn_end` 한 줄. `t4=$($fv ask $ag four | jq -r .id)` 의 `context` 모델이 `m4` 이고 `completed`. `$fv log runner-$ag` 에 `server bug` 가 없다. `$fv record $t3 context_change` 는 빈 출력 (`$t2` 와 같은 `context`), `$fv record $t4 context_change` 의 payload 는 `{"system_prompt_changed":false,"model_from":"m3","model_to":"m4"}`.
 - **거절.** `$fv call PATCH /api/v1/agents/$ag '{"name":"x"}'` 가 `HTTP 400` 이고 message 가 `name:` 으로 시작. `'{}'`, `'{"model":""}'`, `'{"model":null}'` 도 `HTTP 400`. `$fv --as pod:$ag call PATCH /api/v1/agents/$ag '{"model":"m9"}'` 가 `HTTP 403`, `$fv call PATCH /api/v1/agents/ag_nope '{"model":"m9"}'` 가 `HTTP 404`. 그 뒤 `GET` 의 모델은 그대로 `m4`.
 - **증거.** transcript 의 PATCH 줄, `evidence/streams/follow-ch.*.sse`, `evidence/streams/$t3.*.sse`.
 
@@ -37,4 +39,6 @@ Preconditions:
 - 루프가 값을 읽은 뒤 `turn` 을 보내기 전에 PATCH 가 커밋되면, 그 첫 `turn` 은 옛 값이다. 사람 손으로 그 틈을 맞출 수 없어서 원본은 `TestChangeBetweenReadAndTell` (`go test ./internal/control`) 이다.
 - 같은 값의 PATCH 가 커밋도 안 하는 것(그래서 아무것도 안 깨움)은 `TestUpdateAgentToTheSameValues`, `TestUpdateAgentWithoutAChange` 가 원본이다. fv 로는 기록 수가 그대로인 것만 본다.
 - 기록 쓰기가 실패하면 행도 안 바뀌는 것(한 트랜잭션)은 `TestUpdateAgentIsOneTransaction` (`go test ./internal/store`).
+- `context_change` 는 같은 대화의 앞 `context` 와 비교한다. `--new` 로 연 대화의 첫 턴에는 설정을 바꿨어도 없다. 마이그레이션 7 전부터 있던 대화도 다음 `context` 가 첫 스냅샷으로 취급돼 한 번 빠진다.
+- 재전송된 `context` 가 `context_change` 를 또 만들지 않는 것, `context` 뒤에 다른 턴의 기록이 와서 run 이 끝나도 앞의 `context_change` 는 남는 것은 `TestContextChange`, `TestContextChangeBeforeAMismatch` (`go test ./internal/store`) 가 원본이다.
 - `-step-wait` 가 짧으면 PATCH 전에 턴이 끝나서 "도는 중" 이 아니게 된다.

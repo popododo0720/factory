@@ -82,6 +82,7 @@ charts/factory/          헬름 차트. 서버 설치, 한도, 하네스 등록 
 | 파드 실행(run), 파드 토큰의 해시 | SQLite (`store`) | 토큰 원문은 그 파드만 가짐. 에이전트당 살아 있는 run 하나 |
 | 모델·지시문 | SQLite의 에이전트 설정 | 파드는 안 갖고 있음. 턴마다 받음 |
 | 스크린샷 등 큰 내용 | 서버 볼륨의 파일 저장소 (해시 주소) | 이벤트에는 참조만 |
+| 대화의 마지막 `context` 기록 | `sessions.context_event` (사본, `events` 가 말하는 것) | 쓰는 곳은 `store` 의 `contextChange` 하나. `context_change` 를 쓸 때 앞 스냅샷을 기본 키로 찾으려고 둠 |
 | 실행 기록과 감사기록 | `events` 테이블 (추가만, 서버 기록 + 어댑터 기록) | Step·ToolCall·타임라인·변경 내역은 `domain` 의 순수 함수로 계산 |
 | 스트림 (Stream·Follow) | 저장 안 함 | 기록은 메모리에 쌓지 않는다. 스트림은 DB 를 id 로 읽고, store 의 commit 뒤 알림은 힌트다 |
 | 에이전트 상태 (asleep/working…) | 저장 안 함 | 스냅샷에서 계산 |

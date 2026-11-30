@@ -382,6 +382,9 @@ const (
 	RecordTurnAbort     = "turn_abort"
 )
 
+// RecordContextChange is the one record type with source "derived".
+const RecordContextChange = "context_change"
+
 // TurnInputPayload is the payload of turn_input, written when a turn is
 // made. The record's agent and turn are the turn's. The model and the
 // instructions the turn ran with are not here: they are read when the turn
@@ -430,6 +433,33 @@ type AgentChangedPayload struct {
 type Change struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+// ContextChangePayload is the payload of context_change, the one record with
+// source "derived": the server computed it from two adapter "context"
+// records, and it is as true as they are.
+//
+// It follows, as the next record, the adapter "context" record that differs
+// from the one before it in the same conversation (session), and carries
+// that record's agent, turn and time. A conversation's first "context" has
+// nothing before it and gets none. A "context" equal to the one before gets
+// none.
+//
+// It compares three things the harness reported, and nothing else: the
+// model string, the system_prompt string, and the set of tool names (the
+// "name" of each tool that is an object with a string "name"). It says
+// neither why they differ nor whether a change of the agent's settings
+// (agent_changed, source "server") took effect: a setting the harness does
+// not report, or reports one turn and leaves out the next, may show as a
+// change or not at all; a tool whose description or parameters change under
+// the same name shows as none; and a conversation's first turn has nothing
+// to compare with.
+type ContextChangePayload struct {
+	SystemPromptChanged bool     `json:"system_prompt_changed"`
+	ToolsAdded          []string `json:"tools_added,omitempty"`   // names, sorted
+	ToolsRemoved        []string `json:"tools_removed,omitempty"` // names, sorted
+	ModelFrom           string   `json:"model_from,omitempty"`    // both absent when the model is the same
+	ModelTo             string   `json:"model_to,omitempty"`
 }
 
 // SpawnRefusedPayload is the payload of spawn_refused: a request the creation

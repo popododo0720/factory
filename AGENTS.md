@@ -30,8 +30,11 @@ go test -count=1 ./...
 
 사용자에게 보이는 동작(API, 스트림, 중단, 페어링, 재시작, 어댑터 규격)을 바꿨으면 [`.claude/skills/verify-factory/`](.claude/skills/verify-factory/SKILL.md) 로 진짜 프로세스를 띄워 증명한다. 어느 변경을 어느 e2e 시나리오와 여정으로 보는지는 그 `features/README.md` 의 표에 있다.
 
-## 되풀이된 실수와 막는 곳
+## 되풀이된 실수와 그것을 막는 것
 
 | 규칙 | 막는 것 |
 |---|---|
-| 다른 읽기로 얻은 집합(에이전트 목록 등)으로 기록을 거를 때, 그 집합을 읽은 순간의 최신 기록 id 를 넘어 읽지 않는다. 넘으면 커서가 걸러진 기록을 지나쳐 영영 못 본다 | `store.AgentSet`: 집합과 id 를 한 트랜잭션에서 읽고, 필드가 숨어 있어 store 밖에서는 id 없는 집합을 못 만든다. `EventsAfter` 가 그 id 를 상한으로 쓴다. `TestAgentSet`, `TestRecordsChildMadeWhileReading` |
+| 어댑터 줄을 읽는 코드는 스키마(`proto/adapter/schema/`)가 허용하는 모양을 다 받는다. 스키마가 모양을 안 정한 값(`context.tools` 의 항목 등)은 `json.RawMessage` 로 받는다 (리뷰 #42 r1, #59 r1) | `TestAdapterLineTakesWhatTheSchemaAllows` (`go test ./internal/domain`) |
+| 모양이 자유로운 JSON(스키마가 키를 안 정한 객체)은 구조체로 풀지 않고 `map[string]json.RawMessage` 의 정확한 키로 읽는다: Go 구조체 디코더는 키의 대소문자를 안 가린다 (리뷰 #27 r1, #59 r2) | `TestToolNamesReadTheExactKey` (`go test ./internal/domain`). 바깥 입력은 `internal/jsonin` |
+| 공개 주석(`proto/api`, `openapi.yaml`)은 코드가 보장하는 것만 말한다. 기록이 "없다"는 것에서 결론을 내리게 쓰지 않는다 (리뷰 #45 r1, #59 r1) | 판단: 리뷰 |
+| 다른 읽기로 얻은 집합(에이전트 목록 등)으로 기록을 거를 때, 그 집합을 읽은 순간의 최신 기록 id 를 넘어 읽지 않는다. 넘으면 커서가 걸러진 기록을 지나쳐 영영 못 본다 | `store.AgentSet`: 집합과 id 를 한 트랜잭션에서 읽고, 필드가 숨어 있어 store 밖에서는 id 없는 집합을 못 만든다. `EventsAfter` 가 그 id 를 상한으로 쓴다. `TestAgentSet`, `TestAgentSetIsARead`, `TestRecordsChildMadeWhileReading` |
