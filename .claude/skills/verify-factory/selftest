@@ -138,22 +138,28 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-up-ready-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
 	check guard-up-ready-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ]' _ "$d"
 	rm -rf "$(dirname "$d")" "$shim"
-	# A relative run path, from a directory that is not the repo root: the
-	# run is made there, the build goes into it (not into the repo root),
-	# and the printed FV_DIR works from another directory, up to down.
+	# A relative run path, from a directory that is not the repo root, with
+	# a CDPATH that has the same name elsewhere: the run is made where it was
+	# asked for, the build goes into it (not into the repo root or the CDPATH
+	# one), and the printed FV_DIR works from another directory, up to down.
+	# Only what this check made is removed: the repo root is only looked at.
+	# If up failed (no output), nothing runs on this selftest's own run.
 	base=$(mktemp -d)
-	mkdir "$base/sub"
-	rel=fv-rel-$$
+	mkdir "$base/sub" "$base/elsewhere"
 	root=$(git -C "$here" rev-parse --show-toplevel)
-	out=$(cd "$base/sub" && "$fv" up "$rel" 2>/dev/null)
+	rel=fv-rel-$$
+	while [ -e "$root/$rel" ]; do rel=$rel-x; done
+	mkdir "$base/elsewhere/$rel"
+	out=$(cd "$base/sub" && CDPATH="$base/elsewhere" "$fv" up "$rel" 2>/dev/null)
 	check guard-relative-up-ok has "$out" "export FV_DIR="
 	check guard-relative-absolute eq "$(eval "$out"; echo "$FV_DIR")" "$(cd "$base/sub" && pwd -P)/$rel"
 	check guard-relative-built-there test -x "$base/sub/$rel/bin/factoryd"
 	check guard-relative-not-in-repo test ! -e "$root/$rel"
-	check guard-relative-doctor-elsewhere bash -c 'eval "$1"; cd / && "$2" doctor' _ "$out" "$fv"
-	check guard-relative-down-elsewhere bash -c 'eval "$1"; cd / && "$2" down' _ "$out" "$fv"
+	check guard-relative-cdpath-untouched eq "$(ls -A "$base/elsewhere/$rel")" ""
+	check guard-relative-doctor-elsewhere env -u FV_DIR bash -c '[ -n "$1" ] && eval "$1" && cd / && "$2" doctor' _ "$out" "$fv"
+	check guard-relative-down-elsewhere env -u FV_DIR bash -c '[ -n "$1" ] && eval "$1" && cd / && "$2" down' _ "$out" "$fv"
 	check guard-relative-nothing-runs eq "$(ps -eo args | grep -F "$base/" | grep -v grep | grep -c .)" 0
-	rm -rf "$base" "${root:?}/$rel"
+	rm -rf "$base"
 	# Two ups on one empty directory: one claims it and runs; the other
 	# stops before it touches anything of the winner's.
 	d=$(mktemp -d)
