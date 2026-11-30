@@ -332,6 +332,9 @@ cmd_up() {
 			[ -d "$FV_DIR" ] && [ -z "$(ls -A "$FV_DIR")" ] || die "$FV_DIR exists and is not an empty directory: give a new path"
 		fi
 		mkdir -p "$FV_DIR"
+		# Absolute from here on: the build runs in the repo root, and the
+		# printed FV_DIR is used from other directories and shells.
+		FV_DIR=$(cd "$FV_DIR" && pwd -P)
 	else
 		FV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-XXXXXX")
 	fi
