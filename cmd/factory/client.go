@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/popododo0720/factory/proto/api"
@@ -26,9 +28,7 @@ type client struct {
 
 const (
 	callTimeout = 30 * time.Second // one call, the answer read in full
-	// maxAnswer: the most of one answer call reads. A call whose answer can
-	// be larger by the API's own rules says how large (callUpTo).
-	maxAnswer = 16 << 20
+	maxAnswer   = 16 << 20
 )
 
 // call sends one request with the token in the Authorization header. The
@@ -93,10 +93,10 @@ func (cl *client) callUpTo(ctx context.Context, limit int, method, path string, 
 		return fmt.Errorf("%w: %s %s: %v", errNoAnswer, method, path, err)
 	}
 	if len(raw) > limit {
-		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errNoAnswer, method, path, limit)
+		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errTooBig, method, path, limit)
 	}
 	if resp.StatusCode == want {
-		if want == http.StatusNoContent || (out != nil && json.Unmarshal(raw, out) == nil && (ok == nil || ok())) {
+		if want == http.StatusNoContent || (out != nil && json.Unmarshal(raw, out) == nil && whole(raw, reflect.TypeOf(out)) && (ok == nil || ok())) {
 			return nil
 		}
 		return fmt.Errorf("%w: %s %s: %s with a body that is not the API's answer", errNoAnswer, method, path, resp.Status)
@@ -111,6 +111,103 @@ func (cl *client) callUpTo(ctx context.Context, limit int, method, path string, 
 // errUnreached: the request never got to a server (no connection was made),
 // so nothing happened there. It is errNoAnswer too.
 var errUnreached = fmt.Errorf("%w (the server was not reached)", errNoAnswer)
+
+// errTooBig: the answer was over the call's limit. It is errNoAnswer too.
+var errTooBig = fmt.Errorf("%w (too big)", errNoAnswer)
+
+var unmarshaler = reflect.TypeFor[json.Unmarshaler]()
+
+// whole says whether raw has every field of t, at every depth: a field
+// without omitempty is there (its exact key) and not null; one with
+// omitempty is whole when it is there and not null; no item of a list is
+// null; no object has a key twice or a key that differs from a field's only
+// in case. Then the values json.Unmarshal put in out are the ones checked
+// here (review #63 r3). The Go decoder leaves a missing or null field at its zero value, so
+// "instructions": "" stored and no "instructions" at all would read the
+// same (review #61 r2, #63 r2). A type that decodes itself (time.Time,
+// json.RawMessage) is whole as decoded.
+func whole(raw []byte, t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if reflect.PointerTo(t).Implements(unmarshaler) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		m, ok := object(raw)
+		if !ok {
+			return false
+		}
+		for k := range m { // the struct decoder would take a key of another case for a field
+			for i := range t.NumField() {
+				name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+				if k != name && strings.EqualFold(k, name) {
+					return false
+				}
+			}
+		}
+		for i := range t.NumField() {
+			f := t.Field(i)
+			name, opts, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if !f.IsExported() || name == "-" {
+				continue
+			}
+			if name == "" {
+				name = f.Name
+			}
+			v, there := m[name]
+			if !there || isNull(v) {
+				if strings.Contains(","+opts+",", ",omitempty,") {
+					continue
+				}
+				return false
+			}
+			if !whole(v, f.Type) {
+				return false
+			}
+		}
+	case reflect.Slice:
+		var items []json.RawMessage
+		if t.Elem().Kind() == reflect.Uint8 || json.Unmarshal(raw, &items) != nil {
+			return true // bytes, or decoded already
+		}
+		for _, it := range items {
+			if isNull(it) || !whole(it, t.Elem()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// object is a JSON object's members by their exact keys; not ok if it is
+// no object or has a key twice (the struct decoder takes the last, a reader
+// of the first would see another answer).
+func object(raw []byte) (map[string]json.RawMessage, bool) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	m := map[string]json.RawMessage{}
+	for d.More() {
+		k, err := d.Token()
+		if err != nil {
+			return nil, false
+		}
+		var v json.RawMessage
+		if d.Decode(&v) != nil {
+			return nil, false
+		}
+		if _, twice := m[k.(string)]; twice {
+			return nil, false
+		}
+		m[k.(string)] = v
+	}
+	return m, true
+}
+
+func isNull(v json.RawMessage) bool { return string(bytes.TrimSpace(v)) == "null" }
 
 // Checks of what a command needs from an answer, beyond its decoding.
 

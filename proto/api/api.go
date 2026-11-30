@@ -333,6 +333,18 @@ type Record struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
+// MaxRecordBytes is the most one Record takes, as JSON, in an answer of this
+// API. An answer of GET /records is one record, or several that together are
+// far below this, so a reader that takes MaxRecordBytes + 1 MiB per answer
+// reads every page.
+//
+// It is a promise of the server, not something a client works out: the
+// largest record is a context_change, with the tool names of two context
+// lines, and the server's JSON writes a byte of them as up to six ("<" is
+// \u003c). The gateway's TestTheLargestRecordFitsMaxRecordBytes makes one and
+// holds it to this. The value may go down in a later version, never up.
+const MaxRecordBytes = 192 << 20
+
 // Reading records back, with an end, where /follow has none:
 //
 //	GET /api/v1/records?agent=ag_…&subtree=true&types=a,b&after=N&limit=N   -> RecordPage

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"github.com/popododo0720/factory/internal/api"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/store"
+	"github.com/popododo0720/factory/internal/towire"
 	"github.com/popododo0720/factory/proto/adapter"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -266,23 +268,28 @@ func TestAuditRefusals(t *testing.T) {
 }
 
 // fakeAPI answers /api/v1/agents with agents, /api/v1/agents/<id> with the
-// agent of that id in it (else not_found), and /api/v1/records with the
+// agent of that id in it or fakeGone (else not_found), and /api/v1/records with the
 // pages in turn; a page "" is a 502 from a proxy. It notes what it was
 // asked: "list" for the list of agents, the agent of each GET /records.
 func fakeAPI(t *testing.T, agents string, asked *[]string, pages ...string) string {
 	var l wire.AgentList
 	json.Unmarshal([]byte(agents), &l)
+	var gone wire.Agent
+	json.Unmarshal([]byte(fakeGone), &gone)
+	l.Agents = append(l.Agents, gone)
 	n := 0
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		id, one := strings.CutPrefix(r.URL.Path, "/api/v1/agents/")
 		switch {
+		case path.Clean(r.URL.Path) != r.URL.Path: // as a Go proxy does
+			http.Redirect(w, r, path.Clean(r.URL.Path), http.StatusTemporaryRedirect)
 		case r.URL.Path == "/api/v1/agents":
 			*asked = append(*asked, "list")
 			io.WriteString(w, agents)
 		case one:
 			for _, a := range l.Agents {
-				if a.ID == id {
+				if a.ID == id && id != fakeStale {
 					json.NewEncoder(w).Encode(a)
 					return
 				}
@@ -302,11 +309,28 @@ func fakeAPI(t *testing.T, agents string, asked *[]string, pages ...string) stri
 	return hs.URL
 }
 
-func rec(id int) string {
-	return fmt.Sprintf(`{"id":%d,"source":"server","at":"2026-11-30T00:00:00Z","type":"x","payload":{}}`, id)
+// rec is a server-level record of type x; recBy one of an agent.
+func rec(id int) string { return recBy(id, "") }
+
+func recBy(id int, agent string) string {
+	return fmt.Sprintf(`{"id":%d,"agent":%q,"source":"server","at":"2026-11-30T00:00:00Z","type":"x","payload":{}}`, id, agent)
 }
 
-const fakeAgents = `{"agents":[{"id":"ag_1","name":"twin"},{"id":"ag_2","name":"twin"},{"id":"ag_3","name":"solo"},{"id":"ag_4","name":"gone","deleted_at":"2026-11-30T00:00:00Z"}]}`
+// fakeAgent is an agent as the API sends it, with every field it requires.
+func fakeAgent(id, name, deleted string) string {
+	return fmt.Sprintf(`{"id":%q,"name":%q,"harness":"pi","model":"m1","instructions":"","lifetime":{"type":"standing","pod":"on_demand"},`+
+		`"grants":{"secret_refs":[]},"spawn":{"disposable":"no","standing":"no"},"created_at":"2026-11-30T00:00:00Z"%s}`, id, name, deleted)
+}
+
+var (
+	fakeAgents = `{"agents":[` + fakeAgent("ag_1", "twin", "") + `,` + fakeAgent("ag_2", "twin", "") + `,` + fakeAgent("ag_3", "solo", "") + `,` +
+		fakeAgent("ag_5", "late", "") + `,` + fakeAgent("ag_6", "ag_5", "") + `,` + fakeAgent("ag_7", ".", "") + `]}`
+	// fakeStale is an agent in the list whose GET /agents/{id} is a 404 (an
+	// older read); another agent has its id as a name.
+	fakeStale = "ag_5"
+	// fakeGone is a deleted agent: GET /agents/ag_4 has it, the list does not.
+	fakeGone = fakeAgent("ag_4", "gone", `,"deleted_at":"2026-11-30T01:00:00Z"`)
+)
 
 // A server's answer that would read on forever, skip records or is out of
 // order is not the API's: 4, nothing printed, never a loop. A page lost
@@ -330,14 +354,22 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 		{"no filter, records left out", []string{`{"records":[` + rec(1) + `],"next":3,"end":true}`}, nil, exitNoAnswer, "", "not the API's answer", ""},
 		{"no filter, none and moved", []string{`{"records":[],"next":3,"end":true}`}, nil, exitNoAnswer, "", "not the API's answer", ""},
 		{"no filter, whole", []string{`{"records":[` + rec(1) + `,` + rec(2) + `],"next":2,"end":false}`, `{"records":[],"next":2,"end":true}`}, nil, exitOK, "1  ", "", ""},
-		{"lost midway", []string{`{"records":[` + rec(1) + `],"next":7,"end":false}`, ""}, []string{"solo", "--types", "x"}, exitNoAnswer, "1  ",
-			"go on with: factory audit ag_3 --types x --after 7", ""},
-		{"two pages", []string{`{"records":[` + rec(1) + `],"next":7,"end":false}`, `{"records":[],"next":9,"end":false}`, `{"records":[` + rec(10) + `],"next":10,"end":true}`, ""},
+		{"lost midway", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":7,"end":false}`, ""}, []string{"solo", "--types", "x,it's done"}, exitNoAnswer, "1  ",
+			`go on with: factory audit ag_3 --types 'x,it'\''s done' --after 7` + "\n", ""},
+		{"two pages", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":7,"end":false}`, `{"records":[],"next":9,"end":false}`, `{"records":[` + recBy(10, "ag_3") + `],"next":10,"end":true}`},
 			[]string{"solo"}, exitOK, "1  ", "", ""},
+		{"another agent's record", []string{`{"records":[` + recBy(1, "ag_1") + `],"next":1,"end":true}`}, []string{"solo"}, exitNoAnswer, "", "not the API's answer", ""},
+		{"a server record for an agent", []string{`{"records":[` + rec(1) + `],"next":1,"end":true}`}, []string{"solo"}, exitNoAnswer, "", "not the API's answer", ""},
+		{"another type", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":1,"end":true}`}, []string{"--types", "y"}, exitNoAnswer, "", "not the API's answer", ""},
+		{"subtree, a server record", []string{`{"records":[` + rec(1) + `],"next":1,"end":true}`}, []string{"solo", "--subtree"}, exitNoAnswer, "", "not the API's answer", ""},
+		{"types, records left out", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":5,"end":true}`}, []string{"--types", "x"}, exitOK, "1  ", "", ""},
+		{"subtree, a record below", []string{`{"records":[` + recBy(1, "ag_9") + `],"next":1,"end":true}`}, []string{"solo", "--subtree"}, exitOK, "1  ", "", ""},
+		{"an id the single GET has not seen yet", []string{`{"records":[],"next":0,"end":true}`}, []string{"ag_5"}, exitOK, "", "", "list records?agent=ag_5"},
+		{"the name .", []string{`{"records":[],"next":0,"end":true}`}, []string{"."}, exitOK, "", "", "list records?agent=ag_7"},
 		{"by an id", []string{`{"records":[],"next":0,"end":true}`}, []string{"ag_3"}, exitOK, "", "", "records?agent=ag_3"},
 		{"by a deleted agent's id", []string{`{"records":[],"next":0,"end":true}`}, []string{"ag_4"}, exitOK, "", "", "list records?agent=ag_4"},
 		{"by a name", []string{`{"records":[],"next":0,"end":true}`}, []string{"solo"}, exitOK, "", "", "list records?agent=ag_3"},
-		{"a name two agents have", nil, []string{"twin"}, exitNo, "", "2 agents are named \"twin\"; use an id: ag_1, ag_2", ""},
+		{"a name two agents have", nil, []string{"twin"}, exitNo, "", "2 agents are named \"twin\": ag_1, ag_2; use an id", ""},
 		{"no such agent", nil, []string{"nope"}, exitNo, "", "factory: not_found: no such agent", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -396,7 +428,17 @@ func TestAuditTakesOnlyWholeRecords(t *testing.T) {
 		b, _ := json.Marshal(map[string]any{"records": []any{x}, "next": 1, "end": true})
 		bad[fmt.Sprintf("record with %s %v", k, v)] = string(b)
 	}
-	if len(bad) < 13 {
+	// Review #64 r2: an adapter record has its pod run and a seq from 1.
+	for name, kv := range map[string]map[string]any{
+		"adapter record without pod_run": {"source": "adapter", "seq": 1},
+		"adapter record with seq 0":      {"source": "adapter", "pod_run": "pr_1", "seq": 0},
+	} {
+		x := maps.Clone(r)
+		maps.Copy(x, kv)
+		b, _ := json.Marshal(map[string]any{"records": []any{x}, "next": 1, "end": true})
+		bad[name] = string(b)
+	}
+	if len(bad) < 15 {
 		t.Fatalf("only %d cases: %v", len(bad), bad)
 	}
 	for name, body := range bad {
@@ -409,22 +451,41 @@ func TestAuditTakesOnlyWholeRecords(t *testing.T) {
 	}
 }
 
-// Review #64 r1: the largest record the store keeps, an adapter line of 16
-// MiB that the server's JSON writes six times as long (every "<" is
-// \u003c), is read, and so is the record after it, in both modes.
+// Review #64 r1 and r2: the largest record, a context_change between two
+// context lines of adapter.MaxLineBytes, each with one tool of a name all
+// "<", made as the store makes it (DiffContext, json.Marshal: every "<" is
+// \u003c), is read, and so is the record after it, in both modes. That it
+// is the largest, within api.MaxRecordBytes, is the gateway's
+// TestTheLargestRecordFitsMaxRecordBytes.
 func TestAuditReadsTheLargestRecord(t *testing.T) {
 	w := newAuditWorld(t)
-	big := `{"text":"` + strings.Repeat("<", adapter.MaxLineBytes-1024) + `"}`
-	w.insert(t, 1, "", "", "server", "huge", big)
+	line := func(name string) []byte {
+		l := `{"type":"context","model":"m1","system_prompt":"","tools":[{"name":"` + name + strings.Repeat("<", adapter.MaxLineBytes-256) + `"}]}`
+		if len(l) > adapter.MaxLineBytes {
+			t.Fatalf("a line of %d bytes", len(l))
+		}
+		return []byte(l)
+	}
+	c := domain.DiffContext(line("a"), line("b"))
+	if c == nil {
+		t.Fatal("no context_change")
+	}
+	big, err := json.Marshal(towire.ContextChange(*c))
+	if err != nil || len(big) < 6*2*(adapter.MaxLineBytes-256) {
+		t.Fatalf("a payload of %d bytes: %v", len(big), err)
+	}
+	w.insert(t, 1, "", "", "derived", wire.RecordContextChange, string(big))
 	w.insert(t, 1, "", "", "server", "after_huge", `{}`)
-	out, _ := w.audit(t, exitOK, "--types", "huge,after_huge")
-	if got := strings.Join(col(lines(out), 5), " "); got != "huge after_huge" {
+	out, _ := w.audit(t, exitOK, "--types", "context_change,after_huge")
+	if got := strings.Join(col(lines(out), 5), " "); got != "context_change after_huge" {
 		t.Errorf("audit: %s", got)
 	}
-	js, _ := w.audit(t, exitOK, "--types", "huge,after_huge", "--json")
+	js, _ := w.audit(t, exitOK, "--types", "context_change,after_huge", "--json")
 	ls := strings.Split(strings.TrimSuffix(js, "\n"), "\n")
-	var r wire.Record
-	if len(ls) != 2 || json.Unmarshal([]byte(ls[0]), &r) != nil || len(r.Payload) < adapter.MaxLineBytes-1024 || !strings.Contains(ls[1], `"after_huge"`) {
+	var r wire.ContextChangePayload
+	if len(ls) != 2 || json.Unmarshal([]byte(ls[0]), &struct {
+		Payload *wire.ContextChangePayload `json:"payload"`
+	}{&r}) != nil || len(r.ToolsAdded) != 1 || len(r.ToolsRemoved) != 1 || !strings.Contains(ls[1], `"after_huge"`) {
 		t.Errorf("--json: %d lines", len(ls))
 	}
 }

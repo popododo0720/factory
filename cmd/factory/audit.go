@@ -14,19 +14,16 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/popododo0720/factory/proto/adapter"
 	"github.com/popododo0720/factory/proto/api"
 )
 
 // auditPage is how many records one GET /records asks for: the API's most.
 const auditPage = 500
 
-// maxRecordsAnswer is the most of one GET /records that audit reads. A page
-// ends at 1 MiB of payloads, but a larger record is a page alone, and the
-// largest the store keeps is an adapter line (adapter.MaxLineBytes). The
-// server's JSON may write each byte of it as six ("<" is \u003c), plus the
-// record's other fields and the page's.
-const maxRecordsAnswer = 6*adapter.MaxLineBytes + 1<<20
+// maxRecordsAnswer is the most of one GET /records that audit reads: one
+// record of the largest the API sends (api.MaxRecordBytes), and the page
+// around it.
+const maxRecordsAnswer = api.MaxRecordBytes + 1<<20
 
 // audit [<agent>] [--subtree] [--types a,b] [--after N] [--json]
 //
@@ -35,7 +32,9 @@ const maxRecordsAnswer = 6*adapter.MaxLineBytes + 1<<20
 // gives (RecordPage.End). Each page's end is the newest record when that
 // page was read: on a live server audit ends once it has caught up with
 // what is written, which it does unless records come faster than it reads
-// them. One line a record: recordLine, or with --json the Record as the API
+// them. An agent is an id, always found, or a name, found while the list of
+// live agents is within maxAgentList (resolveAgent); a deleted agent by its
+// id only. One line a record: recordLine, or with --json the Record as the API
 // sends it. It only reads: when a page gets no answer (4), what was printed
 // stands, and stderr gives the command that goes on, with the agent's id.
 func audit(ctx context.Context, e env, cl *client, args []string) error {
@@ -58,11 +57,13 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	q := url.Values{"limit": {strconv.Itoa(auditPage)}}
 	again := []string{"factory", "audit"} // the command that goes on, for stderr
+	var f recordFilter
 	if len(pos) == 1 {
 		a, err := resolveAgent(ctx, cl, pos[0])
 		if err != nil {
 			return err
 		}
+		f.agent, f.subtree = a.ID, *subtree
 		q.Set("agent", a.ID)
 		again = append(again, a.ID)
 		if *subtree {
@@ -71,26 +72,27 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 		}
 	}
 	// An empty --types is sent, and the server refuses it: not read as "all".
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "types" {
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "types" {
 			q.Set("types", *types)
 			again = append(again, "--types", *types)
+			f.types = map[string]bool{}
+			for _, t := range strings.Split(*types, ",") {
+				f.types[t] = true
+			}
 		}
 	})
 	if *asJSON {
 		again = append(again, "--json")
 	}
-	// Without a filter every record up to next is in the page, so next is
-	// known: the page's last record, or after for none.
-	all := !q.Has("agent") && !q.Has("types")
 	cur := *after
 	for {
 		q.Set("after", strconv.FormatInt(cur, 10))
 		var p recordPage
 		if err := cl.callUpTo(ctx, maxRecordsAnswer, "GET", "/api/v1/records?"+q.Encode(), nil, http.StatusOK, &p,
-			func() bool { return validPage(p, cur, all) }); err != nil {
+			func() bool { return validPage(p, cur, f) }); err != nil {
 			if exitCode(err) == exitNoAnswer && cur > *after {
-				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with: %s --after %d\n", cur, strings.Join(again, " "), cur)
+				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with: %s --after %d\n", cur, shellWords(again), cur)
 			}
 			return err
 		}
@@ -120,23 +122,46 @@ type recordPage struct {
 	End     *bool        `json:"end"`
 }
 
-// validPage: every field there; each record whole (validRecord), in id
-// order, above after and up to next; a page that is not the end moves on;
-// and, read without a filter (all), next is the last record's id, or after
-// for none. Anything else is not the API's answer: nothing of it is
-// printed and the cursor does not move.
-func validPage(p recordPage, after int64, all bool) bool {
+// recordFilter is what audit asked GET /records for: the zero value is
+// every record.
+type recordFilter struct {
+	agent   string          // "": any
+	subtree bool            // with agent: the agent or one below it
+	types   map[string]bool // nil: any
+}
+
+// has says whether r may be in the answer to f. Below an agent is not
+// known here, but a record there has an agent.
+func (f recordFilter) has(r api.Record) bool {
+	switch {
+	case f.types != nil && !f.types[r.Type]:
+		return false
+	case f.agent != "" && f.subtree:
+		return r.Agent != ""
+	case f.agent != "":
+		return r.Agent == f.agent
+	}
+	return true
+}
+
+// validPage: every field there; each record whole (validRecord) and one
+// that f asked for, in id order, above after and up to next; a page that
+// is not the end moves on; and, read without a filter, next is the last
+// record's id, or after for none (every record up to next is in the page).
+// Anything else is not the API's answer: nothing of it is printed and the
+// cursor does not move.
+func validPage(p recordPage, after int64, f recordFilter) bool {
 	if p.Records == nil || p.Next == nil || p.End == nil || *p.Next < after || (!*p.End && *p.Next == after) {
 		return false
 	}
 	last := after
 	for _, r := range p.Records {
-		if !validRecord(r) || r.ID <= last || r.ID > *p.Next {
+		if !validRecord(r) || !f.has(r) || r.ID <= last || r.ID > *p.Next {
 			return false
 		}
 		last = r.ID
 	}
-	return !all || *p.Next == last
+	return f.agent != "" || f.types != nil || *p.Next == last
 }
 
 // validRecord: every field openapi.yaml requires of a Record, with a value
@@ -147,8 +172,24 @@ func validRecord(r api.Record) bool {
 	default:
 		return false
 	}
+	if r.Source == "adapter" && (r.PodRun == "" || r.Seq < 1) {
+		return false
+	}
 	p := bytes.TrimLeft(r.Payload, " \t\r\n")
 	return r.ID >= 1 && !r.At.IsZero() && r.Type != "" && len(p) > 0 && p[0] == '{'
+}
+
+// shellWords joins args into one line a POSIX shell splits back into args:
+// a word with anything but [A-Za-z0-9_./,:=@%+-] is put in single quotes.
+func shellWords(args []string) string {
+	ws := make([]string, len(args))
+	for i, a := range args {
+		ws[i] = a
+		if a == "" || strings.Trim(a, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./,:=@%+-") != "" {
+			ws[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(ws, " ")
 }
 
 // recordLine is one record for audit, on one line:
