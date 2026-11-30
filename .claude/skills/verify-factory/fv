@@ -33,15 +33,25 @@ need_run() { # FV_DIR is a run `up` finished
 # fd 9, or python3's fcntl.flock on the same fd where there is no flock
 # (macOS): the lock belongs to the open file, so it holds until this fv
 # exits, however it exits. What fv starts does not get fd 9 (launch).
-lock() {
-	exec 9>>"$FV_DIR/.lock"
+lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
+
+# serve_lock sh|ex: fd 8 on .serve.lock. A request takes it shared from
+# the check that the server is ours until it is connected; stopping
+# factoryd (server-stop, server-restart, down) takes it alone. So no request
+# checks the old server and then connects to whatever took its port.
+serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.lock"; }
+serve_unlock() { exec 8>&-; }
+
+flock_fd() { # FD sh|ex FILE
+	local how=-x py=LOCK_EX
+	[ "$2" = sh ] && how=-s py=LOCK_SH
 	if have flock; then
-		flock -w 120 9 || die "another $me command held $FV_DIR/.lock for 120s"
+		flock "$how" -w 120 "$1" || die "another $me command held $3 for 120s"
 	elif have python3; then
-		python3 -c 'import fcntl, signal; signal.alarm(120); fcntl.flock(9, fcntl.LOCK_EX)' ||
-			die "another $me command held $FV_DIR/.lock for 120s"
+		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" ||
+			die "another $me command held $3 for 120s"
 	else
-		die "need flock or python3 to lock $FV_DIR"
+		die "need flock or python3 to lock $3"
 	fi
 }
 
@@ -151,10 +161,10 @@ launch() {
 	rm -f "$FV_DIR/pids/$name.exit"
 	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
-		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 9>&- &
+		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
 	elif have python3; then
 		FV_PIDF="$FV_DIR/pids/$name" python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
-			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 9>&- &
+			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
 	else
 		die "need setsid or python3 to give each process a session of its own"
 	fi
@@ -288,9 +298,11 @@ shown() {
 http() {
 	local method=$1 path=$2 body=${3:-} host=$FV_API out status tok resp
 	[ "${FV_PORT:-api}" = runner ] && host=$FV_RUNNER
+	serve_lock sh # held for this short call: a stop waits for it
 	server_ours "$host"
 	resp=$(tmpfile http)
-	local args=(-sS -o "$resp" -w '%{http_code}' -X "$method" --max-time 15)
+	# -q first (no .curlrc) and no proxy: straight to the address checked
+	local args=(-q -sS --noproxy '*' -o "$resp" -w '%{http_code}' -X "$method" --max-time 15)
 	if [ "${FV_AS:-verify}" != none ]; then
 		tok=$(auth_header "${FV_AS:-verify}")
 		args+=(-H "@$tok")
@@ -301,6 +313,7 @@ http() {
 	else
 		status=$(curl "${args[@]}" "http://$host$path") || status=000
 	fi
+	serve_unlock
 	out=$(cat "$resp")
 	rm -f "$resp"
 	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
@@ -332,13 +345,19 @@ answered() {
 # (another status or type); else curl's exit code.
 sse() {
 	local path=$1 out=$2 secs=$3 last=${4:-} tok
+	serve_lock sh # until the server answered: then a stop may go on
 	server_ours "$FV_API"
 	tok=$(auth_header "${FV_AS:-verify}")
-	local args=(-sS -N --max-time "$secs" -D "$out.head" -H "@$tok")
-	[ -z "${FV_QUIET:-}" ] || args[0]=-s
+	local args=(-q -sS --noproxy '*' -N --max-time "$secs" -D "$out.head" -H "@$tok")
+	[ -z "${FV_QUIET:-}" ] || args[1]=-s
 	[ -n "$last" ] && args+=(-H "Last-Event-ID: $last")
-	local rc=0
-	curl "${args[@]}" "http://$FV_API$path" >"$out" || rc=$?
+	: >"$out.head"
+	local rc=0 cpid
+	curl "${args[@]}" "http://$FV_API$path" >"$out" 8>&- 9>&- &
+	cpid=$!
+	while kill -0 "$cpid" 2>/dev/null && ! grep -q $'^\r$' "$out.head"; do sleep 0.02; done
+	serve_unlock
+	wait "$cpid" || rc=$?
 	answered "$out" || return 22
 	return $rc
 }
@@ -557,7 +576,10 @@ next_capture() { # NAME: a new file under evidence/streams, made here (O_EXCL): 
 	local n=1 f
 	while :; do
 		f="$FV_DIR/evidence/streams/$1.$n.sse"
-		(set -C && : >"$f") 2>/dev/null && break
+		if [ ! -e "$f" ]; then
+			(set -C && : >"$f") 2>/dev/null && break
+			[ -e "$f" ] || die "cannot create $f" # not taken by another call: a real failure
+		fi
 		n=$((n + 1))
 	done
 	echo "$f"
@@ -601,7 +623,7 @@ cmd_follow() { # NAME TYPES [LAST_ID]: open a Follow in the background as $FV_AS
 	tok=$(auth_header "${FV_AS:-verify}")
 	local -a hdr=(-H "@$tok")
 	[ -n "${3:-}" ] && hdr+=(-H "Last-Event-ID: $3")
-	launch "follow-$name" "$FV_DIR/logs/follow-$name.log" curl -sS -N -D "$out.head" -o "$out" "${hdr[@]}" "http://$FV_API/api/v1/follow?types=$types"
+	launch "follow-$name" "$FV_DIR/logs/follow-$name.log" curl -q -sS --noproxy '*' -N -D "$out.head" -o "$out" "${hdr[@]}" "http://$FV_API/api/v1/follow?types=$types"
 	ln -sf "$out" "$FV_DIR/evidence/streams/follow-$name.current"
 	for _ in $(seq 50); do
 		grep -q '^HTTP/' "$out.head" 2>/dev/null && grep -qi '^content-type:' "$out.head" && break
@@ -646,6 +668,7 @@ cmd_server_restart() { # [KILL|TERM] [DOWN_SECONDS]: stop factoryd, wait, start 
 	need_run
 	local sig=${1:-KILL} down=${2:-3} t0 t1
 	t0=$(date +%s)
+	serve_lock ex # until it is up again: a request waits, it does not fail or go elsewhere
 	stop factoryd "$sig"
 	t1=$(date +%s)
 	note "- $(stamp) factoryd stopped with SIG$sig in $((t1 - t0))s"
@@ -662,6 +685,7 @@ cmd_server_stop() { # [TERM|KILL]: stop factoryd; prints how long it took
 	need_run
 	local t0 t1
 	t0=$(date +%s)
+	serve_lock ex
 	stop factoryd "${1:-TERM}"
 	t1=$(date +%s)
 	note "- $(stamp) factoryd stopped with SIG${1:-TERM} in $((t1 - t0))s"
@@ -728,6 +752,7 @@ cmd_log() { # [NAME]: the log of factoryd or of runner-AGENT
 
 cmd_down() { # stop what this run started; keep logs/ and evidence/
 	need_marker # also a run whose up failed half way
+	serve_lock ex
 	# All at once: a runner whose server is gone gives its last flush the
 	# runner's ExitGrace (10s) before it exits, so one after another adds up.
 	local failed=0 f p

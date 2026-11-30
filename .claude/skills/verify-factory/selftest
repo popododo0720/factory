@@ -39,6 +39,24 @@ for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
 done
 on() { [[ " $want " == *" $1 "* ]]; }
+# python3 holds ports and counts connections in the checks (fv itself
+# needs it only where there is no setsid or flock): without it the checks
+# would not run, so there is no selftest.
+command -v python3 >/dev/null || { echo "selftest: needs python3 (fv does not)" >&2; exit 2; }
+
+# taker ADDR SECONDS: listen on ADDR (port 0: any) for SECONDS, print
+# "listening PORT" at once and "accepted N" at the end: did anyone come?
+taker() {
+	python3 -c 'import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+h, p = sys.argv[1].rsplit(":", 1); s.bind((h, int(p))); s.listen(); s.settimeout(0.2)
+print("listening", s.getsockname()[1], flush=True); n = 0
+for _ in range(int(float(sys.argv[2]) * 5)):
+    try: s.accept()[0].close(); n += 1
+    except socket.timeout: pass
+print("accepted", n, flush=True)' "$1" "$2"
+}
+waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 
 unset FV_DIR
 run=$("$fv" up) || exit 1 # a failed up cleans itself and prints nothing
@@ -252,53 +270,49 @@ if on guards; then
 	check guard-unknown-feature eq "$("$here/selftest" nosuch >/dev/null 2>&1; echo $?)" 2
 	# An up that fails half way (its api port taken) stops what it started,
 	# prints nothing on stdout, and leaves a directory down still takes.
-	if command -v python3 >/dev/null; then
-		d=$(mktemp -d)/run
-		python3 -c 'import socket, sys, time
+	d=$(mktemp -d)/run
+	python3 -c 'import socket, sys, time
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
 print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
-		holder=$!
-		for _ in $(seq 50); do [ -s "$FV_DIR/.port" ] && break; sleep 0.1; done
-		rc=0
-		out=$(FV_API_PORT=$(cat "$FV_DIR/.port") "$fv" up "$d" 2>/dev/null) || rc=$?
-		kill $holder 2>/dev/null
-		wait $holder 2>/dev/null
-		check guard-up-failed-exit eq "$rc" 1
-		check guard-up-failed-no-stdout eq "$out" ""
-		check guard-up-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
-		check guard-up-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ] && [ -f "$1/logs/factoryd.log" ]' _ "$d"
-		check guard-up-failed-down-ok env FV_DIR="$d" "$fv" down
-		check guard-up-failed-other-refuse bash -c '! FV_DIR="$1" "$2" doctor' _ "$d" "$fv"
-		rm -rf "$(dirname "$d")" "$FV_DIR/.port"
-		# Two ups on one empty directory: one claims it and runs; the other
-		# stops before it touches anything of the winner's.
-		d=$(mktemp -d)
-		"$fv" up "$d" >"$FV_DIR/.up1" 2>/dev/null & u1=$!
-		"$fv" up "$d" >"$FV_DIR/.up2" 2>/dev/null & u2=$!
-		r1=0 r2=0
-		wait $u1 || r1=$?
-		wait $u2 || r2=$?
-		check guard-up-race-one-wins eq "$(printf '%s\n' $r1 $r2 | sort | tr '\n' ' ')" "0 1 "
-		check guard-up-race-winner-serves env FV_DIR="$d" "$fv" doctor
-		check guard-up-race-down env FV_DIR="$d" "$fv" down
-		check guard-up-race-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
-		rm -rf "$d" "$FV_DIR/.up1" "$FV_DIR/.up2"
-	fi
+	holder=$!
+	for _ in $(seq 50); do [ -s "$FV_DIR/.port" ] && break; sleep 0.1; done
+	rc=0
+	out=$(FV_API_PORT=$(cat "$FV_DIR/.port") "$fv" up "$d" 2>/dev/null) || rc=$?
+	kill $holder 2>/dev/null
+	wait $holder 2>/dev/null
+	check guard-up-failed-exit eq "$rc" 1
+	check guard-up-failed-no-stdout eq "$out" ""
+	check guard-up-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	check guard-up-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ] && [ -f "$1/logs/factoryd.log" ]' _ "$d"
+	check guard-up-failed-down-ok env FV_DIR="$d" "$fv" down
+	check guard-up-failed-other-refuse bash -c '! FV_DIR="$1" "$2" doctor' _ "$d" "$fv"
+	rm -rf "$(dirname "$d")" "$FV_DIR/.port"
+	# Two ups on one empty directory: one claims it and runs; the other
+	# stops before it touches anything of the winner's.
+	d=$(mktemp -d)
+	"$fv" up "$d" >"$FV_DIR/.up1" 2>/dev/null & u1=$!
+	"$fv" up "$d" >"$FV_DIR/.up2" 2>/dev/null & u2=$!
+	r1=0 r2=0
+	wait $u1 || r1=$?
+	wait $u2 || r2=$?
+	check guard-up-race-one-wins eq "$(printf '%s\n' $r1 $r2 | sort | tr '\n' ' ')" "0 1 "
+	check guard-up-race-winner-serves env FV_DIR="$d" "$fv" doctor
+	check guard-up-race-down env FV_DIR="$d" "$fv" down
+	check guard-up-race-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	rm -rf "$d" "$FV_DIR/.up1" "$FV_DIR/.up2"
 	# The python3 way of making sessions (no setsid, as on macOS): a run
 	# of its own, up to down, nothing left.
-	if command -v python3 >/dev/null; then
-		out=$(FV_NO_SETSID=1 "$fv" up 2>/dev/null) && (
-			eval "$out"
-			ag=$("$fv" spawn nosetsid)
-			"$fv" runner "$ag" >/dev/null
-			"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null
-			"$fv" follow n turn_state
-			FV_NO_SETSID=1 "$fv" down 2>/dev/null
-			echo "left $(ps -eo args | grep -F "$FV_DIR/" | grep -v grep | grep -c .)"
-		) >"$FV_DIR/.nosetsid" 2>&1
-		check guard-no-setsid-down-leaves-nothing has "$(cat "$FV_DIR/.nosetsid")" 'left 0'
-		rm -f "$FV_DIR/.nosetsid"
-	fi
+	out=$(FV_NO_SETSID=1 "$fv" up 2>/dev/null) && (
+		eval "$out"
+		ag=$("$fv" spawn nosetsid)
+		"$fv" runner "$ag" >/dev/null
+		"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null
+		"$fv" follow n turn_state
+		FV_NO_SETSID=1 "$fv" down 2>/dev/null
+		echo "left $(ps -eo args | grep -F "$FV_DIR/" | grep -v grep | grep -c .)"
+	) >"$FV_DIR/.nosetsid" 2>&1
+	check guard-no-setsid-down-leaves-nothing has "$(cat "$FV_DIR/.nosetsid")" 'left 0'
+	rm -f "$FV_DIR/.nosetsid"
 	# A run in a path with a space: up's output evals to that path, and the
 	# run works and goes down there.
 	d="$(mktemp -d)/a run"
@@ -332,32 +346,71 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-stream-concurrent-full eq "$(cat "$FV_DIR/.s1")" "$full"
 	check guard-stream-concurrent-resume eq "$(cat "$FV_DIR/.s2")" "$alone"
 	rm -f "$FV_DIR/.s1" "$FV_DIR/.s2"
+	# curl goes straight to the checked address: no proxy from the
+	# environment or a .curlrc gets a token.
+	taker 127.0.0.1:0 3 >"$FV_DIR/.proxy" 2>&1 &
+	px=$!
+	waitfor listening "$FV_DIR/.proxy"
+	pport=$(awk '/^listening/{print $2}' "$FV_DIR/.proxy")
+	home=$(mktemp -d)
+	echo "proxy = \"http://127.0.0.1:$pport\"" >"$home/.curlrc"
+	proxied() { HOME=$home CURL_HOME=$home http_proxy=http://127.0.0.1:$pport HTTP_PROXY=http://127.0.0.1:$pport ALL_PROXY=http://127.0.0.1:$pport no_proxy= NO_PROXY= "$@"; }
+	r=0
+	proxied "$fv" call GET /api/v1/devices >/dev/null 2>&1 || r=$?
+	check guard-proxy-call-direct eq "$r" 0
+	r=0
+	proxied "$fv" stream "$tg" >/dev/null 2>&1 || r=$?
+	check guard-proxy-stream-direct eq "$r" 0
+	proxied "$fv" follow px turn_state >/dev/null 2>&1
+	check guard-proxy-follow-direct has "$("$fv" follow-show px)" '(open)'
+	"$fv" follow-stop px
+	wait $px
+	check guard-proxy-nothing-to-proxy has "$(cat "$FV_DIR/.proxy")" 'accepted 0'
+	rm -rf "$home" "$FV_DIR/.proxy"
+	# A capture file that cannot be made is an error, not a search for a
+	# free number (which never ends).
+	chmod a-w "$FV_DIR/evidence/streams"
+	rc=0
+	err=$(timeout 10 "$fv" stream "$tg" 2>&1 >/dev/null) || rc=$?
+	chmod u+w "$FV_DIR/evidence/streams"
+	check guard-capture-unwritable-fails eq "$rc" 1
+	check guard-capture-unwritable-says has "$err" 'cannot create'
+	# A call while the server restarts waits for it and goes to the new
+	# factoryd; a stream that is connected does not hold a stop up.
+	"$fv" server-restart TERM 2 >/dev/null 2>&1 &
+	rs=$!
+	sleep 0.5
+	t0=$(now)
+	check guard-restart-call-waits "$fv" call GET /api/v1/devices
+	check "guard-restart-call-waited" lt 1 "$(awk -v a="$t0" -v b="$(now)" 'BEGIN{print b-a}')"
+	wait $rs
+	ag=$("$fv" spawn slow)
+	"$fv" runner "$ag" -step-wait 4s >/dev/null
+	tl=$("$fv" ask "$ag" slow 2>/dev/null | jq -r .id)
+	"$fv" stream-until "$tl" step_start >/dev/null
+	"$fv" stream "$tl" >/dev/null 2>&1 &
+	sl=$!
+	sleep 0.3
+	t0=$(now)
+	"$fv" server-stop TERM >/dev/null
+	check "guard-stop-not-held-by-stream" lt "$(awk -v a="$t0" -v b="$(now)" 'BEGIN{print b-a}')" 3
+	wait $sl
 	# With this run's factoryd down and its api port taken by another
 	# process, nothing with a token or a code goes there.
-	if command -v python3 >/dev/null; then
-		api=$(. "$FV_DIR/state.env" && echo "$FV_API")
-		"$fv" server-stop TERM >/dev/null
-		python3 -c 'import socket, sys
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-h, p = sys.argv[1].rsplit(":", 1); s.bind((h, int(p))); s.listen(); s.settimeout(0.2)
-print("listening", flush=True); n = 0
-for _ in range(25):
-    try: s.accept()[0].close(); n += 1
-    except socket.timeout: pass
-print("accepted", n, flush=True)' "$api" >"$FV_DIR/.taken" 2>&1 &
-		taker=$!
-		for _ in $(seq 50); do grep -q listening "$FV_DIR/.taken" && break; sleep 0.1; done
-		check guard-server-down-doctor-fails bash -c '! "$1" doctor' _ "$fv"
-		check guard-server-down-call-refused bash -c '! "$1" call GET /api/v1/devices' _ "$fv"
-		check guard-server-down-pair-refused bash -c '! "$1" pair late' _ "$fv"
-		check guard-server-down-stream-refused bash -c '! "$1" stream "$2"' _ "$fv" "$tg"
-		check guard-server-down-follow-refused bash -c '! "$1" follow late turn_state' _ "$fv"
-		wait $taker
-		check guard-server-down-nothing-sent has "$(cat "$FV_DIR/.taken")" 'accepted 0'
-		rm -f "$FV_DIR/.taken"
-		"$fv" server-restart TERM 0 >/dev/null 2>&1
-		check guard-server-back "$fv" doctor
-	fi
+	api=$(. "$FV_DIR/state.env" && echo "$FV_API")
+	taker "$api" 5 >"$FV_DIR/.taken" 2>&1 &
+	tk=$!
+	waitfor listening "$FV_DIR/.taken"
+	check guard-server-down-doctor-fails bash -c '! "$1" doctor' _ "$fv"
+	check guard-server-down-call-refused bash -c '! "$1" call GET /api/v1/devices' _ "$fv"
+	check guard-server-down-pair-refused bash -c '! "$1" pair late' _ "$fv"
+	check guard-server-down-stream-refused bash -c '! "$1" stream "$2"' _ "$fv" "$tg"
+	check guard-server-down-follow-refused bash -c '! "$1" follow late turn_state' _ "$fv"
+	wait $tk
+	check guard-server-down-nothing-sent has "$(cat "$FV_DIR/.taken")" 'accepted 0'
+	rm -f "$FV_DIR/.taken"
+	"$fv" server-restart TERM 0 >/dev/null 2>&1
+	check guard-server-back "$fv" doctor
 fi
 
 if on adapter; then
