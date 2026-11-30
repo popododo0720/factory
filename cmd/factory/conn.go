@@ -81,7 +81,7 @@ func loadConn(e env) (conn, error) {
 	}
 	s, err := checkServerURL(c.Server, true)
 	if err != nil {
-		return conn{}, fmt.Errorf("%s: %v; run factory connect again", p, err)
+		return conn{}, fmt.Errorf("%s: %v; fix its server (factory connect makes a new token and leaves this device behind)", p, err)
 	}
 	c.Server = s
 	return c, nil
@@ -173,7 +173,9 @@ func checkServerURL(raw string, allowHTTP bool) (string, error) {
 	if u.Scheme == "http" && !allowHTTP && !loopback(u.Hostname()) {
 		return "", errors.New("plain http to another machine sends the token unencrypted: use https, or --allow-http")
 	}
-	return strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/"), nil
+	// u.String, not Host pasted in: Host is decoded, and an IPv6 zone
+	// ("[::1%25lo]") would not parse again (review #75 r4).
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 func loopback(host string) bool {

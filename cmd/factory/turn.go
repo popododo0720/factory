@@ -237,7 +237,7 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 		if pos[1] == "-" {
 			stdin = " Give it the same message on stdin."
 		}
-		return fmt.Errorf("%w\nfactory: the turn may have been made. Run this, which sends it again with the same key and makes no second turn.%s\nfactory:   %s", err, stdin, cmd)
+		return fmt.Errorf("%w\nfactory: the turn may have been made. Run this with the connection that sent it (the same server address and token): it sends it again with the same key, which makes no second turn there.%s\nfactory:   %s", err, stdin, cmd)
 	}
 	if err != nil {
 		return err
