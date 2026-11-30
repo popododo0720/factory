@@ -47,6 +47,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/agents/{id}/turns", h.method(http.MethodPost, h.send))
 	mux.HandleFunc("/api/v1/turns/{id}", h.method(http.MethodGet, h.getTurn))
 	mux.HandleFunc("/api/v1/turns/{id}/stream", h.method(http.MethodGet, h.streamTurn))
+	mux.HandleFunc("/api/v1/turns/{id}/abort", h.method(http.MethodPost, h.abortTurn))
 	mux.HandleFunc("/api/v1/follow", h.method(http.MethodGet, h.follow))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
@@ -271,6 +272,19 @@ func (h *handler) getTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t, err := h.svc.Turn(r.Context(), by, domain.TurnID(r.PathValue("id")))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeTurn(w, r, http.StatusOK, t)
+}
+
+func (h *handler) abortTurn(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	t, err := h.svc.Abort(r.Context(), by, domain.TurnID(r.PathValue("id")))
 	if err != nil {
 		writeError(w, r, err)
 		return

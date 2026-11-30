@@ -298,6 +298,7 @@ const (
 	RecordSpawnRefused  = "spawn_refused"
 	RecordTurnInput     = "turn_input"
 	RecordTurnState     = "turn_state"
+	RecordTurnAbort     = "turn_abort"
 )
 
 // TurnInputPayload is the payload of turn_input, written when a turn is
@@ -316,6 +317,16 @@ type TurnInputPayload struct {
 // the turn's; its time is the server's clock.
 type TurnStatePayload struct {
 	State TurnState `json:"state"`
+}
+
+// TurnAbortPayload is the payload of turn_abort: someone asked a turn to
+// end. The record's agent and turn are the turn's. A Queued turn's
+// turn_state done (aborted) follows in the same commit. A Running turn's
+// follows when it ends; its outcome is set by what ends it, not by the
+// abort (openapi.yaml, abortTurn).
+type TurnAbortPayload struct {
+	By     Principal `json:"by"`
+	Reason string    `json:"reason"` // "requested"
 }
 
 // AgentCreatedPayload is the payload of agent_created. The record's agent is

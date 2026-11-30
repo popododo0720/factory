@@ -31,6 +31,7 @@ var (
 	breakMode  = flag.String("break", "", "break one protocol rule on purpose (tests only)")
 	sleepChild = flag.Bool("sleep-child", false, "internal: be a long-running child process")
 	exitAfter  = flag.String("exit-after", "", "exit 0 right after this turn ends, with stdin still open (tests only)")
+	stepWait   = flag.Duration("step-wait", 50*time.Millisecond, "how long each of the turn's two pauses lasts, like a slow model (legal; end-to-end tests stop things mid-turn with it)")
 )
 
 func main() {
@@ -175,7 +176,7 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		case <-cancel:
 			end(adapter.Event{Outcome: adapter.OutcomeAborted})
 			return true
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(*stepWait):
 			return false
 		}
 	}

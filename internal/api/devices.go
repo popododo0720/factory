@@ -66,6 +66,7 @@ type Store interface {
 	CreateTurn(ctx context.Context, now time.Time, n store.NewTurn,
 		prepare func(target domain.Agent, t domain.Turn) (json.RawMessage, error)) (domain.Turn, bool, error)
 	Turn(ctx context.Context, id domain.TurnID) (domain.Turn, error)
+	AbortTurn(ctx context.Context, turn domain.TurnID, now time.Time, payload json.RawMessage) (domain.Turn, error)
 
 	EventsAfter(ctx context.Context, afterID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
 	LastEventID(ctx context.Context) (int64, error)
