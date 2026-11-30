@@ -72,6 +72,7 @@ type Store interface {
 	AbortTurn(ctx context.Context, turn domain.TurnID, now time.Time, payload json.RawMessage) (domain.Turn, error)
 
 	EventsAfter(ctx context.Context, afterID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
+	EventsBefore(ctx context.Context, beforeID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
 	LastEventID(ctx context.Context) (int64, error)
 }
 

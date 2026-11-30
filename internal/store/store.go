@@ -523,17 +523,63 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	if (len(f.Types) > 0 || f.Agents != nil) && hi-afterID > scanSpan {
 		hi = afterID + scanSpan
 	}
-	q, args := eventsAfter(afterID, hi, f, limit)
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	out, full, err := s.page(ctx, afterID, hi, f, limit, "")
 	if err != nil {
 		return nil, 0, err
 	}
+	next := max(afterID, hi)
+	if full {
+		next = out[len(out)-1].ID
+	}
+	return out, next, nil
+}
+
+// EventsBefore is EventsAfter the other way (Shared agent-update-cli
+// rationale 4-8, E1b): up to limit records with an id below beforeID (0:
+// from the newest) that pass f, highest id first, with the same bounds, and
+// next, the id to read below the next time: the last one returned when the
+// page is full, else the lowest id it looked at. next is never below 1, as
+// 0 would mean "from the newest" again; at 1 there is nothing left below.
+// Records committed after the read began have higher ids and never come
+// this way.
+func (s *Store) EventsBefore(ctx context.Context, beforeID int64, f EventFilter, limit int) ([]domain.Event, int64, error) {
+	var hi int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&hi); err != nil {
+		return nil, 0, err
+	}
+	if f.Agents != nil {
+		hi = min(hi, f.Agents.asOf)
+	}
+	if beforeID > 0 {
+		hi = min(hi, beforeID-1)
+	}
+	lo := int64(1)
+	if (len(f.Types) > 0 || f.Agents != nil) && hi-lo+1 > scanSpan {
+		lo = hi - scanSpan + 1
+	}
+	out, full, err := s.page(ctx, lo-1, hi, f, limit, " DESC")
+	if err != nil {
+		return nil, 0, err
+	}
+	next := lo
+	if full {
+		next = out[len(out)-1].ID
+	}
+	return out, next, nil
+}
+
+// page reads the records in (above, hi] that pass f, in id order (order "" or
+// " DESC"), up to limit records or pageBytes of payloads: a page ends before
+// the record that would bring it over (a larger record is a page alone).
+// full: it ended for limit or size, not for want of records.
+func (s *Store) page(ctx context.Context, above, hi int64, f EventFilter, limit int, order string) (out []domain.Event, full bool, err error) {
+	q, args := eventsIn(above, hi, f, limit, order)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, false, err
+	}
 	defer rows.Close()
-	var (
-		out  []domain.Event
-		size int
-		full bool
-	)
+	var size int
 	for !full && rows.Next() {
 		var (
 			e                           domain.Event
@@ -542,7 +588,7 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 			payload                     []byte
 		)
 		if err := rows.Scan(&e.ID, &agent, &turn, &source, &podRun, &e.Seq, &at, &e.Type, &payload); err != nil {
-			return nil, 0, err
+			return nil, false, err
 		}
 		e.Agent, e.Turn, e.Source, e.PodRun = domain.AgentID(agent), domain.TurnID(turn), domain.EventSource(source), domain.PodRunID(podRun)
 		e.At, e.Payload = time.Unix(0, at).UTC(), payload
@@ -554,22 +600,15 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 		size += len(payload)
 		full = len(out) == limit || size >= pageBytes // a record that fills the page ends it: the next is not read
 	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	next := max(afterID, hi)
-	if full {
-		next = out[len(out)-1].ID
-	}
-	return out, next, nil
+	return out, full, rows.Err()
 }
 
-// eventsAfter is EventsAfter's read: the records in (afterID, hi] that pass
-// f, in id order, at most limit.
-func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
+// eventsIn is page's read: the records in (above, hi] that pass f, in id
+// order (order "" or " DESC"), at most limit.
+func eventsIn(above, hi int64, f EventFilter, limit int, order string) (string, []any) {
 	q := `SELECT id, agent, turn, source, COALESCE(pod_run, ''), COALESCE(seq, 0), at, type, payload
 	FROM events WHERE id > ? AND id <= ?`
-	args := []any{afterID, hi}
+	args := []any{above, hi}
 	if f.Turn != "" {
 		q += ` AND turn = ? AND turn <> ''` // the partial index events_turn
 		args = append(args, string(f.Turn))
@@ -587,7 +626,7 @@ func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
 			args = append(args, t)
 		}
 	}
-	return q + ` ORDER BY id LIMIT ?`, append(args, limit)
+	return q + ` ORDER BY id` + order + ` LIMIT ?`, append(args, limit)
 }
 
 // LastEventID is the newest record id, 0 for none: where a Follow without

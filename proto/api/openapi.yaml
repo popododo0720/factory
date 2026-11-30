@@ -412,7 +412,7 @@ paths:
   /api/v1/records:
     get:
       operationId: records
-      summary: Records read back, oldest first, a page at a time, with an end. Human only.
+      summary: Records read back, oldest first (newest first with before), a page at a time, with an end. Human only.
       description: |
         Read pages with after = the last page's next until end is true; then
         every record that existed when that read began has been looked at.
@@ -423,6 +423,11 @@ paths:
         skipped; an agent made below the one asked for during the read has
         its records come on reading again from next. Unknown parameters are
         ignored.
+
+        Newest first: before=0, then before = the last page's next, until
+        end is true (next is then 1). The same limit, 1 MiB and span of ids
+        as after; a page may be empty with end false. Records added since
+        have higher ids and do not come this way: /follow has them.
       parameters:
         - name: agent
           in: query
@@ -443,6 +448,11 @@ paths:
           in: query
           required: false
           description: Read the records with an id above it. Absent = from the first.
+          schema: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        - name: before
+          in: query
+          required: false
+          description: Read the records with an id below it, newest first (also within a page); 0 = from the newest. Not with after (400 invalid). Then next is the before of the next, older page, and never below 1.
           schema: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
         - name: limit
           in: query
@@ -724,10 +734,10 @@ components:
       properties:
         records:
           type: array
-          description: In id order; [] for none.
+          description: In id order (with before, highest id first); [] for none.
           items: { $ref: "#/components/schemas/Record" }
-        next: { type: integer, minimum: 0, description: 'The after of the next page. It may move on while records is empty.' }
-        end: { type: boolean, description: 'Every record that existed when this read began has been looked at.' }
+        next: { type: integer, minimum: 0, description: 'The after of the next page (with before, the before of the next, older page, never below 1). It may move on while records is empty.' }
+        end: { type: boolean, description: 'Every record that existed when this read began has been looked at (with before, no id below next is left: next is 1).' }
     ErrorResponse:
       type: object
       required: [error]
