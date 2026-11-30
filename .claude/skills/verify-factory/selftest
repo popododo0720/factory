@@ -771,6 +771,47 @@ if on cli; then
 	rc=$?
 	check cli-abort-unknown-1 eq "$rc" 1
 	check cli-abort-unknown-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	# ask, log (E4, rationale §9): stdout is the answer only, the records go
+	# to stderr; log has a line a record; SIGINT leaves the turn running; a
+	# server that is killed and started again mid-turn is waited for.
+	"$fv" cli laptop ask cli-other "first words" >"$FV_DIR/tmp/ask.out" 2>"$FV_DIR/tmp/ask.err"
+	check cli-ask-0 eq "$?" 0
+	check cli-ask-stdout has "$(cat "$FV_DIR/tmp/ask.out")" '^Seen in this session: .*first words'
+	check cli-ask-stdout-one-line eq "$(wc -l <"$FV_DIR/tmp/ask.out" | tr -d ' ')" 1
+	check cli-ask-stderr-done has "$(cat "$FV_DIR/tmp/ask.err")" 'done  *completed$'
+	t=$(must "$fv" cli laptop ask cli-other "no wait" --no-wait)
+	check cli-ask-no-wait has "$t" '^tu_'
+	"$fv" cli laptop ask cli-other "elsewhere" --server http://127.0.0.1:1 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	check cli-ask-other-connection-3 eq "$?" 3
+	check cli-ask-other-connection-word has "$(cat "$FV_DIR/tmp/cli.err")" 'is not the one the turn was sent with'
+	"$fv" wait "$t" 30 >/dev/null
+	nrec=$(must "$fv" stream "$t" | grep -c .)
+	log=$(must "$fv" cli laptop log "$t")
+	check cli-log-a-line-a-record eq "$(grep -c '^+' <<<"$log")" "$nrec"
+	check cli-log-answer has "$(tail -n 1 <<<"$log")" '^Seen in this session: .*no wait'
+	check cli-log-json-lines eq "$(must "$fv" cli laptop log "$t" --json | jq -r .id | tr '\n' ' ')" "$(must "$fv" stream "$t" | awk '{print $1}' | tr '\n' ' ')"
+	ask_bg() { env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/laptop.json" "$FV_DIR/bin/factory" ask cli-other "$1" >"$FV_DIR/tmp/ask.out" 2>"$FV_DIR/tmp/ask.err" & }
+	ask_bg interrupted
+	pid=$!
+	for _ in $(seq 50); do grep -q '^+.*step 1$' "$FV_DIR/tmp/ask.err" 2>/dev/null && break; sleep 0.2; done
+	kill -INT "$pid"
+	wait "$pid"
+	check cli-ask-sigint-130 eq "$?" 130
+	t=$(grep -o 'factory abort tu_[A-Za-z0-9_-]*' "$FV_DIR/tmp/ask.err" | awk '{print $3}')
+	check cli-ask-sigint-names-the-turn has "$t" '^tu_'
+	check cli-ask-sigint-turn-goes-on has "$(must "$fv" wait "$t" 30)" '"outcome":"completed"'
+	ask_bg restarted
+	pid=$!
+	for _ in $(seq 50); do grep -q '^+.*step 1$' "$FV_DIR/tmp/ask.err" 2>/dev/null && break; sleep 0.2; done
+	"$fv" server-restart KILL 3 2>/dev/null
+	wait "$pid"
+	check cli-ask-restart-0 eq "$?" 0
+	check cli-ask-restart-answer has "$(cat "$FV_DIR/tmp/ask.out")" '^Seen in this session: .*restarted'
+	check cli-ask-restart-waited has "$(cat "$FV_DIR/tmp/ask.err")" 'again in'
+	t=$(head -n 1 "$FV_DIR/tmp/ask.err" | awk '{print $1}')
+	log=$(must "$fv" cli laptop log "$t")
+	check cli-ask-restart-log-whole eq "$(grep -c '^+' <<<"$log")" "$(must "$fv" stream "$t" | grep -c .)"
+	check cli-ask-restart-stderr-whole eq "$(grep -c '^+' "$FV_DIR/tmp/ask.err")" "$(grep -c '^+' <<<"$log")"
 	# audit: E16 through the CLI (a changed instruction, a turn in the same
 	# conversation), then read to the end on a live server.
 	ag=$("$fv" spawn auditee)

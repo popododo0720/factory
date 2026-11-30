@@ -196,8 +196,14 @@ func fake(t *testing.T, status int, ctype, body string) (string, *atomic.Int32) 
 // connected is a process whose saved connection is server.
 func connected(t *testing.T, server string) *testProc {
 	t.Helper()
+	return connectedAs(t, conn{Server: server, Token: "tok", Device: "dv_1"})
+}
+
+// connectedAs is a process whose saved connection is c.
+func connectedAs(t *testing.T, c conn) *testProc {
+	t.Helper()
 	p := testEnv(t)
-	if err := saveConn(p.env, conn{Server: server, Token: "tok", Device: "dv_1"}); err != nil {
+	if err := saveConn(p.env, c); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -370,7 +376,15 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 		"agent ls":      func() []string { return nil },
 		"agent set":     func() []string { n++; return []string{"a1", "--model", fmt.Sprint("m", n)} },
 		"abort":         func() []string { return []string{sendTurn(t, a, "a1")} },
-		"audit":         func() []string { return nil },
+		"ask":           func() []string { return []string{"a1", "hi", "--no-wait"} },
+		"log": func() []string { // a turn that is done: its stream ends
+			id := sendTurn(t, a, "a1")
+			if code, _, errs := cli(t, a, "abort", id); code != exitOK {
+				t.Fatal(errs)
+			}
+			return []string{id}
+		},
+		"audit": func() []string { return nil },
 		"adapter-test": func() []string {
 			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}
 		},
@@ -538,6 +552,32 @@ func TestConnectionFromTheEnvironment(t *testing.T) {
 	if code, _, _ := cli(t, p, "device", "ls"); code != exitOK || fileCalls.Load() != 1 {
 		t.Errorf("FACTORY_CONFIG: exit %d", code)
 	}
+	// A server with a user, a query or a fragment is not called, from the
+	// environment or the file, and the error does not repeat it: the CLI
+	// prints the server and pins to it (review #75 r3).
+	for _, bad := range []string{"http://me:pw-secret@127.0.0.1:1", file + "/?route=pw-secret", file + "#pw-secret", "pw-secret"} {
+		p := testEnv(t)
+		p.vars["FACTORY_SERVER_URL"], p.vars["FACTORY_TOKEN"] = bad, "t"
+		q := connectedAs(t, conn{Server: bad, Token: "t"})
+		for _, r := range []*testProc{p, q} {
+			if code, _, errs := cli(t, r, "device", "ls"); code != exitNo || strings.Contains(errs, "pw-secret") {
+				t.Errorf("%q: exit %d, %q", bad, code, errs)
+			}
+		}
+	}
+	if n := fileCalls.Load(); n != 1 {
+		t.Errorf("the file's server got %d requests", n)
+	}
+	// An IPv6 zone reads as written, from the environment and the file
+	// (review #75 r4).
+	zone := "http://[::1%25lo]:1/p"
+	p = testEnv(t)
+	p.vars["FACTORY_SERVER_URL"], p.vars["FACTORY_TOKEN"] = zone, "t"
+	for _, r := range []*testProc{p, connectedAs(t, conn{Server: zone, Token: "t"})} {
+		if c, err := loadConn(r.env); err != nil || c.Server != zone {
+			t.Errorf("a zone: %q, %v", c.Server, err)
+		}
+	}
 	// A file that is not a connection names its path, not its content.
 	p = testEnv(t)
 	os.MkdirAll(filepath.Dir(p.configFile()), 0o700)
@@ -600,10 +640,14 @@ func TestCheckServerURL(t *testing.T) {
 		"https://factory.example?":           "",
 		"http://[::ffff:127.0.0.1]:80/":      "http://[::ffff:127.0.0.1]:80",
 		"https://factory.example/api/v1/../": "https://factory.example/api/v1/..",
+		"http://[::1%25lo]:8080/":            "", // a zone is not loopback: http needs --allow-http
 	} {
 		got, err := checkServerURL(raw, false)
 		if (err == nil) != (want != "") || got != want {
 			t.Errorf("%q: %q, %v; want %q", raw, got, err, want)
+		}
+		if err == nil {
+			readsBack(t, got)
 		}
 		if err != nil && strings.Contains(err.Error(), "pw") {
 			t.Errorf("%q: the error repeats the URL", raw)
@@ -611,6 +655,33 @@ func TestCheckServerURL(t *testing.T) {
 	}
 	if got, err := checkServerURL("http://10.0.0.5:8080", true); err != nil || got != "http://10.0.0.5:8080" {
 		t.Errorf("--allow-http: %q, %v", got, err)
+	}
+	// An IPv6 zone stays escaped, so the address parses again (review #75
+	// r4): loadConn reads saved and environment servers through here.
+	for _, raw := range []string{"http://[::1%25lo]:8080/", "https://[fe80::1%25eth0]:8443/factory/"} {
+		got, err := checkServerURL(raw, true)
+		if err != nil || got != strings.TrimSuffix(raw, "/") {
+			t.Errorf("%q: %q, %v", raw, got, err)
+		}
+		readsBack(t, got)
+	}
+}
+
+// readsBack: server, as connect saves it (checkServerURL's), is read back
+// as it is from the file and from FACTORY_SERVER_URL: the one address
+// rule gives the same on every path (review #75 r4).
+func readsBack(t *testing.T, server string) {
+	t.Helper()
+	p := testEnv(t)
+	if err := saveConn(p.env, conn{Server: server, Token: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	q := testEnv(t)
+	q.vars["FACTORY_SERVER_URL"], q.vars["FACTORY_TOKEN"] = server, "t"
+	for _, r := range []*testProc{p, q} {
+		if c, err := loadConn(r.env); err != nil || c.Server != server {
+			t.Errorf("%q read back: %q, %v", server, c.Server, err)
+		}
 	}
 }
 

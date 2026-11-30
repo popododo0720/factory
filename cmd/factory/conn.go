@@ -42,13 +42,23 @@ func configPath(e env) (string, error) {
 //     call as someone the caller did not mean;
 //  2. the file at configPath, one JSON object, a conn.
 //
+// Either way the server is checkServerURL's, as connect takes it (http to
+// another machine allowed: connect --allow-http may have saved it): no
+// user, query or fragment. A server written so is not called: its address
+// may hold a secret, and what the CLI prints of it would not be where it
+// calls (review #74 r3, #75 r3).
+//
 // None is errNotConnected. A file that does not read as a conn is an error
 // that names the path, never its content.
 func loadConn(e env) (conn, error) {
 	server, token := e.getenv("FACTORY_SERVER_URL"), e.getenv("FACTORY_TOKEN")
 	switch {
 	case server != "" && token != "":
-		return conn{Server: strings.TrimRight(server, "/"), Token: token}, nil
+		s, err := checkServerURL(server, true)
+		if err != nil {
+			return conn{}, fmt.Errorf("FACTORY_SERVER_URL: %v", err)
+		}
+		return conn{Server: s, Token: token}, nil
 	case server != "":
 		return conn{}, errors.New("FACTORY_SERVER_URL is set and FACTORY_TOKEN is not: set both (a pod's connection) or neither (the saved one)")
 	case token != "":
@@ -69,6 +79,11 @@ func loadConn(e env) (conn, error) {
 	if json.Unmarshal(b, &c) != nil || c.Server == "" || c.Token == "" {
 		return conn{}, fmt.Errorf("%s is not a factory connection; run factory connect again", p)
 	}
+	s, err := checkServerURL(c.Server, true)
+	if err != nil {
+		return conn{}, fmt.Errorf("%s: %v; fix its server (factory connect makes a new token and leaves this device behind)", p, err)
+	}
+	c.Server = s
 	return c, nil
 }
 
@@ -158,7 +173,9 @@ func checkServerURL(raw string, allowHTTP bool) (string, error) {
 	if u.Scheme == "http" && !allowHTTP && !loopback(u.Hostname()) {
 		return "", errors.New("plain http to another machine sends the token unencrypted: use https, or --allow-http")
 	}
-	return strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/"), nil
+	// u.String, not Host pasted in: Host is decoded, and an IPv6 zone
+	// ("[::1%25lo]") would not parse again (review #75 r4).
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 func loopback(host string) bool {

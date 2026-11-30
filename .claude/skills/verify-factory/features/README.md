@@ -27,7 +27,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `cmd/factoryd` pod-run | E8, E12, E14 + 전부, 옛 run 의 `pod_stopped/replaced` 는 `TestPodRun` | `runner-replace` |
 | `cmd/factory-runner` (환경, exit 코드) | E12, E14 | `runner-restart`, `runner-other-spool` |
 | `proto/adapter` 규격·적합성 검사, `fakeadapter`, 러너의 줄 거르기 | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |
-| `cmd/factory` (CLI: connect, device, agent, abort, 신호, 종료 코드, 연결 파일) | 없음 (`go test ./cmd/factory`) | `cli-connect`, `cli-devices`, `cli-agents`, `cli-abort`, `cli-signals`, `cli-exit-codes` |
+| `cmd/factory` (CLI: connect, device, agent, ask, log, abort, 신호, 종료 코드, 연결 파일) | 없음 (`go test ./cmd/factory`) | `cli-connect`, `cli-devices`, `cli-agents`, `cli-ask`, `cli-log`, `cli-abort`, `cli-signals`, `cli-exit-codes` |
 | `cmd/factory` audit (`audit.go`, `resolveAgent`) | `TestE16AuditThroughTheCLI` (+ `go test ./cmd/factory`) | `cli-audit` |
 | `cmd/factory adapter-test` | E13 (+ `go test ./cmd/factory`) | `adapter-test` |
 | `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
