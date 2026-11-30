@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# selftest: check fv itself on one fresh run, torn down at the end; the
+# evidence stays. Exit 0 only if every check held.
+#
+#   .claude/skills/verify-factory/selftest         all checks
+#   .claude/skills/verify-factory/selftest guards  only these (guards)
+#
+# guards checks fv itself (the run directory, process records, secrets in
+# the transcript, concurrent calls, the server's ports).
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+fv="$here/fv"
+fails=0
+check() { # NAME COND...: COND is a command; its exit status is the check
+	local name=$1
+	shift
+	if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
+}
+has() { grep -q -- "$2" <<<"$1"; }
+lacks() { ! grep -q -- "$2" <<<"$1"; }
+eq() { [ "$1" = "$2" ]; }
+lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
+now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
+
+all="guards"
+want=${*:-$all}
+for w in $want; do
+	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
+done
+on() { [[ " $want " == *" $1 "* ]]; }
+# python3 holds ports and counts connections in the checks (fv itself
+# needs it only where there is no setsid or flock): without it the checks
+# would not run, so there is no selftest.
+command -v python3 >/dev/null || { echo "selftest: needs python3 (fv does not)" >&2; exit 2; }
+
+# taker ADDR SECONDS: listen on ADDR (port 0: any) for SECONDS, print
+# "listening PORT" at once and "accepted N" at the end: did anyone come?
+taker() {
+	python3 -c 'import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+h, p = sys.argv[1].rsplit(":", 1); s.bind((h, int(p))); s.listen(); s.settimeout(0.2)
+print("listening", s.getsockname()[1], flush=True); n = 0
+for _ in range(int(float(sys.argv[2]) * 5)):
+    try: s.accept()[0].close(); n += 1
+    except socket.timeout: pass
+print("accepted", n, flush=True)' "$1" "$2"
+}
+# within SECONDS CMD...: CMD, killed after SECONDS (exit 1 then); python3,
+# which selftest needs anyway, instead of timeout (not on every system).
+within() {
+	python3 -c 'import subprocess, sys
+try: sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired: sys.exit(1)' "$@"
+}
+waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+
+unset FV_DIR
+run=$("$fv" up) || exit 1 # a failed up cleans itself and prints nothing
+eval "$run"
+trap 'rc=$?; "$fv" down || rc=1; exit $rc' EXIT
+
+if on guards; then
+	echo "== guards (fv itself)"
+	d=$(mktemp -d)
+	mkdir "$d/data" && echo keep >"$d/data/mine"
+	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
+	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
+	rm -rf "$d"
+	code=$("$fv" code)
+	printf '%s' "$code" | jq -R '{code: ., name: "pretty"}' | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1
+	code2=$("$fv" code)
+	printf '%s' "$code2" | jq -Rc '{code: ., name: "query"}' | "$fv" --as none call POST '/api/v1/pair?x=1' - >/dev/null 2>&1
+	found=$(grep -cF -f <(printf '%s\n' "$code" "$code2") "$FV_DIR/evidence/transcript.md")
+	check guard-pairing-code-not-written eq "$found" 0
+	check guard-pairing-query-paired has "$("$fv" call GET /api/v1/devices 2>/dev/null)" '"name":"query"'
+	check guard-pairing-code-argv-refused bash -c '! "$1" --as none call POST /api/v1/pair "{\"code\":\"x\",\"name\":\"y\"}"' _ "$fv"
+	check guard-no-token-in-evidence bash -c '! grep -rhoE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
+	bad=0
+	for _ in $(seq 20); do
+		("$fv" call GET /api/v1/devices 2>/dev/null | jq -e .devices >/dev/null || echo bad) &
+		("$fv" call GET /api/v1/agents 2>/dev/null | jq -e .agents >/dev/null || echo bad) &
+	done >"$FV_DIR/.guard" 2>&1
+	wait
+	check guard-concurrent-calls eq "$(grep -c bad "$FV_DIR/.guard")" 0
+	rm -f "$FV_DIR/.guard"
+	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
+	before=$(snap)
+	"$fv" doctor >/dev/null
+	check guard-doctor-writes-nothing eq "$(snap)" "$before"
+	rm -f "$FV_DIR/devices/.verify.auth"
+	before=$(snap)
+	check guard-doctor-no-cache-ok "$fv" doctor
+	check guard-doctor-no-cache-writes-nothing eq "$(snap)" "$before"
+	# shown, the transcript's redactor, on bodies the server does not send today
+	red=$(FV_DIR=$FV_DIR bash -c 'source <(sed -n "/^pairing() {/,/^}/p;/^shown() {/,/^}/p" "$1"); shown /api/v1/agents "$2"' _ "$fv" \
+		'{"token":"T1x","error":{"code":"bad_x","token":"T2x","Link":"L1x","message":"m"},"items":[{"code":"C1x"}]}')
+	check guard-redact-everywhere bash -c '! grep -qE "T1x|T2x|L1x|C1x" <<<"$1"' _ "$red"
+	check guard-redact-keeps-error-code has "$red" '"code":"bad_x"'
+	check guard-unknown-feature eq "$("$here/selftest" nosuch >/dev/null 2>&1; echo $?)" 2
+	# An up that fails half way (its api port taken) stops what it started,
+	# prints nothing on stdout, and leaves a directory down still takes.
+	d=$(mktemp -d)/run
+	python3 -c 'import socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
+	holder=$!
+	for _ in $(seq 50); do [ -s "$FV_DIR/.port" ] && break; sleep 0.1; done
+	rc=0
+	out=$(FV_API_PORT=$(cat "$FV_DIR/.port") "$fv" up "$d" 2>/dev/null) || rc=$?
+	kill $holder 2>/dev/null
+	wait $holder 2>/dev/null
+	check guard-up-failed-exit eq "$rc" 1
+	check guard-up-failed-no-stdout eq "$out" ""
+	check guard-up-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	check guard-up-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ] && [ -f "$1/logs/factoryd.log" ]' _ "$d"
+	check guard-up-failed-down-ok env FV_DIR="$d" "$fv" down
+	check guard-up-failed-other-refuse bash -c '! FV_DIR="$1" "$2" doctor' _ "$d" "$fv"
+	rm -rf "$(dirname "$d")" "$FV_DIR/.port"
+	# An up whose last check fails after pairing (the port check finds no
+	# listener, as when another process took the port): it cleans up at
+	# once and the port is closed. A shim stands in for the port lister:
+	# its first call (pairing) gets the real answer, later calls none.
+	lister=lsof
+	command -v ss >/dev/null && lister=ss
+	shim=$(mktemp -d)
+	printf '#!/usr/bin/env bash\nn=$(( $(cat "%s/n" 2>/dev/null || echo 0) + 1 )); echo $n >"%s/n"\n[ $n = 1 ] && exec "%s" "$@"\nexit 0\n' \
+		"$shim" "$shim" "$(command -v $lister)" >"$shim/$lister"
+	chmod +x "$shim/$lister"
+	d=$(mktemp -d)/run
+	rc=0 t0=$(now)
+	out=$(PATH="$shim:$PATH" within 90 "$fv" up "$d" 2>/dev/null) || rc=$?
+	check guard-up-ready-failed-exit eq "$rc" 1
+	check guard-up-ready-failed-at-once lt "$(awk -v a="$t0" -v b="$(now)" 'BEGIN{print b-a}')" 60
+	check guard-up-ready-failed-after-pairing grep -q "POST /api/v1/pair .*-> 201" "$d/evidence/transcript.md"
+	port=$(sed -n 's/^factoryd: api on 127\.0\.0\.1://p' "$d/logs/factoryd.log" | head -1)
+	check guard-up-ready-failed-port-closed bash -c '[ -n "$1" ] && ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null' _ "$port"
+	check guard-up-ready-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	check guard-up-ready-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ]' _ "$d"
+	rm -rf "$(dirname "$d")" "$shim"
+	# A relative run path, from a directory that is not the repo root, with
+	# a CDPATH that has the same name elsewhere: the run is made where it was
+	# asked for, the build goes into it (not into the repo root or the CDPATH
+	# one), and the printed FV_DIR works from another directory, up to down.
+	# Only what this check made is removed: the repo root is only looked at.
+	# If up failed (no output), nothing runs on this selftest's own run.
+	base=$(mktemp -d)
+	mkdir "$base/sub" "$base/elsewhere"
+	root=$(git -C "$here" rev-parse --show-toplevel)
+	rel=fv-rel-$$
+	while [ -e "$root/$rel" ]; do rel=$rel-x; done
+	mkdir "$base/elsewhere/$rel"
+	out=$(cd "$base/sub" && CDPATH="$base/elsewhere" "$fv" up "$rel" 2>/dev/null)
+	check guard-relative-up-ok has "$out" "export FV_DIR="
+	check guard-relative-absolute eq "$(eval "$out"; echo "$FV_DIR")" "$(cd "$base/sub" && pwd -P)/$rel"
+	check guard-relative-built-there test -x "$base/sub/$rel/bin/factoryd"
+	check guard-relative-not-in-repo test ! -e "$root/$rel"
+	check guard-relative-cdpath-untouched eq "$(ls -A "$base/elsewhere/$rel")" ""
+	check guard-relative-doctor-elsewhere env -u FV_DIR bash -c '[ -n "$1" ] && eval "$1" && cd / && "$2" doctor' _ "$out" "$fv"
+	check guard-relative-down-elsewhere env -u FV_DIR bash -c '[ -n "$1" ] && eval "$1" && cd / && "$2" down' _ "$out" "$fv"
+	check guard-relative-nothing-runs eq "$(ps -eo args | grep -F "$base/" | grep -v grep | grep -c .)" 0
+	rm -rf "$base"
+	# Two ups on one empty directory: one claims it and runs; the other
+	# stops before it touches anything of the winner's.
+	d=$(mktemp -d)
+	"$fv" up "$d" >"$FV_DIR/.up1" 2>/dev/null & u1=$!
+	"$fv" up "$d" >"$FV_DIR/.up2" 2>/dev/null & u2=$!
+	r1=0 r2=0
+	wait $u1 || r1=$?
+	wait $u2 || r2=$?
+	check guard-up-race-one-wins eq "$(printf '%s\n' $r1 $r2 | sort | tr '\n' ' ')" "0 1 "
+	check guard-up-race-winner-serves env FV_DIR="$d" "$fv" doctor
+	check guard-up-race-down env FV_DIR="$d" "$fv" down
+	check guard-up-race-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	rm -rf "$d" "$FV_DIR/.up1" "$FV_DIR/.up2"
+	# The python3 way of making sessions (no setsid, as on macOS): a run
+	# of its own, up to down, nothing left.
+	out=$(FV_NO_SETSID=1 "$fv" up 2>/dev/null) && (
+		eval "$out"
+		"$fv" call GET /api/v1/devices >/dev/null
+		FV_NO_SETSID=1 "$fv" server-restart TERM 0 >/dev/null
+		FV_NO_SETSID=1 "$fv" down 2>/dev/null
+		echo "left $(ps -eo args | grep -F "$FV_DIR/" | grep -v grep | grep -c .)"
+	) >"$FV_DIR/.nosetsid" 2>&1
+	check guard-no-setsid-down-leaves-nothing has "$(cat "$FV_DIR/.nosetsid")" 'left 0'
+	rm -f "$FV_DIR/.nosetsid"
+	# A run in a path with a space: up's output evals to that path, and the
+	# run works and goes down there.
+	d="$(mktemp -d)/a run"
+	out=$("$fv" up "$d" 2>/dev/null) && (
+		eval "$out"
+		[ "$FV_DIR" = "$d" ] || exit 1
+		"$fv" call GET /api/v1/devices >/dev/null || exit 1
+		"$fv" doctor >/dev/null || exit 1
+		"$fv" down 2>/dev/null
+	) >/dev/null 2>&1
+	check guard-space-path-up-to-down eq "$?" 0
+	check guard-space-path-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	rm -rf "$(dirname "$d")"
+	# curl goes straight to the checked address: no proxy from the
+	# environment or a .curlrc gets a token.
+	taker 127.0.0.1:0 3 >"$FV_DIR/.proxy" 2>&1 &
+	px=$!
+	waitfor listening "$FV_DIR/.proxy"
+	pport=$(awk '/^listening/{print $2}' "$FV_DIR/.proxy")
+	home=$(mktemp -d)
+	echo "proxy = \"http://127.0.0.1:$pport\"" >"$home/.curlrc"
+	proxied() { HOME=$home CURL_HOME=$home http_proxy=http://127.0.0.1:$pport HTTP_PROXY=http://127.0.0.1:$pport ALL_PROXY=http://127.0.0.1:$pport no_proxy= NO_PROXY= "$@"; }
+	r=0
+	proxied "$fv" call GET /api/v1/devices >/dev/null 2>&1 || r=$?
+	check guard-proxy-call-direct eq "$r" 0
+	wait $px
+	check guard-proxy-nothing-to-proxy has "$(cat "$FV_DIR/.proxy")" 'accepted 0'
+	rm -rf "$home" "$FV_DIR/.proxy"
+	# A call while the server restarts waits for it and goes to the new
+	# factoryd.
+	"$fv" server-restart TERM 2 >/dev/null 2>&1 &
+	rs=$!
+	sleep 0.5
+	t0=$(now)
+	check guard-restart-call-waits "$fv" call GET /api/v1/devices
+	check "guard-restart-call-waited" lt 1 "$(awk -v a="$t0" -v b="$(now)" 'BEGIN{print b-a}')"
+	wait $rs
+	"$fv" server-stop TERM >/dev/null
+	# With this run's factoryd down and its api port taken by another
+	# process, nothing with a token or a code goes there.
+	api=$(. "$FV_DIR/state.env" && echo "$FV_API")
+	taker "$api" 5 >"$FV_DIR/.taken" 2>&1 &
+	tk=$!
+	waitfor listening "$FV_DIR/.taken"
+	check guard-server-down-doctor-fails bash -c '! "$1" doctor' _ "$fv"
+	check guard-server-down-call-refused bash -c '! "$1" call GET /api/v1/devices' _ "$fv"
+	check guard-server-down-pair-refused bash -c '! "$1" pair late' _ "$fv"
+	wait $tk
+	check guard-server-down-nothing-sent has "$(cat "$FV_DIR/.taken")" 'accepted 0'
+	rm -f "$FV_DIR/.taken"
+	"$fv" server-restart TERM 0 >/dev/null 2>&1
+	check guard-server-back "$fv" doctor
+fi
+
+echo "evidence: $FV_DIR/evidence"
+[ "$fails" = 0 ] && echo "selftest: all checks held" || echo "selftest: $fails check(s) failed"
+[ "$fails" = 0 ]
