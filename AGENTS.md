@@ -29,3 +29,10 @@ go test -count=1 ./...
 ```
 
 사용자에게 보이는 동작(API, 스트림, 중단, 페어링, 재시작, 어댑터 규격)을 바꿨으면 [`.claude/skills/verify-factory/`](.claude/skills/verify-factory/SKILL.md) 로 진짜 프로세스를 띄워 증명한다. 어느 변경을 어느 e2e 시나리오와 여정으로 보는지는 그 `features/README.md` 의 표에 있다.
+
+## 되풀이된 실수와 그것을 막는 것
+
+| 규칙 | 막는 것 |
+|---|---|
+| 어댑터 줄을 읽는 코드는 스키마(`proto/adapter/schema/`)가 허용하는 모양을 다 받는다. 스키마가 모양을 안 정한 값(`context.tools` 의 항목 등)은 `json.RawMessage` 로 받는다 (리뷰 #42 r1, #59 r1) | `TestAdapterLineTakesWhatTheSchemaAllows` (`go test ./internal/domain`) |
+| 공개 주석(`proto/api`, `openapi.yaml`)은 코드가 보장하는 것만 말한다. 기록이 "없다"는 것에서 결론을 내리게 쓰지 않는다 (리뷰 #45 r1, #59 r1) | 판단: 리뷰 |

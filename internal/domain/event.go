@@ -132,9 +132,24 @@ type adapterLine struct {
 	Result       json.RawMessage `json:"result"`
 	IsError      bool            `json:"is_error"`
 	SystemPrompt string          `json:"system_prompt"`
-	Tools        []struct {
-		Name string `json:"name"`
-	} `json:"tools"`
+	// Tools: the schema says only "an array", so an item may be anything;
+	// toolNames reads the names it can (TestAdapterLineTakesWhatTheSchemaAllows).
+	Tools []json.RawMessage `json:"tools"`
+}
+
+// toolNames is the set of names of the tools that are objects with a
+// string "name"; other items name no tool.
+func toolNames(tools []json.RawMessage) map[string]bool {
+	m := map[string]bool{}
+	for _, raw := range tools {
+		var t struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &t) == nil && t.Name != "" {
+			m[t.Name] = true
+		}
+	}
+	return m
 }
 
 type adapterUsage struct {
