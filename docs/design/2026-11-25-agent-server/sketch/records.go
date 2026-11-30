@@ -277,7 +277,10 @@ type DeviceRevokedPayload struct {
 
 // ---- Payload of the derived record (source "derived") ------------------------------
 
-// context_change. agent and turn = where the snapshot changed.
+// context_change. agent and turn = where the snapshot changed. Compared
+// with the previous "context" of the same conversation (session); it comes
+// right after that record, at the same time. A conversation's first
+// "context" gets none (2026-11-30-agent-update-cli 3-4).
 type ContextChange struct {
 	SystemPromptChanged bool     `json:"system_prompt_changed"`
 	ToolsAdded          []string `json:"tools_added,omitempty"`

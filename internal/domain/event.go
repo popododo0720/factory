@@ -90,7 +90,13 @@ const (
 	adapterStepEnd   = "step_end"
 	adapterNote      = "note"
 	adapterTurnEnd   = "turn_end"
+	adapterContext   = "context"
 )
+
+// IsContext reports whether e is an adapter "context" record: a full
+// snapshot of what the next step runs with, which the store compares with
+// the conversation's one before (DiffContext).
+func IsContext(e Event) bool { return e.Source == SourceAdapter && e.Type == adapterContext }
 
 // TurnEnd reads an adapter turn_end record for OnTurnEnd. ok is false for
 // any other record. A turn_end whose payload does not read gives outcome "",

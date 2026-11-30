@@ -67,3 +67,19 @@ func TestTurnEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestIsContext(t *testing.T) {
+	for _, c := range []struct {
+		e    Event
+		want bool
+	}{
+		{Event{Source: SourceAdapter, Type: "context"}, true},
+		{Event{Source: SourceAdapter, Type: "step_start"}, false},
+		{Event{Source: SourceServer, Type: "context"}, false},
+		{Event{Source: SourceDerived, Type: "context"}, false},
+	} {
+		if e, want := c.e, c.want; IsContext(e) != want {
+			t.Errorf("%s %s: want %v", e.Source, e.Type, want)
+		}
+	}
+}

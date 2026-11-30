@@ -349,6 +349,9 @@ const (
 	RecordTurnAbort     = "turn_abort"
 )
 
+// RecordContextChange is the one record type with source "derived".
+const RecordContextChange = "context_change"
+
 // TurnInputPayload is the payload of turn_input, written when a turn is
 // made. The record's agent and turn are the turn's. The model and the
 // instructions the turn ran with are not here: they are read when the turn
@@ -397,6 +400,29 @@ type AgentChangedPayload struct {
 type Change struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+// ContextChangePayload is the payload of context_change, the one record with
+// source "derived": the server computed it from two adapter "context"
+// records, and it is as true as they are.
+//
+// It follows, as the next record, the adapter "context" record that differs
+// from the one before it in the same conversation (session), and carries
+// that record's agent, turn and time. A conversation's first "context" has
+// nothing before it and gets none. A "context" equal to the one before gets
+// none.
+//
+// It says what the harness reported, not why. A change of the agent's
+// settings is agent_changed (source "server"); when the harness applied it,
+// a context_change follows in the next turn of each conversation. An
+// agent_changed with no context_change after it means the harness did not
+// take the change.
+type ContextChangePayload struct {
+	SystemPromptChanged bool     `json:"system_prompt_changed"`
+	ToolsAdded          []string `json:"tools_added,omitempty"`   // names, sorted
+	ToolsRemoved        []string `json:"tools_removed,omitempty"` // names, sorted
+	ModelFrom           string   `json:"model_from,omitempty"`    // both absent when the model is the same
+	ModelTo             string   `json:"model_to,omitempty"`
 }
 
 // SpawnRefusedPayload is the payload of spawn_refused: a request the creation
