@@ -1,0 +1,130 @@
+---
+name: verify-factory
+description: Drive a real factory stack (factoryd serve, factoryd pair and pod-run, factory-runner with the fake adapter) over its HTTP API the way a person does, and capture evidence. Use it to prove a change to factoryd, the API, the gateway, the control loop, the runner, or the adapter protocol works end to end (ask, stream, Follow, abort, pairing, revoke, restarts), or to reproduce an e2e (E1–E14) failure by hand. Local only; needs go, curl, jq, bash.
+---
+
+# factory 검증 (verify-factory)
+
+진짜 프로세스를 띄워 사람이 쓰는 길로 증명한다: 운영자가 `factoryd pair` 로 코드를 받고, 기기가 `POST /api/v1/pair` 로 토큰을 받고, 그 토큰으로 에이전트를 만들고 메시지를 보내고 스트림을 읽는다. 파드는 단계 2 라서 `factoryd pod-run` 으로 손으로 띄우고, 그 설정으로 `factory-runner -- fakeadapter` 를 돌린다. 가짜 어댑터는 어댑터 규격(`proto/adapter/SPEC.md`) 경계 뒤의 진짜 하네스를 대신한다. 그 밖은 흉내 내지 않는다.
+
+도구는 이 디렉터리의 `fv` 하나다. 레포 안 어디서든 `.claude/skills/verify-factory/fv` 로 부른다. 아래에서는 `fv=.claude/skills/verify-factory/fv` 로 줄여 쓴다.
+
+자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E14 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다. 무엇이 어느 시나리오로 증명되는지는 [features/README.md](features/README.md) 의 표가 원본이다.
+
+## Launch
+
+```
+fv=.claude/skills/verify-factory/fv
+eval "$($fv up)"            # 또는: eval "$($fv up /tmp/my-run)"
+```
+
+- 이 checkout 에서 `factoryd`·`factory-runner`·`fakeadapter`·`factory` 를 `$FV_DIR/bin` 에 빌드한다.
+- 빈 데이터 디렉터리에서 `factoryd serve` 를 띄운다. 포트는 factoryd 가 `127.0.0.1:0` 으로 고르고, stderr 의 `factoryd: api on …`·`factoryd: runner port on …` 줄에서 읽는다. 그래서 여러 run 을 동시에 띄워도 안 부딪친다. 포트를 정하려면 `FV_API_PORT=… FV_RUNNER_PORT=…`.
+- 준비 = 쓸 수 있음: 기기 `verify` 를 페어링하고 그 토큰으로 `GET /api/v1/devices` 가 200 이어야 `up` 이 끝난다. 끝나면 stderr 에 `fv: up: api …, runner port …, rev …, device verify`, stdout 에 `export FV_DIR=…`.
+- DB 마이그레이션은 `store.Open` 이 한다. 시드 데이터는 없다: 에이전트는 각 여정이 `fv spawn` 으로 만든다.
+- 이후 모든 명령은 `$FV_DIR` 의 run 에 붙는다. 다른 셸에서 이어가려면 `export FV_DIR=…` 만 하면 된다.
+
+## Doctor
+
+```
+$fv doctor
+```
+
+읽기만 한다. 이상하면 먼저 이걸 돈다. 보는 것: 우리가 띄운 factoryd 가 살아 있는지(`$FV_DIR/pids/factoryd` 의 pid), api·runner 포트, 빌드한 커밋과 지금 checkout 이 같은지(다르면 `down` 후 `up`), 기기 `verify` 토큰이 통하는지, 러너마다 running 인지 exit 코드. 하나라도 틀리면 exit 1.
+
+`$FV_DIR` 가 없는 run, 남이 띄운 factoryd 에는 붙지 마라. `fv` 는 자기가 띄운 pid 만 안다.
+
+## Drive
+
+명령마다 사람이 하는 일 하나다. 앞에 `--as NAME` (그 기기 토큰) 이나 `--as pod:AGENT` (그 에이전트의 파드 토큰), `--runner-port` (api 포트 대신 runner 포트로) 를 붙일 수 있다. 기본은 `--as verify`. HTTP 상태는 stderr 에 `HTTP 201` 처럼, 본문은 stdout 에 나온다. 2xx 가 아니면 exit 1.
+
+| 사람이 하는 일 | 명령 | 끝 상태 |
+|---|---|---|
+| 기기 페어링 | `$fv pair phone` | 기기 id `dv_…` 출력, `$FV_DIR/devices/phone.token` |
+| 코드만 받기 | `$fv code` | `XXXX-XXXX` (아직 안 씀) |
+| 에이전트 만들기 | `ag=$($fv spawn lead)` | `ag_…` (harness pi, standing, on_demand) |
+| 파드 띄우기 | `$fv runner $ag [-step-wait 2s] [-break MODE]` | 새 pod run `pr_…` 출력, 러너가 백그라운드로 돎. 뒤 인자는 fakeadapter 플래그 |
+| 메시지 보내기 | `t=$($fv ask $ag "hi" [--key K] [--new] \| jq -r .id)` | 201 새 턴, 같은 key 다시면 200 같은 턴 |
+| 턴 스트림 | `$fv stream $t [LAST_ID]` | 기록 한 줄씩 (`id type source seq 상태 turn`). 서버가 닫아야 exit 0 |
+| 턴 중간까지 | `$fv stream-until $t step_start [초]` | 그 type 의 기록이 보일 때까지 |
+| 끝날 때까지 | `$fv wait $t [초]` | `{"type":"done","outcome":…}` |
+| 턴 보기 | `$fv turn $t` | 턴 JSON |
+| 중단 | `$fv abort $t` | 200, 그 순간의 턴 (Running 이면 아직 running) |
+| Follow 열기 | `$fv --as phone follow ph turn_input,turn_state [LAST_ID]` | 백그라운드로 열림 |
+| Follow 보기 / 닫기 | `$fv follow-show ph` / `$fv follow-stop ph` | 받은 기록, `(open)` 또는 `(closed: curl exit N)` |
+| 기기 해지 | `$fv revoke phone` | 204 |
+| 아무 호출 | `$fv call GET /api/v1/agents` | 본문 |
+| 서버 죽였다 살리기 | `$fv server-restart [KILL\|TERM] [내려 둘 초]` | 같은 포트로 다시 뜸 |
+| 서버 멈추기 | `$fv server-stop [TERM\|KILL]` | 걸린 초 |
+| 러너 죽이기 / 다시 | `$fv runner-kill $ag` / `$fv runner-again $ag [--spool DIR]` | `running` 또는 `exited N` |
+| blob 확인 | `$fv blob $t` | 턴 기록이 가리키는 sha256 마다 서버가 가졌는지, 해시 맞는지 |
+| 어댑터 규격 | `$fv adapter-test [-- FAKEADAPTER 플래그]` | `PASS …` 또는 `N violation(s)` |
+| 로그 | `$fv log` / `$fv log runner-$ag` | factoryd / 러너 로그 |
+
+여정 하나 (E1 + E10, 2분 안):
+
+```
+eval "$($fv up)"
+ag=$($fv spawn lead)
+$fv runner $ag -step-wait 1s
+t=$($fv ask $ag "code word is plum" --key k1 | jq -r .id)
+$fv stream $t                     # turn_input, turn_state queued/running, context, step…, turn_end, turn_state done/completed
+$fv runner $ag -step-wait 5s      # 새 pod run, 느린 어댑터
+t=$($fv ask $ag hi | jq -r .id)
+$fv stream-until $t step_start
+$fv abort $t | jq -c .state       # {"type":"running",…}
+$fv wait $t                       # outcome aborted, 5초 스텝을 안 기다림
+$fv down
+```
+
+## Evidence
+
+- 위치: `$FV_DIR/evidence/` 와 `$FV_DIR/logs/`. `down` 뒤에도 남는다. 기본 `$FV_DIR` 는 `${TMPDIR:-/tmp}/factory-verify-XXXXXX`.
+- `evidence/transcript.md`: 명령마다 한 줄. 누가(`as`) 무엇을 불렀고 상태와 본문이 무엇이었는지. 토큰과 페어링 코드는 `(redacted)`.
+- `evidence/streams/*.sse`: 스트림과 Follow 의 날 SSE 그대로. `stream` 은 부를 때마다 새 파일(`TURN.1.sse`, `TURN.2.sse` …).
+- `logs/factoryd.log`, `logs/runner-AGENT.log`: 프로세스의 stdout·stderr.
+
+증명 기준:
+
+- 사람의 길로만: 기기 토큰으로 공개 API, 운영자 명령(`factoryd pair`, `pod-run`). DB 를 직접 읽거나 쓰지 않는다. 테스트 전용 길은 없다.
+- 행동과 결과를 둘 다: 보낸 요청(transcript)과 그 뒤 상태(턴 JSON, 스트림 기록)를 같이 낸다. "200 이 왔다" 만으로는 증명이 아니다. 두 번째 보기로 확인한다: 중단은 `abort` 의 답이 아니라 `wait` 의 outcome 과 스트림의 `turn_end` 로.
+- 부수 효과도: 대화가 이어졌는지는 다음 턴의 `final_text` 로(가짜 어댑터는 세션이 본 입력을 다 나열한다), blob 은 `fv blob` 으로 서버 디스크에, 러너 종료는 exit 코드로.
+- 흉내는 어댑터 하나뿐이다. 그건 규격 경계라 괜찮다. 진짜 pi 하네스(`harness/pi`, Node)는 이 스킬이 안 돈다.
+- 보고에는 run 디렉터리, 지도의 feature id(예: `turns-abort`), 쓴 명령, 증거 파일 경로를 적는다. 못 돈 길은 못 돈 이유와 함께 적고, 다른 길로 돈 것을 그 길로 돈 것처럼 적지 않는다.
+
+## Cleanup
+
+```
+$fv down
+```
+
+이 run 이 띄운 것(`$FV_DIR/pids/` 의 세션: factoryd, 러너와 그 어댑터, Follow curl)만 멈춘다. 이름으로 죽이지 않는다. 세션의 모든 프로세스에 SIGTERM 을 보내고 다 끝날 때까지 기다리며, 15초 안에 안 끝나면 SIGKILL 하고 그렇게 말한다. 그리고 `bin/ data/ pods/ devices/ pids/` 와 설정을 지운다(토큰도 같이). `evidence/ logs/ state.env` 는 남는다. 실패한 시도 뒤에도 `down` 을 돌려 포트와 프로세스를 남기지 않는다. 증거가 필요 없으면 그때 `rm -rf "$FV_DIR"`.
+
+## Helpers
+
+- `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다(73개). 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0.
+
+```
+.claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 30초
+.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort restarts adapter
+```
+
+지도나 `fv` 를 고쳤으면 `selftest` 를 돌려 지도가 아직 참인지 본다. 코드를 고쳤으면 그 기능의 이름으로 돌린다. `selftest` 의 확인은 지도 문장과 하나씩 맞는다: 지도를 고치면 같은 PR 에서 `selftest` 도 고친다.
+
+## Gotchas
+
+- 필요한 것: `go` (go.mod 의 버전), `curl`, `jq`, bash. `setsid` 가 없으면(macOS) `nohup` 으로 띄우고, 멈출 때 프로세스 그룹 대신 pid 하나만 신호를 받는다: 어댑터가 남으면 `fv log runner-AGENT` 의 pid 로 직접 정리.
+- 특정 CI 환경을 가정하지 않는다. self-hosted runner(VM)에서도 로컬에서도 같다. 데이터와 포트는 모두 `$FV_DIR` 와 `127.0.0.1:0` 이라 상주하는 작업 폴더나 캐시와 안 섞인다. Go 빌드 캐시만 공유한다.
+- `fv runner` 는 부를 때마다 새 pod run 을 만들고(`factoryd pod-run` 은 옛 run 을 "replaced" 로 끝냄) 그 에이전트의 옛 러너를 죽인다. 같은 run 으로 다시 띄우는 건 `runner-again`.
+- `server-restart` 는 같은 포트로 다시 띄운다. 그 사이 다른 프로세스가 포트를 가져가면 `bind` 실패로 멈춘다. e2e(E6)는 소켓을 쥐고 넘겨서 이 경쟁이 없다. 손으로 하는 재현에서만 생기는 일이다.
+- `server-stop TERM` 은 열린 스트림을 서버가 끊어서 Follow 의 curl 이 exit 18 로 끝난다. 정상이다.
+- Follow 는 "지금부터" 다. 보낼 것보다 먼저 열어라(`follow` 는 연 뒤 0.3초 기다린다). 지난 것을 보려면 `LAST_ID`.
+- 같은 에이전트의 턴은 하나씩 돈다. 앞 턴이 느린 어댑터로 돌고 있으면 다음 턴은 queued 로 기다린다.
+- 가짜 어댑터 턴은 기본 0.1초 정도라 중간에 멈추려면 `-step-wait` 를 길게.
+- 페어링 코드는 10분, 한 번만.
+- `--as pod:AGENT` 는 그 에이전트를 `fv runner` 로 띄운 뒤에만 된다(토큰이 `pods/AGENT/env` 에 있음).
+
+## 지도 고치기
+
+지도(`features/`)는 이 레포의 검증 원본이다. 사용자 길이 바뀌면(새 API, 새 명령, 바뀐 상태) 같은 PR 에서 그 feature 파일과 README 의 표를 고친다. 지도가 코드와 맞는지 주기적으로 보려면 `$pstack-maintain-verification-skill`.

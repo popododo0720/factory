@@ -1,0 +1,527 @@
+#!/usr/bin/env bash
+# fv: drive a real factory stack (factoryd serve, factoryd pair/pod-run,
+# factory-runner with the fake adapter) the way a person does: over the
+# HTTP API with a device token. See SKILL.md next to this file.
+#
+# Every command but `up` works on the run in $FV_DIR. A run is one
+# directory: bin/ (binaries built from this checkout), data/ (database,
+# blobs), pods/ (one per agent: spool, sessions, blobs, runner settings),
+# devices/ (device tokens), pids/, logs/, evidence/. `down` removes all of
+# it except logs/ and evidence/.
+set -euo pipefail
+
+me=$(basename "$0")
+die() { echo "$me: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---- the run -------------------------------------------------------------
+
+need_run() {
+	[ -n "${FV_DIR:-}" ] || die "FV_DIR is not set (run: eval \"\$($me up)\")"
+	[ -f "$FV_DIR/state.env" ] || die "$FV_DIR is not a run of $me (no state.env)"
+	# shellcheck disable=SC1091
+	. "$FV_DIR/state.env"
+}
+
+note() { # one line into the transcript
+	mkdir -p "$FV_DIR/evidence"
+	printf '%s\n' "$*" >>"$FV_DIR/evidence/transcript.md"
+}
+
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# launch NAME LOG CMD...: start CMD in its own session (setsid where there
+# is one), detached from this shell. The wrapper writes its pid to
+# pids/NAME first and the exit code to pids/NAME.exit when CMD ends.
+launch() {
+	local name=$1 log=$2
+	shift 2
+	mkdir -p "$FV_DIR/pids"
+	rm -f "$FV_DIR/pids/$name" "$FV_DIR/pids/$name.exit"
+	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
+	if have setsid; then
+		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 &
+	else
+		FV_PIDF="$FV_DIR/pids/$name" nohup sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 &
+	fi
+	for _ in $(seq 50); do [ -s "$FV_DIR/pids/$name" ] && return 0; sleep 0.1; done
+	die "$name did not start"
+}
+
+alive() { # NAME: is what we launched as NAME still running?
+	local f="$FV_DIR/pids/$1"
+	[ -s "$f" ] && [ ! -e "$f.exit" ] && kill -0 "$(cat "$f")" 2>/dev/null
+}
+
+# members PID: the pids of the session PID leads (setsid made it a session
+# leader; the runner puts its adapter in a group of its own, but in the
+# same session). Just PID where ps cannot tell sessions.
+members() {
+	local out
+	if out=$(ps -eo pid=,sid= 2>/dev/null) && [ -n "$out" ]; then
+		awk -v s="$1" '$2==s{print $1}' <<<"$out"
+	else
+		echo "$1"
+	fi
+}
+
+signal_all() { # SIGNAL PID...
+	local sig=$1 p
+	shift
+	for p in "$@"; do kill -"$sig" "$p" 2>/dev/null || true; done
+}
+
+stop() { # NAME SIGNAL: signal every process of the session we launched as NAME, wait for all of them
+	local f="$FV_DIR/pids/$1" sig=${2:-TERM} pid
+	[ -s "$f" ] || return 0
+	pid=$(cat "$f")
+	local -a ps_=()
+	if have setsid; then
+		local p
+		for p in $(members "$pid"); do ps_+=("$p"); done
+	else
+		ps_=("$pid")
+	fi
+	[ ${#ps_[@]} -gt 0 ] || { rm -f "$f"; return 0; }
+	signal_all "$sig" "${ps_[@]}"
+	local left
+	for _ in $(seq 150); do
+		left=""
+		for p in "${ps_[@]}"; do kill -0 "$p" 2>/dev/null && left="$left $p"; done
+		[ -z "$left" ] && break
+		sleep 0.1
+	done
+	if [ -n "$left" ]; then
+		echo "$me: $1 did not stop on SIG$sig in 15s (pids$left); killing" >&2
+		# shellcheck disable=SC2086
+		signal_all KILL $left
+	fi
+	rm -f "$f"
+}
+
+# ---- factoryd serve ----------------------------------------------------------
+
+# start_server API_ADDR RUNNER_ADDR: start factoryd serve and wait until it
+# prints its runner port line (it prints it once both ports are its own).
+start_server() {
+	local log="$FV_DIR/logs/factoryd.log" before
+	before=0; [ -f "$log" ] && before=$(wc -l <"$log")
+	launch factoryd "$log" "$FV_DIR/bin/factoryd" serve --db "$FV_DIR/data/factory.db" \
+		--api-addr "$1" --runner-addr "$2" --blob-dir "$FV_DIR/data/blobs" --config "$FV_DIR/config.json"
+	for _ in $(seq 100); do
+		if tail -n +"$((before + 1))" "$log" | grep -q '^factoryd: runner port on '; then
+			FV_API=$(tail -n +"$((before + 1))" "$log" | sed -n 's/^factoryd: api on //p' | tail -n 1)
+			FV_RUNNER=$(tail -n +"$((before + 1))" "$log" | sed -n 's/^factoryd: runner port on //p' | tail -n 1)
+			return 0
+		fi
+		alive factoryd || { tail -n +"$((before + 1))" "$log" >&2; die "factoryd exited before it served (log: $log)"; }
+		sleep 0.1
+	done
+	die "factoryd did not come up in 10s (log: $log)"
+}
+
+save_state() {
+	cat >"$FV_DIR/state.env" <<EOF
+FV_REPO='$FV_REPO'
+FV_REV='$FV_REV'
+FV_API='$FV_API'
+FV_RUNNER='$FV_RUNNER'
+EOF
+}
+
+# ---- HTTP ------------------------------------------------------------------
+
+# auth_header AS: a file holding the Authorization header of AS (a device
+# name, or pod:AGENT for that agent's pod token), for curl -H @FILE: the
+# token stays out of every command line.
+auth_header() {
+	local f tok
+	case $1 in
+	pod:*)
+		f="$FV_DIR/pods/${1#pod:}/.auth"
+		tok=$(sed -n 's/^FACTORY_TOKEN=//p' "$FV_DIR/pods/${1#pod:}/env" 2>/dev/null) || true
+		;;
+	*)
+		f="$FV_DIR/devices/.$1.auth"
+		tok=$(cat "$FV_DIR/devices/$1.token" 2>/dev/null) || true
+		;;
+	esac
+	[ -n "$tok" ] || die "no token for $1 (pair a device: $me pair NAME; a pod: $me runner AGENT)"
+	(umask 077 && printf 'Authorization: Bearer %s\n' "$tok" >"$f")
+	echo "$f"
+}
+
+# http METHOD PATH [BODY]: one call as $FV_AS on the api port ($FV_PORT
+# runner: the runner port). Prints the body; the status goes to stderr and
+# the transcript. Exit 0 for a 2xx.
+http() {
+	local method=$1 path=$2 body=${3:-} host=$FV_API out status tok
+	[ "${FV_PORT:-api}" = runner ] && host=$FV_RUNNER
+	local args=(-sS -o "$FV_DIR/.body" -w '%{http_code}' -X "$method" --max-time 15)
+	if [ "${FV_AS:-verify}" != none ]; then
+		tok=$(auth_header "${FV_AS:-verify}")
+		args+=(-H "@$tok")
+	fi
+	[ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
+	status=$(curl "${args[@]}" "http://$host$path") || status=000
+	out=$(cat "$FV_DIR/.body" 2>/dev/null || true)
+	rm -f "$FV_DIR/.body"
+	# Tokens and pairing codes stay out of the transcript.
+	note "- $(stamp) as ${FV_AS:-verify}: $method $path $(redact "${body:+$body }")-> $status $(redact "${out:0:400}")"
+	echo "HTTP $status" >&2
+	printf '%s\n' "$out"
+	[ "${status:0:1}" = 2 ]
+}
+
+redact() { printf '%s' "$1" | sed -E 's/"(token|code)":"[^"]*"/"\1":"(redacted)"/g'; }
+
+# records FILE: the records of an SSE capture, one line each.
+records() {
+	sed -n 's/^data: //p' "$1" | jq -r '"\(.id) \(.type) \(.source)\(if .seq then " seq=\(.seq)" else "" end)\(if .type=="turn_state" then " "+.payload.state.type+(if .payload.state.outcome then "/"+.payload.state.outcome else "" end) else "" end) turn=\(.turn // "-")"'
+}
+
+# sse PATH OUT SECONDS [LAST_ID]: read a stream into OUT for at most
+# SECONDS. Exit 0 if the server ended it, 28 if the time ran out.
+sse() {
+	local path=$1 out=$2 secs=$3 last=${4:-} tok
+	tok=$(auth_header "${FV_AS:-verify}")
+	local args=(-sS -N --max-time "$secs" -H "@$tok")
+	[ -z "${FV_QUIET:-}" ] || args[0]=-s
+	[ -n "$last" ] && args+=(-H "Last-Event-ID: $last")
+	local rc=0
+	curl "${args[@]}" "http://$FV_API$path" >"$out" || rc=$?
+	return $rc
+}
+
+# ---- commands --------------------------------------------------------------
+
+cmd_up() {
+	have go || die "go is not on PATH"
+	have curl || die "curl is not on PATH"
+	have jq || die "jq is not on PATH"
+	FV_REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+	FV_REV=$(git -C "$FV_REPO" rev-parse --short HEAD)
+	[ -z "$(git -C "$FV_REPO" status --porcelain -- cmd internal proto)" ] || FV_REV="$FV_REV+dirty"
+	FV_DIR=${1:-$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-XXXXXX")}
+	mkdir -p "$FV_DIR"/{bin,data,pods,devices,pids,logs,evidence}
+	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
+	(cd "$FV_REPO" &&
+		go build -o "$FV_DIR/bin/factoryd" ./cmd/factoryd &&
+		go build -o "$FV_DIR/bin/factory-runner" ./cmd/factory-runner &&
+		go build -o "$FV_DIR/bin/fakeadapter" ./proto/adapter/fakeadapter &&
+		go build -o "$FV_DIR/bin/factory" ./cmd/factory) >&2 || die "build failed"
+	cat >"$FV_DIR/config.json" <<'EOF'
+{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}
+EOF
+	start_server "127.0.0.1:${FV_API_PORT:-0}" "127.0.0.1:${FV_RUNNER_PORT:-0}"
+	save_state
+	note "# factory verification run $(stamp), rev $FV_REV"
+	note "- $(stamp) up: api $FV_API, runner port $FV_RUNNER"
+	# Usable, not only listening: pair the default device and list devices.
+	cmd_pair verify >/dev/null
+	FV_AS=verify http GET /api/v1/devices >/dev/null 2>&1 || die "paired, but GET /api/v1/devices failed"
+	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2
+	echo "export FV_DIR=$FV_DIR"
+}
+
+cmd_doctor() {
+	need_run
+	local ok=0 pid
+	if alive factoryd; then
+		pid=$(cat "$FV_DIR/pids/factoryd")
+		echo "factoryd: up, pid $pid (ours: $FV_DIR/pids/factoryd)"
+	else
+		echo "factoryd: DOWN"; ok=1
+	fi
+	echo "api $FV_API, runner port $FV_RUNNER"
+	local now
+	now=$(git -C "$FV_REPO" rev-parse --short HEAD)
+	if [ "${FV_REV%+dirty}" = "$now" ]; then echo "build: $FV_REV (checkout $now)"; else echo "build: $FV_REV, but the checkout is at $now: rebuild (down, up)"; ok=1; fi
+	if FV_AS=verify http GET /api/v1/devices >/dev/null 2>"$FV_DIR/.status"; then
+		echo "device verify: token works ($(cat "$FV_DIR/.status"))"
+	else
+		echo "device verify: $(cat "$FV_DIR/.status")"; ok=1
+	fi
+	rm -f "$FV_DIR/.status"
+	for f in "$FV_DIR"/pids/runner-*; do
+		[ -e "$f" ] || continue
+		case $f in *.exit) continue ;; esac
+		local n=${f##*/}
+		if alive "$n"; then echo "$n: running"; else echo "$n: exited $(cat "$f.exit" 2>/dev/null || echo '?')"; fi
+	done
+	return $ok
+}
+
+cmd_pair() { # NAME: a code from `factoryd pair`, then POST /api/v1/pair
+	need_run
+	local name=${1:?usage: $me pair NAME} out code paired
+	out=$("$FV_DIR/bin/factoryd" pair --db "$FV_DIR/data/factory.db") || die "factoryd pair failed"
+	code=$(printf '%s\n' "$out" | sed -n 's/^code: *//p')
+	note "- $(stamp) factoryd pair -> code ${code:0:4}… (one-time)"
+	paired=$(FV_AS=none http POST /api/v1/pair "$(jq -nc --arg c "$code" --arg n "$name" '{code:$c,name:$n}')" 2>/dev/null) || die "pair: $paired"
+	(umask 077 && printf '%s' "$(jq -r .token <<<"$paired")" >"$FV_DIR/devices/$name.token")
+	jq -r .device.id <<<"$paired" >"$FV_DIR/devices/$name.id"
+	cat "$FV_DIR/devices/$name.id"
+}
+
+cmd_code() { # print a fresh pairing code without using it (E9)
+	need_run
+	"$FV_DIR/bin/factoryd" pair --db "$FV_DIR/data/factory.db" | sed -n 's/^code: *//p'
+}
+
+cmd_spawn() { # NAME: a standing, on-demand agent of harness pi
+	need_run
+	local name=${1:?usage: $me spawn NAME} a
+	a=$(http POST /api/v1/agents "$(jq -nc --arg n "$name" '{name:$n,harness:"pi",model:"m1",instructions:"be brief",lifetime:{type:"standing",pod:"on_demand"}}')" 2>/dev/null) || die "spawn: $a"
+	jq -r .id <<<"$a"
+}
+
+start_runner() { # AGENT ADAPTER-ARGS...: start the runner with the pod's saved settings
+	local ag=$1
+	shift
+	local home="$FV_DIR/pods/$ag"
+	local l
+	( # the settings go in the environment, not on a command line (the token)
+		while IFS= read -r l; do export "${l?}"; done <"$home/env"
+		launch "runner-$ag" "$FV_DIR/logs/runner-$ag.log" "$FV_DIR/bin/factory-runner" -- "$FV_DIR/bin/fakeadapter" "$@"
+	)
+	: >"$home/adapter-args"
+	[ $# -eq 0 ] || printf '%s\n' "$@" >"$home/adapter-args"
+}
+
+cmd_runner() { # AGENT [ADAPTER-ARGS...]: a new pod run (factoryd pod-run) and its runner
+	need_run
+	local ag=${1:?usage: $me runner AGENT [fakeadapter flags]}
+	shift
+	stop "runner-$ag" KILL
+	local home="$FV_DIR/pods/$ag" out
+	mkdir -p "$home"/{spool,sessions,blobs}
+	out=$("$FV_DIR/bin/factoryd" pod-run --db "$FV_DIR/data/factory.db" --agent "$ag") || die "factoryd pod-run failed"
+	(umask 077 && {
+		echo "FACTORY_RUNNER_URL=ws://$FV_RUNNER"
+		echo "FACTORY_SPOOL_DIR=$home/spool"
+		echo "FACTORY_SESSION_DIR=$home/sessions"
+		echo "FACTORY_BLOB_DIR=$home/blobs"
+		printf '%s\n' "$out"
+	} >"$home/env")
+	note "- $(stamp) factoryd pod-run --agent $ag -> $(sed -n 's/^FACTORY_POD_RUN=//p' <<<"$out")"
+	start_runner "$ag" "$@"
+	note "- $(stamp) runner $ag started: fakeadapter $*"
+	sed -n 's/^FACTORY_POD_RUN=//p' <<<"$out"
+}
+
+cmd_runner_kill() { # AGENT: SIGKILL the agent's runner (and its adapter)
+	need_run
+	stop "runner-${1:?usage: $me runner-kill AGENT}" KILL
+	note "- $(stamp) runner $1 killed"
+}
+
+cmd_runner_again() { # AGENT [--spool DIR]: the same pod run's runner again
+	need_run
+	local ag=${1:?usage: $me runner-again AGENT [--spool DIR]}
+	shift
+	local home="$FV_DIR/pods/$ag" spool=""
+	[ "${1:-}" = --spool ] && spool=${2:?--spool DIR}
+	stop "runner-$ag" KILL
+	if [ -n "$spool" ]; then
+		mkdir -p "$spool"
+		sed -i.bak "s|^FACTORY_SPOOL_DIR=.*|FACTORY_SPOOL_DIR=$spool|" "$home/env" && rm -f "$home/env.bak"
+	fi
+	local -a args=()
+	local l
+	if [ -s "$home/adapter-args" ]; then while IFS= read -r l; do args+=("$l"); done <"$home/adapter-args"; fi
+	start_runner "$ag" ${args[@]+"${args[@]}"}
+	note "- $(stamp) runner $ag started again${spool:+ on spool $spool}"
+	sleep 2
+	if alive "runner-$ag"; then echo running; else echo "exited $(cat "$FV_DIR/pids/runner-$ag.exit")"; fi
+}
+
+cmd_ask() { # AGENT INPUT [--key K] [--new]: send a message; prints the turn
+	need_run
+	local ag=${1:?usage: $me ask AGENT INPUT [--key K] [--new]} input=${2:?INPUT} key="" new=""
+	shift 2
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--key) key=$2; shift 2 ;;
+		--new) new=1; shift ;;
+		*) die "ask: unknown $1" ;;
+		esac
+	done
+	http POST "/api/v1/agents/$ag/turns" "$(jq -nc --arg i "$input" --arg k "$key" --arg n "$new" \
+		'{input:$i} + (if $k != "" then {key:$k} else {} end) + (if $n != "" then {session:{type:"new"}} else {} end)')"
+}
+
+cmd_turn() { need_run; http GET "/api/v1/turns/${1:?usage: $me turn TURN}"; }
+
+cmd_abort() { need_run; http POST "/api/v1/turns/${1:?usage: $me abort TURN}/abort"; }
+
+cmd_wait() { # TURN [SECONDS]: until the turn is done; prints its state
+	need_run
+	local id=${1:?usage: $me wait TURN [SECONDS]} secs=${2:-30} t
+	for _ in $(seq $((secs * 5))); do
+		t=$(http GET "/api/v1/turns/$id" 2>/dev/null) || die "get turn: $t"
+		if [ "$(jq -r .state.type <<<"$t")" = done ]; then
+			note "- $(stamp) turn $id done: $(jq -c .state <<<"$t")"
+			jq -c .state <<<"$t"
+			return 0
+		fi
+		sleep 0.2
+	done
+	die "turn $id not done after ${secs}s: $(jq -c .state <<<"$t")"
+}
+
+next_capture() { # NAME: a new file under evidence/streams
+	mkdir -p "$FV_DIR/evidence/streams"
+	local n=1
+	while [ -e "$FV_DIR/evidence/streams/$1.$n.sse" ]; do n=$((n + 1)); done
+	echo "$FV_DIR/evidence/streams/$1.$n.sse"
+}
+
+cmd_stream() { # TURN [LAST_ID]: the turn's records until the server ends the stream
+	need_run
+	local id=${1:?usage: $me stream TURN [LAST_ID]} out rc=0
+	out=$(next_capture "$id")
+	sse "/api/v1/turns/$id/stream" "$out" "${FV_STREAM_MAX:-60}" "${2:-}" || rc=$?
+	records "$out"
+	note "- $(stamp) stream $id${2:+ after $2} -> $(records "$out" | wc -l | tr -d ' ') records, $([ $rc = 0 ] && echo 'closed by the server' || echo "curl exit $rc") ($out)"
+	[ $rc = 0 ] || die "stream not closed by the server (curl exit $rc)"
+}
+
+cmd_stream_until() { # TURN TYPE [SECONDS]: until the turn has a record of TYPE
+	need_run
+	local id=${1:?usage: $me stream-until TURN TYPE [SECONDS]} typ=${2:?TYPE} secs=${3:-30} out
+	out=$(next_capture "$id-until-$typ")
+	for _ in $(seq $((secs * 2))); do
+		FV_QUIET=1 sse "/api/v1/turns/$id/stream" "$out" 0.5 || true
+		if records "$out" | awk -v t="$typ" '$2==t{f=1} END{exit !f}'; then
+			records "$out"
+			note "- $(stamp) stream $id reached $typ ($out)"
+			return 0
+		fi
+	done
+	records "$out"
+	die "no $typ in turn $id after ${secs}s"
+}
+
+cmd_follow() { # NAME TYPES [LAST_ID]: open a Follow in the background as $FV_AS
+	need_run
+	local name=${1:?usage: $me follow NAME TYPES [LAST_ID]} types=${2:?TYPES} out tok
+	out=$(next_capture "follow-$name")
+	tok=$(auth_header "${FV_AS:-verify}")
+	local -a hdr=(-H "@$tok")
+	[ -n "${3:-}" ] && hdr+=(-H "Last-Event-ID: $3")
+	launch "follow-$name" "$FV_DIR/logs/follow-$name.log" curl -sS -N -o "$out" "${hdr[@]}" "http://$FV_API/api/v1/follow?types=$types"
+	ln -sf "$out" "$FV_DIR/evidence/streams/follow-$name.current"
+	note "- $(stamp) follow $name as ${FV_AS:-verify} types=$types${3:+ after $3} ($out)"
+	sleep 0.3 # open before what it should see
+}
+
+cmd_follow_show() { # NAME: what the Follow got so far, and whether it is still open
+	need_run
+	local name=${1:?usage: $me follow-show NAME}
+	records "$FV_DIR/evidence/streams/follow-$name.current"
+	if alive "follow-$name"; then echo "(open)"; else echo "(closed: curl exit $(cat "$FV_DIR/pids/follow-$name.exit" 2>/dev/null || echo '?'))"; fi
+}
+
+cmd_follow_stop() { need_run; stop "follow-${1:?usage: $me follow-stop NAME}" TERM; }
+
+cmd_revoke() { # NAME: revoke that paired device (as $FV_AS)
+	need_run
+	http DELETE "/api/v1/devices/$(cat "$FV_DIR/devices/${1:?usage: $me revoke NAME}.id")"
+}
+
+cmd_call() { need_run; http "${1:?usage: $me call METHOD PATH [BODY]}" "${2:?PATH}" "${3:-}"; }
+
+cmd_server_restart() { # [KILL|TERM] [DOWN_SECONDS]: stop factoryd, wait, start it on the same ports
+	need_run
+	local sig=${1:-KILL} down=${2:-3} t0 t1
+	t0=$(date +%s)
+	stop factoryd "$sig"
+	t1=$(date +%s)
+	note "- $(stamp) factoryd stopped with SIG$sig in $((t1 - t0))s"
+	echo "stopped with SIG$sig in $((t1 - t0))s" >&2
+	sleep "$down"
+	local api=$FV_API runner=$FV_RUNNER
+	start_server "$api" "$runner"
+	[ "$FV_API" = "$api" ] && [ "$FV_RUNNER" = "$runner" ] || die "factoryd came back on other ports: $FV_API $FV_RUNNER"
+	note "- $(stamp) factoryd started again on $FV_API, $FV_RUNNER"
+	echo "up again on $FV_API, $FV_RUNNER" >&2
+}
+
+cmd_server_stop() { # [TERM|KILL]: stop factoryd; prints how long it took
+	need_run
+	local t0 t1
+	t0=$(date +%s)
+	stop factoryd "${1:-TERM}"
+	t1=$(date +%s)
+	note "- $(stamp) factoryd stopped with SIG${1:-TERM} in $((t1 - t0))s"
+	echo "stopped in $((t1 - t0))s"
+}
+
+cmd_adapter_test() { # [FLAGS] -- [FAKEADAPTER FLAGS]: factory adapter-test on the fake adapter
+	need_run
+	local -a pre=() post=()
+	while [ $# -gt 0 ] && [ "$1" != -- ]; do pre+=("$1"); shift; done
+	[ "${1:-}" = -- ] && shift
+	post=("$@")
+	local rc=0 out
+	out=$("$FV_DIR/bin/factory" adapter-test ${pre[@]+"${pre[@]}"} -- "$FV_DIR/bin/fakeadapter" ${post[@]+"${post[@]}"} 2>&1) || rc=$?
+	printf '%s\n' "$out"
+	note "- $(stamp) factory adapter-test -- fakeadapter ${post[*]+${post[*]}} -> exit $rc: $(tail -n 1 <<<"$out")"
+	return $rc
+}
+
+cmd_blob() { # TURN: the blobs the turn's records name, and whether the server holds each, hash checked
+	need_run
+	local id=${1:?usage: $me blob TURN} out sha f got rc=0
+	out=$(next_capture "$id-blob")
+	sse "/api/v1/turns/$id/stream" "$out" "${FV_STREAM_MAX:-60}" || die "stream of $id not closed: is the turn done?"
+	for sha in $(sed -n 's/^data: //p' "$out" | jq -r '.. | objects | .blob? // empty | strings' | sort -u); do
+		f="$FV_DIR/data/blobs/${sha:0:2}/$sha"
+		if [ -f "$f" ]; then
+			if have sha256sum; then got=$(sha256sum "$f" | cut -d' ' -f1); else got=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+			if [ "$got" = "$sha" ]; then echo "$sha: held, $(wc -c <"$f" | tr -d ' ') bytes, hash ok"; else echo "$sha: held, HASH $got"; rc=1; fi
+		else
+			echo "$sha: NOT held by the server"; rc=1
+		fi
+		note "- $(stamp) blob $sha of $id: $([ -f "$f" ] && echo held || echo missing)"
+	done
+	return $rc
+}
+
+cmd_log() { # [NAME]: the log of factoryd or of runner-AGENT
+	need_run
+	cat "$FV_DIR/logs/${1:-factoryd}.log"
+}
+
+cmd_down() { # stop what this run started; keep logs/ and evidence/
+	need_run
+	for f in "$FV_DIR"/pids/*; do
+		[ -e "$f" ] || continue
+		case $f in *.exit) continue ;; esac
+		stop "${f##*/}" TERM
+	done
+	note "- $(stamp) down"
+	rm -rf "$FV_DIR/bin" "$FV_DIR/data" "$FV_DIR/pods" "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/config.json"
+	echo "$me: down; evidence kept in $FV_DIR/evidence, logs in $FV_DIR/logs" >&2
+}
+
+usage() {
+	echo "usage: $me [--as DEVICE|pod:AGENT] [--runner-port] COMMAND [ARGS] (SKILL.md lists them)" >&2
+	grep -o '^cmd_[a-z_]*' "$0" | sed 's/^cmd_/  /' | tr _ - >&2
+	exit 2
+}
+
+[ $# -gt 0 ] || usage
+# --as NAME | pod:AGENT  and  --runner-port  may come first.
+while [ $# -gt 0 ]; do
+	case $1 in
+	--as) export FV_AS=$2; shift 2 ;;
+	--runner-port) export FV_PORT=runner; shift ;;
+	*) break ;;
+	esac
+done
+c=${1//-/_}
+shift
+declare -F "cmd_$c" >/dev/null || usage
+"cmd_$c" "$@"

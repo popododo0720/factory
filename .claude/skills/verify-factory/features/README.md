@@ -1,0 +1,58 @@
+# factory 검증 지도
+
+이 디렉터리는 factory 의 사용자 동작을 증명하는 원본이다. 바꾼 곳을 아래 표에서 찾고, 그 줄의 e2e 시나리오를 돌리고, 사람 눈으로 볼 필요가 있으면 그 feature 파일의 여정을 `fv` 로 돈다.
+
+## 무엇을 바꾸면 무엇으로 증명하나
+
+e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고른다. 표의 feature id 는 아래 파일의 `Sub-features` id 다.
+
+| 바꾼 곳 | e2e 시나리오 | fv 여정 (feature id) |
+|---|---|---|
+| `internal/api/devices.go`, 페어링 (`cmd/factoryd` 의 `pair`) | E9, E7, E8 | `pair-code`, `pair-once`, `device-revoke`, `pod-token` |
+| `internal/api/turns.go` 보내기·key | E1, E2, E4 | `turns-send`, `turns-key`, `turns-session` |
+| `internal/api/turns.go` 중단 (`Service.Abort`) | E10, E11 | `abort-running`, `abort-queued` |
+| `internal/api/streams.go` 턴 스트림·Follow·Last-Event-ID | E1, E3, E5, E7 | `turns-stream`, `turns-resume`, `follow-turn`, `follow-resume`, `device-revoke` |
+| `internal/api/http.go` 라우트·인증 (`domain/authz.go`) | E8, E7 + 해당 기능 | `pod-token`, `device-revoke` |
+| `internal/gateway/gateway.go` 러너 연결·hello·저장·교체·`CheckLine` | E1, E6, E12, E13, E14 | `turns-stream`, `server-restart`, `runner-restart`, `adapter-bad-line`, `runner-other-spool` |
+| `internal/gateway/blobs.go`, `internal/blobfile` | 없음 (e2e 는 blob 을 안 봄) | `turns-blob` |
+| `internal/control/control.go` 루프 (Tell run/stop, 기한) | E2, E10, E11, E12 | `turns-session`, `abort-running`, `abort-queued`, `runner-restart` |
+| `internal/runner/*` (spool, link, 어댑터 프로세스, blob 올리기) | E6, E11, E12, E13, E14 | `server-restart`, `runner-restart`, `runner-other-spool`, `adapter-bad-line`, `turns-blob` |
+| `internal/store/*` | E1–E14 전부 (저장 없이 되는 시나리오 없음) | 바뀐 테이블을 쓰는 feature |
+| `cmd/factoryd` serve (`fd:N`, 종료, `--config`, `--blob-dir`) | E6 (재시작·SIGTERM) + 전부 (띄우기) | `server-restart`, `server-sigterm` |
+| `cmd/factoryd` pod-run | E8, E12, E14 + 전부 | `runner-replace` |
+| `cmd/factory-runner` (환경, exit 코드) | E12, E14 | `runner-restart`, `runner-other-spool` |
+| `proto/adapter` 규격·적합성 검사, `fakeadapter` | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |
+| `cmd/factory` (CLI) | 없음 (`go test ./cmd/factory`) | `adapter-test` |
+| `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
+
+- 표에 없는 곳(`internal/domain` 만의 계산, `towire`, `jsonin`)은 단위 테스트가 원본이다. 사용자에게 보이는 동작이 바뀌었으면 위 줄 중 그 동작의 줄을 따른다.
+- 이 지도에 없는 사용자 길: 진짜 pi 하네스(`harness/pi`, Node, `test/offline.sh`), k8s 위의 파드(아직 없음), `-race`. 이 스킬로는 증명되지 않는다고 적어라.
+
+## 기본 전제
+
+- `eval "$(.claude/skills/verify-factory/fv up)"` 로 이 checkout 에서 빌드해 띄운 run 하나. 빈 DB, 기기 `verify` 페어링됨.
+- `fv=.claude/skills/verify-factory/fv`, `$fv doctor` 가 exit 0.
+- 에이전트는 여정마다 `ag=$($fv spawn NAME)` 로 새로. 다른 여정이 쓰던 에이전트는 큐에 턴이 남았을 수 있다.
+- 이 run 이 띄우지 않은 factoryd 에는 붙지 않는다.
+
+## 몰기 규칙
+
+- 명령은 글자 그대로. 턴 id 는 `jq -r .id` 로 받는다.
+- 상태 단정은 두 번째 보기로: 끝난 턴은 `fv wait` 의 outcome 과 `fv stream` 의 `turn_end`·`turn_state done` 둘 다.
+- 시간 단정(중단이 스텝을 안 기다림 등)은 `-step-wait` 를 길게 줘서 차이를 크게 만든 뒤 잰다.
+- 망가뜨린 것(서버, 러너)은 여정 끝에 원래대로 띄워 두거나 `down` 한다.
+
+## 증명과 건너뜀 보고
+
+- 증거: `$FV_DIR/evidence/transcript.md`, `$FV_DIR/evidence/streams/*.sse`, `$FV_DIR/logs/*.log`. `down` 뒤에도 남는다.
+- 보고마다 feature id, 쓴 진입점(API 호출, 운영자 명령), run 디렉터리를 적는다.
+- 못 간 길은 시도한 명령과 못 맞춘 전제를 적는다. 다른 길로 돈 것을 그 길로 돈 것처럼 적지 않는다.
+
+## Features
+
+- [페어링과 기기](pairing-devices.md): 코드 받기, 한 번만 쓰기, 해지, 파드 토큰의 한계.
+- [메시지와 턴 스트림](turns-ask.md): 보내기, 스트림, 대화 잇기, key, Last-Event-ID 로 잇기, blob.
+- [Follow](follow.md): 다른 기기에서 보기, 잇기, 해지 알림.
+- [턴 중단](turns-abort.md): 도는 턴, 러너가 받기 전 턴.
+- [재시작](restarts.md): 서버 죽였다 살리기, SIGTERM, 러너 재시작, 다른 스풀, 새 pod run.
+- [어댑터 규격](adapter-protocol.md): `factory adapter-test`, 규격을 깬 어댑터.
