@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/popododo0720/factory/internal/api"
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/store"
 	"github.com/popododo0720/factory/proto/adapter"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -36,10 +39,10 @@ func (r *runner) sendRaw(seq int64, ev string) {
 }
 
 // recordsOf reads GET /api/v1/records?types=typ, every page, through a
-// real API on f's store, and gives each record as the JSON it was sent as.
-func recordsOf(t *testing.T, f *fixture, typ string) []json.RawMessage {
+// real API on st, and gives each record as the JSON it was sent as.
+func recordsOf(t *testing.T, st *store.Store, typ string) []json.RawMessage {
 	t.Helper()
-	svc := api.New(f.st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}}, nil, nil)
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}}, nil, nil)
 	hs := httptest.NewServer(api.NewHandler(svc, ""))
 	t.Cleanup(hs.Close)
 	pr, err := svc.NewLocalPairing(context.Background())
@@ -86,7 +89,7 @@ func TestTheLargestRecordFitsMaxRecordBytes(t *testing.T) {
 		if r.ack() != int64(i+1) {
 			t.Fatal("not acked")
 		}
-		recs := recordsOf(t, f, "tool_end")
+		recs := recordsOf(t, f.st, "tool_end")
 		if len(recs) != i+1 {
 			t.Fatalf("%d tool_end", len(recs))
 		}
@@ -129,7 +132,7 @@ func TestTheLargestContextChange(t *testing.T) {
 	if r.ack() != 1 || r.ack() != 2 {
 		t.Fatal("not acked")
 	}
-	recs := recordsOf(t, f, wire.RecordContextChange)
+	recs := recordsOf(t, f.st, wire.RecordContextChange)
 	if len(recs) != 1 {
 		t.Fatalf("%d context_change", len(recs))
 	}
@@ -142,6 +145,56 @@ func TestTheLargestContextChange(t *testing.T) {
 	} else {
 		t.Logf("a context_change of %d bytes: %d and %d names listed, %d and %d counted", n,
 			len(c.Payload.ToolsAdded), len(c.Payload.ToolsRemoved), c.Payload.ToolsAddedOmitted, c.Payload.ToolsRemovedOmitted)
+	}
+}
+
+// Review #66 r1: a context_change stored before the bound, by an earlier
+// factoryd (every tool name of two snapshots, written with HTML escaping:
+// 37,748,807 bytes for two lists of 3 MiB of "<"), is sent bounded, within
+// 300 KiB and without HTML escaping, and the record after it is read too. Records are append-only, so
+// the bound is applied on the way out (towire.Record).
+func TestAContextChangeStoredBeforeTheBound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "factory.db")
+	st, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	seed(t, st)
+	names := func(c string) []string {
+		var ns []string
+		for i := range 3 {
+			ns = append(ns, fmt.Sprintf("%d", i)+strings.Repeat(c, 1<<20))
+		}
+		return ns
+	}
+	old, _ := json.Marshal(wire.ContextChangePayload{ToolsAdded: append(names("<"), "<x>"), ToolsRemoved: names(">"),
+		ModelFrom: strings.Repeat("a", 1000), ModelTo: "m2"}) // as factoryd wrote it before: json.Marshal
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, r := range []struct{ typ, payload string }{{wire.RecordContextChange, string(old)}, {"note_after", `{"a":"<"}`}} {
+		src := "derived"
+		if r.typ != wire.RecordContextChange {
+			src = "server"
+		}
+		if _, err := db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('ag_1', 'tu_1', ?, 1, ?, ?)`, src, r.typ, []byte(r.payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recs := recordsOf(t, st, wire.RecordContextChange+",note_after")
+	if len(recs) != 2 || !strings.Contains(string(recs[1]), `"note_after"`) {
+		t.Fatalf("%d records", len(recs))
+	}
+	var c struct{ Payload wire.ContextChangePayload }
+	if err := json.Unmarshal(recs[0], &c); err != nil || len(recs[0]) > 300<<10 ||
+		c.Payload.ToolsAddedOmitted+len(c.Payload.ToolsAdded) != 4 || !strings.Contains(string(recs[0]), `"<x>"`) || c.Payload.ToolsRemovedOmitted+len(c.Payload.ToolsRemoved) != 3 ||
+		!c.Payload.ModelOmitted || c.Payload.ModelFrom != "" {
+		t.Errorf("stored %d bytes, sent %d: %+v %v", len(old), len(recs[0]), c.Payload.ToolsAddedOmitted, err)
+	} else {
+		t.Logf("stored %d bytes, sent %d", len(old), len(recs[0]))
 	}
 }
 

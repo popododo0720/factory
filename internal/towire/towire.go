@@ -82,10 +82,35 @@ func ContextChange(c domain.ContextChange) wire.ContextChangePayload {
 		ToolsAddedOmitted: c.ToolsAddedOmitted, ToolsRemovedOmitted: c.ToolsRemovedOmitted, ModelOmitted: c.ModelOmitted}
 }
 
-// Record is a stored record as Stream and Follow send it.
+// Record is a stored record as Stream, Follow and GET /records send it.
 func Record(e domain.Event) wire.Record {
+	p := e.Payload
+	if e.Source == domain.SourceDerived && e.Type == domain.DerivedContextChange {
+		p = boundedContextChange(p)
+	}
 	return wire.Record{ID: e.ID, Agent: string(e.Agent), Turn: string(e.Turn), Source: string(e.Source), PodRun: string(e.PodRun),
-		Seq: e.Seq, At: e.At.UTC(), Type: e.Type, Payload: e.Payload}
+		Seq: e.Seq, At: e.At.UTC(), Type: e.Type, Payload: p}
+}
+
+// boundedContextChange is a stored context_change payload as it is sent:
+// bounded (domain.Bound) and written by JSON. One stored before there was a
+// bound (or with HTML escaping) may hold every tool name of two snapshots,
+// over api.MaxRecordBytes; records are append-only, so it is bounded here,
+// on the way out, and the two "context" records keep all of it. A bounded
+// one comes out the same. A payload that does not decode is sent as
+// stored.
+func boundedContextChange(p json.RawMessage) json.RawMessage {
+	var w wire.ContextChangePayload
+	if json.Unmarshal(p, &w) != nil {
+		return p
+	}
+	c := domain.Bound(domain.ContextChange{SystemPromptChanged: w.SystemPromptChanged, ToolsAdded: w.ToolsAdded, ToolsRemoved: w.ToolsRemoved,
+		ModelFrom: w.ModelFrom, ModelTo: w.ModelTo, ToolsAddedOmitted: w.ToolsAddedOmitted, ToolsRemovedOmitted: w.ToolsRemovedOmitted, ModelOmitted: w.ModelOmitted})
+	b, err := JSON(ContextChange(c))
+	if err != nil {
+		return p
+	}
+	return b
 }
 
 // JSON is json.Marshal without the escaping for HTML: "<", ">" and "&" are

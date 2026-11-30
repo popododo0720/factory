@@ -232,17 +232,29 @@ func DiffContext(prev, next json.RawMessage) *ContextChange {
 	}
 	sort.Strings(added)
 	sort.Strings(removed)
-	c := ContextChange{SystemPromptChanged: a.SystemPrompt != b.SystemPrompt}
-	c.ToolsAdded, c.ToolsAddedOmitted = listed(added)
-	c.ToolsRemoved, c.ToolsRemovedOmitted = listed(removed)
-	switch {
-	case a.Model == b.Model:
-	case len(a.Model) > maxModelName || len(b.Model) > maxModelName:
-		c.ModelOmitted = true
-	default:
+	c := ContextChange{SystemPromptChanged: a.SystemPrompt != b.SystemPrompt, ToolsAdded: added, ToolsRemoved: removed}
+	if a.Model != b.Model {
 		c.ModelFrom, c.ModelTo = a.Model, b.Model
 	}
+	c = Bound(c)
 	return &c
+}
+
+// Bound leaves out of c what a context_change does not carry: of each
+// sorted list, the names past maxListedNames (counted), and model names over
+// maxModelName (ModelOmitted). Bound of a bounded c is c. DiffContext gives
+// bounded ones; a record stored before there was a bound is bounded by the
+// store's migration 8.
+func Bound(c ContextChange) ContextChange {
+	var omitted int
+	c.ToolsAdded, omitted = listed(c.ToolsAdded)
+	c.ToolsAddedOmitted += omitted
+	c.ToolsRemoved, omitted = listed(c.ToolsRemoved)
+	c.ToolsRemovedOmitted += omitted
+	if len(c.ModelFrom) > maxModelName || len(c.ModelTo) > maxModelName {
+		c.ModelFrom, c.ModelTo, c.ModelOmitted = "", "", true
+	}
+	return c
 }
 
 // Timeline is the per-turn time split, computed from Event.At (the runner's
