@@ -57,6 +57,7 @@ type Store interface {
 		decide func(domain.World) (domain.SpawnDecision, json.RawMessage, error)) (domain.SpawnDecision, error)
 	Agents(ctx context.Context) ([]domain.Agent, error)
 	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
+	AgentSet(ctx context.Context, root domain.AgentID, below bool) (store.AgentSet, error)
 	UpdateAgent(ctx context.Context, now time.Time, id domain.AgentID,
 		change func(a domain.Agent) (model, instructions string, agentChanged json.RawMessage, err error)) (domain.Agent, error)
 	StartPodRun(ctx context.Context, agent domain.AgentID, run domain.PodRunID, tokenHash []byte, now time.Time, payload json.RawMessage) error

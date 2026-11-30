@@ -1,6 +1,6 @@
 ---
 name: verify-factory
-description: Drive a real factory stack (factoryd serve, factoryd pair and pod-run, factory-runner with the fake adapter) over its HTTP API the way a person does, and capture evidence. Use it to prove a change to factoryd, the API, the gateway, the control loop, the runner, or the adapter protocol works end to end (ask, stream, Follow, abort, changing an agent, pairing, revoke, restarts), or to reproduce an e2e (E1–E17) failure by hand. Local only; needs go, curl, jq, bash.
+description: Drive a real factory stack (factoryd serve, factoryd pair and pod-run, factory-runner with the fake adapter) over its HTTP API the way a person does, and capture evidence. Use it to prove a change to factoryd, the API, the gateway, the control loop, the runner, or the adapter protocol works end to end (ask, stream, Follow, reading records back, abort, changing an agent, pairing, revoke, restarts), or to reproduce an e2e (E1–E18) failure by hand. Local only; needs go, curl, jq, bash.
 ---
 
 # factory 검증 (verify-factory)
@@ -9,7 +9,7 @@ description: Drive a real factory stack (factoryd serve, factoryd pair and pod-r
 
 도구는 이 디렉터리의 `fv` 하나다. 레포 안 어디서든 `.claude/skills/verify-factory/fv` 로 부른다. 아래에서는 `fv=.claude/skills/verify-factory/fv` 로 줄여 쓴다.
 
-자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E17 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다. 무엇이 어느 시나리오로 증명되는지는 [features/README.md](features/README.md) 의 표가 원본이다.
+자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E18 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다. 무엇이 어느 시나리오로 증명되는지는 [features/README.md](features/README.md) 의 표가 원본이다.
 
 ## Launch
 

@@ -1,0 +1,159 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+
+	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/store"
+	"github.com/popododo0720/factory/internal/towire"
+	wire "github.com/popododo0720/factory/proto/api"
+)
+
+// GET /api/v1/records: reading records back, with an end (proto/api
+// RecordPage). No index serves a read by agent or by type: each page looks
+// at a bounded span of ids, so a page may be empty and still not the end.
+
+const (
+	defaultRecordLimit = 100
+	maxRecordLimit     = 500
+)
+
+// AgentSet is the agent and, when below, every agent below it, for
+// RecordQuery.Agents, with the newest record id when it was read (store
+// AgentSet). Human only, for now. ErrNotFound for no such agent.
+func (s *Service) AgentSet(ctx context.Context, by domain.Principal, root domain.AgentID, below bool) (*store.AgentSet, error) {
+	if err := humanOnly(by); err != nil {
+		return nil, err
+	}
+	set, err := s.st.AgentSet(ctx, root, below)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, refuse(wire.ErrNotFound, "no such agent")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &set, nil
+}
+
+func (h *handler) records(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	// Who may comes before what: a pod token is refused whatever it asks.
+	if err := humanOnly(by); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	req, err := recordsRequestFrom(r)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	ctx, q := r.Context(), req.query
+	// last: the newest id BEFORE the read, so End never says "all" of a
+	// record committed after the read began. With an agent, the set's own:
+	// the read looks no further.
+	var last int64
+	if req.agent != "" {
+		q.Agents, err = h.svc.AgentSet(ctx, by, req.agent, req.subtree)
+		if q.Agents != nil {
+			last = q.Agents.AsOf()
+		}
+	} else {
+		last, err = h.svc.LastRecord(ctx, by)
+	}
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	evs, next, err := h.svc.Records(ctx, by, q, req.limit)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	page := wire.RecordPage{Records: make([]wire.Record, 0, len(evs)), Next: next, End: next >= last}
+	for _, e := range evs {
+		page.Records = append(page.Records, towire.Record(e))
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+// recordsRequest is the query of GET /api/v1/records, read.
+type recordsRequest struct {
+	query   RecordQuery // After and Types; Agents comes from agent and subtree
+	limit   int
+	agent   domain.AgentID // "" = any
+	subtree bool           // only with agent
+}
+
+// recordsRequestFrom reads the query of GET /api/v1/records. Each parameter
+// comes once at most; a number is in decimal as the server writes it (no
+// sign, no leading zero). Parameters it does not know are ignored.
+func recordsRequestFrom(r *http.Request) (recordsRequest, error) {
+	req := recordsRequest{limit: defaultRecordLimit}
+	vs, err := query(r)
+	if err != nil {
+		return req, err
+	}
+	if req.query.Types, err = typesFrom(vs); err != nil {
+		return req, err
+	}
+	one := func(name string) (string, bool, error) {
+		v, ok := vs[name]
+		if ok && len(v) != 1 {
+			return "", false, invalid(name + ": once")
+		}
+		if !ok {
+			return "", false, nil
+		}
+		return v[0], true, nil
+	}
+	num := func(name string, lo, hi int64) (int64, bool, error) {
+		v, ok, err := one(name)
+		if !ok || err != nil {
+			return 0, false, err
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < lo || n > hi || strconv.FormatInt(n, 10) != v {
+			return 0, false, invalid(fmt.Sprintf("%s: want a number from %d to %d", name, lo, hi))
+		}
+		return n, true, nil
+	}
+	if req.query.After, _, err = num("after", 0, math.MaxInt64); err != nil {
+		return req, err
+	}
+	limit, set, err := num("limit", 1, maxRecordLimit)
+	if err != nil {
+		return req, err
+	}
+	if set {
+		req.limit = int(limit)
+	}
+	agent, set, err := one("agent")
+	switch {
+	case err != nil:
+		return req, err
+	case set && agent == "":
+		return req, invalid("agent: an agent id")
+	}
+	req.agent = domain.AgentID(agent)
+	subtree, set, err := one("subtree")
+	switch {
+	case err != nil:
+		return req, err
+	case !set || subtree == "false":
+	case subtree != "true":
+		return req, invalid("subtree: true or false")
+	case agent == "":
+		return req, invalid("subtree: only with agent")
+	default:
+		req.subtree = true
+	}
+	return req, nil
+}

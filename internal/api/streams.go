@@ -83,21 +83,22 @@ func (s *Service) CloseStreams() { s.feed.close() }
 
 // RecordQuery asks for the records after After that the caller may see.
 type RecordQuery struct {
-	After int64
-	Turn  domain.TurnID // "" = of every agent (Follow); set = that turn's (Stream)
-	Types []string      // empty = all
+	After  int64
+	Turn   domain.TurnID   // "" = of every agent (Follow); set = that turn's (Stream)
+	Agents *store.AgentSet // nil = any; else its agents', up to its AsOf (Service.AgentSet)
+	Types  []string        // empty = all
 }
 
-// Records is one page: up to recordPage records after q.After that pass
+// Records is one page: up to limit records after q.After that pass
 // domain.CanSeeRecord, in id order, and next, where to read on. The one read
-// rule of Stream and Follow. The human only for now, who may see every
-// record, so the World it is checked against is empty; an agent's read
-// brings the tree.
-func (s *Service) Records(ctx context.Context, by domain.Principal, q RecordQuery) ([]domain.Event, int64, error) {
+// rule of Stream, Follow and GET /records. The human only for now, who may
+// see every record, so the World it is checked against is empty; an agent's
+// read brings the tree.
+func (s *Service) Records(ctx context.Context, by domain.Principal, q RecordQuery, limit int) ([]domain.Event, int64, error) {
 	if err := humanOnly(by); err != nil {
 		return nil, 0, err
 	}
-	evs, next, err := s.st.EventsAfter(ctx, q.After, store.EventFilter{Turn: q.Turn, Types: q.Types}, recordPage)
+	evs, next, err := s.st.EventsAfter(ctx, q.After, store.EventFilter{Turn: q.Turn, Agents: q.Agents, Types: q.Types}, limit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -161,12 +162,14 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 	defer context.AfterFunc(h.svc.feed.closed, cancel)()
 	q := RecordQuery{Turn: turn}
 	if turn == "" {
-		types, err := typesFrom(r)
+		vs, err := query(r)
+		if err == nil {
+			q.Types, err = typesFrom(vs)
+		}
 		if err != nil {
 			writeError(w, r, err)
 			return
 		}
-		q.Types = types
 	}
 	cur, set, err := lastEventID(r)
 	if err != nil {
@@ -230,8 +233,8 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 			}
 			_, done = t.State.(domain.Done)
 		}
-		evs, next, err := h.svc.Records(ctx, by, RecordQuery{After: cur, Turn: q.Turn, Types: q.Types}) // 3.
-		if err != nil || !authorized() {                                                                // 4. after reading
+		evs, next, err := h.svc.Records(ctx, by, RecordQuery{After: cur, Turn: q.Turn, Types: q.Types}, recordPage) // 3.
+		if err != nil || !authorized() {                                                                            // 4. after reading
 			return
 		}
 		for _, e := range evs {
@@ -320,14 +323,20 @@ func lastEventID(r *http.Request) (id int64, set bool, err error) {
 	return id, true, nil
 }
 
-// typesFrom reads ?types=a,b: absent is every type; present, a list of up
-// to maxTypes names that are not empty. A name no record has matches
-// nothing. A query that does not parse is refused, not read in part.
-func typesFrom(r *http.Request) ([]string, error) {
-	query, err := url.ParseQuery(r.URL.RawQuery)
+// query is the request's query. One that does not parse is refused, not
+// read in part.
+func query(r *http.Request) (url.Values, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return nil, invalid("query: does not parse")
 	}
+	return q, nil
+}
+
+// typesFrom reads ?types=a,b: absent is every type; present, a list of up
+// to maxTypes names that are not empty. A name no record has matches
+// nothing.
+func typesFrom(query url.Values) ([]string, error) {
 	vs, ok := query["types"]
 	if !ok {
 		return nil, nil

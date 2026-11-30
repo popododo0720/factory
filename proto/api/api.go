@@ -333,6 +333,39 @@ type Record struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
+// Reading records back, with an end, where /follow has none:
+//
+//	GET /api/v1/records?agent=ag_…&subtree=true&types=a,b&after=N&limit=N   -> RecordPage
+//
+// The human only, for now.
+//
+//	agent     absent = every record the caller may see, the ones of no agent
+//	          too (devices); set = that agent's only. 404 for an agent that
+//	          never existed.
+//	subtree   true: the agent and every agent below it; only with agent.
+//	          false is the same as absent.
+//	types     as /follow: up to 32 record types, comma separated.
+//	after     read the records with an id above it; absent = from the first.
+//	limit     1 to 500; absent = 100. A page also ends before the record
+//	          that would bring its payloads over 1 MiB; a record larger than
+//	          that is a page alone.
+//
+// Records come oldest first. With agent, a page looks at no record newer
+// than the agents it read: an agent made below during the read has its
+// records come on reading again from next.
+
+// RecordPage answers GET /api/v1/records.
+type RecordPage struct {
+	Records []Record `json:"records"` // in id order; [] for none
+	// Next is the id to pass as after for the next page. It may move on
+	// while Records is empty: a read with types or agent looks at a bounded
+	// span of ids each time.
+	Next int64 `json:"next"`
+	// End is true once every record that existed when this read began has
+	// been looked at. A reader that wants "all of it" asks again until End.
+	End bool `json:"end"`
+}
+
 // ---- Record payloads ---------------------------------------------------------------
 
 // Server record types this part writes. Their payloads follow.

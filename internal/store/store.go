@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -462,15 +463,36 @@ func contextChange(ctx context.Context, tx *sql.Tx, t domain.Turn, e domain.Even
 
 // EventFilter: the zero value lets every record through.
 type EventFilter struct {
-	Turn  domain.TurnID // "" = any
-	Types []string      // empty = all
+	Turn   domain.TurnID // "" = any
+	Agents *AgentSet     // nil = any; else its agents' records only, up to its AsOf
+	Types  []string      // empty = all
 }
+
+// AgentSet is a set of agents together with the newest record id when the
+// set was read, both in one transaction (Store.AgentSet). A read filtered by
+// it looks at no record above that id. An agent that joins the set later (a
+// child made after) has its agent_created above it, so its records come on
+// a later read, with a set read then, and are never stepped over: a cursor
+// that moved past a record the set filtered out would never see it again.
+// Only the store makes one, so no set comes without its id.
+type AgentSet struct {
+	ids  []domain.AgentID
+	asOf int64
+}
+
+// IDs are the agents of the set, a copy: the set itself does not change.
+func (a *AgentSet) IDs() []domain.AgentID { return slices.Clone(a.ids) }
+
+// AsOf is the newest record id when the set was read: a read filtered by
+// it has looked at everything there was once it gets here.
+func (a *AgentSet) AsOf() int64 { return a.asOf }
 
 // One EventsAfter reads at most this much, so that it holds the store's
 // only connection, and memory, for a bounded time: a page ends before the
 // record that would bring its payloads over pageBytes (a larger record is a
-// page alone, the next time), and a read by type, which no index serves, looks at no more than
-// scanSpan ids. Variables so tests can shorten them.
+// page alone, the next time), and a read by type or by agent, which no index
+// serves, looks at no more than scanSpan ids. Variables so tests can shorten
+// them.
 var (
 	pageBytes       = 1 << 20
 	scanSpan  int64 = 4096
@@ -493,7 +515,10 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&hi); err != nil {
 		return nil, 0, err
 	}
-	if len(f.Types) > 0 && hi-afterID > scanSpan {
+	if f.Agents != nil {
+		hi = min(hi, f.Agents.asOf)
+	}
+	if (len(f.Types) > 0 || f.Agents != nil) && hi-afterID > scanSpan {
 		hi = afterID + scanSpan
 	}
 	q, args := eventsAfter(afterID, hi, f, limit)
@@ -546,6 +571,13 @@ func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
 	if f.Turn != "" {
 		q += ` AND turn = ? AND turn <> ''` // the partial index events_turn
 		args = append(args, string(f.Turn))
+	}
+	if f.Agents != nil {
+		// One bound value however many agents a subtree holds: SQLite caps
+		// the number of bound values in one statement.
+		ids, _ := json.Marshal(f.Agents.ids)
+		q += ` AND agent IN (SELECT value FROM json_each(?))`
+		args = append(args, string(ids))
 	}
 	if len(f.Types) > 0 {
 		q += ` AND type IN (?` + strings.Repeat(`, ?`, len(f.Types)-1) + `)`
