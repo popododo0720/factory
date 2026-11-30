@@ -184,6 +184,11 @@ type AgentConfig struct {
 	Spawn        SpawnPolicy `json:"spawn"`
 }
 
+// AgentIDPrefix starts every agent id the server makes.
+// A client tells an id from a name by it (cmd/factory resolveAgent): an
+// agent whose name starts with it is named there by its id.
+const AgentIDPrefix = "ag_"
+
 // Agent answers POST /agents and GET /agents/{id}, and is each item of GET
 // /agents: the config, flat, and its times. Its state (status, children,
 // current turn) is added to this same object with turns.

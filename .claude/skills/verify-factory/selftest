@@ -708,6 +708,14 @@ if on cli; then
 	rc=$?
 	check cli-agent-unknown-1 eq "$rc" 1
 	check cli-agent-unknown-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	# An id the server does not know never reaches the agent that has it as
+	# its name (review #63 split r2).
+	must "$fv" cli laptop agent create ag_nope --harness pi --model m1 >/dev/null
+	"$fv" cli laptop agent set ag_nope --model m3 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-agent-id-only-1 eq "$rc" 1
+	check cli-agent-id-only-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	check cli-agent-id-only-untouched eq "$(agentjs ag_nope .model)" m1
 	tok=$(jq -r .token "$FV_DIR/cli/laptop.json")
 	check cli-token-saved has "$tok" .
 	check cli-token-not-in-evidence eq "$(grep -rlF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs" | wc -l | tr -d ' ')" 0

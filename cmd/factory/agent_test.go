@@ -175,13 +175,13 @@ func TestAgentCreateListSet(t *testing.T) {
 	}
 
 	// Review #63 split r1: a deleted agent's id that a live agent has as its
-	// name reaches neither: 1 and the ids, nothing written.
+	// name reaches only the deleted one, which refuses: 1, nothing written.
 	xid := m["x"].ID
 	do(t, p, exitOK, "agent", "create", xid, "--parent", "solo")
 	twin := agents(t, p)[xid]
 	for _, args := range [][]string{{"agent", "set", xid, "--model", "m7"}, {"agent", "create", "kid", "--parent", xid}} {
 		_, errs = do(t, p, exitNo, args...)
-		if !strings.Contains(errs, "is the id of a deleted agent and the name of "+twin.ID) {
+		if !strings.HasPrefix(errs, "factory: refused/") {
 			t.Errorf("%v: %q", args, errs)
 		}
 	}
@@ -424,15 +424,36 @@ func TestAgentRefs(t *testing.T) {
 	}
 }
 
-// Review #63 r2: a 404 for an id, then a list that has that id live (it
-// came between): the id still comes before an agent with that name.
-func TestAStaleNotFoundStillPutsTheIDFirst(t *testing.T) {
-	srv, _ := script(t, map[string]answer{
-		"GET /api/v1/agents":        {200, `{"agents":[` + agentJSON("ag_1", "lead", "m1", "") + `,` + agentJSON("ag_2", "ag_1", "m1", "") + `]}`},
-		"PATCH /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m2", "")},
+// Review #63 split r2: what starts with api.AgentIDPrefix is an id and
+// only an id. A 404 for it (stale or not) ends there: never the agent that
+// has it as its name, nothing written. A deleted id needs no list either:
+// with the list down, the write is still the server's refusal.
+func TestAnIDReachesOnlyItsAgent(t *testing.T) {
+	stale, writes := script(t, map[string]answer{
+		"GET /api/v1/agents":        {200, `{"agents":[` + agentJSON("ag_2", "ag_1", "m1", "") + `]}`},
+		"PATCH /api/v1/agents/ag_2": {200, agentJSON("ag_2", "ag_1", "m2", "")},
 	})
-	if code, out, errs := cli(t, connected(t, srv), "agent", "set", "ag_1", "--model", "m2"); code != exitOK || !strings.HasPrefix(out, "ag_1 lead\n") {
-		t.Errorf("exit %d, %q %q", code, out, errs)
+	p := connected(t, stale)
+	for _, args := range [][]string{
+		{"agent", "set", "ag_1", "--model", "m2"},
+		{"agent", "create", "kid", "--parent", "ag_1"},
+	} {
+		if code, _, errs := cli(t, p, args...); code != exitNo || !strings.HasPrefix(errs, "factory: not_found: ") {
+			t.Errorf("%v: exit %d, %q; want 1 not_found", args, code, errs)
+		}
+	}
+	if n := writes.Load(); n != 0 {
+		t.Errorf("%d writes for an id the server did not know", n)
+	}
+
+	deleted := strings.TrimSuffix(agentJSON("ag_1", "lead", "m1", ""), "}") + `,"deleted_at":"2026-11-30T00:00:01Z"}`
+	noList, _ := script(t, map[string]answer{
+		"GET /api/v1/agents":        {503, `{"error":{"code":"unavailable","message":"down"}}`},
+		"GET /api/v1/agents/ag_1":   {200, deleted},
+		"PATCH /api/v1/agents/ag_1": {409, `{"error":{"code":"refused","reason":"agent_deleted","message":"the agent is deleted"}}`},
+	})
+	if code, _, errs := cli(t, connected(t, noList), "agent", "set", "ag_1", "--model", "m2"); code != exitNo || !strings.HasPrefix(errs, "factory: refused/agent_deleted: ") {
+		t.Errorf("deleted id with the list down: exit %d, %q", code, errs)
 	}
 }
 
