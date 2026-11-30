@@ -240,6 +240,9 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	blobPath := filepath.Join(a.blobs, blob)
 	switch *breakMode {
 	case "blob-missing":
+	case "blob-too-big": // one byte over, sparse
+		os.WriteFile(blobPath, nil, 0o600)
+		os.Truncate(blobPath, adapter.MaxBlobBytes+1)
 	case "blob-symlink":
 		outside := filepath.Join(filepath.Dir(a.blobs), "outside-"+id+".txt")
 		os.WriteFile(outside, []byte(c.Input), 0o600)

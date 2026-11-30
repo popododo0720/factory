@@ -53,8 +53,10 @@ func TestStaleTellConverges(t *testing.T) {
 		{"replacement pending, stop first", true, "wait", false, domain.Aborted},
 		{"replacement done, stop first", false, "wait", false, domain.Aborted},
 		{"replacement done, adapter first", false, "quick", true, domain.Completed},
-		// The stop reaches the adapter, and it answers "completed": the
-		// outcome is the adapter's, not the stop's.
+		// The stop reaches an adapter that had finished its step and not
+		// yet sent its turn_end, and it answers "completed": the outcome is
+		// the adapter's, not the stop's. Every line it prints is valid; what
+		// a turn that broke the protocol ends as is not this test's (R4).
 		{"replacement done, stop first, adapter completes", false, "finish-on-abort", false, domain.Completed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

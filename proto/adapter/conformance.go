@@ -446,8 +446,8 @@ func (c *checker) runTurn(p *proc, cmd Command, abort bool) (turnResult, bool) {
 }
 
 // checkBlobs finds every blob reference (an object of exactly the keys
-// blob_file and media_type) and checks that it names a regular file directly
-// in FACTORY_BLOB_DIR. Numbers are kept as written, so any valid JSON can be
+// blob_file and media_type) and checks that it names a regular file of at
+// most MaxBlobBytes directly in FACTORY_BLOB_DIR. Numbers are kept as written, so any valid JSON can be
 // walked.
 func (c *checker) checkBlobs(turn, field string, raw json.RawMessage) {
 	if len(raw) == 0 {
@@ -484,8 +484,11 @@ func (c *checker) checkBlobs(turn, field string, raw json.RawMessage) {
 			case mt == "":
 				c.add(RuleBlobFile, "%s: %s blob %s has no media_type string", turn, field, name)
 			default:
-				if st, err := os.Lstat(filepath.Join(c.dirs[EnvBlobDir], name)); err != nil || !st.Mode().IsRegular() {
+				switch st, err := os.Lstat(filepath.Join(c.dirs[EnvBlobDir], name)); {
+				case err != nil || !st.Mode().IsRegular():
 					c.add(RuleBlobFile, "%s: %s refers to blob %s, which is not a regular file in FACTORY_BLOB_DIR", turn, field, name)
+				case st.Size() > MaxBlobBytes:
+					c.add(RuleBlobFile, "%s: %s refers to blob %s of %d bytes, more than MaxBlobBytes (%d)", turn, field, name, st.Size(), MaxBlobBytes)
 				}
 			}
 		}

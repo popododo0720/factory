@@ -3,12 +3,17 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,7 +39,13 @@ import (
 //	            S > last, or first > 0 and S < first-1  -> ErrSpoolMismatch
 //	            else spool.Acked(S); cursor = S
 //	          No hello within handshakeWait: drop the connection.
-//	send      while the spool has cursor+1: write that message, cursor++.
+//	send      while the spool has cursor+1: upload the blobs that record
+//	          lists and the spool still has, then write that message,
+//	          cursor++. An upload is PUT /blobs/<sha256> on the runner port
+//	          with the same token, within uploadWait, redirects not
+//	          followed; a 2xx deletes the spool's file, 401 -> ErrRunEnded,
+//	          anything else drops the connection (and the next one tries
+//	          again).
 //	          Otherwise wait for spool.Wait() or a delta, taking the Wait
 //	          channel before reading the spool. A delta carries the last seq
 //	          when it was made, and is written only when that is cursor and
@@ -52,6 +63,9 @@ const (
 	writeWait = 10 * time.Second
 	pingEvery = 30 * time.Second
 	pingWait  = 10 * time.Second
+	// uploadWait bounds one blob upload: the server's own bound
+	// (gateway.blobReadTimeout).
+	uploadWait = 5 * time.Minute
 )
 
 // handshakeWait bounds the upgrade, and then the hello. A var for the tests.
@@ -267,11 +281,19 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 	defer func() { l.conn.Store(0); l.sent.Store(-1) }()
 	for ctx.Err() == nil {
 		grew := l.sp.Wait()
-		msg, ok, err := l.sp.Message(cursor + 1)
+		msg, blobs, ok, err := l.sp.Message(cursor + 1)
 		if err != nil {
 			return err
 		}
 		if ok {
+			if err := l.upload(ctx, blobs); errors.Is(err, ErrRunEnded) {
+				return err
+			} else if err != nil {
+				if ctx.Err() == nil {
+					l.log.Printf("runner port: %v", err)
+				}
+				break
+			}
 			if !write(msg) {
 				break
 			}
@@ -298,6 +320,91 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 	default:
 		return nil
 	}
+}
+
+// upload puts the blobs a record lists (spool.Append wrote the names of its
+// line's references with it) on the server, so that the record finds them
+// there. A blob the spool no longer has is on the server already: the link
+// deletes one only after its upload.
+func (l *link) upload(ctx context.Context, names []string) error {
+	for _, name := range names {
+		if sent, err := l.put(ctx, name); err != nil {
+			return err
+		} else if !sent {
+			continue
+		}
+		if err := l.sp.Uploaded(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// blobClient does not follow redirects: a 3xx to a PUT has not stored it,
+// and a followed one is a GET whose 2xx would pass for the upload.
+var blobClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+// put uploads blob name from the spool; sent is false when the spool does
+// not have it.
+func (l *link) put(ctx context.Context, name string) (sent bool, err error) {
+	f, err := l.sp.OpenBlob(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("spool blob %s is not a regular file", name)
+	}
+	u, err := blobURL(l.cfg.RunnerURL, name)
+	if err != nil {
+		return false, err
+	}
+	ctx, done := context.WithTimeout(ctx, uploadWait)
+	defer done()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, f)
+	if err != nil {
+		return false, err
+	}
+	req.ContentLength = fi.Size()
+	req.Header.Set("Authorization", "Bearer "+l.cfg.Token)
+	res, err := blobClient.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("blob %s: %w", name, err)
+	}
+	defer res.Body.Close()
+	why, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+	switch {
+	case res.StatusCode == http.StatusUnauthorized:
+		return false, ErrRunEnded
+	case res.StatusCode/100 != 2:
+		return false, fmt.Errorf("blob %s: %s: %s", name, res.Status, bytes.TrimSpace(why))
+	}
+	return true, nil
+}
+
+// blobURL is where blob name goes: the runner port, http for ws and https
+// for wss, at /blobs/<name>.
+func blobURL(runnerURL, name string) (string, error) {
+	u, err := url.Parse(runnerURL)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "ws":
+		u.Scheme = "http"
+	case "wss":
+		u.Scheme = "https"
+	default:
+		return "", fmt.Errorf("the runner port address %q is not ws:// or wss://", runnerURL)
+	}
+	u.Path, u.RawPath, u.RawQuery, u.Fragment = "/blobs/"+name, "", "", ""
+	return u.String(), nil
 }
 
 // live hands a delta to the connection, or drops it (SPEC §4: deltas may be

@@ -13,6 +13,9 @@
 //	FACTORY_POD_RUN     the pod run the token belongs to
 //	FACTORY_SPOOL_DIR   the runner's own directory for records awaiting
 //	                    their ack; best one that ends with the pod (emptyDir)
+//	FACTORY_BLOB_DIR    where the adapter writes the files it refers to
+//	                    (an absolute path); the runner keeps a copy of each in
+//	                    the spool until it is uploaded
 //
 // Exit status: 0 after SIGTERM or SIGINT; 1 an error (a spool it cannot
 // open, lock or write, or a SpoolDir not its own); 2 bad settings, or a
@@ -26,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/popododo0720/factory/internal/runner"
@@ -49,10 +53,12 @@ func main() {
 		Token:     os.Getenv(adapter.EnvToken),
 		PodRun:    os.Getenv(envPodRun),
 		SpoolDir:  os.Getenv(envSpoolDir),
+		BlobDir:   os.Getenv(adapter.EnvBlobDir),
 		Adapter:   args[1:],
 	}
 	for _, v := range []struct{ name, value string }{
 		{envRunnerURL, cfg.RunnerURL}, {adapter.EnvToken, cfg.Token}, {envPodRun, cfg.PodRun}, {envSpoolDir, cfg.SpoolDir},
+		{adapter.EnvBlobDir, cfg.BlobDir},
 	} {
 		if v.value == "" {
 			fmt.Fprintf(os.Stderr, "factory-runner: %s is not set\n", v.name)
@@ -61,6 +67,10 @@ func main() {
 	}
 	if !adapter.ValidID(cfg.PodRun) {
 		fmt.Fprintf(os.Stderr, "factory-runner: %s is not an id\n", envPodRun)
+		os.Exit(2)
+	}
+	if !filepath.IsAbs(cfg.BlobDir) {
+		fmt.Fprintf(os.Stderr, "factory-runner: %s is not an absolute path\n", adapter.EnvBlobDir)
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)

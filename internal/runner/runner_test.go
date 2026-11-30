@@ -639,7 +639,6 @@ func TestReferenceAdapter(t *testing.T) {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	t.Setenv(adapter.EnvSessionDir, t.TempDir())
-	t.Setenv(adapter.EnvBlobDir, t.TempDir())
 	srv := newFakeServer(t)
 	p := newPod(t, srv.url())
 	p.adapter = []string{bin}
