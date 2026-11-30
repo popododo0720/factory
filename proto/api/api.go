@@ -368,7 +368,10 @@ const MaxRecordBytes = 33 << 20
 //	          the newest. Not together with after (400 invalid). Same limit,
 //	          same 1 MiB, same bounded span of ids as after. Records added
 //	          later have higher ids and do not come this way: /follow has
-//	          them.
+//	          them, or a new read from before=0. A server older than
+//	          before ignores it: a client reading down stops on a page
+//	          whose ids do not go down below its before, whose next is not
+//	          from 1 to below its before, or whose end is not next == 1.
 //	limit     1 to 500; absent = 100. A page also ends before the record
 //	          that would bring its payloads over 1 MiB; a record larger than
 //	          that is a page alone.

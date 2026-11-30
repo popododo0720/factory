@@ -34,6 +34,7 @@ Preconditions:
 ## Gotchas
 
 - 빈 쪽은 끝이 아니다. `end` 만 본다.
-- `end` 는 그 읽기가 시작될 때 있던 기록까지다. 그 뒤에 온 것은 `next` 부터 다시 읽으면 나온다 (`TestRecordsCommittedWhileReading`, `go test ./internal/api`).
-- 읽는 중에 아래에 새로 생긴 에이전트의 기록은 그 읽기에 안 나오고, `next` 부터 다시 읽으면 나온다. 페이지는 에이전트 목록을 읽은 순간의 최신 id 까지만 본다 (`TestRecordsChildMadeWhileReading`, `TestAgentSet`). 사람 손으로 그 틈을 맞출 수 없다.
+- `end` 는 그 읽기가 시작될 때 있던 기록까지다. `after` 로 읽을 때, 그 뒤에 온 것은 `next` 부터 다시 읽으면 나온다 (`TestRecordsCommittedWhileReading`, `go test ./internal/api`). `before` 로 내려 읽을 때는 `next` 를 이어 써도 새 기록이 안 나온다: Follow 나 새 `before=0` 읽기로 읽는다.
+- `before` 를 모르는 옛 서버는 그것을 무시하고 오래된 것부터 준다 (id 1, `next` 1, `end` false 를 되풀이). 내려 읽는 쪽은 쪽마다 id 가 줄고, `next` 가 1 이상이고, `end` 가 `next` 1 과 맞는지 보고 어긋나면 멈춘다.
+- 읽는 중에 아래에 새로 생긴 에이전트의 기록은 그 읽기에 안 나오고, `after` 로는 `next` 부터 다시 읽으면 나온다. 페이지는 에이전트 목록을 읽은 순간의 최신 id 까지만 본다 (`TestRecordsChildMadeWhileReading`, `TestAgentSet`). 사람 손으로 그 틈을 맞출 수 없다.
 - 지워진 에이전트의 하위 트리는 아직 길이 없다 (삭제 API 가 없음).

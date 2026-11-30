@@ -427,7 +427,11 @@ paths:
         Newest first: before=0, then before = the last page's next, until
         end is true (next is then 1). The same limit, 1 MiB and span of ids
         as after; a page may be empty with end false. Records added since
-        have higher ids and do not come this way: /follow has them.
+        have higher ids and do not come this way: /follow has them, or a
+        new read from before=0. A server older than before ignores it and
+        reads oldest first, so a client reading down checks every page:
+        ids going down and below its before, next at least 1 and below its
+        before, and end exactly when next is 1. Otherwise it stops.
       parameters:
         - name: agent
           in: query
