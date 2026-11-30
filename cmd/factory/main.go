@@ -93,6 +93,7 @@ func init() {
 			short: "create an agent (a child names both --harness and --model or neither)", needsConn: true, run: agentCreate},
 		{name: "agent ls", short: "the live agents, as a tree", needsConn: true, run: agentList},
 		{name: "agent set", args: "<agent> [--model M] [--instructions T|@file]", short: "change an agent's model or instructions, from its next turn", needsConn: true, run: agentSet},
+		{name: "audit", args: "[<agent>] [--subtree] [--types a,b] [--after N]", short: "the records, from the first to the end, of the agent (and below it) or all", needsConn: true, run: audit},
 		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)", run: adapterTest},
 	}
 }

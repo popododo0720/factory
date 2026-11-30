@@ -63,4 +63,8 @@ func want(pos []string, n int) error {
 }
 
 // printJSON writes v as the API sends it, on one line.
-func printJSON(w io.Writer, v any) error { return json.NewEncoder(w).Encode(v) }
+func printJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false) // as the API writes it: a payload's "<" stays "<"
+	return enc.Encode(v)
+}

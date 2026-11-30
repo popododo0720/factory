@@ -28,6 +28,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `cmd/factory-runner` (환경, exit 코드) | E12, E14 | `runner-restart`, `runner-other-spool` |
 | `proto/adapter` 규격·적합성 검사, `fakeadapter`, 러너의 줄 거르기 | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |
 | `cmd/factory` (CLI: connect, device, 종료 코드, 연결 파일) | 없음 (`go test ./cmd/factory`) | `cli-connect`, `cli-devices`, `cli-exit-codes` |
+| `cmd/factory` audit (`audit.go`, `resolveAgent`) | `TestE16AuditThroughTheCLI` (+ `go test ./cmd/factory`) | `cli-audit` |
 | `cmd/factory adapter-test` | E13 (+ `go test ./cmd/factory`) | `adapter-test` |
 | `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
 
@@ -63,5 +64,5 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 - [기록 읽기](records.md): 끝까지 한 쪽씩, 에이전트·하위·종류로 거르기, 빈 쪽.
 - [에이전트 바꾸기](agent-change.md): 모델·지시문 PATCH, 같은 값, 다음 턴, 도는 턴, `context_change`, 거절.
 - [재시작](restarts.md): 서버 죽였다 살리기, SIGTERM, 러너 재시작, 다른 스풀, 새 pod run.
-- [factory CLI](cli.md): connect, device pair·ls·revoke, 종료 코드.
+- [factory CLI](cli.md): connect, device pair·ls·revoke, audit, 종료 코드.
 - [어댑터 규격](adapter-protocol.md): `factory adapter-test`, 규격을 깬 어댑터.
