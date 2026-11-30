@@ -21,8 +21,13 @@ before(async () => {
 	});
 	port = await new Promise((ok) => llm.stdout!.once("data", (d) => ok(String(d).trim())));
 });
-after(() => {
-	llm.kill();
+after(async () => {
+	// Wait for fake-llm to exit before removing the directory it was given.
+	if (llm.exitCode === null && llm.signalCode === null) {
+		const closed = new Promise((ok) => llm.once("close", ok));
+		llm.kill();
+		await closed;
+	}
 	rmSync(tmp, { recursive: true, force: true });
 });
 
