@@ -229,7 +229,7 @@ func (s *Service) Pair(ctx context.Context, code, deviceName string) (domain.Dev
 			by := towire.Principal(domain.UserPrincipal(issuedBy))
 			p.By = &by
 		}
-		return json.Marshal(p)
+		return towire.JSON(p)
 	})
 	if errors.Is(err, store.ErrCodeInvalid) {
 		return domain.Device{}, "", s.wrongCode()
@@ -265,7 +265,7 @@ func (s *Service) RevokeDevice(ctx context.Context, by domain.Principal, id doma
 	if _, err := human(by); err != nil {
 		return err
 	}
-	payload, err := json.Marshal(wire.DeviceRevokedPayload{Device: string(id), By: towire.Principal(by)})
+	payload, err := towire.JSON(wire.DeviceRevokedPayload{Device: string(id), By: towire.Principal(by)})
 	if err != nil {
 		return err
 	}

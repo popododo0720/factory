@@ -54,7 +54,7 @@ func (s *Service) Send(ctx context.Context, by domain.Principal, to domain.Agent
 			}
 			return nil, refuse(wire.ErrForbidden, "this caller may not send to the agent")
 		}
-		return json.Marshal(towire.TurnInput(t))
+		return towire.JSON(towire.TurnInput(t))
 	})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -87,7 +87,7 @@ func (s *Service) Abort(ctx context.Context, by domain.Principal, id domain.Turn
 	if err := humanOnly(by); err != nil {
 		return domain.Turn{}, err
 	}
-	payload, err := json.Marshal(wire.TurnAbortPayload{By: towire.Principal(by), Reason: "requested"})
+	payload, err := towire.JSON(wire.TurnAbortPayload{By: towire.Principal(by), Reason: "requested"})
 	if err != nil {
 		return domain.Turn{}, err
 	}

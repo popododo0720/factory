@@ -55,10 +55,10 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 		switch d := domain.DecideSpawn(by, req, w).(type) {
 		case domain.SpawnAllowed:
 			d.Resolved.ID, d.Resolved.CreatedAt = id, now
-			p, err := json.Marshal(wire.AgentCreatedPayload{By: towire.Principal(by), Agent: wireAgentConfig(d.Resolved)})
+			p, err := towire.JSON(wire.AgentCreatedPayload{By: towire.Principal(by), Agent: wireAgentConfig(d.Resolved)})
 			return d, p, err
 		case domain.SpawnRefused:
-			p, err := json.Marshal(wire.SpawnRefusedPayload{By: towire.Principal(by), Request: wireSpawnRequest(req), Why: string(d.Why), Detail: d.Detail})
+			p, err := towire.JSON(wire.SpawnRefusedPayload{By: towire.Principal(by), Request: wireSpawnRequest(req), Why: string(d.Why), Detail: d.Detail})
 			return d, p, err
 		default:
 			return d, nil, nil // the store refuses it: approvals do not exist yet
@@ -137,7 +137,7 @@ func (s *Service) UpdateAgent(ctx context.Context, by domain.Principal, id domai
 		if c.Model == nil && c.Instructions == nil {
 			return model, instructions, nil, nil
 		}
-		payload, err := json.Marshal(c)
+		payload, err := towire.JSON(c)
 		return model, instructions, payload, err
 	})
 	if errors.Is(err, store.ErrNotFound) {

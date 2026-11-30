@@ -333,6 +333,19 @@ type Record struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
+// MaxRecordBytes is the most one Record takes, as JSON, in an answer of this
+// API. An answer of GET /records is one record, or several that together are
+// far below this, so a reader that takes MaxRecordBytes + 1 MiB per answer
+// reads every page.
+//
+// It is a promise of the server, not something a client works out. The
+// largest record is an adapter line (proto/adapter MaxLineBytes) of U+2028,
+// which JSON writes as six bytes for three; the server's JSON does not
+// escape for HTML, and a context_change carries a bounded summary. The
+// gateway's TestTheLargestRecordFitsMaxRecordBytes holds the server to it.
+// The value may go down in a later version, never up.
+const MaxRecordBytes = 33 << 20
+
 // Reading records back, with an end, where /follow has none:
 //
 //	GET /api/v1/records?agent=ag_…&subtree=true&types=a,b&after=N&limit=N   -> RecordPage
@@ -454,12 +467,24 @@ type Change struct {
 // change or not at all; a tool whose description or parameters change under
 // the same name shows as none; and a conversation's first turn has nothing
 // to compare with.
+//
+// It is a line to read, not a copy: the server lists tool names up to a
+// size it chooses and counts the rest (tools_added_omitted,
+// tools_removed_omitted), and leaves out model names it finds too long
+// (model_omitted). Whether anything changed is decided on the whole
+// difference, so a record may list nothing and only count. Where an
+// omitted field is present, the line is partial; the two "context" records
+// have all of it.
 type ContextChangePayload struct {
 	SystemPromptChanged bool     `json:"system_prompt_changed"`
 	ToolsAdded          []string `json:"tools_added,omitempty"`   // names, sorted
 	ToolsRemoved        []string `json:"tools_removed,omitempty"` // names, sorted
 	ModelFrom           string   `json:"model_from,omitempty"`    // both absent when the model is the same
 	ModelTo             string   `json:"model_to,omitempty"`
+	// What this record leaves out; the two "context" records have all of it.
+	ToolsAddedOmitted   int  `json:"tools_added_omitted,omitempty"`   // added names not in tools_added
+	ToolsRemovedOmitted int  `json:"tools_removed_omitted,omitempty"` // removed names not in tools_removed
+	ModelOmitted        bool `json:"model_omitted,omitempty"`         // the model changed; its names are too long to repeat here
 }
 
 // SpawnRefusedPayload is the payload of spawn_refused: a request the creation

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -305,7 +306,7 @@ func insertAgent(ctx context.Context, tx *sql.Tx, a domain.Agent) error {
 	if !storable(a.CreatedAt) || a.DeletedAt != nil {
 		return errors.New("store: a new agent needs a creation time and no deletion")
 	}
-	refs, err := json.Marshal(append([]string{}, a.Grants.SecretRefs...))
+	refs, err := towire.JSON(append([]string{}, a.Grants.SecretRefs...))
 	if err != nil {
 		return err
 	}
@@ -542,7 +543,7 @@ func (s *Store) startPodRun(ctx context.Context, agent domain.AgentID, run domai
 		return "", ErrRunLive
 	default:
 		old = domain.PodRunID(live)
-		stopped, err := json.Marshal(wire.PodStoppedPayload{PodRun: live, Reason: replace})
+		stopped, err := towire.JSON(wire.PodStoppedPayload{PodRun: live, Reason: replace})
 		if err != nil {
 			return "", err
 		}

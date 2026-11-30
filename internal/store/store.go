@@ -11,7 +11,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -388,7 +387,7 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 		}
 		if running == nil || e.Turn != running.ID { // never storable: the run ends
 			why := fmt.Sprintf("the runner sent a record of turn %q, which is not running", e.Turn)
-			payload, err := json.Marshal(wire.PodStoppedPayload{PodRun: string(run), Reason: podStoppedTurnMismatch})
+			payload, err := towire.JSON(wire.PodStoppedPayload{PodRun: string(run), Reason: podStoppedTurnMismatch})
 			if err != nil {
 				return 0, err
 			}
@@ -448,7 +447,7 @@ func contextChange(ctx context.Context, tx *sql.Tx, t domain.Turn, e domain.Even
 		return err
 	}
 	if c := domain.DiffContext(prev, e.Payload); c != nil {
-		payload, err := json.Marshal(towire.ContextChange(*c))
+		payload, err := towire.JSON(towire.ContextChange(*c))
 		if err != nil {
 			return err
 		}
@@ -575,7 +574,7 @@ func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
 	if f.Agents != nil {
 		// One bound value however many agents a subtree holds: SQLite caps
 		// the number of bound values in one statement.
-		ids, _ := json.Marshal(f.Agents.ids)
+		ids, _ := towire.JSON(f.Agents.ids)
 		q += ` AND agent IN (SELECT value FROM json_each(?))`
 		args = append(args, string(ids))
 	}

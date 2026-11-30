@@ -29,6 +29,7 @@ import (
 
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/runnerwire"
+	"github.com/popododo0720/factory/internal/towire"
 	"github.com/popododo0720/factory/proto/adapter"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -395,7 +396,7 @@ func (g *Gateway) handle(ctx context.Context, c *websocket.Conn, pod Pod, typ we
 // as "not now": the runner sends the same message again, and it is tried
 // again. A Tell after the end is not written: tells checks the token.
 func (g *Gateway) never(ctx context.Context, c *websocket.Conn, pod Pod, why error) {
-	payload, _ := json.Marshal(wire.PodStoppedPayload{PodRun: string(pod.Run), Reason: ReasonBadMessage})
+	payload, _ := towire.JSON(wire.PodStoppedPayload{PodRun: string(pod.Run), Reason: ReasonBadMessage})
 	if err := g.st.EndPodRun(ctx, pod.Run, g.now(), payload); err != nil {
 		c.Close(websocket.StatusInternalError, "refused, and the pod run could not be ended; dial again")
 		return
@@ -404,7 +405,7 @@ func (g *Gateway) never(ctx context.Context, c *websocket.Conn, pod Pod, why err
 }
 
 func (g *Gateway) write(ctx context.Context, c *websocket.Conn, m runnerwire.ToRunner) bool {
-	ack, _ := json.Marshal(m)
+	ack, _ := towire.JSON(m)
 	wctx, done := context.WithTimeout(ctx, g.writeTimeout)
 	defer done()
 	return c.Write(wctx, websocket.MessageText, ack) == nil
@@ -557,13 +558,11 @@ func record(pod Pod, m runnerwire.FromRunner) (e domain.Event, live bool, err er
 	}
 	delete(obj, "type")
 	delete(obj, "turn_id")
-	var payload bytes.Buffer
-	enc := json.NewEncoder(&payload)
-	enc.SetEscapeHTML(false) // keep "<" as sent, not as \u003c
-	if err := enc.Encode(obj); err != nil {
+	payload, err := towire.JSON(obj) // keep "<" as sent, not as \u003c
+	if err != nil {
 		return bad("payload: %v", err)
 	}
-	return domain.Event{Seq: m.Seq, Turn: domain.TurnID(turn), At: m.At, Type: typ, Payload: bytes.TrimSuffix(payload.Bytes(), []byte("\n"))}, false, nil
+	return domain.Event{Seq: m.Seq, Turn: domain.TurnID(turn), At: m.At, Type: typ, Payload: payload}, false, nil
 }
 
 // reason fits an error into a close frame, which holds 123 bytes of UTF-8;

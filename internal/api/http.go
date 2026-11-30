@@ -366,8 +366,13 @@ func noStore(w http.ResponseWriter) { w.Header().Set("Cache-Control", "no-store"
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	// The JSON is not escaped for HTML (towire.JSON): no browser may sniff
+	// it as HTML instead.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false) // towire.JSON: "<" as it is
+	enc.Encode(v)
 }
 
 // statusOf is the HTTP status of each error code.
