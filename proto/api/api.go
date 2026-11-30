@@ -228,6 +228,9 @@ type AgentList struct {
 	// After is the after this page was read from, as asked ("" for the
 	// first page): a reader takes a page only for the cursor it sent.
 	After string `json:"after"`
+	// Name is the name filter this page was read with, as asked ("" for
+	// none): an empty page has no agent to tell it by.
+	Name string `json:"name"`
 	// Next is the after of the next page: the last agent's id, or the
 	// after asked when the page is empty ("" for none).
 	Next string `json:"next"`

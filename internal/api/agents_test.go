@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -605,7 +606,8 @@ func TestAgentListPagesOverHTTP(t *testing.T) {
 				q += "&after=" + after
 			}
 			l, size := page("?" + q)
-			if size > 1<<20 || pages > 200 || (!l.End && len(l.Agents) == 0) || l.After != after {
+			vs, _ := url.ParseQuery(query)
+			if size > 1<<20 || pages > 200 || (!l.End && len(l.Agents) == 0) || l.After != after || l.Name != vs.Get("name") {
 				t.Fatalf("%s: page %d of %d bytes, %d agents, after %q, end %v", q, pages, size, len(l.Agents), l.After, l.End)
 			}
 			for _, a := range l.Agents {

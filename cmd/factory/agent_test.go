@@ -57,15 +57,16 @@ func agents(t *testing.T, p *testProc) map[string]wire.Agent {
 	return m
 }
 
-// lastPage is an AgentList that is the last page, of these agents (JSON).
-func lastPage(agents ...string) string {
+// lastPage is an AgentList that is the last page read with name ("" =
+// any), of these agents (JSON).
+func lastPage(name string, agents ...string) string {
 	next := ""
 	if len(agents) > 0 {
 		var a wire.Agent
 		json.Unmarshal([]byte(agents[len(agents)-1]), &a)
 		next = a.ID
 	}
-	return fmt.Sprintf(`{"agents":[%s],"after":"","next":%q,"end":true}`, strings.Join(agents, ","), next)
+	return fmt.Sprintf(`{"agents":[%s],"after":"","name":%q,"next":%q,"end":true}`, strings.Join(agents, ","), name, next)
 }
 
 // E3 (rationale §9, cli.md §1): create, then ls shows the tree; set
@@ -349,7 +350,7 @@ func TestAgentRefs(t *testing.T) {
 	other := agentJSON("ag_real", "real", "m1", "")
 	srv, writes := script(t, map[string]answer{
 		"GET /api/v1/agents/ag_none": {200, other},
-		"GET /api/v1/agents":         {200, lastPage()},
+		"GET /api/v1/agents":         {200, lastPage("")},
 	})
 	p := connected(t, srv)
 	for _, args := range [][]string{
@@ -403,7 +404,7 @@ func TestAgentRefs(t *testing.T) {
 // with the list down, the write is still the server's refusal.
 func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 	stale, writes := script(t, map[string]answer{
-		"GET /api/v1/agents":        {200, lastPage(agentJSON("ag_2", "ag_1", "m1", ""))},
+		"GET /api/v1/agents":        {200, lastPage("", agentJSON("ag_2", "ag_1", "m1", ""))},
 		"PATCH /api/v1/agents/ag_2": {200, agentJSON("ag_2", "ag_1", "m2", "")},
 	})
 	p := connected(t, stale)
@@ -431,7 +432,8 @@ func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 		strings.Replace(agentJSON("ag_9", "x", "m1", ""), `"id":"ag_9",`, `"id":"ag_9","parent":"lead",`, 1),
 	} {
 		bad, badWrites := script(t, map[string]answer{
-			"GET /api/v1/agents":         {200, lastPage(l)},
+			"GET /api/v1/agents":         {200, lastPage("", l)},
+			"GET /api/v1/agents?name=x":  {200, lastPage("x", l)},
 			"PATCH /api/v1/agents/lead2": {200, agentJSON("lead2", "x", "m2", "")},
 			"PATCH /api/v1/agents/ag_9":  {200, agentJSON("ag_9", "x", "m2", "")},
 		})
@@ -462,7 +464,7 @@ func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 func TestDotNames(t *testing.T) {
 	for _, name := range []string{".", ".."} {
 		srv, _ := script(t, map[string]answer{
-			"GET /api/v1/agents":        {200, lastPage(agentJSON("ag_d", name, "m1", ""))},
+			"GET /api/v1/agents":        {200, lastPage(name, agentJSON("ag_d", name, "m1", ""))},
 			"PATCH /api/v1/agents/ag_d": {200, agentJSON("ag_d", name, "m2", "")},
 		})
 		if code, _, errs := cli(t, connected(t, srv), "agent", "set", name, "--model", "m2"); code != exitOK {
@@ -599,9 +601,10 @@ func TestCreateChecksWhatTheServerFillsIn(t *testing.T) {
 // name only. A server that repeats a page ends with 4, not a loop.
 func TestAgentPagesMustMatch(t *testing.T) {
 	a1, a2 := agentJSON("ag_1", "x", "m1", ""), agentJSON("ag_2", "y", "m1", "")
-	page := func(after, next string, end bool, as ...string) answer {
-		return answer{200, fmt.Sprintf(`{"agents":[%s],"after":%q,"next":%q,"end":%v}`, strings.Join(as, ","), after, next, end)}
+	pageOf := func(name, after, next string, end bool, as ...string) answer {
+		return answer{200, fmt.Sprintf(`{"agents":[%s],"after":%q,"name":%q,"next":%q,"end":%v}`, strings.Join(as, ","), after, name, next, end)}
 	}
+	page := func(after, next string, end bool, as ...string) answer { return pageOf("", after, next, end, as...) }
 	good, _ := script(t, map[string]answer{
 		"GET /api/v1/agents":            page("", "ag_1", false, a1),
 		"GET /api/v1/agents?after=ag_1": page("ag_1", "ag_2", true, a2),
@@ -625,6 +628,7 @@ func TestAgentPagesMustMatch(t *testing.T) {
 		"another cursor's":      {"GET /api/v1/agents": page("ag_0", "ag_1", true, a1)},
 		"no after, next, end":   {"GET /api/v1/agents": {200, `{"agents":[]}`}},
 		"the next page's after": {"GET /api/v1/agents": page("", "ag_1", false, a1), "GET /api/v1/agents?after=ag_1": page("", "ag_2", true, a2)},
+		"a name's page for all": {"GET /api/v1/agents": pageOf("x", "", "ag_1", true, a1)}, // review #71 r2
 	} {
 		srv, _ := script(t, routes)
 		for _, args := range [][]string{{"agent", "ls"}, {"agent", "ls", "--json"}} {
@@ -633,21 +637,18 @@ func TestAgentPagesMustMatch(t *testing.T) {
 			}
 		}
 	}
-	twin2 := agentJSON("ag_2", "twin", "m1", "")
-	for name, first := range map[string]answer{
-		"a page of another name":               page("", "ag_2", true, a2),        // y, asked for x
-		"a later page passed off as the first": page("ag_1", "ag_2", true, twin2), // review #71 r1
+	for name, routes := range map[string]map[string]answer{
+		"a page of another name": {"GET /api/v1/agents?name=x": pageOf("x", "", "ag_2", true, a2)}, // y, asked for x
+		// Review #71 r1: a later page passed off as the first.
+		"a later page as the first": {"GET /api/v1/agents?name=x": pageOf("x", "ag_1", "ag_2", true, agentJSON("ag_2", "x", "m1", ""))},
+		// Review #71 r2: an empty last page read with another name.
+		"an empty page of another name": {"GET /api/v1/agents?name=x": pageOf("x", "", "ag_1", false, agentJSON("ag_1", "x", "m1", "")),
+			"GET /api/v1/agents?after=ag_1&name=x": pageOf("root-a", "ag_1", "ag_1", true)},
 	} {
-		q := "x"
-		if strings.Contains(first.body, "twin") {
-			q = "twin"
-		}
-		srv, writes := script(t, map[string]answer{
-			"GET /api/v1/agents?name=" + q:            first,
-			"GET /api/v1/agents?after=ag_1&name=twin": page("ag_1", "ag_2", true, twin2),
-			"PATCH /api/v1/agents/ag_2":               {200, agentJSON("ag_2", q, "m2", "")},
-		})
-		if code, _, errs := cli(t, connected(t, srv), "agent", "set", q, "--model", "m2"); code != exitNoAnswer || writes.Load() != 0 {
+		routes["PATCH /api/v1/agents/ag_1"] = answer{200, agentJSON("ag_1", "x", "m2", "")}
+		routes["PATCH /api/v1/agents/ag_2"] = answer{200, agentJSON("ag_2", "x", "m2", "")}
+		srv, writes := script(t, routes)
+		if code, _, errs := cli(t, connected(t, srv), "agent", "set", "x", "--model", "m2"); code != exitNoAnswer || writes.Load() != 0 {
 			t.Errorf("%s: exit %d, %d writes, %q", name, code, writes.Load(), errs)
 		}
 	}

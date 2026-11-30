@@ -64,9 +64,9 @@ func listAgents(ctx context.Context, cl *client, name string) ([]api.Agent, erro
 
 // agentPages reads GET /agents (name: only that name; "" = any) until end,
 // and gives each agent to each as its page comes. A page is the API's
-// answer only when it matches what was asked: the after sent (review #71
-// r1: a later page passed off as the first would hide a second agent of a
-// name), whole, live agents of that name, next the last one's id (the after
+// answer only when it matches what was asked: the after and the name sent,
+// empty pages too (review #71 r1, r2: a later page passed off as the first,
+// or a page of another filter, would hide a second agent of a name), whole, live agents of that name, next the last one's id (the after
 // sent when empty), more to come only after a page with agents, the agents
 // in the list's order ((created_at, id) only grows, across pages too), and
 // no id twice in the whole read (an id again with a later created_at).
@@ -89,7 +89,7 @@ func agentPages(ctx context.Context, cl *client, name string, each func(api.Agen
 			if len(l.Agents) > 0 {
 				next = l.Agents[len(l.Agents)-1].ID
 			}
-			return validAgentList(l) && l.After == after && l.Next == next && (l.End || len(l.Agents) > 0) &&
+			return validAgentList(l) && l.After == after && l.Name == name && l.Next == next && (l.End || len(l.Agents) > 0) &&
 				inOrder(last, l.Agents, name) && unseen(seen, l.Agents)
 		})
 		if err != nil {
