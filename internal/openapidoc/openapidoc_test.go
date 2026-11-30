@@ -1,30 +1,33 @@
 package openapidoc
 
 import (
-	"fmt"
+	"strings"
 	"testing"
 )
 
-// The document parses, and no key is without a value: in a flow mapping an
-// unquoted comma ends the value, so `{ description: English, for logs. }`
-// is a description "English" and a key "for logs." with none (review #68,
-// rationale 4-9). Tools that read the document read it that way.
-func TestEveryKeyHasAValue(t *testing.T) {
-	var walk func(path string, v any)
-	walk = func(path string, v any) {
-		switch x := v.(type) {
-		case map[string]any:
-			for k, c := range x {
-				if c == nil {
-					t.Errorf("%s: key %q has no value (an unquoted comma in a flow mapping? quote the text)", path, k)
-				}
-				walk(path+"."+k, c)
-			}
-		case []any:
-			for i, c := range x {
-				walk(fmt.Sprintf("%s[%d]", path, i), c)
-			}
+// openapi.yaml is one whole document of string keys that all have a value.
+func TestTheDocumentIsWhole(t *testing.T) {
+	Load(t)
+}
+
+// What parse refuses, at any depth (review #68 r1, #72 r1).
+func TestParse(t *testing.T) {
+	for doc, want := range map[string]string{
+		"a: { b: c }\n":                          "",
+		"a: { description: English, for logs. }": `key "for logs." has no value`,
+		"a:\n  b:\n    c:\n":                     `key "c" has no value`,
+		"a: [ { x: 1, y } ]\n":                   `key "y" has no value`,
+		"a: 1\n---\nb: [\n":                      "more than one document",
+		"a: 1\n---\nb: 2\n":                      "more than one document",
+		"a:\n  x-ext:\n    1: v\n":               `key "1" is not a string`,
+		"a:\n  x-ext:\n    1:\n":                 `key "1" is not a string`,
+		"a: { true: v }\n":                       `key "true" is not a string`,
+		"a: [ { ? [k] : v } ]\n":                 "is not a string",
+		"a: b: c\n":                              "mapping values are not allowed",
+	} {
+		_, err := parse([]byte(doc))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%q: %v, want %q", doc, err, want)
 		}
 	}
-	walk("", Load(t))
 }

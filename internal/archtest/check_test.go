@@ -281,4 +281,17 @@ func TestKubernetesImportRule(t *testing.T) {
 			t.Errorf("%s importing %s: flagged=%v", c.dir, c.path, got)
 		}
 	}
+	// A command's whole dependency list, not only its imports (review #72 r1).
+	for _, c := range []struct {
+		deps []string
+		bad  bool
+	}{
+		{[]string{"fmt", "example.com/other", "go.yaml.in/yaml/v3"}, true},
+		{[]string{"github.com/popododo0720/factory/internal/openapidoc"}, true},
+		{[]string{"fmt", "sigs.k8s.io/yaml", "github.com/popododo0720/factory/proto/api"}, false},
+	} {
+		if got := checkBinary("cmd/factoryd", c.deps) != ""; got != c.bad {
+			t.Errorf("cmd/factoryd with %v: flagged=%v", c.deps, got)
+		}
+	}
 }

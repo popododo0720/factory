@@ -5,28 +5,95 @@
 package openapidoc
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
 )
 
-// Load parses proto/api/openapi.yaml; a mapping is a map[string]any, a
-// sequence an []any. It fails the test when the file does not parse.
+// Load parses proto/api/openapi.yaml, found from the test's working
+// directory up to the module's go.mod; a mapping is a map[string]any, a
+// sequence an []any. It fails the test when the file is not one whole YAML
+// document of string keys that all have a value (parse).
 func Load(t testing.TB) map[string]any {
 	t.Helper()
-	_, here, _, _ := runtime.Caller(0)
-	b, err := os.ReadFile(filepath.Join(filepath.Dir(here), "..", "..", "proto", "api", "openapi.yaml"))
+	dir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc map[string]any
-	if err := yaml.Unmarshal(b, &doc); err != nil {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			break
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			t.Fatal("no go.mod above the working directory")
+		}
+		dir = up
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "proto", "api", "openapi.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := parse(b)
+	if err != nil {
 		t.Fatalf("openapi.yaml: %v", err)
 	}
 	return doc
+}
+
+// parse reads exactly one YAML document, then the end of the input. Every
+// mapping key, at any depth, is a string with a value: in a flow mapping an
+// unquoted comma ends the value, so `{ description: English, for logs. }`
+// is a description "English" and a key "for logs." with none (review #68,
+// rationale 4-9). Tools that read the document read it that way.
+func parse(b []byte) (map[string]any, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	var n yaml.Node
+	if err := dec.Decode(&n); err != nil {
+		return nil, err
+	}
+	var more yaml.Node
+	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("more than one document (%v)", err)
+	}
+	if err := keys(&n, ""); err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := n.Decode(&doc); err != nil {
+		return nil, err
+	}
+	return doc, nil
+}
+
+func keys(n *yaml.Node, path string) error {
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			if k.Kind != yaml.ScalarNode || k.Tag != "!!str" {
+				return fmt.Errorf("line %d: %s: key %q is not a string (%s)", k.Line, path, k.Value, k.Tag)
+			}
+			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
+				return fmt.Errorf("line %d: %s: key %q has no value (an unquoted comma in a flow mapping? quote the text)", k.Line, path, k.Value)
+			}
+		}
+	}
+	for i, c := range n.Content {
+		p := path
+		if n.Kind == yaml.MappingNode && i%2 == 1 {
+			p += "." + n.Content[i-1].Value
+		}
+		if err := keys(c, p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // At walks down mappings by key: nil when a key is missing or a value on

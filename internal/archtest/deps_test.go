@@ -133,11 +133,13 @@ func TestDependencyRules(t *testing.T) {
 
 type listedPackage struct {
 	ImportPath string
+	Name       string
 	Dir        string
 	Standard   bool
 	GoFiles    []string
 	CgoFiles   []string
 	Imports    []string
+	Deps       []string // every package it needs, indirect ones too
 	Export     string
 	Module     *struct{ Path string }
 	Error      *struct{ Err string }
@@ -511,6 +513,11 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 				out = append(out, v)
 			}
 		}
+		if p.Name == "main" {
+			if v := checkBinary(dir, p.Deps); v != "" {
+				out = append(out, v)
+			}
+		}
 		msgs, err := harnessBranches(p, lookup, sizes)
 		if err != nil {
 			out = append(out, fmt.Sprintf("%s: cannot type-check, so the harness-name rule was not checked: %v. Make the package build.", dir, err))
@@ -601,6 +608,18 @@ func checkImport(dir, path string, standard bool) string {
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
 			return fmt.Sprintf("%s imports %s, but %s imports neither %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, " nor "), controlIn)
+		}
+	}
+	return ""
+}
+
+// checkBinary: a command (package main) links neither the YAML parser nor
+// internal/openapidoc, however indirectly (review #72 r1: a module of
+// another path may bring it). deps is its whole list from go list -deps.
+func checkBinary(dir string, deps []string) string {
+	for _, d := range deps {
+		if under(d, yamlLib) || under(d, module+"/"+yamlOnlyIn) {
+			return fmt.Sprintf("%s links %s through its dependencies, but the YAML parser is for tests only (rationale 4-9). Find the import with `go mod why %s` and drop it.", dir, d, d)
 		}
 	}
 	return ""

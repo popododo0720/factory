@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -43,8 +44,8 @@ func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 }
 
 // errorValid holds a body to the Error schema as parsed: required; for each
-// allOf item "if code is const X then required [...]"; minLength and
-// minimum of the properties. A keyword it does not know in those places
+// allOf item "if code is const X then required [...]"; type (string or
+// integer), minLength and minimum of the properties. A keyword it does not know in those places
 // fails the test (rationale 4-9): a rule it cannot apply is never passed
 // over in silence.
 func errorValid(t *testing.T, schema, body map[string]any) bool {
@@ -84,6 +85,18 @@ func errorValid(t *testing.T, schema, body map[string]any) bool {
 		}
 		rules, _ := p.(map[string]any)
 		openapidoc.Only(t, "Error."+name, rules, "type", "description", "minLength", "minimum")
+		switch rules["type"] {
+		case "string":
+			if _, ok := v.(string); !ok {
+				return false
+			}
+		case "integer":
+			if n, ok := v.(float64); !ok || n != math.Trunc(n) {
+				return false
+			}
+		default:
+			t.Fatalf("Error.%s has type %v, which this test does not apply", name, rules["type"])
+		}
 		if s, ok := v.(string); ok && rules["minLength"] != nil && len(s) < rules["minLength"].(int) {
 			return false
 		}
@@ -112,6 +125,15 @@ func TestErrorSchemaSaysWhatComesWithACode(t *testing.T) {
 		`{"code":"brand_new","message":"a code this version lacks"}`: true,
 		`{"code":"not_found","message":"x"}`:                         true,
 		`{"code":"not_found"}`:                                       false,
+		// Review #72 r1: each field of its type, null is none of them.
+		`{"code":"pairing_locked","message":"x","retry_after_s":"30"}`: false,
+		`{"code":"pairing_locked","message":"x","retry_after_s":null}`: false,
+		`{"code":"pairing_locked","message":"x","retry_after_s":1.5}`:  false,
+		`{"code":"refused","reason":7,"message":"no"}`:                 false,
+		`{"code":"refused","reason":null,"message":"no"}`:              false,
+		`{"code":"not_found","message":null}`:                          false,
+		`{"code":null,"message":"x"}`:                                  false,
+		`{"code":3,"message":"x"}`:                                     false,
 	} {
 		var e map[string]any
 		if err := json.Unmarshal([]byte(body), &e); err != nil {
