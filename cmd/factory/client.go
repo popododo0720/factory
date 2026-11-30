@@ -115,10 +115,20 @@ var errTooBig = fmt.Errorf("%w (too big)", errNoAnswer)
 
 // Checks of what a command needs from an answer, beyond its decoding.
 
-// validError: a code, and the fields openapi.yaml says come with it
-// (retry_after_s, at least 1, always with pairing_locked).
+// validError: a code, and the fields openapi.yaml says always come with a
+// code this CLI knows: retry_after_s of at least 1 with pairing_locked, a
+// reason with refused. Without them the answer is not the server's (4). A
+// code it does not know keeps its reading (exitCode).
 func validError(e api.Error) bool {
-	return e.Code != "" && (e.Code != api.ErrPairingLocked || e.RetryAfterS >= 1)
+	switch e.Code {
+	case "":
+		return false
+	case api.ErrPairingLocked:
+		return e.RetryAfterS >= 1
+	case api.ErrRefused:
+		return e.Reason != ""
+	}
+	return true
 }
 
 // bearer is a token as RFC 6750 lets it travel in the Authorization header.

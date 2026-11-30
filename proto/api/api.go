@@ -518,8 +518,9 @@ type ErrorResponse struct {
 }
 
 // Error: code is closed (ErrorCode). message is English, for logs; a client
-// shows its own text per code. reason is set with ErrRefused (a refuse reason,
-// or "one_task_target" for a Send to a disposable agent); retry_after_s with
+// shows its own text per code. reason is set with ErrRefused, always and
+// never empty (a refuse reason, or "agent_deleted", "one_task_target",
+// "key_reused" for a Send); retry_after_s with
 // ErrPairingLocked: the time left, rounded UP to whole seconds, so it is
 // always at least 1 and never omitted.
 type Error struct {

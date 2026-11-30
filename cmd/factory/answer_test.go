@@ -98,7 +98,7 @@ func TestEveryWriteRefusesAnAnswerThatIsNotText(t *testing.T) {
 		code := strings.Replace(bad, "x", "K7QD-2M9X", 1)
 		pairing, _ := fake(t, http.StatusCreated, "application/json", `{"code":`+code+`,"expires_at":"2026-11-30T00:10:00Z"}`)
 		list, _ := fake(t, http.StatusOK, "application/json", `{"devices":[`+fmt.Sprintf(dev, bad)+`]}`)
-		refusal, _ := fake(t, http.StatusConflict, "application/json", `{"error":{"code":"refused","message":`+bad+`}}`)
+		refusal, _ := fake(t, http.StatusConflict, "application/json", `{"error":{"code":"refused","reason":"x","message":`+bad+`}}`)
 		for _, c := range []struct {
 			p    *testProc
 			args []string
@@ -179,6 +179,28 @@ func TestPairingLockedNeedsItsWait(t *testing.T) {
 		code, _, errs := cli(t, testEnv(t), "connect", srv, "--code", "C")
 		if code != want || (want == exitNo && !strings.Contains(errs, "try again in 30s")) {
 			t.Errorf("%s: exit %d, %q; want %d", body, code, errs, want)
+		}
+	}
+}
+
+// Review #65 r2: refused always has a reason (openapi.yaml). Without it,
+// or with "", the answer is not the server's (4); with it, 1 and the API's
+// words. A code this CLI does not know keeps its reading: 1 under 500.
+func TestRefusedNeedsItsReason(t *testing.T) {
+	for body, want := range map[string]struct {
+		code   int
+		stderr string
+	}{
+		`{"error":{"code":"refused","reason":"agent_deleted","message":"the agent is deleted"}}`: {exitNo, "factory: refused/agent_deleted: the agent is deleted"},
+		`{"error":{"code":"refused","message":"no"}}`:                                            {exitNoAnswer, "not factoryd"},
+		`{"error":{"code":"refused","reason":"","message":"no"}}`:                                {exitNoAnswer, "not factoryd"},
+		`{"error":{"code":"refused","reason":null,"message":"no"}}`:                              {exitNoAnswer, "not factoryd"},
+		`{"error":{"code":"brand_new","message":"no"}}`:                                          {exitNo, "factory: brand_new: no"},
+	} {
+		srv, _ := fake(t, http.StatusConflict, "application/json", body)
+		code, _, errs := cli(t, connected(t, srv), "device", "revoke", "dv_2")
+		if code != want.code || !strings.Contains(errs, want.stderr) {
+			t.Errorf("%s: exit %d, %q; want %d, %q", body, code, errs, want.code, want.stderr)
 		}
 	}
 }
