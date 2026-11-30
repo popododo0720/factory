@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,9 +33,10 @@ func abort(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	id := pos[0]
+	var raw json.RawMessage
 	var t api.Turn
-	if err := cl.call(ctx, "POST", "/api/v1/turns/"+url.PathEscape(id)+"/abort", nil, http.StatusOK, &t,
-		func() bool { return aborted(t, id) }); err != nil {
+	if err := cl.callUpTo(ctx, api.MaxTurnBytes, "POST", "/api/v1/turns/"+url.PathEscape(id)+"/abort", nil, http.StatusOK, &raw,
+		func() bool { return readTurn(raw, &t) && aborted(t, id) }); err != nil {
 		return err
 	}
 	if *asJSON {
@@ -57,6 +59,34 @@ func abort(ctx context.Context, e env, cl *client, args []string) error {
 // done, never queued (openapi.yaml, abortTurn).
 func aborted(t api.Turn, id string) bool {
 	return validTurn(t) && t.ID == id && t.State.Type != api.TurnQueued
+}
+
+// readTurn reads a Turn answer into t: readAnswer, validTurn, and its
+// state has the keys of its type and no other (validState cannot tell a key
+// left out from an empty value, and "reason":null from no reason; review
+// #73 r1).
+func readTurn(raw []byte, t *api.Turn) bool {
+	var keys struct{ State map[string]json.RawMessage }
+	return readAnswer(raw, t) && validTurn(*t) && json.Unmarshal(raw, &keys) == nil && stateKeys(t.State.Type, keys.State)
+}
+
+// stateKeys: keys are exactly those of a state of type typ (proto/api
+// TurnState).
+func stateKeys(typ string, keys map[string]json.RawMessage) bool {
+	want := map[string][]string{
+		api.TurnQueued:  {"type", "reason"},
+		api.TurnRunning: {"type", "started_at"},
+		api.TurnDone:    {"type", "outcome", "final_text", "error", "ended_at"},
+	}[typ]
+	if len(keys) != len(want) {
+		return false
+	}
+	for _, k := range want {
+		if _, ok := keys[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // validTurn: t has what the API always sends, its state whole (validState),
@@ -157,24 +187,25 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	if *newSession {
 		req.Session = &api.SessionRef{Type: api.SessionNew}
 	}
+	var raw json.RawMessage
 	var t api.Turn
 	for try := 1; ; try++ {
-		err = cl.callFor(ctx, maxAnswer, "POST", "/api/v1/agents/"+url.PathEscape(target.ID)+"/turns", req,
-			[]int{http.StatusCreated, http.StatusOK}, &t, func() bool { return sent(t, target.ID, input, cl.c.Device) })
-		if err == nil || exitCode(err) != exitNoAnswer || ctx.Err() != nil {
+		err = cl.callFor(ctx, api.MaxTurnBytes, "POST", "/api/v1/agents/"+url.PathEscape(target.ID)+"/turns", req,
+			[]int{http.StatusCreated, http.StatusOK}, &raw, func() bool { return readTurn(raw, &t) && sent(t, target.ID, input, cl.c.Device) })
+		if err == nil || exitCode(err) != exitNoAnswer || ctx.Err() != nil || try == sendTries {
 			break
 		}
-		if try == sendTries {
-			again := "factory ask " + shellQuote(ref) + " " + shellQuote(pos[1])
-			if *newSession {
-				again += " --new"
-			}
-			if p := e.getenv("FACTORY_CONFIG"); p != "" {
-				again = "FACTORY_CONFIG=" + shellQuote(p) + " " + again
-			}
-			return fmt.Errorf("%w\nfactory: no answer %d times: the turn may have been made. Run again with the same key, which makes no second turn:\nfactory:   %s --key %s", err, sendTries, again, *key)
-		}
 		fmt.Fprintf(e.stderr, "factory: no answer (%v); sending again with the same key\n", err)
+	}
+	if mayHaveHappened(err) {
+		again := "factory ask " + shellQuote(ref) + " " + shellQuote(pos[1])
+		if *newSession {
+			again += " --new"
+		}
+		if p := e.getenv("FACTORY_CONFIG"); p != "" {
+			again = "FACTORY_CONFIG=" + shellQuote(p) + " " + again
+		}
+		return fmt.Errorf("%w\nfactory: the turn may have been made. Run again with the same key, which makes no second turn:\nfactory:   %s --key %s", err, again, *key)
 	}
 	if err != nil {
 		return err
@@ -196,8 +227,8 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	if *asJSON {
 		var done api.Turn
-		if err := cl.call(ctx, "GET", "/api/v1/turns/"+url.PathEscape(t.ID), nil, http.StatusOK, &done,
-			func() bool { return validTurn(done) && done.ID == t.ID && done.State.Type == api.TurnDone }); err != nil {
+		if err := cl.callUpTo(ctx, api.MaxTurnBytes, "GET", "/api/v1/turns/"+url.PathEscape(t.ID), nil, http.StatusOK, &raw,
+			func() bool { return readTurn(raw, &done) && done.ID == t.ID && done.State.Type == api.TurnDone }); err != nil {
 			return err
 		}
 		if err := printJSON(e.stdout, done); err != nil {

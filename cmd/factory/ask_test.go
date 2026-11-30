@@ -39,12 +39,12 @@ func aTurn(final string) []string {
 		rec(1, 0, "server", "turn_input", `{"from":{"type":"user","device":"dv_1"},"session":"se_1","input":"hi"}`),
 		rec(2, 1, "server", "turn_state", `{"state":{"type":"queued","reason":"pod_starting"}}`),
 		rec(3, 312, "server", "turn_state", `{"state":{"type":"running","started_at":"2026-11-30T00:00:00.312Z"}}`),
-		rec(4, 320, "adapter", "context", `{"type":"context","turn_id":"tu_1","model":"m1","tools":[{"name":"a"},{"name":"b"}]}`),
-		rec(5, 321, "adapter", "step_start", `{"type":"step_start","turn_id":"tu_1","step":1}`),
-		rec(6, 1121, "adapter", "tool_start", `{"type":"tool_start","turn_id":"tu_1","step":1,"call_id":"c1","name":"bash"}`),
-		rec(7, 1921, "adapter", "tool_end", `{"type":"tool_end","turn_id":"tu_1","step":1,"call_id":"c1","result":"ok"}`),
-		rec(8, 4521, "adapter", "step_end", `{"type":"step_end","turn_id":"tu_1","step":1,"usage":{"input":1200,"output":80,"cost_usd":0.0031}}`),
-		rec(9, 4530, "adapter", "turn_end", `{"type":"turn_end","turn_id":"tu_1","outcome":"completed","final_text":"4"}`),
+		rec(4, 320, "adapter", "context", `{"model":"m1","tools":[{"name":"a"},{"name":"b"}]}`),
+		rec(5, 321, "adapter", "step_start", `{"step":1}`),
+		rec(6, 1121, "adapter", "tool_start", `{"step":1,"call_id":"c1","name":"bash"}`),
+		rec(7, 1921, "adapter", "tool_end", `{"step":1,"call_id":"c1","result":"ok"}`),
+		rec(8, 4521, "adapter", "step_end", `{"step":1,"usage":{"input":1200,"output":80,"cost_usd":0.0031}}`),
+		rec(9, 4530, "adapter", "turn_end", `{"outcome":"completed","final_text":"4"}`),
 		rec(10, 4531, "server", "turn_state", done("completed", final, "")),
 	}
 }
@@ -205,6 +205,7 @@ func TestAskRefusesABadStream(t *testing.T) {
 		"no at":                {{records: []string{strings.Replace(all[0], `"at":`, `"x":`, 1)}}},
 		"an adapter's no seq":  {{records: []string{all[0], strings.Replace(all[3], `"seq":4,`, ``, 1)}}},
 		"a done without error": {{records: []string{all[0], strings.Replace(all[9], `,"error":""`, ``, 1)}}},
+		"a done with a reason": {{records: []string{all[0], strings.Replace(all[9], `"type":"done",`, `"type":"done","reason":null,`, 1)}}},
 		"not UTF-8":            {{records: []string{strings.Replace(all[0], "hi", "h\xff", 1)}}},
 	} {
 		srv, ids := streamServer(t, askRoutes, d...)
@@ -307,6 +308,28 @@ func TestAskInterrupted(t *testing.T) {
 	}
 }
 
+// Interrupted while the POST is out: 130, and stderr names the key and the
+// command that sends it again, as when the answer is lost (review #73 r1).
+func TestAskInterruptedWhileSending(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			return
+		}
+		a := askRoutes[r.Method+" "+r.URL.Path]
+		w.WriteHeader(a.status)
+		io.WriteString(w, a.body)
+	}))
+	defer hs.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	code, _, errs := cliCtx(ctx, connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
+	if code != exitInterrupted || !strings.HasSuffix(errs, "factory ask ag_1 hi --key k1\n") {
+		t.Errorf("exit %d; stderr:\n%s", code, errs)
+	}
+}
+
 func TestAskArgs(t *testing.T) {
 	srv, _ := streamServer(t, askRoutes, dial{records: aTurn("4")})
 	p := connected(t, srv)
@@ -371,7 +394,7 @@ func TestPrinterUnknown(t *testing.T) {
 		rec(1, 0, "server", "turn_input", `{"from":{"type":"user","device":"dv_1"},"session":"se_1","input":"hi"}`),
 		rec(2, 10, "server", "something_new", `{}`),
 		rec(3, 20, "adapter", "step_start", `"not an object"`),
-		rec(4, 30, "adapter", "note", `{"type":"note","kind":"retry","detail":"a\nb"}`),
+		rec(4, 30, "adapter", "note", `{"kind":"retry","detail":"a\nb"}`),
 	} {
 		var x wire.Record
 		if err := json.Unmarshal([]byte(r), &x); err != nil {

@@ -28,9 +28,9 @@ func build(t *testing.T, pkg string) string {
 }
 
 // interrupt starts cmd in a process group of its own, sends sig to the
-// group after a while (SIGINT as a terminal's Ctrl-C does) and returns how
-// cmd ended.
-func interrupt(t *testing.T, cmd *exec.Cmd, sig syscall.Signal) error {
+// group after a while (SIGINT as a terminal's Ctrl-C does), runs after (if
+// any) right then, and returns how cmd ended.
+func interrupt(t *testing.T, cmd *exec.Cmd, sig syscall.Signal, after ...func()) error {
 	t.Helper()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -40,6 +40,9 @@ func interrupt(t *testing.T, cmd *exec.Cmd, sig syscall.Signal) error {
 	go func() { done <- cmd.Wait() }()
 	time.Sleep(500 * time.Millisecond)
 	syscall.Kill(-cmd.Process.Pid, sig)
+	for _, f := range after {
+		f()
+	}
 	select {
 	case err := <-done:
 		return err
@@ -136,11 +139,9 @@ func TestCtrlCDuringAdapterTest(t *testing.T) {
 	}
 }
 
-// Review #61 r2 and r3: Ctrl-C ends a command whose output is blocked (a
-// pipe nobody reads) with 130, also when the pipe is read again soon after
-// the signal: the output that was cut is not a success.
-func TestCtrlCWithStdoutBlocked(t *testing.T) {
-	factory := build(t, ".")
+// devices is a server whose device list is large: device ls writes far
+// more than a pipe holds.
+func devices(t *testing.T) string {
 	var list strings.Builder
 	list.WriteString(`{"devices":[`)
 	for i := range 3000 {
@@ -151,45 +152,62 @@ func TestCtrlCWithStdoutBlocked(t *testing.T) {
 	}
 	list.WriteString("]}")
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, list.String()) }))
-	defer hs.Close()
-	for _, args := range [][]string{{"device", "ls"}, {"device", "ls", "--json"}} {
-		for _, readAfter := range []time.Duration{0, 200 * time.Millisecond} {
-			cmd := exec.Command(factory, args...)
-			cmd.Env = []string{"FACTORY_SERVER_URL=" + hs.URL, "FACTORY_TOKEN=t"}
-			out, err := cmd.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if readAfter > 0 { // read it all, from a while after the signal
-				go func() { time.Sleep(500*time.Millisecond + readAfter); io.Copy(io.Discard, out) }()
-			}
-			wantInterrupted(t, fmt.Sprint(args, " read ", readAfter, " after"), interrupt(t, cmd, syscall.SIGINT))
-		}
-	}
+	t.Cleanup(hs.Close)
+	return hs.URL
 }
 
-// Review #62 r1: the exit code is decided after the error is printed. A
-// signal that comes while stderr is blocked (a full pipe) ends the command
-// with 130, not the error's code: 4 here (unavailable), also when stderr
-// is read again soon after.
-func TestCtrlCWithStderrBlocked(t *testing.T) {
-	factory := build(t, ".")
+// unavailable is a server whose every answer is a 503 with a message far
+// larger than a pipe holds: the error blocks on stderr.
+func unavailable(t *testing.T) string {
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprintf(w, `{"error":{"code":"unavailable","message":"%s"}}`, strings.Repeat("busy ", 30000))
 	}))
-	defer hs.Close()
-	for _, readAfter := range []time.Duration{0, 200 * time.Millisecond} {
-		cmd := exec.Command(factory, "device", "ls")
-		cmd.Env = []string{"FACTORY_SERVER_URL=" + hs.URL, "FACTORY_TOKEN=t"}
-		errs, err := cmd.StderrPipe()
-		if err != nil {
-			t.Fatal(err)
+	t.Cleanup(hs.Close)
+	return hs.URL
+}
+
+// blocked runs device ls with its stdout or stderr a pipe nobody reads
+// until the signal; then reader does what it does with that pipe. The
+// exit must be 130, whatever the reader does: read it all at once (review
+// #73 r1: GOMAXPROCS=1, the command ended before the signal reached it),
+// read it a while after (review #61 r3, #62 r1), or close it (review #73
+// r1: SIGPIPE ended the process with 141).
+func blocked(t *testing.T, factory, server string, stderr bool, sig syscall.Signal, reader func(io.ReadCloser)) error {
+	cmd := exec.Command(factory, "device", "ls")
+	cmd.Env = []string{"FACTORY_SERVER_URL=" + server, "FACTORY_TOKEN=t", "GOMAXPROCS=1"}
+	pipe := cmd.StdoutPipe
+	if stderr {
+		pipe = cmd.StderrPipe
+	}
+	r, err := pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return interrupt(t, cmd, sig, func() { go reader(r) })
+}
+
+func TestCtrlCWithOutputBlocked(t *testing.T) {
+	factory := build(t, ".")
+	servers := map[bool]string{false: devices(t), true: unavailable(t)}
+	readers := map[string]func(io.ReadCloser){
+		"read at once":        func(r io.ReadCloser) { io.Copy(io.Discard, r) },
+		"read 200 ms after":   func(r io.ReadCloser) { time.Sleep(200 * time.Millisecond); io.Copy(io.Discard, r) },
+		"closed 120 ms after": func(r io.ReadCloser) { time.Sleep(120 * time.Millisecond); r.Close() },
+	}
+	for _, stderr := range []bool{false, true} {
+		for what, reader := range readers {
+			for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+				runs := 1
+				if what == "read at once" {
+					runs = 10
+				}
+				for range runs {
+					err := blocked(t, factory, servers[stderr], stderr, sig, reader)
+					wantInterrupted(t, fmt.Sprintf("stderr %v, %s, %v", stderr, what, sig), err)
+				}
+			}
 		}
-		if readAfter > 0 {
-			go func() { time.Sleep(500*time.Millisecond + readAfter); io.Copy(io.Discard, errs) }()
-		}
-		wantInterrupted(t, fmt.Sprint("read ", readAfter, " after"), interrupt(t, cmd, syscall.SIGINT))
 	}
 }

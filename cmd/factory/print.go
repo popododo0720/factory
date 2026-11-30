@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,8 +60,10 @@ func (p *printer) printf(format string, a ...any) {
 	}
 }
 
-// word is a line's first word, padded so the rest lines up.
+// word is a line's first word, padded so the rest (its parts that are not
+// empty) lines up.
 func word(w string, rest ...string) string {
+	rest = slices.DeleteFunc(rest, func(s string) bool { return s == "" })
 	if len(rest) == 0 {
 		return w
 	}
@@ -128,7 +131,7 @@ func (p *printer) line(r api.Record) string {
 	}
 	if r.Source == "adapter" {
 		var ev adapter.Event
-		if json.Unmarshal(r.Payload, &ev) == nil && ev.Type == r.Type {
+		if json.Unmarshal(r.Payload, &ev) == nil { // the line without type and turn_id (the record has them)
 			if l, ok := p.adapterLine(r, ev); ok {
 				return l
 			}

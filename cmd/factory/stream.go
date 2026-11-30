@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -239,12 +240,13 @@ func validRecord(r api.Record) bool {
 	return false
 }
 
-// turnState reads a turn_state record's state: whole, as validTurn takes
+// turnState reads a turn_state record's state: whole, as readTurn takes
 // it.
 func turnState(r api.Record) (api.TurnState, bool) {
 	var p api.TurnStatePayload
-	if !readAnswer(r.Payload, &p) {
+	var keys struct{ State map[string]json.RawMessage }
+	if !readAnswer(r.Payload, &p) || json.Unmarshal(r.Payload, &keys) != nil {
 		return api.TurnState{}, false
 	}
-	return p.State, validState(p.State)
+	return p.State, validState(p.State) && stateKeys(p.State.Type, keys.State)
 }
