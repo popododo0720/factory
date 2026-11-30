@@ -1,0 +1,512 @@
+#!/usr/bin/env bash
+# fv: drive a real factoryd (factoryd serve, factoryd pair) the way a
+# person does: over the HTTP API with a device token. See SKILL.md next to
+# this file.
+#
+# Every command but `up` works on the run in $FV_DIR. A run is one
+# directory: bin/ (binaries built from this checkout), data/ (database,
+# blobs), pods/ (one per agent: spool, sessions, blobs, runner settings),
+# devices/ (device tokens), pids/, logs/, evidence/. `down` removes all of
+# it except logs/ and evidence/.
+set -euo pipefail
+
+me=$(basename "$0")
+die() { echo "$me: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---- the run -------------------------------------------------------------
+
+need_marker() { # FV_DIR is a directory `up` made (it may have failed half way)
+	[ -n "${FV_DIR:-}" ] || die "FV_DIR is not set (run: out=\$($me up) && eval \"\$out\")"
+	[ -f "$FV_DIR/.fv-run" ] || die "$FV_DIR is not a run of $me (no .fv-run marker)"
+}
+
+need_run() { # FV_DIR is a run `up` finished
+	need_marker
+	[ -f "$FV_DIR/state.env" ] || die "$FV_DIR: up did not finish (no state.env); clean it with: FV_DIR=$FV_DIR $me down"
+	# shellcheck disable=SC1091
+	. "$FV_DIR/state.env"
+}
+
+# lock: one command at a time starts or stops processes in this run (two
+# `server-restart` at once would each stop the old one and both start). flock on
+# fd 9, or python3's fcntl.flock on the same fd where there is no flock
+# (macOS): the lock belongs to the open file, so it holds until this fv
+# exits, however it exits. What fv starts does not get fd 9 (launch).
+lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
+
+# serve_lock sh|ex: fd 8 on .serve.lock. A request takes it shared from
+# the check that the server is ours until it is connected; stopping
+# factoryd (server-stop, server-restart, down) takes it alone. So no request
+# checks the old server and then connects to whatever took its port.
+serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.lock"; }
+serve_unlock() { exec 8>&-; }
+
+flock_fd() { # FD sh|ex FILE
+	local how=-x py=LOCK_EX
+	[ "$2" = sh ] && how=-s py=LOCK_SH
+	if have flock; then
+		flock "$how" -w 120 "$1" || die "another $me command held $3 for 120s"
+	elif have python3; then
+		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" ||
+			die "another $me command held $3 for 120s"
+	else
+		die "need flock or python3 to lock $3"
+	fi
+}
+
+note() { # one line into the transcript (FV_NOTE=0: none, for read-only checks)
+	[ "${FV_NOTE:-1}" = 0 ] && return 0
+	mkdir -p "$FV_DIR/evidence"
+	printf '%s\n' "$*" >>"$FV_DIR/evidence/transcript.md"
+}
+
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+tmpfile() { mkdir -p "$FV_DIR/tmp" && mktemp "$FV_DIR/tmp/$1.XXXXXX"; }
+
+# ---- processes -------------------------------------------------------------
+#
+# Every process fv starts runs in a session of its own: `setsid`, or
+# python3's os.setsid where there is no setsid (macOS). The session leader
+# is a small sh that writes its pid, runs the command and writes its exit
+# code. pids/NAME holds the pid, pids/NAME.start its start time from ps
+# (who it is: a pid number alone may be reused), pids/NAME.exit the exit
+# code once it ended. The processes of NAME are the leader, its descendants,
+# and every process of its session (the runner puts its adapter in a group
+# of its own; an adapter whose runner was killed is no one's child any
+# more, but still in the session).
+
+started_at() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//'; }
+
+leader_is_ours() { # NAME: the recorded leader is alive and is the process we started
+	local f="$FV_DIR/pids/$1" pid
+	[ -s "$f" ] || return 1
+	pid=$(cat "$f")
+	kill -0 "$pid" 2>/dev/null && [ "$(started_at "$pid")" = "$(cat "$f.start" 2>/dev/null)" ]
+}
+
+procs() { # NAME: the pids of what we started as NAME that still run
+	local f="$FV_DIR/pids/$1" pid table
+	[ -s "$f" ] || return 0
+	pid=$(cat "$f")
+	table=$(ps -eo pid=,ppid=,sid= 2>/dev/null || ps -eo pid=,ppid=)
+	if leader_is_ours "$1"; then
+		awk -v root="$pid" '
+			{ parent[$1] = $2; if (NF > 2) sess[$1] = $3 }
+			END {
+				mine[root] = 1
+				for (changed = 1; changed; ) {
+					changed = 0
+					for (p in parent) if (!(p in mine) && (parent[p] in mine)) { mine[p] = 1; changed = 1 }
+				}
+				for (p in sess) if (sess[p] == root) mine[p] = 1
+				for (p in mine) print p
+			}' <<<"$table"
+	elif ! kill -0 "$pid" 2>/dev/null; then
+		# The leader is gone. While any process is in its session the
+		# kernel does not hand its number out again, so its session's
+		# members are still ours.
+		awk -v root="$pid" 'NF > 2 && $3 == root { print $1 }' <<<"$table"
+	fi
+	# Alive under that number but started at another time: not ours; nothing.
+}
+
+alive() { # NAME: is what we launched as NAME still running?
+	leader_is_ours "$1" && [ ! -e "$FV_DIR/pids/$1.exit" ]
+}
+
+forget() { rm -f "$FV_DIR/pids/$1" "$FV_DIR/pids/$1.start"; }
+
+# stop NAME SIGNAL: signal every process of NAME, wait until none is left
+# (SIGKILL after 15s), and only then forget it. Fails, keeping the record,
+# if something of it still runs.
+stop() {
+	local name=$1 sig=${2:-TERM} left
+	[ -s "$FV_DIR/pids/$name" ] || return 0
+	left=$(procs "$name")
+	if [ -n "$left" ]; then
+		# shellcheck disable=SC2086
+		kill -"$sig" $left 2>/dev/null || true
+		# shellcheck disable=SC2086
+		kill -CONT $left 2>/dev/null || true # a paused process handles its signal only once it runs
+		for _ in $(seq 150); do
+			left=$(procs "$name")
+			[ -z "$left" ] && break
+			sleep 0.1
+		done
+		if [ -n "$left" ]; then
+			echo "$me: $name did not stop on SIG$sig in 15s (pids $(echo $left)); killing" >&2
+			# shellcheck disable=SC2086
+			kill -KILL $left 2>/dev/null || true
+			for _ in $(seq 20); do
+				left=$(procs "$name")
+				[ -z "$left" ] && break
+				sleep 0.1
+			done
+		fi
+		[ -z "$left" ] || die "could not stop $name (pids $(echo $left) still run); its record is kept in $FV_DIR/pids"
+	fi
+	forget "$name"
+}
+
+# launch NAME LOG CMD...: start CMD in a session of its own, detached from
+# this shell. NAME must not run already: stop it first.
+launch() {
+	local name=$1 log=$2
+	shift 2
+	mkdir -p "$FV_DIR/pids"
+	[ -z "$(procs "$name")" ] || die "$name still runs: stop it first"
+	forget "$name"
+	rm -f "$FV_DIR/pids/$name.exit"
+	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
+	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
+		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
+	elif have python3; then
+		FV_PIDF="$FV_DIR/pids/$name" python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
+	else
+		die "need setsid or python3 to give each process a session of its own"
+	fi
+	local pid=""
+	for _ in $(seq 50); do [ -s "$FV_DIR/pids/$name" ] && pid=$(cat "$FV_DIR/pids/$name") && break; sleep 0.1; done
+	[ -n "$pid" ] || die "$name did not start"
+	# A command that ends at once (a runner on a wrong spool) may be gone
+	# already: then there is no start time, and nothing of it to stop.
+	started_at "$pid" >"$FV_DIR/pids/$name.start" || true
+}
+
+# ---- factoryd serve ----------------------------------------------------------
+
+# start_server API_ADDR RUNNER_ADDR: start factoryd serve and wait until it
+# prints its runner port line (it prints it once both ports are its own).
+start_server() {
+	local log="$FV_DIR/logs/factoryd.log" before
+	before=0
+	[ -f "$log" ] && before=$(wc -l <"$log")
+	launch factoryd "$log" "$FV_DIR/bin/factoryd" serve --db "$FV_DIR/data/factory.db" \
+		--api-addr "$1" --runner-addr "$2" --blob-dir "$FV_DIR/data/blobs" --config "$FV_DIR/config.json"
+	for _ in $(seq 100); do
+		if tail -n +"$((before + 1))" "$log" | grep -q '^factoryd: runner port on '; then
+			FV_API=$(tail -n +"$((before + 1))" "$log" | sed -n 's/^factoryd: api on //p' | tail -n 1)
+			FV_RUNNER=$(tail -n +"$((before + 1))" "$log" | sed -n 's/^factoryd: runner port on //p' | tail -n 1)
+			return 0
+		fi
+		alive factoryd || { tail -n +"$((before + 1))" "$log" >&2; die "factoryd exited before it served (log: $log)"; }
+		sleep 0.1
+	done
+	die "factoryd did not come up in 10s (log: $log)"
+}
+
+save_state() {
+	printf 'FV_REPO=%q\nFV_REV=%q\nFV_API=%q\nFV_RUNNER=%q\n' "$FV_REPO" "$FV_REV" "$FV_API" "$FV_RUNNER" >"$FV_DIR/state.env"
+}
+
+# server_ours HOST:PORT: the factoryd this run started is up and is the one
+# listening there, else die before anything is sent: a token or a pairing
+# code must not go to whatever took the port while ours was down. The
+# listener is checked with ss or lsof; with neither, only that ours runs.
+server_ours() {
+	alive factoryd || die "the factoryd of this run is not running: nothing sent (start it: $me server-restart)"
+	local port=${1##*:} l p
+	if have ss; then
+		l=$(ss -Hltnp "sport = :$port" 2>/dev/null) || l=""
+	elif have lsof; then
+		l=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | sed 's/.*/pid=&,/') || l=""
+	else
+		return 0
+	fi
+	for p in $(procs factoryd); do
+		case $l in *"pid=$p,"*) return 0 ;; esac
+	done
+	die "port $port is not held by the factoryd of this run: nothing sent"
+}
+
+# ---- HTTP ------------------------------------------------------------------
+
+# auth_header AS: a file holding the Authorization header of AS (a device
+# name), for curl -H @FILE: the
+# token stays out of every command line.
+auth_header() {
+	local f tok
+	f="$FV_DIR/devices/.$1.auth"
+	tok=$(cat "$FV_DIR/devices/$1.token" 2>/dev/null) || true
+	[ -n "$tok" ] || die "no token for $1 (pair a device: $me pair NAME)"
+	if [ -n "${FV_AUTH_TMP:-}" ]; then # doctor: a file of this call only, under tmp/; the caller removes it
+		f=$(umask 077 && tmpfile auth)
+		printf 'Authorization: Bearer %s\n' "$tok" >"$f"
+		echo "$f"
+		return 0
+	fi
+	# Kept while it holds this token (doctor and plain calls change
+	# nothing); else written aside and renamed: a call running at the same
+	# time reads the whole old file or the whole new one, never half.
+	if [ ! -f "$f" ] || [ "$(cat "$f")" != "Authorization: Bearer $tok" ]; then
+		local t
+		t=$(umask 077 && tmpfile auth)
+		printf 'Authorization: Bearer %s\n' "$tok" >"$t"
+		mv -f "$t" "$f"
+	fi
+	echo "$f"
+}
+
+# pairing PATH: a call that carries a pairing code or a fresh token. The
+# path as the server routes it: no query or fragment, any case.
+pairing() {
+	local p=${1%%[?#]*}
+	p=$(tr '[:upper:]' '[:lower:]' <<<"$p")
+	case $p in *pair*) return 0 ;; esac
+	return 1
+}
+
+# shown PATH TEXT: TEXT as the transcript may hold it, at most 400 bytes.
+# A pairing call's body is not written, only its error code if it has one.
+# Other JSON is written with every "token", "code" and "link" (any case)
+# replaced by "(redacted)", even in the error object; only error.code is
+# kept when it is a code (lower case and _). What is not
+# JSON is not written either, only its length.
+shown() {
+	local path=$1 text=$2 out
+	[ -n "$text" ] || return 0
+	if pairing "$path"; then
+		out=$(jq -r '.error.code? // empty | strings' <<<"$text" 2>/dev/null | grep -E '^[a-z_]{1,64}$') || out=""
+		printf '%s ' "(pairing body not written${out:+; error $out})"
+		return 0
+	fi
+	if out=$(jq -c '([.error?.code?][0]) as $c
+		| walk(if type == "object" then with_entries(if (.key | test("^(token|code|link)$"; "i")) then .value = "(redacted)" else . end) else . end)
+		| if ($c | type) == "string" and ($c | test("^[a-z_]{1,64}$")) then .error.code = $c else . end' <<<"$text" 2>/dev/null) && [ -n "$out" ]; then
+		:
+	else
+		out="(not JSON, ${#text} bytes: not written)"
+	fi
+	printf '%s ' "${out:0:400}"
+}
+
+# http METHOD PATH [BODY]: one call as $FV_AS on the api port ($FV_PORT
+# runner: the runner port). The body goes on stdin, the answer to a file of
+# this call only. Prints the answer; the status goes to stderr and the
+# transcript. Exit 0 for a 2xx.
+http() {
+	local method=$1 path=$2 body=${3:-} host=$FV_API out status tok resp
+	[ "${FV_PORT:-api}" = runner ] && host=$FV_RUNNER
+	serve_lock sh # held for this short call: a stop waits for it
+	server_ours "$host"
+	resp=$(tmpfile http)
+	# -q first (no .curlrc) and no proxy: straight to the address checked
+	local args=(-q -sS --noproxy '*' -o "$resp" -w '%{http_code}' -X "$method" --max-time 15)
+	if [ "${FV_AS:-verify}" != none ]; then
+		tok=$(auth_header "${FV_AS:-verify}")
+		args+=(-H "@$tok")
+	fi
+	if [ -n "$body" ]; then
+		args+=(-H 'Content-Type: application/json' --data-binary @-)
+		status=$(printf '%s' "$body" | curl "${args[@]}" "http://$host$path") || status=000
+	else
+		status=$(curl "${args[@]}" "http://$host$path") || status=000
+	fi
+	out=$(cat "$resp")
+	rm -f "$resp"
+	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
+	serve_unlock # only now: a down deletes tmp/
+	note "- $(stamp) as ${FV_AS:-verify}: $method $path $(shown "$path" "$body")-> $status $(shown "$path" "$out")"
+	echo "HTTP $status" >&2
+	printf '%s\n' "$out"
+	[ "${status:0:1}" = 2 ]
+}
+
+# ---- commands --------------------------------------------------------------
+
+cmd_up() {
+	have go || die "go is not on PATH"
+	have curl || die "curl is not on PATH"
+	have jq || die "jq is not on PATH"
+	FV_REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+	FV_REV=$(git -C "$FV_REPO" rev-parse --short HEAD)
+	[ -z "$(git -C "$FV_REPO" status --porcelain -- cmd internal proto)" ] || FV_REV="$FV_REV+dirty"
+	have setsid || have python3 || die "need setsid or python3 (each process gets a session of its own)"
+	if [ $# -gt 0 ]; then
+		# Only a new or empty directory: down deletes what is in it.
+		FV_DIR=$1
+		if [ -e "$FV_DIR" ]; then
+			[ -d "$FV_DIR" ] && [ -z "$(ls -A "$FV_DIR")" ] || die "$FV_DIR exists and is not an empty directory: give a new path"
+		fi
+		mkdir -p "$FV_DIR"
+	else
+		FV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-XXXXXX")
+	fi
+	# Claim it: the marker is created only if it is not there (noclobber is
+	# O_EXCL), so of two ups on one empty directory one wins and the other
+	# stops here, before it could clean up anything.
+	(set -C && echo "a run of $me; down deletes bin data pods devices pids tmp config.json here" >"$FV_DIR/.fv-run") 2>/dev/null ||
+		die "$FV_DIR was claimed by another $me up"
+	mkdir -p "$FV_DIR"/{bin,data,pods,devices,pids,logs,evidence,tmp}
+	lock
+	# From here a failure stops what this up started and deletes what down
+	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
+	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
+	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
+	(cd "$FV_REPO" &&
+		go build -o "$FV_DIR/bin/factoryd" ./cmd/factoryd) >&2 || die "build failed"
+	cat >"$FV_DIR/config.json" <<'EOF'
+{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}
+EOF
+	start_server "127.0.0.1:${FV_API_PORT:-0}" "127.0.0.1:${FV_RUNNER_PORT:-0}"
+	note "# factory verification run $(stamp), rev $FV_REV"
+	note "- $(stamp) up: api $FV_API, runner port $FV_RUNNER"
+	# Usable, not only listening: pair the default device and list devices.
+	# Only then state.env: the other commands take a run that has it as up.
+	pair_device verify >/dev/null
+	FV_AS=verify http GET /api/v1/devices >/dev/null 2>&1 || die "paired, but GET /api/v1/devices failed"
+	save_state
+	trap - EXIT
+	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2
+	printf 'export FV_DIR=%q\n' "$FV_DIR"
+}
+
+up_failed() {
+	serve_unlock # a request that failed may still hold it shared; down takes it exclusive
+	echo "$me: up failed; cleaning $FV_DIR (logs and evidence stay)" >&2
+	(cmd_down) || echo "$me: could not clean it: FV_DIR=$FV_DIR $me down" >&2
+}
+
+cmd_doctor() {
+	need_run
+	local ok=0 pid
+	if alive factoryd; then
+		pid=$(cat "$FV_DIR/pids/factoryd")
+		echo "factoryd: up, pid $pid (ours: $FV_DIR/pids/factoryd)"
+	else
+		echo "factoryd: DOWN"; ok=1
+	fi
+	echo "api $FV_API, runner port $FV_RUNNER"
+	local now
+	now=$(git -C "$FV_REPO" rev-parse --short HEAD)
+	if [ "${FV_REV%+dirty}" = "$now" ]; then echo "build: $FV_REV (checkout $now)"; else echo "build: $FV_REV, but the checkout is at $now: rebuild (down, up)"; ok=1; fi
+	local st
+	st=$(tmpfile status)
+	if ! (server_ours "$FV_API") 2>"$st"; then # no token to a port that is not ours
+		echo "device verify: not checked: $(sed "s/^$me: //" "$st")"; ok=1
+	elif FV_AUTH_TMP=1 FV_NOTE=0 FV_AS=verify http GET /api/v1/devices >/dev/null 2>"$st"; then
+		echo "device verify: token works ($(cat "$st"))"
+	else
+		echo "device verify: $(cat "$st")"; ok=1
+	fi
+	rm -f "$st"
+	return $ok
+}
+
+cmd_pair() { need_run; pair_device "${1:?usage: $me pair NAME}"; }
+
+pair_device() { # NAME: a code from `factoryd pair`, then POST /api/v1/pair
+	local name=$1 out code paired
+	out=$("$FV_DIR/bin/factoryd" pair --db "$FV_DIR/data/factory.db") || die "factoryd pair failed"
+	code=$(printf '%s\n' "$out" | sed -n 's/^code: *//p')
+	note "- $(stamp) factoryd pair -> a code (not written)"
+	# The code goes to jq on stdin, never on a command line.
+	paired=$(FV_AS=none http POST /api/v1/pair "$(printf '%s' "$code" | jq -Rc --arg n "$name" '{code: ., name: $n}')" 2>/dev/null) || die "pair: $paired"
+	(umask 077 && printf '%s' "$(jq -r .token <<<"$paired")" >"$FV_DIR/devices/$name.token")
+	jq -r .device.id <<<"$paired" >"$FV_DIR/devices/$name.id"
+	cat "$FV_DIR/devices/$name.id"
+}
+
+cmd_code() { # print a fresh pairing code without using it (E9)
+	need_run
+	"$FV_DIR/bin/factoryd" pair --db "$FV_DIR/data/factory.db" | sed -n 's/^code: *//p'
+}
+
+cmd_revoke() { # NAME: revoke that paired device (as $FV_AS)
+	need_run
+	http DELETE "/api/v1/devices/$(cat "$FV_DIR/devices/${1:?usage: $me revoke NAME}.id")"
+}
+
+cmd_call() { # METHOD PATH [BODY|-]: one call; - reads the body from stdin
+	need_run
+	local method=${1:?usage: $me call METHOD PATH [BODY|-]} path=${2:?PATH} body=${3:-}
+	if [ "$body" = - ]; then
+		body=$(cat)
+	elif pairing "$path" && grep -qi code <<<"$body"; then
+		die "call $path: give the body on stdin (-): a pairing code on a command line is in ps"
+	fi
+	http "$method" "$path" "$body"
+}
+
+cmd_server_restart() { # [KILL|TERM] [DOWN_SECONDS]: stop factoryd, wait, start it on the same ports
+	need_run
+	local sig=${1:-KILL} down=${2:-3} t0 t1
+	t0=$(date +%s)
+	serve_lock ex # until it is up again: a request waits, it does not fail or go elsewhere
+	stop factoryd "$sig"
+	t1=$(date +%s)
+	note "- $(stamp) factoryd stopped with SIG$sig in $((t1 - t0))s"
+	echo "stopped with SIG$sig in $((t1 - t0))s" >&2
+	sleep "$down"
+	local api=$FV_API runner=$FV_RUNNER
+	start_server "$api" "$runner"
+	[ "$FV_API" = "$api" ] && [ "$FV_RUNNER" = "$runner" ] || die "factoryd came back on other ports: $FV_API $FV_RUNNER"
+	note "- $(stamp) factoryd started again on $FV_API, $FV_RUNNER"
+	echo "up again on $FV_API, $FV_RUNNER" >&2
+}
+
+cmd_server_stop() { # [TERM|KILL]: stop factoryd; prints how long it took
+	need_run
+	local t0 t1
+	t0=$(date +%s)
+	serve_lock ex
+	stop factoryd "${1:-TERM}"
+	t1=$(date +%s)
+	note "- $(stamp) factoryd stopped with SIG${1:-TERM} in $((t1 - t0))s"
+	echo "stopped in $((t1 - t0))s"
+}
+
+cmd_log() { # [NAME]: the log of factoryd or of another process of the run
+	need_run
+	cat "$FV_DIR/logs/${1:-factoryd}.log"
+}
+
+cmd_down() { # stop what this run started; keep logs/ and evidence/
+	need_marker # also a run whose up failed half way
+	serve_lock ex
+	# All at once: a runner whose server is gone gives its last flush the
+	# runner's ExitGrace (10s) before it exits, so one after another adds up.
+	local failed=0 f p
+	local -a waits=()
+	for f in "$FV_DIR"/pids/*; do
+		[ -e "$f" ] || continue
+		case $f in *.exit | *.start) continue ;; esac
+		(stop "${f##*/}" TERM) &
+		waits+=($!)
+	done
+	for p in ${waits[@]+"${waits[@]}"}; do wait "$p" || failed=1; done
+	[ $failed = 0 ] || die "down: something still runs (see above); nothing deleted"
+	note "- $(stamp) down"
+	# need_run checked the .fv-run marker: this is a directory up made.
+	rm -rf "$FV_DIR/bin" "$FV_DIR/data" "$FV_DIR/pods" "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/tmp" "$FV_DIR/config.json"
+	echo "$me: down; evidence kept in $FV_DIR/evidence, logs in $FV_DIR/logs" >&2
+}
+
+usage() {
+	echo "usage: $me [--as DEVICE] [--runner-port] COMMAND [ARGS] (SKILL.md lists them)" >&2
+	grep -o '^cmd_[a-z_]*' "$0" | sed 's/^cmd_/  /' | tr _ - >&2
+	exit 2
+}
+
+[ $# -gt 0 ] || usage
+# --as DEVICE  and  --runner-port  may come first.
+while [ $# -gt 0 ]; do
+	case $1 in
+	--as) export FV_AS=$2; shift 2 ;;
+	--runner-port) export FV_PORT=runner; shift ;;
+	*) break ;;
+	esac
+done
+c=${1//-/_}
+shift
+declare -F "cmd_$c" >/dev/null || usage
+case $c in # the commands that start or stop processes, one at a time (lock)
+server_restart | server_stop | down)
+	need_marker
+	lock
+	;;
+esac
+"cmd_$c" "$@"
