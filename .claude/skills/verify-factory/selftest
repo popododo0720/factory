@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# selftest: check fv itself on one fresh run, torn down at the end; the
+# evidence stays. Exit 0 only if every check held.
+#
+#   .claude/skills/verify-factory/selftest         all checks
+#   .claude/skills/verify-factory/selftest guards  only these (guards)
+#
+# guards checks fv itself (the run directory, process records, secrets in
+# the transcript, concurrent calls, failed streams).
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+fv="$here/fv"
+fails=0
+check() { # NAME COND...: COND is a command; its exit status is the check
+	local name=$1
+	shift
+	if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
+}
+has() { grep -q -- "$2" <<<"$1"; }
+lacks() { ! grep -q -- "$2" <<<"$1"; }
+eq() { [ "$1" = "$2" ]; }
+lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
+now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
+
+all="guards"
+want=${*:-$all}
+for w in $want; do
+	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
+done
+on() { [[ " $want " == *" $1 "* ]]; }
+
+unset FV_DIR
+run=$("$fv" up) || exit 1 # a failed up cleans itself and prints nothing
+eval "$run"
+trap 'rc=$?; "$fv" down || rc=1; exit $rc' EXIT
+
+if on guards; then
+	echo "== guards (fv itself)"
+	d=$(mktemp -d)
+	mkdir "$d/data" && echo keep >"$d/data/mine"
+	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
+	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
+	rm -rf "$d"
+	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
+	"$fv" follow g turn_state
+	"$fv" follow g turn_state
+	check guard-follow-reuse-one-curl eq "$(curls g)" 1
+	"$fv" follow-stop g
+	check guard-follow-stop-none-left eq "$(curls g)" 0
+	"$fv" follow c turn_state & p1=$!
+	"$fv" follow c turn_state & p2=$!
+	r1=0 r2=0
+	wait $p1 || r1=$?
+	wait $p2 || r2=$?
+	check guard-follow-concurrent-both-ok eq "$r1 $r2" "0 0"
+	check guard-follow-concurrent-one-curl eq "$(curls c)" 1
+	"$fv" follow-stop c
+	check guard-follow-concurrent-stop-none-left eq "$(curls c)" 0
+	code=$("$fv" code)
+	printf '%s' "$code" | jq -R '{code: ., name: "pretty"}' | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1
+	code2=$("$fv" code)
+	printf '%s' "$code2" | jq -Rc '{code: ., name: "query"}' | "$fv" --as none call POST '/api/v1/pair?x=1' - >/dev/null 2>&1
+	found=$(grep -cF -f <(printf '%s\n' "$code" "$code2") "$FV_DIR/evidence/transcript.md")
+	check guard-pairing-code-not-written eq "$found" 0
+	check guard-pairing-query-paired has "$("$fv" call GET /api/v1/devices 2>/dev/null)" '"name":"query"'
+	check guard-pairing-code-argv-refused bash -c '! "$1" --as none call POST /api/v1/pair "{\"code\":\"x\",\"name\":\"y\"}"' _ "$fv"
+	check guard-no-token-in-evidence bash -c '! grep -rhoE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
+	bad=0
+	for _ in $(seq 20); do
+		("$fv" call GET /api/v1/devices 2>/dev/null | jq -e .devices >/dev/null || echo bad) &
+		("$fv" call GET /api/v1/agents 2>/dev/null | jq -e .agents >/dev/null || echo bad) &
+	done >"$FV_DIR/.guard" 2>&1
+	wait
+	check guard-concurrent-calls eq "$(grep -c bad "$FV_DIR/.guard")" 0
+	rm -f "$FV_DIR/.guard"
+	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
+	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
+	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
+	before=$(snap)
+	"$fv" doctor >/dev/null
+	check guard-doctor-writes-nothing eq "$(snap)" "$before"
+	rm -f "$FV_DIR/devices/.verify.auth"
+	before=$(snap)
+	check guard-doctor-no-cache-ok "$fv" doctor
+	check guard-doctor-no-cache-writes-nothing eq "$(snap)" "$before"
+	# shown, the transcript's redactor, on bodies the server does not send today
+	red=$(FV_DIR=$FV_DIR bash -c 'source <(sed -n "/^pairing() {/,/^}/p;/^shown() {/,/^}/p" "$1"); shown /api/v1/agents "$2"' _ "$fv" \
+		'{"token":"T1x","error":{"code":"bad_x","token":"T2x","Link":"L1x","message":"m"},"items":[{"code":"C1x"}]}')
+	check guard-redact-everywhere bash -c '! grep -qE "T1x|T2x|L1x|C1x" <<<"$1"' _ "$red"
+	check guard-redact-keeps-error-code has "$red" '"code":"bad_x"'
+	check guard-unknown-feature eq "$("$here/selftest" nosuch >/dev/null 2>&1; echo $?)" 2
+	# An up that fails half way (its api port taken) stops what it started,
+	# prints nothing on stdout, and leaves a directory down still takes.
+	if command -v python3 >/dev/null; then
+		d=$(mktemp -d)/run
+		python3 -c 'import socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
+		holder=$!
+		for _ in $(seq 50); do [ -s "$FV_DIR/.port" ] && break; sleep 0.1; done
+		rc=0
+		out=$(FV_API_PORT=$(cat "$FV_DIR/.port") "$fv" up "$d" 2>/dev/null) || rc=$?
+		kill $holder 2>/dev/null
+		wait $holder 2>/dev/null
+		check guard-up-failed-exit eq "$rc" 1
+		check guard-up-failed-no-stdout eq "$out" ""
+		check guard-up-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+		check guard-up-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ] && [ -f "$1/logs/factoryd.log" ]' _ "$d"
+		check guard-up-failed-down-ok env FV_DIR="$d" "$fv" down
+		check guard-up-failed-other-refuse bash -c '! FV_DIR="$1" "$2" doctor' _ "$d" "$fv"
+		rm -rf "$(dirname "$d")" "$FV_DIR/.port"
+		# Two ups on one empty directory: one claims it and runs; the other
+		# stops before it touches anything of the winner's.
+		d=$(mktemp -d)
+		"$fv" up "$d" >"$FV_DIR/.up1" 2>/dev/null & u1=$!
+		"$fv" up "$d" >"$FV_DIR/.up2" 2>/dev/null & u2=$!
+		r1=0 r2=0
+		wait $u1 || r1=$?
+		wait $u2 || r2=$?
+		check guard-up-race-one-wins eq "$(printf '%s\n' $r1 $r2 | sort | tr '\n' ' ')" "0 1 "
+		check guard-up-race-winner-serves env FV_DIR="$d" "$fv" doctor
+		check guard-up-race-down env FV_DIR="$d" "$fv" down
+		check guard-up-race-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+		rm -rf "$d" "$FV_DIR/.up1" "$FV_DIR/.up2"
+	fi
+	# The python3 way of making sessions (no setsid, as on macOS): a run
+	# of its own, up to down, nothing left.
+	if command -v python3 >/dev/null; then
+		out=$(FV_NO_SETSID=1 "$fv" up 2>/dev/null) && (
+			eval "$out"
+			ag=$("$fv" spawn nosetsid)
+			"$fv" runner "$ag" >/dev/null
+			"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null
+			"$fv" follow n turn_state
+			FV_NO_SETSID=1 "$fv" down 2>/dev/null
+			echo "left $(ps -eo args | grep -F "$FV_DIR/" | grep -v grep | grep -c .)"
+		) >"$FV_DIR/.nosetsid" 2>&1
+		check guard-no-setsid-down-leaves-nothing has "$(cat "$FV_DIR/.nosetsid")" 'left 0'
+		rm -f "$FV_DIR/.nosetsid"
+	fi
+fi
+
+echo "evidence: $FV_DIR/evidence"
+[ "$fails" = 0 ] && echo "selftest: all checks held" || echo "selftest: $fails check(s) failed"
+[ "$fails" = 0 ]
