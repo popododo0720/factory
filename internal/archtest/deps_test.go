@@ -84,6 +84,15 @@ var websocketOnlyIn = []string{"internal/gateway", "internal/runner"}
 
 const websocketLib = "github.com/coder/websocket"
 
+// yamlOnlyIn is the one directory that may import yamlLib, and that no
+// package imports: tests read openapi.yaml through it (Shared
+// agent-update-cli rationale 4-9), and neither goes into a binary. This
+// check does not look at test files, which may import it.
+const (
+	yamlOnlyIn = "internal/openapidoc"
+	yamlLib    = "go.yaml.in/yaml/v3"
+)
+
 // runnerIn holds the runner; runnerNot are the server's packages it must not
 // import (module-map.md).
 var (
@@ -572,6 +581,12 @@ func checkImport(dir, path string, standard bool) string {
 	}
 	if under(path, websocketLib) && !slices.ContainsFunc(websocketOnlyIn, func(d string) bool { return under(dir, d) }) {
 		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, strings.Join(websocketOnlyIn, " and "))
+	}
+	if under(path, yamlLib) && !under(dir, yamlOnlyIn) {
+		return fmt.Sprintf("%s imports %s, but only %s may import the YAML parser, and only tests use it (rationale 4-9). Read the YAML in a test through %s.", dir, path, yamlOnlyIn, yamlOnlyIn)
+	}
+	if under(path, module+"/"+yamlOnlyIn) {
+		return fmt.Sprintf("%s imports %s, which is for tests only: it would put the YAML parser in a binary. Import it from a _test.go file.", dir, path)
 	}
 	for _, r := range runnerIn {
 		for _, n := range runnerNot {

@@ -2,43 +2,18 @@ package api
 
 import (
 	"encoding/json"
-	"os"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
-)
 
-// schemaBlocks splits openapi.yaml's components.schemas into one block of
-// lines per schema. The file is written by hand in one layout (schemas at
-// four spaces, their properties at eight), which this relies on.
-func schemaBlocks(t *testing.T) map[string][]string {
-	t.Helper()
-	b, err := os.ReadFile("openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, after, ok := strings.Cut(string(b), "\n  schemas:\n")
-	if !ok {
-		t.Fatal("no components.schemas")
-	}
-	blocks := map[string][]string{}
-	var name string
-	for _, l := range strings.Split(after, "\n") {
-		if strings.HasPrefix(l, "    ") && !strings.HasPrefix(l, "     ") {
-			name = strings.TrimSuffix(strings.TrimSpace(l), ":")
-			continue
-		}
-		blocks[name] = append(blocks[name], l)
-	}
-	return blocks
-}
+	"github.com/popododo0720/factory/internal/openapidoc"
+)
 
 // The OpenAPI document and the Go types say the same: every JSON field of a
 // wire type is a property of its schema, and nothing else is.
 func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
-	blocks := schemaBlocks(t)
+	doc := openapidoc.Load(t)
 	for _, v := range []any{Pairing{}, PairRequest{}, Paired{}, DeviceList{}, Device{}, ErrorResponse{}, Error{},
 		SpawnRequest{}, AgentPatch{}, AgentList{}, Agent{}, Lifetime{}, Grants{}, SpawnPolicy{},
 		SendRequest{}, SessionRef{}, Turn{}, TurnState{}, Principal{}, Record{}, RecordPage{}} {
@@ -47,15 +22,10 @@ func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 		for f := range typ.Fields() {
 			want = append(want, strings.Split(f.Tag.Get("json"), ",")[0])
 		}
+		props, _ := openapidoc.Schema(t, doc, typ.Name())["properties"].(map[string]any)
 		var got []string
-		inProps := false // the keys at eight spaces under "properties:", not under dependentRequired
-		for _, l := range blocks[typ.Name()] {
-			if strings.HasPrefix(l, "      ") && !strings.HasPrefix(l, "       ") {
-				inProps = strings.TrimSpace(l) == "properties:"
-			}
-			if inProps && strings.HasPrefix(l, "        ") && !strings.HasPrefix(l, "         ") {
-				got = append(got, strings.SplitN(strings.TrimSpace(l), ":", 2)[0])
-			}
+		for k := range props {
+			got = append(got, k)
 		}
 		slices.Sort(want)
 		slices.Sort(got)
@@ -64,58 +34,74 @@ func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 		}
 	}
 	var enum []ErrorCode
-	for _, l := range blocks["ErrorCode"] {
-		if c, ok := strings.CutPrefix(strings.TrimSpace(l), "- "); ok {
-			enum = append(enum, ErrorCode(c))
-		}
+	for _, c := range openapidoc.Strings(t, openapidoc.Schema(t, doc, "ErrorCode")["enum"]) {
+		enum = append(enum, ErrorCode(c))
 	}
 	if !slices.Equal(enum, ErrorCodes()) {
 		t.Errorf("ErrorCode enum %v, ErrorCodes() %v", enum, ErrorCodes())
 	}
 }
 
-// Review #67 r1: the Error schema says, as JSON Schema, which field always
-// comes with a code (allOf of if code is X then required Y), and a body
-// without it does not validate. This reads those rules from openapi.yaml
-// (its one layout) and holds bodies to them with the property bounds the
-// schema gives (minLength, minimum); a real JSON Schema validator gave the
-// same answers (PR text).
-func TestErrorSchemaSaysWhatComesWithACode(t *testing.T) {
-	block := schemaBlocks(t)["Error"]
-	ifThen := regexp.MustCompile(`^- if: \{ properties: \{ code: \{ const: (\w+) \} \}, required: \[code\] \}$`)
-	then := regexp.MustCompile(`^then: \{ required: \[(\w+)\] \}$`)
-	with := map[ErrorCode]string{}
-	for i, l := range block {
-		if m := ifThen.FindStringSubmatch(strings.TrimSpace(l)); m != nil && i+1 < len(block) {
-			n := then.FindStringSubmatch(strings.TrimSpace(block[i+1]))
-			if n == nil {
-				t.Fatalf("no then after %q", l)
-			}
-			with[ErrorCode(m[1])] = n[1]
-		}
-	}
-	if want := map[ErrorCode]string{ErrRefused: "reason", ErrPairingLocked: "retry_after_s"}; !reflect.DeepEqual(with, want) {
-		t.Fatalf("the schema has %v, want %v", with, want)
-	}
-	valid := func(e map[string]any) bool {
-		for _, k := range []string{"code", "message"} {
-			if _, ok := e[k]; !ok {
+// errorValid holds a body to the Error schema as parsed: required; for each
+// allOf item "if code is const X then required [...]"; minLength and
+// minimum of the properties. A keyword it does not know in those places
+// fails the test (rationale 4-9): a rule it cannot apply is never passed
+// over in silence.
+func errorValid(t *testing.T, schema, body map[string]any) bool {
+	t.Helper()
+	has := func(names []string) bool {
+		for _, n := range names {
+			if _, ok := body[n]; !ok {
 				return false
 			}
-		}
-		if f, ok := with[ErrorCode(e["code"].(string))]; ok {
-			if _, there := e[f]; !there {
-				return false
-			}
-		}
-		if r, ok := e["reason"].(string); ok && r == "" { // minLength: 1
-			return false
-		}
-		if n, ok := e["retry_after_s"].(float64); ok && n < 1 { // minimum: 1
-			return false
 		}
 		return true
 	}
+	openapidoc.Only(t, "Error", schema, "type", "required", "properties", "allOf", "description")
+	if !has(openapidoc.Strings(t, schema["required"])) {
+		return false
+	}
+	all, _ := schema["allOf"].([]any)
+	for _, item := range all {
+		m, _ := item.(map[string]any)
+		openapidoc.Only(t, "Error allOf item", m, "if", "then")
+		code := openapidoc.At(m, "if", "properties", "code", "const")
+		want := map[string]any{"properties": map[string]any{"code": map[string]any{"const": code}}, "required": []any{"code"}}
+		if !reflect.DeepEqual(m["if"], want) {
+			t.Fatalf("if %v: want the form %v", m["if"], want)
+		}
+		then, _ := m["then"].(map[string]any)
+		openapidoc.Only(t, "Error then", then, "required")
+		if body["code"] == code && !has(openapidoc.Strings(t, then["required"])) {
+			return false
+		}
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for name, p := range props {
+		v, ok := body[name]
+		if !ok {
+			continue
+		}
+		rules, _ := p.(map[string]any)
+		openapidoc.Only(t, "Error."+name, rules, "type", "description", "minLength", "minimum")
+		if s, ok := v.(string); ok && rules["minLength"] != nil && len(s) < rules["minLength"].(int) {
+			return false
+		}
+		if n, ok := v.(float64); ok && rules["minimum"] != nil && n < float64(rules["minimum"].(int)) {
+			return false
+		}
+	}
+	return true
+}
+
+// Review #67 r1, #68 r1: the Error schema says, as JSON Schema, which field
+// always comes with a code (allOf of if code is X then required Y), with
+// the bounds of its properties. Read from the parsed document, it refuses
+// a refused without a reason, a pairing_locked without retry_after_s, and
+// one of either below its bound; a real JSON Schema validator gave the same
+// answers (#68).
+func TestErrorSchemaSaysWhatComesWithACode(t *testing.T) {
+	schema := openapidoc.Schema(t, openapidoc.Load(t), "Error")
 	for body, want := range map[string]bool{
 		`{"code":"refused","reason":"name_taken","message":"x"}`:     true,
 		`{"code":"refused","message":"no"}`:                          false,
@@ -125,19 +111,14 @@ func TestErrorSchemaSaysWhatComesWithACode(t *testing.T) {
 		`{"code":"pairing_locked","message":"x","retry_after_s":0}`:  false,
 		`{"code":"brand_new","message":"a code this version lacks"}`: true,
 		`{"code":"not_found","message":"x"}`:                         true,
+		`{"code":"not_found"}`:                                       false,
 	} {
 		var e map[string]any
 		if err := json.Unmarshal([]byte(body), &e); err != nil {
 			t.Fatal(err)
 		}
-		if got := valid(e); got != want {
+		if got := errorValid(t, schema, e); got != want {
 			t.Errorf("%s: valid %v, want %v", body, got, want)
-		}
-	}
-	// What the server sends keeps to it: every refused names a reason.
-	for _, l := range block {
-		if strings.Contains(l, "reason:") && !strings.Contains(l, "minLength: 1") {
-			t.Errorf("reason without minLength 1: %s", l)
 		}
 	}
 }

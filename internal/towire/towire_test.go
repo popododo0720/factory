@@ -3,14 +3,13 @@ package towire
 import (
 	"encoding/json"
 	"maps"
-	"os"
-	"regexp"
+	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/openapidoc"
 )
 
 var t0 = time.Date(2026, 11, 25, 10, 0, 0, 123456789, time.FixedZone("KST", 9*3600))
@@ -89,20 +88,33 @@ func TestTurnAndInput(t *testing.T) {
 // which it forbids. Read that way, it holds exactly what TurnState writes for
 // a state of that type, and refuses a state mixed with another's fields.
 func TestOpenAPITurnStateIsWhatIsWritten(t *testing.T) {
-	b, err := os.ReadFile("../../proto/api/openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, block, _ := strings.Cut(string(b), "\n    TurnState:\n")
-	block, _, _ = strings.Cut(block, "\n    Principal:")
-	line := regexp.MustCompile(`if: \{ properties: \{ type: \{ const: (\w+) \} \} \}\n\s+then: \{ required: \[([\w, ]+)\], not: \{ anyOf: \[(.*)\] \} \}`)
-	rules := map[string][2][]string{}
-	for _, m := range line.FindAllStringSubmatch(block, -1) {
-		var forbid []string
-		for _, f := range regexp.MustCompile(`required: \[(\w+)\]`).FindAllStringSubmatch(m[3], -1) {
-			forbid = append(forbid, f[1])
+	schema := openapidoc.Schema(t, openapidoc.Load(t), "TurnState")
+	openapidoc.Only(t, "TurnState", schema, "type", "required", "description", "properties", "allOf")
+	rules := map[string][2][]string{} // type -> required, forbidden
+	all, _ := schema["allOf"].([]any)
+	for _, item := range all {
+		m, _ := item.(map[string]any)
+		openapidoc.Only(t, "TurnState allOf item", m, "if", "then")
+		typ, _ := openapidoc.At(m, "if", "properties", "type", "const").(string)
+		if want := map[string]any{"properties": map[string]any{"type": map[string]any{"const": typ}}}; !reflect.DeepEqual(m["if"], want) {
+			t.Fatalf("if %v: want the form %v", m["if"], want)
 		}
-		rules[m[1]] = [2][]string{strings.Split(m[2], ", "), forbid}
+		then, _ := m["then"].(map[string]any)
+		openapidoc.Only(t, "TurnState then", then, "required", "not")
+		not, _ := then["not"].(map[string]any)
+		openapidoc.Only(t, "TurnState not", not, "anyOf")
+		var forbid []string
+		anyOf, _ := not["anyOf"].([]any)
+		for _, a := range anyOf {
+			r, _ := a.(map[string]any)
+			openapidoc.Only(t, "TurnState anyOf item", r, "required")
+			if f := openapidoc.Strings(t, r["required"]); len(f) == 1 {
+				forbid = append(forbid, f[0])
+			} else {
+				t.Fatalf("anyOf item %v: want one required field", r)
+			}
+		}
+		rules[typ] = [2][]string{openapidoc.Strings(t, then["required"]), forbid}
 	}
 	valid := func(typ string, keys map[string]any) bool {
 		r, ok := rules[typ]
