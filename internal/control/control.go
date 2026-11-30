@@ -37,10 +37,11 @@ const (
 	// DefaultAbortGrace: a Running turn whose abort was asked for this long
 	// ago and that has not ended takes its pod run with it ("abort_grace").
 	// Longer than the runner's own grace before it kills the adapter. It is
-	// looked at when a pass runs, so the run is ended by the first pass that
-	// succeeds after the grace (passes run on a wake-up and every Every), not
-	// at the grace itself. This is what makes abort end, whatever the pod
-	// does; it does not decide how the turn ends before that.
+	// looked at when a pass runs (on a wake-up and every Every), so the run
+	// is ended by the first pass after the grace whose deadline step
+	// succeeds, not at the grace itself. The schedule step of that pass may
+	// have failed. This is what makes abort end, whatever the pod does; it
+	// does not decide how the turn ends before that.
 	DefaultAbortGrace = 2 * time.Minute
 	// Every: the timed pass. Not only a safety net: `factoryd pod-run` is
 	// another process on the same database, and nothing else tells this one
@@ -79,11 +80,10 @@ type Runners interface {
 	// "turn" for a turn this pod run already received is ignored (R1); for a
 	// turn started after its abort, the next pass, which the abort's commit
 	// has already woken, tells "stop" if the turn is still Running (R2).
-	// The turn ends once, and its outcome is domain.OnTurnEnd of the first
-	// turn_end stored, whoever wrote it: an abort is a request. That the
-	// runner read "stop" does not make it aborted: an adapter that was
-	// handed the abort may still answer "completed". Only a turn_end the
-	// runner writes itself for a stopped turn is "aborted" for sure. What does
+	// How that turn then ends is not Tell's to say. An abort is a request:
+	// the outcome is domain.OnTurnEnd of the first turn_end stored, and what
+	// the runner writes when it ends a turn itself is decided in
+	// internal/runner (agent.end and its callers). What does
 	// hold: one loop, one slot, and rows that only move forward, so a run is
 	// never told "turn T" after it was told "stop T". model/stale.py checks
 	// all of this with a pass in four steps; internal/runner

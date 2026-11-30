@@ -41,7 +41,9 @@ func TestMain(m *testing.M) {
 // so:
 //
 //	wait          start a step, then wait for abort (and end aborted) or stdin EOF
-//	finish-on-abort  as wait, but ends completed when the abort comes
+//	finish-on-abort  one whole step (context first, the step closed), then
+//	              its turn_end, completed, only when the abort comes: a
+//	              protocol-valid adapter whose work was done before the abort
 //	ignore-abort  start a step, then never end
 //	exit          start a step, then exit 3
 //	wrong-id      print a step_start with another turn's id
@@ -108,8 +110,10 @@ func testAdapter(mode, cmdLog string) {
 					<-ab
 					emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeAborted})
 				}()
-			case "finish-on-abort": // it was done anyway when the abort came
+			case "finish-on-abort": // done before the abort came, only its turn_end late
+				emit(adapter.Event{Type: adapter.EvContext, TurnID: id, Model: c.Model})
 				step()
+				emit(adapter.Event{Type: adapter.EvStepEnd, TurnID: id, Step: 1, Text: "done"})
 				go func() {
 					<-ab
 					emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeCompleted, FinalText: "done"})
