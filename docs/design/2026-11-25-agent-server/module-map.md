@@ -63,7 +63,7 @@ charts/factory/          헬름 차트. 서버 설치, 한도, 하네스 등록 
 - `internal/domain` 은 아무것도 import 하지 않는다 (표준 라이브러리만).
 - `proto/adapter` 는 아무것도 import 하지 않는다. 플러그인 작성자가 보는 유일한 패키지.
 - `harness/pi` 는 어댑터 규격 문서(`proto/adapter/SPEC.md`, JSON Schema)만 본다. Go 패키지를 import 하지 않는다(Node로 짠다). `internal/*` 를 보면 "규격만으로 만들 수 있다"가 깨진다.
-- `cmd/factory`(CLI)는 `proto/api` 에 있는 것만 쓴다. `internal/*` 를 import 하면 문서와 실제 API가 어긋나도 모른다. 클라이언트 앱이 같은 문서로 만들어지므로 CLI가 그 문서의 첫 사용자다.
+- `cmd/factory`(CLI)는 `proto/api` 에 있는 것만 쓴다. `internal/*` 를 import 하면 문서와 실제 API가 어긋나도 모른다. 클라이언트 앱이 같은 문서로 만들어지므로 CLI가 그 문서의 첫 사용자다. `internal/archtest` 가 검사한다 (이 모듈에서는 `proto/api`, `proto/adapter` 만).
 - `proto/api` 는 아무것도 import 하지 않는다 (표준 라이브러리만). 닫힌 타입은 `"type"` 꼬리표가 붙은 납작한 구조체 하나로 적는다. `internal/domain` 에는 API용 JSON 태그와 `MarshalJSON` 이 없다. 둘 사이 변환은 `internal/api` 한 곳에만 있다. 이유: Go는 인터페이스 필드로 디코딩을 못 해서, domain 타입을 그대로 내보내면 그걸 담는 구조체마다 `UnmarshalJSON` 이 붙는다 (빌드 2단계에서 4번 반복됨).
 - `internal/towire` 는 표준 라이브러리, `internal/domain`, `proto/api` 만 import 한다.
 - `internal/control` 은 `internal/gateway` 와 `internal/api` 를 import 하지 않는다. 러너에 `turn`·`stop` 을 보내는 것은 `internal/control` 뿐이다.

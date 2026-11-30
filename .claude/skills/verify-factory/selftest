@@ -4,7 +4,7 @@
 # evidence stays. Exit 0 only if every check held.
 #
 #   .claude/skills/verify-factory/selftest            all features
-#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change adapter guards restarts)
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change cli adapter guards restarts)
 #
 # guards checks fv itself (the run directory, process records, secrets in
 # the transcript, concurrent calls, failed streams); the others check the
@@ -59,7 +59,7 @@ eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="pairing ask follow abort change adapter guards restarts"
+all="pairing ask follow abort change cli adapter guards restarts"
 want=${*:-$all}
 for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
@@ -595,6 +595,42 @@ b"
 	rm -f "$FV_DIR/.taken"
 	"$fv" server-restart TERM 0 >/dev/null 2>&1
 	check guard-server-back "$fv" doctor
+fi
+
+if on cli; then
+	echo "== cli"
+	api="http://$(. "$FV_DIR/state.env" && echo "$FV_API")"
+	out=$("$fv" code | "$fv" cli laptop connect "$api" --name laptop 2>/dev/null)
+	check cli-connect has "$out" "^connected to $api as dv_.* (laptop)$"
+	check cli-file-0600 eq "$(stat -c %a "$FV_DIR/cli/laptop.json")" 600
+	check cli-dir-0700 eq "$(stat -c %a "$FV_DIR/cli")" 700
+	check cli-ls-this has "$(must "$fv" cli laptop device ls)" 'this device'
+	code=$(must "$fv" cli laptop device pair | sed -n 's/^code: *//p')
+	phone=$(printf '%s\n' "$code" | must "$fv" cli phone connect "$api" --name phone --json | jq -r .id)
+	check cli-connect-json has "$phone" '^dv_'
+	check cli-ls-json has "$(must "$fv" cli phone device ls --json | jq -r '[.devices[].name] | join(",")')" '^verify,.*laptop,phone$'
+	check cli-revoke eq "$(must "$fv" cli laptop device revoke "$phone")" "revoked $phone"
+	"$fv" cli phone device ls >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-revoked-3 eq "$rc" 3
+	check cli-revoked-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: unauthenticated: '
+	echo AAAA-AAAA | "$fv" cli wrong connect "$api" >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-wrong-code-1 eq "$rc" 1
+	check cli-wrong-code-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: pairing_code_invalid: '
+	check cli-wrong-code-no-file eq "$(ls "$FV_DIR/cli/wrong.json" 2>/dev/null)" ""
+	"$fv" cli nobody device ls >/dev/null 2>&1
+	check cli-not-connected-3 eq "$?" 3
+	printf '{"server":"http://127.0.0.1:1","token":"t"}' >"$FV_DIR/cli/down.json"
+	"$fv" cli down device ls >/dev/null 2>&1
+	check cli-down-4 eq "$?" 4
+	"$fv" cli laptop connect http://192.0.2.1:8080 </dev/null >/dev/null 2>&1
+	check cli-plain-http-2 eq "$?" 2
+	"$fv" cli laptop device pair --code x >/dev/null 2>&1
+	check cli-code-on-command-line-refused eq "$?" 1
+	tok=$(jq -r .token "$FV_DIR/cli/laptop.json")
+	check cli-token-saved has "$tok" .
+	check cli-token-not-in-evidence eq "$(grep -rlF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs" | wc -l | tr -d ' ')" 0
 fi
 
 if on adapter; then

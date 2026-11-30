@@ -1,0 +1,31 @@
+# factory CLI
+
+사람이 자기 PC 에서 `factory` 바이너리로 서버에 붙고 기기를 다룬다. 설계는 Shared `2026-11-30-agent-update-cli/cli.md`. 표준 출력은 결과만, 오류는 표준 오류에 `factory: <code>[/<reason>]: <글>` 한 줄, 종료 코드는 0·1·2·3·4·130 여섯 개다. 연결은 `FACTORY_SERVER_URL`·`FACTORY_TOKEN` 둘 다 있으면 그것, 없으면 `FACTORY_CONFIG`(또는 사용자 설정 폴더의 `factory/config.json`) 파일이다.
+
+## Sub-features
+
+- `cli-connect`: `factory connect <url>` 이 코드(표준 입력 한 줄 또는 `--code`)를 토큰으로 바꿔 파일에 저장. 파일 `0600`, 만든 폴더 `0700`. 출력 `connected to <url> as dv_… (<name>)`, `--json` 이면 `Device`. 토큰은 어디에도 안 찍힌다.
+- `cli-devices`: `device pair` 는 `code:`·`expires:` 줄 (`--json` 은 `Pairing`), `device ls` 는 표와 `this device`·`revoked <시각>` (`--json` 은 `DeviceList`), `device revoke <id>` 는 `revoked <id>`.
+- `cli-exit-codes`: 틀린 코드 1 과 `pairing_code_invalid`, 끊긴 기기 3 과 `unauthenticated`, 연결 없음 3, 서버 꺼짐 4, 루프백이 아닌 `http://` 를 `--allow-http` 없이 2.
+
+## How to get to it (user POV)
+
+`factory connect http://<api> --name laptop` 후 `factory device …`. 파드 안에서는 러너가 준 두 환경변수로 같은 명령.
+
+## Driving it with fv
+
+`$fv cli NAME ARGS…` 는 `$FV_DIR/bin/factory` 를 `FACTORY_CONFIG=$FV_DIR/cli/NAME.json` 로, 파드 변수 없이 부른다. 코드는 표준 입력으로만 준다 (`--code` 는 `ps` 에 보여서 거절).
+
+Preconditions: `$fv doctor` exit 0. `api=http://$FV_API` (`. $FV_DIR/state.env`).
+
+- **연결.** `$fv code | $fv cli laptop connect $api --name laptop` 이 `connected to $api as dv_… (laptop)`. `stat -c %a $FV_DIR/cli/laptop.json` 이 `600`, `$FV_DIR/cli` 가 `700`.
+- **기기.** `$fv cli laptop device ls` 에 `this device`. `code=$($fv cli laptop device pair | sed -n 's/^code: *//p')`, `printf '%s\n' "$code" | $fv cli phone connect $api --name phone --json | jq -r .id` 가 `dv_…`. `$fv cli phone device ls --json | jq -r '[.devices[].name]|join(",")'` 가 `verify,laptop,phone`.
+- **해지.** `$fv cli laptop device revoke <phone id>` 가 `revoked <id>`. 그 뒤 `$fv cli phone device ls` 가 exit 3, 표준 오류 `factory: unauthenticated: …`.
+- **거절.** `echo AAAA-AAAA | $fv cli wrong connect $api` 가 exit 1 과 `factory: pairing_code_invalid: …`, `$FV_DIR/cli/wrong.json` 없음. `$fv cli nobody device ls` 가 3. 서버가 없는 주소의 연결 파일(`{"server":"http://127.0.0.1:1","token":"t"}`)로 `device ls` 가 4. `$fv cli laptop connect http://192.0.2.1:8080` 이 2.
+- **증거.** transcript 의 `cli …` 줄. 토큰(`jq -r .token $FV_DIR/cli/laptop.json`)이 `evidence/`·`logs/` 어디에도 없다.
+
+## Gotchas
+
+- 130(SIGINT·SIGTERM)과 프록시의 HTML 답(4), 저장 중 죽어도 옛 파일이 온전함, 환경변수 쌍이 파일보다 먼저이고 하나만 있으면 오류인 것은 `go test ./cmd/factory` (`TestInterrupted`, `TestExitCodes`, `TestSaveConnKeepsTheOldFileOnACrash`, `TestConnectionFromTheEnvironment`) 가 원본이다.
+- `connect` 는 표준 입력이 터미널일 때만 `pairing code: ` 를 묻는다.
+- `cmd/factory` 가 `internal/*` 를 import 하면 `go test ./internal/archtest` 가 실패한다.

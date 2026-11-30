@@ -16,7 +16,7 @@ factory: 에이전트 서버(factoryd), CLI, 러너, 헬름 차트.
 - `cmd/factory` (CLI) 는 `internal/*` 를 import 하지 않는다. 공개 패키지(`proto/api`, `proto/adapter`)만 쓴다.
 - 하네스 이름으로 분기하지 않는다 (`if harness == "pi"` 금지).
 
-PR #6 이 merge 되면 CLI 줄을 뺀 넷은 `internal/archtest` 테스트가 검사한다. 그 전에는 리뷰에서 본다.
+다섯 줄 모두 `internal/archtest` 테스트가 검사한다.
 
 ## 확인
 

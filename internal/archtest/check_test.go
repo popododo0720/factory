@@ -163,7 +163,18 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/api/a.go":     "package api\n",
 			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/api\"\n"},
 			"internal/control imports neither internal/gateway nor internal/api"},
+		{"the CLI imports an internal package", map[string]string{
+			"internal/towire/t.go": "package towire\n",
+			"cmd/factory/main.go":  "package main\n\nimport _ \"" + module + "/internal/towire\"\n\nfunc main() {}\n"},
+			"the CLI imports only proto/api and proto/adapter"},
+		{"the CLI imports cmd/factoryd's neighbour", map[string]string{
+			"cmd/factory/x/x.go":  "package x\n\nimport _ \"" + module + "/internal/domain\"\n",
+			"cmd/factory/main.go": "package main\n\nimport _ \"" + module + "/cmd/factory/x\"\n\nfunc main() {}\n"},
+			"the CLI imports only proto/api and proto/adapter"},
 		// allowed
+		{"the CLI imports the public packages", map[string]string{
+			"proto/api/a.go":      "package api\n",
+			"cmd/factory/main.go": "package main\n\nimport (\n\t_ \"" + module + "/proto/adapter\"\n\t_ \"" + module + "/proto/api\"\n)\n\nfunc main() {}\n"}, ""},
 		{"control imports the store and the wire types", map[string]string{
 			"internal/store/s.go":      "package store\n",
 			"internal/runnerwire/w.go": "package runnerwire\n",

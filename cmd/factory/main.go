@@ -1,94 +1,212 @@
-// Command factory is the factory CLI.
+// Command factory is the factory CLI. It talks to factoryd over the public
+// API (proto/api) and imports nothing else of this module but proto/adapter
+// (internal/archtest): it goes into every agent's pod, and a server package
+// would bring the store and SQLite with it.
+//
+// Rules for every command (Shared 2026-11-30-agent-update-cli, cli.md):
+// stdout carries the result only, stderr the progress and the errors; --json
+// prints the API's own JSON; the exit code is one of six (exitCode).
 package main
 
 import (
+	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
-	"github.com/popododo0720/factory/proto/adapter"
+	"github.com/popododo0720/factory/proto/api"
 )
 
-const usage = `usage: factory <command> [arguments]
+// Exit codes. The whole list; a command never returns another one.
+const (
+	exitOK = 0
+	// exitNo: the server answered and the answer is no (an ErrorResponse
+	// but unauthenticated and unavailable), or adapter-test found
+	// violations.
+	exitNo = 1
+	// exitUsage: the command line is wrong. Nothing was sent.
+	exitUsage = 2
+	// exitNotConnected: there is no saved connection, or the server said
+	// unauthenticated (the device was revoked). `factory connect` fixes it.
+	exitNotConnected = 3
+	// exitNoAnswer: no ErrorResponse and no success: the server cannot be
+	// reached, answered unavailable, or something else answered (a proxy's
+	// HTML). For a call that writes, whether it happened is not known; the
+	// same command again is safe.
+	exitNoAnswer = 4
+	// exitInterrupted: SIGINT or SIGTERM.
+	exitInterrupted = 130
+)
 
-commands:
-  adapter-test [flags] -- <adapter command> [args]
-      check an adapter against the adapter protocol (proto/adapter/SPEC.md)
-`
+// env is everything a command touches besides its arguments. main fills it
+// from the process; a test fills it with buffers, a temp dir and the
+// address of a test server.
+type env struct {
+	stdin          io.Reader
+	stdout, stderr io.Writer
+	getenv         func(string) string
+	configDir      func() (string, error) // os.UserConfigDir
+	http           *http.Client
+}
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
+		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{}}))
+}
 
-func run(args []string, stdout, stderr io.Writer) int {
+// command is one entry of the table: "connect", "device pair", ...
+type command struct {
+	name  string // as typed, words joined by a space
+	args  string // for the usage line: "<device id>"
+	short string
+	// needsConn: the command calls the server with the saved connection.
+	// run loads it first and hands over a client; else the client is nil.
+	needsConn bool
+	run       func(ctx context.Context, e env, cl *client, args []string) error
+}
+
+var commands []command // set in init: the commands refer to usage, which reads the table
+
+func init() {
+	commands = []command{
+		{"connect", "<url> [--code C] [--name N] [--allow-http]", "connect this device to a server with a pairing code", false, connect},
+		{"device pair", "", "a pairing code for the next device", true, devicePair},
+		{"device ls", "", "the devices, revoked ones too", true, deviceList},
+		{"device revoke", "<device id>", "revoke a device (this one too)", true, deviceRevoke},
+		{"adapter-test", "[flags] -- <adapter command> [args]", "check an adapter against the adapter protocol (proto/adapter/SPEC.md)", false, adapterTest},
+	}
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, "usage: factory <command> [arguments] [--json]\n\ncommands:")
+	for _, c := range commands {
+		fmt.Fprintf(w, "  %s %s\n      %s\n", c.name, c.args, c.short)
+	}
+}
+
+// find is the command args start with, and the rest of args.
+func find(args []string) (command, []string, bool) {
+	for _, c := range commands {
+		words := strings.Fields(c.name)
+		if len(args) >= len(words) && strings.Join(args[:len(words)], " ") == c.name {
+			return c, args[len(words):], true
+		}
+	}
+	return command{}, nil, false
+}
+
+// run is the whole CLI: it finds the command, runs it, prints its error on
+// stderr and turns it into an exit code with exitCode.
+func run(ctx context.Context, args []string, e env) int {
 	if len(args) == 0 {
-		fmt.Fprint(stderr, usage)
-		return 2
+		usage(e.stderr)
+		return exitUsage
 	}
 	switch args[0] {
-	case "adapter-test":
-		return adapterTest(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
-		fmt.Fprint(stdout, usage)
-		return 0
+		usage(e.stdout)
+		return exitOK
 	}
-	fmt.Fprintf(stderr, "factory: unknown command %q\n%s", args[0], usage)
-	return 2
+	c, rest, ok := find(args)
+	if !ok {
+		fmt.Fprintf(e.stderr, "factory: unknown command %q\n", strings.Join(args[:min(2, len(args))], " "))
+		usage(e.stderr)
+		return exitUsage
+	}
+	var cl *client
+	var err error
+	if c.needsConn {
+		var cn conn
+		if cn, err = loadConn(e); err == nil {
+			cl = &client{c: cn, http: e.http}
+		}
+	}
+	if err == nil {
+		err = c.run(ctx, e, cl, rest)
+	}
+	if err != nil {
+		if q := (quiet{}); !errors.As(err, &q) {
+			fmt.Fprintf(e.stderr, "factory: %v\n", err)
+			if errors.Is(err, errUsage) {
+				fmt.Fprintf(e.stderr, "usage: factory %s %s\n", c.name, c.args)
+			}
+		}
+	}
+	return exitCode(err)
 }
 
-type envFlag []string
+// Errors a command returns. exitCode maps them; nothing else decides an
+// exit code.
+var (
+	errUsage        = errors.New("usage")         // wrapped with what is wrong; run prints the command's usage line
+	errNotConnected = errors.New("not connected") // no saved connection
+	errNoAnswer     = errors.New("no answer")     // wrapped with the transport error or the status
+	errViolations   = errors.New("violations")    // adapter-test
+)
 
-func (e *envFlag) String() string { return strings.Join(*e, ",") }
-func (e *envFlag) Set(v string) error {
-	if !strings.Contains(v, "=") {
-		return errors.New("want KEY=VALUE")
-	}
-	*e = append(*e, v)
-	return nil
+// quiet is an error the command has printed itself: run adds nothing.
+type quiet struct{ error }
+
+func (q quiet) Unwrap() error { return q.error }
+
+// apiError is an ErrorResponse the server sent. Its text starts with the
+// API's own words, code and reason, so a script reads them without a second
+// list:
+//
+//	<code>: <message>
+//	<code>/<reason>: <message>
+type apiError struct {
+	Status int
+	Body   api.Error // a field, not embedded: its name would clash with the method Error
 }
 
-func adapterTest(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("adapter-test", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: factory adapter-test [flags] -- <adapter command> [args]")
-		fs.PrintDefaults()
+func (e *apiError) Error() string {
+	s := string(e.Body.Code)
+	if e.Body.Reason != "" {
+		s += "/" + e.Body.Reason
 	}
-	var opt adapter.Options
-	var env envFlag
-	fs.StringVar(&opt.Models[0], "model-a", "", "first model name the harness accepts (default conformance-model-a)")
-	fs.StringVar(&opt.Models[1], "model-b", "", "second model name the harness accepts (default conformance-model-b)")
-	fs.DurationVar(&opt.ReadyTimeout, "ready-timeout", 0, "time to wait for the ready line (default 30s)")
-	fs.DurationVar(&opt.TurnTimeout, "turn-timeout", 0, "time to wait for one turn to end (default 5m)")
-	fs.DurationVar(&opt.AbortTimeout, "abort-timeout", 0, "time to wait for an aborted turn to end (default 30s)")
-	fs.DurationVar(&opt.ExitTimeout, "exit-timeout", 0, "time to wait for exit after stdin closes (default 10s)")
-	fs.Var(&env, "env", "KEY=VALUE added to the adapter's environment (repeatable)")
-	verbose := fs.Bool("v", false, "print the transcript to stderr")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	s += ": " + e.Body.Message
+	if e.Body.RetryAfterS > 0 {
+		s += fmt.Sprintf(" (try again in %ds)", e.Body.RetryAfterS)
 	}
-	cmd := fs.Args()
-	if len(cmd) == 0 {
-		fs.Usage()
-		return 2
+	return s
+}
+
+// exitCode: nil 0; errUsage 2; errNotConnected or unauthenticated 3;
+// errNoAnswer, unavailable, or a code this CLI does not know with a 5xx
+// status (openapi.yaml, "Reading failures") 4; a cancelled context 130;
+// everything else 1.
+func exitCode(err error) int {
+	var ae *apiError
+	isAPI := errors.As(err, &ae)
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, context.Canceled):
+		return exitInterrupted
+	case errors.Is(err, errUsage):
+		return exitUsage
+	case errors.Is(err, errNotConnected), isAPI && ae.Body.Code == api.ErrUnauthenticated:
+		return exitNotConnected
+	case errors.Is(err, errNoAnswer), isAPI && ae.Body.Code == api.ErrUnavailable,
+		isAPI && ae.Status >= 500 && !knownCode(ae.Body.Code):
+		return exitNoAnswer
 	}
-	opt.Env = env
-	if *verbose {
-		opt.Log = stderr
+	return exitNo
+}
+
+func knownCode(c api.ErrorCode) bool {
+	for _, k := range api.ErrorCodes() {
+		if c == k {
+			return true
+		}
 	}
-	vs := adapter.Conformance(cmd, opt)
-	if len(vs) == 1 && vs[0].Rule == adapter.RuleOptions {
-		fmt.Fprintf(stderr, "factory adapter-test: %s\n", vs[0].Detail)
-		return 2
-	}
-	for _, v := range vs {
-		fmt.Fprintf(stdout, "FAIL %s\n", v)
-	}
-	if len(vs) > 0 {
-		fmt.Fprintf(stdout, "%d violation(s): %s does not conform to adapter protocol %d\n", len(vs), cmd[0], adapter.ProtocolVersion)
-		return 1
-	}
-	fmt.Fprintf(stdout, "PASS %s conforms to adapter protocol %d\n", cmd[0], adapter.ProtocolVersion)
-	return 0
+	return false
 }
