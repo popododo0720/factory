@@ -6,13 +6,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,6 +52,13 @@ func TestMain(m *testing.M) {
 //	exit          start a step, then exit 3
 //	wrong-id      print a step_start with another turn's id
 //	twice         print a step_start with "step" twice
+//	blob          write b-<turn>.txt (the turn id as bytes) in FACTORY_BLOB_DIR and
+//	              refer to it in a tool_start and its tool_end, then complete
+//	blob-symlink  the same with b-<turn>.txt a symlink
+//	blob-half     write b-<turn>.txt and print a tool_start that refers to it
+//	              and then to a file that is not there
+//	blob-odd      write b-<turn>.txt and c-<turn>.txt and refer to them where a
+//	              guess from the line would miss them, then complete
 //	anything else one step that answers the input, completed; with input
 //	              "pause ..." it waits 100ms before and after the delta
 //
@@ -125,6 +136,38 @@ func testAdapter(mode, cmdLog string) {
 				os.Exit(3)
 			case "wrong-id":
 				emit(adapter.Event{Type: adapter.EvStepStart, TurnID: "someone-else", Step: 1})
+			case "blob", "blob-symlink":
+				name := "b-" + id + ".txt"
+				p := filepath.Join(os.Getenv(adapter.EnvBlobDir), name)
+				if c.Input == "blob" {
+					os.WriteFile(p, []byte(id), 0o600)
+				} else {
+					os.WriteFile(p+".real", []byte(id), 0o600)
+					os.Symlink(p+".real", p)
+				}
+				ref := `{"blob_file":"` + name + `","media_type":"text/plain"}`
+				mu.Lock()
+				// Numbers, escapes and key order the runner must keep.
+				fmt.Printf(`{"type":"tool_start","turn_id":%q,"step":1,"call_id":"c1","name":"shot","args":{"z":1e400,"a":"<\u00e9>","f":%s}}`+"\n", id, ref)
+				fmt.Printf(`{"type":"tool_end","turn_id":%q,"call_id":"c1","result":[{"saved":%s},{"blob_file":"x","size":3}]}`+"\n", id, ref)
+				mu.Unlock()
+				emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeCompleted, FinalText: "saved"})
+			case "blob-half":
+				name := "b-" + id + ".txt"
+				os.WriteFile(filepath.Join(os.Getenv(adapter.EnvBlobDir), name), []byte(id), 0o600)
+				mu.Lock()
+				fmt.Printf(`{"type":"tool_start","turn_id":%q,"step":1,"call_id":"c1","name":"shot","args":{"f":{"blob_file":%q,"media_type":"text/plain"},"g":{"blob_file":"missing.txt","media_type":"text/plain"}}}`+"\n", id, name)
+				mu.Unlock()
+			case "blob-odd":
+				dir := os.Getenv(adapter.EnvBlobDir)
+				os.WriteFile(filepath.Join(dir, "b-"+id+".txt"), []byte(id), 0o600)
+				os.WriteFile(filepath.Join(dir, "c-"+id+".txt"), []byte("c-"+id), 0o600)
+				mu.Lock()
+				// b under a key that decodes as the next one does (U+FFFD);
+				// c inside an object shaped like a server reference.
+				fmt.Printf(`{"type":"tool_start","turn_id":%q,"step":1,"call_id":"c1","name":"shot","args":{"\ud800":{"blob_file":"b-%s.txt","media_type":"text/plain"},"\ufffd":1,"o":{"blob":"%s","media_type":{"blob_file":"c-%s.txt","media_type":"text/plain"},"bytes":1}}}`+"\n", id, id, strings.Repeat("ab", 32), id)
+				mu.Unlock()
+				emit(adapter.Event{Type: adapter.EvTurnEnd, TurnID: id, Outcome: adapter.OutcomeCompleted, FinalText: "saved"})
 			case "twice":
 				mu.Lock()
 				fmt.Printf(`{"type":"step_start","turn_id":%q,"step":1,"step":2}`+"\n", id)
@@ -165,6 +208,10 @@ type fakeServer struct {
 	order   []int64                  // every seq received, deltas (0) included
 	deltas  []runnerwire.FromRunner
 	bad     []string // why a message was refused
+
+	blobs      map[string][]byte // uploaded, by sha256
+	puts       int               // every upload, repeats and refusals included
+	blobStatus func() int        // the answer to the next upload; nil = 201
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -177,6 +224,10 @@ func newFakeServer(t *testing.T) *fakeServer {
 func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer tok" {
 		http.Error(w, "no", http.StatusUnauthorized)
+		return
+	}
+	if name, ok := strings.CutPrefix(r.URL.Path, "/blobs/"); ok {
+		f.putBlob(w, r, name)
 		return
 	}
 	c, err := websocket.Accept(w, r, nil)
@@ -226,6 +277,11 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		f.sends = append(f.sends, m.Seq)
+		for _, ref := range blobRefs.FindAllSubmatch(m.Event, -1) {
+			if f.blobs[string(ref[1])] == nil {
+				f.bad = append(f.bad, fmt.Sprintf("record %d names blob %s, not uploaded", m.Seq, ref[1]))
+			}
+		}
 		n := int64(len(f.records))
 		switch {
 		case m.Seq == n+1:
@@ -243,6 +299,33 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			c.Write(r.Context(), websocket.MessageText, b)
 		}
 	}
+}
+
+// blobRefs finds the server references in a record.
+var blobRefs = regexp.MustCompile(`"blob":"([0-9a-f]{64})"`)
+
+// putBlob is gateway.Blobs, short: PUT /blobs/<sha256> of those bytes.
+func (f *fakeServer) putBlob(w http.ResponseWriter, r *http.Request, name string) {
+	b, err := io.ReadAll(r.Body)
+	sum := sha256.Sum256(b)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.puts++
+	code := http.StatusCreated
+	if f.blobStatus != nil {
+		code = f.blobStatus()
+	}
+	switch {
+	case r.Method != http.MethodPut || err != nil || hex.EncodeToString(sum[:]) != name || r.ContentLength != int64(len(b)):
+		f.bad = append(f.bad, "a bad upload of "+name)
+		code = http.StatusBadRequest
+	case code/100 == 2:
+		if f.blobs == nil {
+			f.blobs = map[string][]byte{}
+		}
+		f.blobs[name] = b
+	}
+	w.WriteHeader(code)
 }
 
 // check is the gateway's decode and record, with adapter.CheckLine.
@@ -357,6 +440,7 @@ func eventually(t *testing.T, what string, ok func() bool) {
 type pod struct {
 	t         *testing.T
 	spool     string
+	blobs     string // BlobDir
 	cmdLog    string
 	mode      string
 	serverURL string
@@ -384,13 +468,14 @@ func (s *syncBuf) String() string {
 
 func newPod(t *testing.T, serverURL string) *pod {
 	d := t.TempDir()
-	return &pod{t: t, spool: filepath.Join(d, "spool"), cmdLog: filepath.Join(d, "commands"), mode: "ok", serverURL: serverURL,
+	os.Mkdir(filepath.Join(d, "blobs"), 0o700)
+	return &pod{t: t, spool: filepath.Join(d, "spool"), blobs: filepath.Join(d, "blobs"), cmdLog: filepath.Join(d, "commands"), mode: "ok", serverURL: serverURL,
 		cfg: Config{StopGrace: 300 * time.Millisecond, ReadyTimeout: 5 * time.Second, ExitGrace: time.Second}, logs: &syncBuf{}}
 }
 
 func (p *pod) config() Config {
 	cfg := p.cfg
-	cfg.RunnerURL, cfg.Token, cfg.PodRun, cfg.SpoolDir, cfg.Log = p.serverURL, "tok", "pr_9", p.spool, p.logs
+	cfg.RunnerURL, cfg.Token, cfg.PodRun, cfg.SpoolDir, cfg.BlobDir, cfg.Log = p.serverURL, "tok", "pr_9", p.spool, p.blobs, p.logs
 	cfg.Adapter = []string{os.Args[0], adapterArg, p.mode, p.cmdLog}
 	if p.adapter != nil {
 		cfg.Adapter = p.adapter

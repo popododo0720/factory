@@ -113,7 +113,7 @@ func TestSpoolAckedKeepsTheNewest(t *testing.T) {
 	if first, last := s.Bounds(); first != 3 || last != 3 {
 		t.Fatalf("bounds %d..%d, want 3..3", first, last)
 	}
-	if _, ok, _ := s.Message(2); ok {
+	if _, _, ok, _ := s.Message(2); ok {
 		t.Fatal("record 2 still there")
 	}
 	s.close()
@@ -125,7 +125,7 @@ func TestSpoolAckedKeepsTheNewest(t *testing.T) {
 	if _, ok := s.Turn("tu_1"); !ok {
 		t.Fatal("mark dropped")
 	}
-	msg, ok, err := s.Message(4)
+	msg, _, ok, err := s.Message(4)
 	var m struct {
 		PodRun string `json:"pod_run"`
 		Seq    int64  `json:"seq"`
@@ -169,7 +169,7 @@ func TestSpoolRecordsAreFiles(t *testing.T) {
 	defer s.close()
 	os.Remove(filepath.Join(rec, recName(1))) // swapped after the open
 	os.Symlink(outside, filepath.Join(rec, recName(1)))
-	if msg, ok, err := s.Message(1); err == nil || ok || len(msg) > 0 {
+	if msg, _, ok, err := s.Message(1); err == nil || ok || len(msg) > 0 {
 		t.Fatalf("Message(1) read through a symlink: %q %v %v", msg, ok, err)
 	}
 }

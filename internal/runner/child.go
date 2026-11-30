@@ -37,15 +37,16 @@ type line struct {
 	err error
 }
 
-// startChild starts the adapter with the runner's environment and working
-// directory. Its stdout is read line by line, at most adapter.MaxLineBytes
+// startChild starts the adapter with the runner's environment, with
+// FACTORY_BLOB_DIR set to blobDir, and working directory. Its stdout is read line by line, at most adapter.MaxLineBytes
 // each; stderr goes to the runner's log. Stdin is written by a goroutine of
 // its own, so an adapter that does not read cannot block the runner.
-func startChild(argv []string, stderr io.Writer) (*child, error) {
+func startChild(argv []string, blobDir string, stderr io.Writer) (*child, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("no adapter command")
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = append(os.Environ(), adapter.EnvBlobDir+"="+blobDir) // the last of a name wins
 	cmd.Stderr = stderr
 	cmd.WaitDelay = waitDelay
 	setProcessGroup(cmd)

@@ -130,6 +130,7 @@ func TestBrokenAdaptersFail(t *testing.T) {
 		"tool-unmatched":         adapter.RuleToolPair,
 		"blob-missing":           adapter.RuleBlobFile,
 		"blob-symlink":           adapter.RuleBlobFile,
+		"blob-too-big":           adapter.RuleBlobFile,
 		"blob-big-number":        adapter.RuleBlobFile,
 		"double-turn-end":        adapter.RuleTurnEnd,
 		"no-steps":               adapter.RuleTurnCompleted,
