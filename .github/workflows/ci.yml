@@ -11,6 +11,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false # self-hosted: the runner keeps ~/.cache/go-build; restoring the 400MB+ Actions cache into it each job is slow and races with the other runner
       - run: go vet ./...
       - run: scripts/check-fmt-test.sh
       - run: scripts/check-fmt.sh
@@ -25,11 +26,17 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false # self-hosted: the runner keeps ~/.cache/go-build; restoring the 400MB+ Actions cache into it each job is slow and races with the other runner
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm ci
       - run: npm run check
-      - run: npm test
+      - name: npm test (fails if it leaves temp dirs behind)
+        run: |
+          export TMPDIR="$RUNNER_TEMP/npm-test" && mkdir -p "$TMPDIR"
+          npm test
+          left=$(ls "$TMPDIR" | grep -E '^(blob|pi-adapter-test)-' || true)
+          if [ -n "$left" ]; then echo "npm test left temp dirs: $left"; exit 1; fi
       - run: go build -o "$RUNNER_TEMP/factory" ../../cmd/factory
       - run: test/offline.sh "$RUNNER_TEMP/factory"
