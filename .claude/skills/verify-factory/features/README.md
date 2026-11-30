@@ -9,6 +9,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | 바꾼 곳 | e2e 시나리오 | fv 여정 (feature id) |
 |---|---|---|
 | `internal/api/devices.go`, 페어링 (`cmd/factoryd` 의 `pair`) | E9, E7, E8 | `pair-code`, `pair-once`, `device-revoke`, `pod-token` |
+| `internal/api/agents.go` 바꾸기 (`UpdateAgent`, `agentPatchFrom`), `store.UpdateAgent` | E15, E17 | `change-model`, `change-same`, `change-next-turn`, `change-while-running`, `change-refusals` |
 | `internal/api/turns.go` 보내기·key | E1, E2, E4 | `turns-send`, `turns-key`, `turns-session` |
 | `internal/api/turns.go` 중단 (`Service.Abort`) | E10, E11 | `abort-running`, `abort-queued`, `abort-never-received`, `abort-twice`, `abort-human-only` |
 | `internal/api/streams.go` 턴 스트림·Follow·Last-Event-ID | E1, E3, E5, E7 | `turns-stream`, `turns-resume`, `follow-turn`, `follow-from-now`, `follow-resume`, `device-revoke` |
@@ -19,7 +20,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `internal/control/control.go` 루프 (Tell run/stop) | E2, E10, E11, E12 | `turns-session`, `abort-running`, `abort-queued`, `abort-never-received`, `runner-restart` |
 | `internal/control/control.go` 기한 (중단 기한, 연결 잃은 run) | 없음: `TestAbortGrace`, `TestAbortGraceLosesToTurnEnd`, `TestLostRunEnds` (`go test ./internal/control`) | 없음 (기다림이 김) |
 | `internal/runner/*` (spool, link, 어댑터 프로세스, blob 올리기) | E6, E11, E12, E13, E14 | `server-restart`, `runner-restart`, `runner-other-spool`, `adapter-bad-line`, `turns-blob` |
-| `internal/store/*` | E1–E14 전부 (저장 없이 되는 시나리오 없음) | 바뀐 테이블을 쓰는 feature |
+| `internal/store/*` | e2e 전부 (저장 없이 되는 시나리오 없음) | 바뀐 테이블을 쓰는 feature |
 | `cmd/factoryd` serve (`fd:N`, 종료, `--config`, `--blob-dir`) | E6 (재시작·SIGTERM) + 전부 (띄우기) | `server-restart`, `server-sigterm` |
 | `cmd/factoryd` pod-run | E8, E12, E14 + 전부, 옛 run 의 `pod_stopped/replaced` 는 `TestPodRun` | `runner-replace` |
 | `cmd/factory-runner` (환경, exit 코드) | E12, E14 | `runner-restart`, `runner-other-spool` |
@@ -56,5 +57,6 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 - [메시지와 턴 스트림](turns-ask.md): 보내기, 스트림, 대화 잇기, key, Last-Event-ID 로 잇기, blob.
 - [Follow](follow.md): 다른 기기에서 보기, 잇기, 해지 알림.
 - [턴 중단](turns-abort.md): 도는 턴, 러너가 받기 전 턴.
+- [에이전트 바꾸기](agent-change.md): 모델·지시문 PATCH, 같은 값, 다음 턴, 도는 턴, 거절.
 - [재시작](restarts.md): 서버 죽였다 살리기, SIGTERM, 러너 재시작, 다른 스풀, 새 pod run.
 - [어댑터 규격](adapter-protocol.md): `factory adapter-test`, 규격을 깬 어댑터.

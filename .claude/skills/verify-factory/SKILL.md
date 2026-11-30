@@ -1,6 +1,6 @@
 ---
 name: verify-factory
-description: Drive a real factory stack (factoryd serve, factoryd pair and pod-run, factory-runner with the fake adapter) over its HTTP API the way a person does, and capture evidence. Use it to prove a change to factoryd, the API, the gateway, the control loop, the runner, or the adapter protocol works end to end (ask, stream, Follow, abort, pairing, revoke, restarts), or to reproduce an e2e (E1–E14) failure by hand. Local only; needs go, curl, jq, bash.
+description: Drive a real factory stack (factoryd serve, factoryd pair and pod-run, factory-runner with the fake adapter) over its HTTP API the way a person does, and capture evidence. Use it to prove a change to factoryd, the API, the gateway, the control loop, the runner, or the adapter protocol works end to end (ask, stream, Follow, abort, changing an agent, pairing, revoke, restarts), or to reproduce an e2e (E1–E15, E17) failure by hand. Local only; needs go, curl, jq, bash.
 ---
 
 # factory 검증 (verify-factory)
@@ -9,7 +9,7 @@ description: Drive a real factory stack (factoryd serve, factoryd pair and pod-r
 
 도구는 이 디렉터리의 `fv` 하나다. 레포 안 어디서든 `.claude/skills/verify-factory/fv` 로 부른다. 아래에서는 `fv=.claude/skills/verify-factory/fv` 로 줄여 쓴다.
 
-자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E14 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다. 무엇이 어느 시나리오로 증명되는지는 [features/README.md](features/README.md) 의 표가 원본이다.
+자동 증명은 따로 있다: `go test ./e2e` 가 같은 길을 E1–E15, E17 로 돈다. 이 스킬은 (1) 바뀐 동작을 사람 눈으로 한 번 더 보고 증거를 남길 때, (2) e2e 실패를 손으로 재현할 때 쓴다. 무엇이 어느 시나리오로 증명되는지는 [features/README.md](features/README.md) 의 표가 원본이다.
 
 ## Launch
 
@@ -51,6 +51,7 @@ $fv doctor
 | 파드 띄우기 | `$fv runner $ag [-step-wait 2s] [-break MODE]` | 새 pod run `pr_…` 출력, 러너가 백그라운드로 돎. 뒤 인자는 fakeadapter 플래그 |
 | 메시지 보내기 | `t=$($fv ask $ag "hi" [--key K] [--new] \| jq -r .id)` | 201 새 턴, 같은 key 다시면 200 같은 턴 |
 | 턴 스트림 | `$fv stream $t [LAST_ID]` | 기록 한 줄씩 (`id type source seq 상태 turn`). 서버가 닫아야 exit 0 |
+| 턴의 기록 전체 | `$fv record $t context` | 그 type 의 기록마다 JSON 한 줄 (payload, `pod_run` 포함). 서버가 닫아야 exit 0 |
 | 턴 중간까지 | `$fv stream-until $t step_start [초]` | 그 type 의 기록이 보일 때까지 |
 | 끝날 때까지 | `$fv wait $t [초]` | `{"type":"done","outcome":…}` |
 | 턴 보기 | `$fv turn $t` | 턴 JSON |
@@ -58,6 +59,7 @@ $fv doctor
 | Follow 열기 | `$fv --as phone follow ph turn_input,turn_state [LAST_ID]` | 백그라운드로 열림 |
 | Follow 보기 / 닫기 | `$fv follow-show ph` / `$fv follow-stop ph` | 받은 기록, `(open)` 또는 `(closed: curl exit N)` |
 | 기기 해지 | `$fv revoke phone` | 204 |
+| 에이전트 바꾸기 | `$fv call PATCH /api/v1/agents/$ag '{"model":"m2"}'` (`instructions` 도) | 200, 바뀐 에이전트. 같은 값이면 200 이고 기록 없음 |
 | 아무 호출 | `$fv call GET /api/v1/agents`, 본문은 `$fv call POST PATH '{…}'` 또는 stdin 으로 `… \| $fv call POST PATH -` | 본문. 페어링 코드가 든 본문은 stdin 으로만(명령행이면 거절: `ps` 에 보임) |
 | 서버 죽였다 살리기 | `$fv server-restart [KILL\|TERM] [내려 둘 초]` | 같은 포트로 다시 뜸 |
 | 서버 멈추기 | `$fv server-stop [TERM\|KILL]` | 걸린 초 |
@@ -110,11 +112,11 @@ $fv down
 ## Helpers
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
-- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패). 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob·record 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패). 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
 .claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2, 시간 제한도 python3 로 해서 `timeout` 은 안 씀)
-.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort adapter guards restarts
+.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort change adapter guards restarts
 ```
 
 지도나 `fv` 를 고쳤으면 `selftest` 를 돌려 지도가 아직 참인지 본다. 코드를 고쳤으면 그 기능의 이름으로 돌린다. `selftest` 의 확인은 지도 문장과 하나씩 맞는다: 지도를 고치면 같은 PR 에서 `selftest` 도 고친다.

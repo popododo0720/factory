@@ -29,17 +29,20 @@ info:
     Any origin may call the API: answers carry
     "Access-Control-Allow-Origin: *" (no credentials) and a preflight
     (OPTIONS with Access-Control-Request-Method) is answered 204, allowing
-    GET, POST, DELETE and the headers Authorization, Content-Type and
-    Last-Event-ID.
+    GET, POST, PATCH, DELETE and the headers Authorization, Content-Type
+    and Last-Event-ID.
 
     A request body is one JSON object, at most 64 KiB, in valid UTF-8, with
     no key twice in any object at any depth and no \u escape of half a
     surrogate pair; each field spelled exactly (case counts), with a value
-    of its type (not null). Unknown fields are ignored. A body of the wrong shape is invalid and, for
-    /pair, does not use up or count as a wrong code.
+    of its type (not null). Unknown fields are ignored, except in a PATCH:
+    there each field is an order to change something, and one the server
+    does not know is invalid, by name. A body of the wrong shape is invalid
+    and, for /pair, does not use up or count as a wrong code.
 
     This part covers pairing, devices, creating agents, sending turns and
-    reading records as they come; the rest of the API follows.
+    changing an agent's model and instructions, and reading records as
+    they come; the rest of the API follows.
 servers:
   - url: "{publicURL}"
     variables:
@@ -193,6 +196,48 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+    patch:
+      operationId: updateAgent
+      summary: Change an agent's model and instructions. The human only, for now.
+      description: |
+        One commit: the agent and its agent_changed record, with the
+        fields that changed, before and after in full, and who changed
+        them. No turn is touched: none is stopped, started again or put
+        back in the queue. The new values apply to every turn the agent's
+        pod receives after the commit; a turn it has already received runs
+        to its end with what it started with. What a turn ran with is in
+        its adapter "context" record.
+
+        The same values again answer 200 with the agent and write nothing,
+        so a request sent again is safe.
+
+        Refused: a body that names neither field, a field that is not a
+        string, an empty model, or a field this server cannot change, such
+        as name (400, by name: unlike other bodies, unknown fields are not
+        ignored here); an agent token (403, whatever the body); no such
+        agent (404); a deleted agent (409 refused, reason agent_deleted).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentPatch" }
+      responses:
+        "200":
+          description: The agent after the change.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Agent" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
   /api/v1/agents/{id}/turns:
     post:
@@ -498,6 +543,14 @@ components:
         spawn: { $ref: "#/components/schemas/SpawnPolicy" }
         created_at: { type: string, format: date-time }
         deleted_at: { type: string, format: date-time, description: Absent while the agent exists. }
+    AgentPatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      description: A field left out stays as it is. At least one is there.
+      properties:
+        model: { type: string, minLength: 1, description: Opaque to the server. }
+        instructions: { type: string, description: '"" = none.' }
     Lifetime:
       type: object
       required: [type]

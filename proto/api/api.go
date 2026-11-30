@@ -96,12 +96,36 @@ type DeviceList struct {
 
 // ---- Agents ------------------------------------------------------------------------
 //
-//	POST /api/v1/agents        SpawnRequest -> Agent (201)   the human only, for now
-//	GET  /api/v1/agents        AgentList                     live agents, oldest first
-//	GET  /api/v1/agents/{id}   Agent                         a deleted one too
+//	POST  /api/v1/agents        SpawnRequest -> Agent (201)   the human only, for now
+//	GET   /api/v1/agents        AgentList                     live agents, oldest first
+//	GET   /api/v1/agents/{id}   Agent                         a deleted one too
+//	PATCH /api/v1/agents/{id}   AgentPatch -> Agent (200)     the human only, for now
 //
 // A refusal by the creation rules is 409 refused, with reason one of the
 // RefuseReason values of internal/domain (name_taken, depth_limit, ...).
+//
+// A PATCH is one commit: the agent and its agent_changed record. It touches
+// no turn: none is stopped, started again or put back in the queue. It
+// applies to every turn the agent's pod receives after the commit: the
+// model and the instructions travel with each turn (proto/adapter/SPEC.md,
+// "turn"), read when the turn is sent. A turn the pod has already received
+// runs to its end with what it started with. What a turn really ran with is
+// in its adapter "context" record.
+//
+// A PATCH that changes nothing (the same values) answers 200 with the agent
+// and writes nothing, so a resend is safe. Refusals:
+//
+//	400 invalid     the body is not one JSON object; it names neither field;
+//	                a field is not a string; model is empty; a field this
+//	                server cannot change (see below)
+//	403 forbidden   an agent's token
+//	404 not_found   no such agent
+//	409 refused     reason agent_deleted
+//
+// Unlike every other request body, a field this server does not know is
+// refused here, by name, not ignored. In a patch each field is an order to
+// change something. A newer client that sends {"name": ...} to this server
+// would otherwise get 200 and an agent that was not renamed.
 
 // Lifetime is closed: {"type":"standing","pod":"always"|"on_demand"} or
 // {"type":"one_task","task":"..."}. A request may only ask for standing yet.
@@ -180,6 +204,13 @@ type SpawnRequest struct {
 	Lifetime     Lifetime     `json:"lifetime"`
 	Grants       *Grants      `json:"grants,omitempty"`
 	Spawn        *SpawnPolicy `json:"spawn,omitempty"`
+}
+
+// AgentPatch is the body of PATCH /api/v1/agents/{id}. A field left out
+// stays as it is.
+type AgentPatch struct {
+	Model        *string `json:"model,omitempty"`        // not empty; the server does not know what the name means
+	Instructions *string `json:"instructions,omitempty"` // "" = none
 }
 
 // ---- Turns -------------------------------------------------------------------------
@@ -295,6 +326,7 @@ const (
 	RecordPodStarted    = "pod_started"
 	RecordPodStopped    = "pod_stopped"
 	RecordAgentCreated  = "agent_created"
+	RecordAgentChanged  = "agent_changed"
 	RecordSpawnRefused  = "spawn_refused"
 	RecordTurnInput     = "turn_input"
 	RecordTurnState     = "turn_state"
@@ -334,6 +366,21 @@ type TurnAbortPayload struct {
 type AgentCreatedPayload struct {
 	By    Principal   `json:"by"`
 	Agent AgentConfig `json:"agent"`
+}
+
+// AgentChangedPayload is the payload of agent_changed: a PATCH that changed
+// something. The record's agent is the changed agent; it has no turn. Only
+// the fields that changed are present, and at least one is.
+type AgentChangedPayload struct {
+	By           Principal `json:"by"`
+	Model        *Change   `json:"model,omitempty"`
+	Instructions *Change   `json:"instructions,omitempty"`
+}
+
+// Change is a value before and after, both in full.
+type Change struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // SpawnRefusedPayload is the payload of spawn_refused: a request the creation

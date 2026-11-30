@@ -337,6 +337,62 @@ func (s *Store) Agents(ctx context.Context) ([]domain.Agent, error) {
 	return scanAgents(s.db.QueryContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE deleted_at IS NULL ORDER BY created_at, id`))
 }
 
+// UpdateAgent changes an agent's model and instructions in ONE write
+// transaction:
+//
+//  1. the agent as stored, a deleted one too; none is ErrNotFound;
+//  2. change(agent) returns the model and the instructions it should have,
+//     and the agent_changed payload. Its error aborts the step, nothing is
+//     written, and the error is returned as it is: this is where
+//     internal/api refuses, with the agent the transaction sees. A nil
+//     payload means nothing changes: nothing is written and there is no
+//     commit (so no AfterCommit, no wake);
+//  3. UPDATE agents SET model, instructions; agent_changed on the agent, of
+//     no turn, at now.
+//
+// It returns the agent as it is after. The callback can only name these two
+// values: there is no way to move, rename or re-grant an agent through it.
+//
+// It writes no turn and no pod run. The loop's next pass (woken by the
+// commit) reads the new values in RunningTurns and tells them with every
+// "turn" from then on.
+//
+// change runs inside the transaction, which holds the store's only
+// connection: it only decides and encodes, and never calls the store.
+func (s *Store) UpdateAgent(ctx context.Context, now time.Time, id domain.AgentID,
+	change func(a domain.Agent) (model, instructions string, agentChanged json.RawMessage, err error)) (domain.Agent, error) {
+	if !storable(now) {
+		return domain.Agent{}, errTime
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Agent{}, err
+	}
+	defer tx.Rollback()
+	a, err := scanAgent(tx.QueryRowContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE id = ?`, string(id)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Agent{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Agent{}, err
+	}
+	model, instructions, payload, err := change(a)
+	if err != nil || payload == nil {
+		return a, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE agents SET model = ?, instructions = ? WHERE id = ?`, model, instructions, string(id)); err != nil {
+		return domain.Agent{}, err
+	}
+	if err := insertServerRecord(ctx, tx, id, domain.ServerAgentChanged, now, payload); err != nil {
+		return domain.Agent{}, err
+	}
+	if err := s.commit(tx); err != nil {
+		return domain.Agent{}, err
+	}
+	a.Model, a.Instructions = model, instructions
+	return a, nil
+}
+
 func scanAgents(rows *sql.Rows, err error) ([]domain.Agent, error) {
 	if err != nil {
 		return nil, err

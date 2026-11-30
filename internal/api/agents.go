@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -95,6 +97,55 @@ func (s *Service) GetAgent(ctx context.Context, by domain.Principal, id domain.A
 	return a, err
 }
 
+// AgentPatch is a change of an agent: nil = leave as it is.
+type AgentPatch struct {
+	Model, Instructions *string
+}
+
+// UpdateAgent changes an agent's model and instructions. Human only, for
+// now: an agent principal is ErrForbidden before anything is read. Inside
+// the store's transaction, with the agent it sees:
+//
+//	a deleted agent                              ErrRefused, agent_deleted
+//	domain.CanAct(by, agent, ActManage) is no    ErrForbidden
+//	every named value equals the stored one      nothing is written
+//
+// Else the payload is wire.AgentChangedPayload with By and only the fields
+// that differ. A turn that is Running is no reason to refuse and is not
+// looked at.
+func (s *Service) UpdateAgent(ctx context.Context, by domain.Principal, id domain.AgentID, p AgentPatch) (domain.Agent, error) {
+	if err := humanOnly(by); err != nil {
+		return domain.Agent{}, err
+	}
+	a, err := s.st.UpdateAgent(ctx, s.now(), id, func(a domain.Agent) (string, string, json.RawMessage, error) {
+		switch {
+		case a.DeletedAt != nil:
+			return "", "", nil, &Error{Code: wire.ErrRefused, Reason: "agent_deleted", Message: "the agent is deleted"}
+		// The tree of the target alone: the human's right needs none, and an
+		// agent, which would, is refused above (humanOnly).
+		case !domain.CanAct(by, a, domain.ActManage, domain.NewTree(map[domain.AgentID]domain.Agent{a.ID: a})):
+			return "", "", nil, refuse(wire.ErrForbidden, "this caller may not change the agent")
+		}
+		c := wire.AgentChangedPayload{By: towire.Principal(by)}
+		model, instructions := a.Model, a.Instructions
+		if p.Model != nil && *p.Model != model {
+			c.Model, model = &wire.Change{From: model, To: *p.Model}, *p.Model
+		}
+		if p.Instructions != nil && *p.Instructions != instructions {
+			c.Instructions, instructions = &wire.Change{From: instructions, To: *p.Instructions}, *p.Instructions
+		}
+		if c.Model == nil && c.Instructions == nil {
+			return model, instructions, nil, nil
+		}
+		payload, err := json.Marshal(c)
+		return model, instructions, payload, err
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return domain.Agent{}, refuse(wire.ErrNotFound, "no such agent")
+	}
+	return a, err
+}
+
 func humanOnly(by domain.Principal) error {
 	if dev, ok := by.Device(); !by.IsUser() || !ok || dev == "" {
 		return refuse(wire.ErrForbidden, "agents are created and read by the human only, for now")
@@ -170,6 +221,51 @@ func spawnRequestFrom(body []byte) (domain.SpawnRequest, error) {
 	}
 	return req, nil
 }
+
+// agentPatchFrom reads the body of PATCH /api/v1/agents/{id}
+// (wire.AgentPatch): one JSON object whose fields are all known (model,
+// instructions), each a string, model not empty, at least one of them.
+// Anything else is ErrInvalid, naming the field and never its value. Unlike
+// the other bodies, an unknown field is refused: in a patch it is an order
+// this server cannot carry out.
+func agentPatchFrom(body []byte) (AgentPatch, error) {
+	var p AgentPatch
+	f, err := jsonin.Object(body)
+	if err != nil {
+		return p, invalid("body: want one JSON object: " + err.Error())
+	}
+	for _, name := range slices.Sorted(maps.Keys(f)) {
+		switch {
+		case name == "model" || name == "instructions":
+		case slices.Contains(fixedAgentFields, name): // a name of ours, so naming it echoes nothing
+			return p, invalid(name + ": cannot be changed; send model or instructions")
+		default:
+			return p, invalid("body: a field this server does not know; send model or instructions")
+		}
+	}
+	if len(f) == 0 {
+		return p, invalid("body: name model or instructions, or both")
+	}
+	if _, ok := f["model"]; ok {
+		m, err := optName(f, "model")
+		if err != nil {
+			return p, err
+		}
+		p.Model = &m
+	}
+	if raw, ok := f["instructions"]; ok {
+		i, err := str(raw, "instructions")
+		if err != nil {
+			return p, err
+		}
+		p.Instructions = &i
+	}
+	return p, nil
+}
+
+// fixedAgentFields are the other fields of wire.Agent: a patch that names
+// one is refused by that name.
+var fixedAgentFields = []string{"id", "parent", "name", "harness", "lifetime", "grants", "spawn", "created_at", "deleted_at"}
 
 func lifetimeFrom(raw json.RawMessage) (domain.Lifetime, error) {
 	f, err := jsonin.Object(raw)
