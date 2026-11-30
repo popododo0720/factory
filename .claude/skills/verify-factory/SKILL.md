@@ -25,7 +25,7 @@ out=$($fv up) && eval "$out"   # 또는 $fv up /tmp/my-run (없는 경로나 빈
 
 - 이 checkout 에서 `factoryd`·`factory-runner`·`fakeadapter`·`factory` 를 `$FV_DIR/bin` 에 빌드한다.
 - 빈 데이터 디렉터리에서 `factoryd serve` 를 띄운다. 포트는 factoryd 가 `127.0.0.1:0` 으로 고르고, stderr 의 `factoryd: api on …`·`factoryd: runner port on …` 줄에서 읽는다. 그래서 여러 run 을 동시에 띄워도 안 부딪친다. 포트를 정하려면 `FV_API_PORT=… FV_RUNNER_PORT=…`.
-- 준비 = 쓸 수 있음: 기기 `verify` 를 페어링하고 그 토큰으로 `GET /api/v1/devices` 가 200 이어야 `up` 이 끝난다. 끝나면 stderr 에 `fv: up: api …, runner port …, rev …, device verify`, stdout 에 `export FV_DIR=…`.
+- 준비 = 쓸 수 있음: 기기 `verify` 를 페어링하고 그 토큰으로 `GET /api/v1/devices` 가 200 이어야 `up` 이 끝난다. 끝나면 stderr 에 `fv: up: api …, runner port …, rev …, device verify`, stdout 에 `export FV_DIR=…` (경로는 셸 인용: 공백이 든 경로도 된다).
 - DB 마이그레이션은 `store.Open` 이 한다. 시드 데이터는 없다: 에이전트는 각 여정이 `fv spawn` 으로 만든다.
 - 이후 모든 명령은 `$FV_DIR` 의 run 에 붙는다. 다른 셸에서 이어가려면 `export FV_DIR=…` 만 하면 된다.
 
@@ -35,7 +35,7 @@ out=$($fv up) && eval "$out"   # 또는 $fv up /tmp/my-run (없는 경로나 빈
 $fv doctor
 ```
 
-읽기만 한다: transcript, 인증 파일, 기록을 안 바꾼다. 토큰 헤더도 `tmp/` 의 제 임시 파일에만 쓰고 지운다(인증 파일이 없어도 안 만든다). 이상하면 먼저 이걸 돈다. 보는 것: 우리가 띄운 factoryd 가 살아 있는지(`$FV_DIR/pids/factoryd` 의 pid), api·runner 포트, 빌드한 커밋과 지금 checkout 이 같은지(다르면 `down` 후 `up`), 기기 `verify` 토큰이 통하는지, 러너마다 running 인지 exit 코드. 하나라도 틀리면 exit 1.
+읽기만 한다: transcript, 인증 파일, 기록을 안 바꾼다. 우리 factoryd 가 내려가 있으면 토큰을 보내지 않고 `device verify: not checked` 로 exit 1. 토큰 헤더도 `tmp/` 의 제 임시 파일에만 쓰고 지운다(인증 파일이 없어도 안 만든다). 이상하면 먼저 이걸 돈다. 보는 것: 우리가 띄운 factoryd 가 살아 있는지(`$FV_DIR/pids/factoryd` 의 pid), api·runner 포트, 빌드한 커밋과 지금 checkout 이 같은지(다르면 `down` 후 `up`), 기기 `verify` 토큰이 통하는지, 러너마다 running 인지 exit 코드. 하나라도 틀리면 exit 1.
 
 `$FV_DIR` 가 없는 run, 남이 띄운 factoryd 에는 붙지 마라. `fv` 는 자기가 띄운 pid 만 안다.
 
@@ -88,7 +88,7 @@ $fv down
 - 위치: `$FV_DIR/evidence/` 와 `$FV_DIR/logs/`. `down` 뒤에도 남는다. 기본 `$FV_DIR` 는 `${TMPDIR:-/tmp}/factory-verify-XXXXXX`.
 - `evidence/transcript.md`: 명령마다 한 줄. 누가(`as`) 무엇을 불렀고 상태와 본문(400바이트까지)이 무엇이었는지. 페어링 호출(쿼리를 뗀 경로에 대소문자 상관없이 `pair` 가 든 것: `/api/v1/pair`, `/api/v1/pairings`, `?…` 가 붙어도)의 요청·응답 본문은 안 쓰고 오류 코드만 쓴다. 다른 본문은 JSON 으로 읽어 어디에 있든 `token`·`code`·`link` 키(대소문자 무관)를 `(redacted)` 로 바꾼 뒤 자른다. 오류 객체 안도 가리고, `error.code` 하나만 코드 모양(`^[a-z_]{1,64}$`)이면 남긴다. JSON 이 아닌 본문은 길이만. `wait` 의 중간 조회는 안 쓰고 끝 상태만.
 - 비밀은 명령행에 안 둔다: 기기·파드 토큰은 `curl -H @파일`, 파드 설정은 환경, 페어링 코드와 요청 본문은 stdin.
-- `evidence/streams/*.sse` 와 `*.sse.head`: 스트림과 Follow 의 날 SSE 와 응답 헤더. `stream` 은 부를 때마다 새 파일(`TURN.1.sse`, `TURN.2.sse` …). 스트림은 HTTP 200 과 `text/event-stream` 일 때만 성공이다: 없는 턴의 404 는 실패로 끝난다.
+- `evidence/streams/*.sse` 와 `*.sse.head`: 스트림과 Follow 의 날 SSE 와 응답 헤더. `stream` 은 부를 때마다 새 파일(`TURN.1.sse`, `TURN.2.sse` …)을 O_EXCL 로 만들어 차지한다: 동시에 부른 스트림 둘도 파일이 따로다. 스트림은 HTTP 200 과 `text/event-stream` 일 때만 성공이다: 없는 턴의 404 는 실패로 끝난다.
 - `logs/factoryd.log`, `logs/runner-AGENT.log`: 프로세스의 stdout·stderr.
 
 증명 기준:
@@ -110,10 +110,10 @@ $fv down
 ## Helpers
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
-- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 없는 턴의 스트림·blob 실패, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 같은 디렉터리의 `up` 둘, python3 세션 길(`FV_NO_SETSID=1`)의 `down`. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 같은 디렉터리의 `up` 둘, python3 세션 길(`FV_NO_SETSID=1`)의 `down`. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
-.claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 1분 10초
+.claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 1분 30초
 .claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort adapter guards restarts
 ```
 
@@ -121,6 +121,7 @@ $fv down
 
 ## Gotchas
 
+- 토큰과 페어링 코드는 이 run 의 factoryd 에만 간다: 요청마다 그 factoryd 가 살아 있고(`pids/factoryd` 와 시작 시각) 그 포트를 듣는 프로세스가 그것인지(`ss`, 없으면 `lsof`) 본 뒤에 보낸다. 아니면 아무것도 안 보내고 실패한다. `ss`·`lsof` 둘 다 없으면 살아 있는지만 본다. `server-restart` 가 서버를 내렸다 올리는 동안의 호출은 실패한다.
 - 필요한 것: `go` (go.mod 의 버전), `curl`, `jq` (1.6 이상, `walk`), bash, 그리고 `setsid` 나 `python3` 중 하나(잠금에는 `flock` 이나 `python3`). 없으면 `up` 이 거절한다. `setsid` 가 없으면(macOS) python3 로 세션을 만든다: Linux 에서 `FV_NO_SETSID=1` 로 그 길을 돌릴 수 있다(`selftest guards`). macOS 의 `ps` 는 세션 id 를 못 보여서 자손만 따라간다: 러너를 SIGKILL 하면 그 어댑터는 누구의 자손도 아니게 되고, 표준 입력이 닫혀 스스로 끝난다(규격). macOS 에서는 돌려 보지 않았다.
 - 특정 CI 환경을 가정하지 않는다. self-hosted runner(VM)에서도 로컬에서도 같다. 데이터와 포트는 모두 `$FV_DIR` 와 `127.0.0.1:0` 이라 상주하는 작업 폴더나 캐시와 안 섞인다. Go 빌드 캐시만 공유한다.
 - `fv runner` 는 부를 때마다 새 pod run 을 만들고(`factoryd pod-run` 은 옛 run 을 "replaced" 로 끝냄) 그 에이전트의 옛 러너를 죽인다. 같은 run 으로 다시 띄우는 건 `runner-again`.

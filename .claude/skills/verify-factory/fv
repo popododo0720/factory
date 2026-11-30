@@ -189,12 +189,27 @@ start_server() {
 }
 
 save_state() {
-	cat >"$FV_DIR/state.env" <<EOF
-FV_REPO='$FV_REPO'
-FV_REV='$FV_REV'
-FV_API='$FV_API'
-FV_RUNNER='$FV_RUNNER'
-EOF
+	printf 'FV_REPO=%q\nFV_REV=%q\nFV_API=%q\nFV_RUNNER=%q\n' "$FV_REPO" "$FV_REV" "$FV_API" "$FV_RUNNER" >"$FV_DIR/state.env"
+}
+
+# server_ours HOST:PORT: the factoryd this run started is up and is the one
+# listening there, else die before anything is sent: a token or a pairing
+# code must not go to whatever took the port while ours was down. The
+# listener is checked with ss or lsof; with neither, only that ours runs.
+server_ours() {
+	alive factoryd || die "the factoryd of this run is not running: nothing sent (start it: $me server-restart)"
+	local port=${1##*:} l p
+	if have ss; then
+		l=$(ss -Hltnp "sport = :$port" 2>/dev/null) || l=""
+	elif have lsof; then
+		l=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | sed 's/.*/pid=&,/') || l=""
+	else
+		return 0
+	fi
+	for p in $(procs factoryd); do
+		case $l in *"pid=$p,"*) return 0 ;; esac
+	done
+	die "port $port is not held by the factoryd of this run: nothing sent"
 }
 
 # ---- HTTP ------------------------------------------------------------------
@@ -273,6 +288,7 @@ shown() {
 http() {
 	local method=$1 path=$2 body=${3:-} host=$FV_API out status tok resp
 	[ "${FV_PORT:-api}" = runner ] && host=$FV_RUNNER
+	server_ours "$host"
 	resp=$(tmpfile http)
 	local args=(-sS -o "$resp" -w '%{http_code}' -X "$method" --max-time 15)
 	if [ "${FV_AS:-verify}" != none ]; then
@@ -316,6 +332,7 @@ answered() {
 # (another status or type); else curl's exit code.
 sse() {
 	local path=$1 out=$2 secs=$3 last=${4:-} tok
+	server_ours "$FV_API"
 	tok=$(auth_header "${FV_AS:-verify}")
 	local args=(-sS -N --max-time "$secs" -D "$out.head" -H "@$tok")
 	[ -z "${FV_QUIET:-}" ] || args[0]=-s
@@ -375,7 +392,7 @@ EOF
 	save_state
 	trap - EXIT
 	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2
-	echo "export FV_DIR=$FV_DIR"
+	printf 'export FV_DIR=%q\n' "$FV_DIR"
 }
 
 up_failed() {
@@ -398,7 +415,9 @@ cmd_doctor() {
 	if [ "${FV_REV%+dirty}" = "$now" ]; then echo "build: $FV_REV (checkout $now)"; else echo "build: $FV_REV, but the checkout is at $now: rebuild (down, up)"; ok=1; fi
 	local st
 	st=$(tmpfile status)
-	if FV_AUTH_TMP=1 FV_NOTE=0 FV_AS=verify http GET /api/v1/devices >/dev/null 2>"$st"; then
+	if ! (server_ours "$FV_API") 2>"$st"; then # no token to a port that is not ours
+		echo "device verify: not checked: $(sed "s/^$me: //" "$st")"; ok=1
+	elif FV_AUTH_TMP=1 FV_NOTE=0 FV_AS=verify http GET /api/v1/devices >/dev/null 2>"$st"; then
 		echo "device verify: token works ($(cat "$st"))"
 	else
 		echo "device verify: $(cat "$st")"; ok=1
@@ -533,11 +552,15 @@ cmd_wait() { # TURN [SECONDS]: until the turn is done; prints its state
 	die "turn $id not done after ${secs}s: $(jq -c .state <<<"$t")"
 }
 
-next_capture() { # NAME: a new file under evidence/streams
+next_capture() { # NAME: a new file under evidence/streams, made here (O_EXCL): two calls at once get two
 	mkdir -p "$FV_DIR/evidence/streams"
-	local n=1
-	while [ -e "$FV_DIR/evidence/streams/$1.$n.sse" ]; do n=$((n + 1)); done
-	echo "$FV_DIR/evidence/streams/$1.$n.sse"
+	local n=1 f
+	while :; do
+		f="$FV_DIR/evidence/streams/$1.$n.sse"
+		(set -C && : >"$f") 2>/dev/null && break
+		n=$((n + 1))
+	done
+	echo "$f"
 }
 
 cmd_stream() { # TURN [LAST_ID]: the turn's records until the server ends the stream
@@ -573,6 +596,7 @@ cmd_follow() { # NAME TYPES [LAST_ID]: open a Follow in the background as $FV_AS
 	need_run
 	local name=${1:?usage: $me follow NAME TYPES [LAST_ID]} types=${2:?TYPES} out tok
 	stop "follow-$name" TERM # the name's earlier Follow, if any
+	server_ours "$FV_API"
 	out=$(next_capture "follow-$name")
 	tok=$(auth_header "${FV_AS:-verify}")
 	local -a hdr=(-H "@$tok")

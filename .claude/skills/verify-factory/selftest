@@ -276,6 +276,65 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		check guard-no-setsid-down-leaves-nothing has "$(cat "$FV_DIR/.nosetsid")" 'left 0'
 		rm -f "$FV_DIR/.nosetsid"
 	fi
+	# A run in a path with a space: up's output evals to that path, and the
+	# run works and goes down there.
+	d="$(mktemp -d)/a run"
+	out=$("$fv" up "$d" 2>/dev/null) && (
+		eval "$out"
+		[ "$FV_DIR" = "$d" ] || exit 1
+		ag=$("$fv" spawn spaced)
+		"$fv" runner "$ag" >/dev/null || exit 1
+		"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null || exit 1
+		"$fv" doctor >/dev/null || exit 1
+		"$fv" down 2>/dev/null
+	) >/dev/null 2>&1
+	check guard-space-path-up-to-down eq "$?" 0
+	check guard-space-path-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	rm -rf "$(dirname "$d")"
+	# Two streams of one turn at once, from different cursors: a capture each,
+	# and each prints what it prints alone.
+	ag=$("$fv" spawn captured)
+	"$fv" runner "$ag" >/dev/null
+	tg=$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)
+	"$fv" wait "$tg" >/dev/null
+	full=$("$fv" stream "$tg")
+	cur=$(tail -n 2 <<<"$full" | head -n 1 | cut -d' ' -f1)
+	alone=$("$fv" stream "$tg" "$cur")
+	caps() { find "$FV_DIR/evidence/streams" -name "$tg.*.sse" | wc -l | tr -d ' '; }
+	n0=$(caps)
+	"$fv" stream "$tg" >"$FV_DIR/.s1" 2>/dev/null & s1=$!
+	"$fv" stream "$tg" "$cur" >"$FV_DIR/.s2" 2>/dev/null & s2=$!
+	wait $s1 $s2
+	check guard-stream-concurrent-two-captures eq "$(caps)" "$((n0 + 2))"
+	check guard-stream-concurrent-full eq "$(cat "$FV_DIR/.s1")" "$full"
+	check guard-stream-concurrent-resume eq "$(cat "$FV_DIR/.s2")" "$alone"
+	rm -f "$FV_DIR/.s1" "$FV_DIR/.s2"
+	# With this run's factoryd down and its api port taken by another
+	# process, nothing with a token or a code goes there.
+	if command -v python3 >/dev/null; then
+		api=$(. "$FV_DIR/state.env" && echo "$FV_API")
+		"$fv" server-stop TERM >/dev/null
+		python3 -c 'import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+h, p = sys.argv[1].rsplit(":", 1); s.bind((h, int(p))); s.listen(); s.settimeout(0.2)
+print("listening", flush=True); n = 0
+for _ in range(25):
+    try: s.accept()[0].close(); n += 1
+    except socket.timeout: pass
+print("accepted", n, flush=True)' "$api" >"$FV_DIR/.taken" 2>&1 &
+		taker=$!
+		for _ in $(seq 50); do grep -q listening "$FV_DIR/.taken" && break; sleep 0.1; done
+		check guard-server-down-doctor-fails bash -c '! "$1" doctor' _ "$fv"
+		check guard-server-down-call-refused bash -c '! "$1" call GET /api/v1/devices' _ "$fv"
+		check guard-server-down-pair-refused bash -c '! "$1" pair late' _ "$fv"
+		check guard-server-down-stream-refused bash -c '! "$1" stream "$2"' _ "$fv" "$tg"
+		check guard-server-down-follow-refused bash -c '! "$1" follow late turn_state' _ "$fv"
+		wait $taker
+		check guard-server-down-nothing-sent has "$(cat "$FV_DIR/.taken")" 'accepted 0'
+		rm -f "$FV_DIR/.taken"
+		"$fv" server-restart TERM 0 >/dev/null 2>&1
+		check guard-server-back "$fv" doctor
+	fi
 fi
 
 if on adapter; then
