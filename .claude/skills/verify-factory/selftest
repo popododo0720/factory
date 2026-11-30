@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# selftest: check fv itself on one fresh run, torn down at the end; the
+# selftest: run every journey of features/ with fv, as written, and check
+# what each says the end state is. One fresh run, torn down at the end; the
 # evidence stays. Exit 0 only if every check held.
 #
-#   .claude/skills/verify-factory/selftest         all checks
-#   .claude/skills/verify-factory/selftest guards  only these (guards)
+#   .claude/skills/verify-factory/selftest            all features
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort restarts adapter guards)
 #
 # guards checks fv itself (the run directory, process records, secrets in
-# the transcript, concurrent calls, failed streams).
+# the transcript, concurrent calls, failed streams); the others check the
+# map.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,13 +19,47 @@ check() { # NAME COND...: COND is a command; its exit status is the check
 	shift
 	if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
 }
+# must CMD...: CMD's stdout; if CMD fails, that is a failed check too (an
+# observation that did not happen proves nothing, also for lacks).
+must() {
+	local rc=0
+	"$@" 2>/dev/null || rc=$?
+	[ $rc = 0 ] || { echo "FAIL ran: ${*##*/} (exit $rc)" >&2; echo x >>"$musts"; }
+}
 has() { grep -q -- "$2" <<<"$1"; }
+# settled RECORDS: the types in order, turn_state with its state; a queued
+# repeated right after itself (a turn waits again while its pod starts, as
+# E6 settles it) counts once. Every other record counts.
+settled() {
+	awk '{ t = $2; if (t == "turn_state") t = t ":" $4; if (t == "turn_state:queued" && t == prev) next; printf "%s ", t; prev = t }' <<<"$1"
+}
+# at_step_end FV TURN: once TURN has a step_end, its state type. Fails,
+# printing nothing, if any step fails (also a body with a failed exit).
+at_step_end() {
+	local st v
+	sleep 0.3
+	"$1" stream-until "$2" step_end >/dev/null 2>&1 || return 1
+	st=$("$1" turn "$2" 2>/dev/null) || return 1
+	v=$(jq -er .state.type <<<"$st" 2>/dev/null) || return 1
+	printf '%s\n' "$v"
+}
+# session_of FV TURN: the turn's session id. Fails, printing nothing, if
+# the read fails (also with a body) or the id is missing or empty.
+session_of() {
+	local st
+	st=$("$1" turn "$2" 2>/dev/null) || return 1
+	jq -er '.session | select(type == "string" and . != "")' <<<"$st" 2>/dev/null
+}
+# two_sessions A B: both read, and not the same.
+not() { ! "$@"; }
+two_sessions() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; }
+one_turn="turn_input turn_state:queued turn_state:running context step_start tool_start tool_end step_end step_start step_end turn_end turn_state:done/completed "
 lacks() { ! grep -q -- "$2" <<<"$1"; }
 eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="guards"
+all="pairing ask follow abort adapter guards restarts"
 want=${*:-$all}
 for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
@@ -33,6 +69,7 @@ on() { [[ " $want " == *" $1 "* ]]; }
 # needs it only where there is no setsid or flock): without it the checks
 # would not run, so there is no selftest.
 command -v python3 >/dev/null || { echo "selftest: needs python3 (fv does not)" >&2; exit 2; }
+musts=$(mktemp) # the failed observations (must), counted at the end
 
 # taker ADDR SECONDS: listen on ADDR (port 0: any) for SECONDS, print
 # "listening PORT" at once and "accepted N" at the end: did anyone come?
@@ -56,12 +93,187 @@ except subprocess.TimeoutExpired: sys.exit(1)' "$@"
 waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 
 unset FV_DIR
-run=$("$fv" up) || exit 1 # a failed up cleans itself and prints nothing
+run=$("$fv" up) || { rm -f "$musts"; exit 1; } # a failed up cleans itself and prints nothing
 eval "$run"
-trap 'rc=$?; "$fv" down || rc=1; exit $rc' EXIT
+trap 'rc=$?; rm -f "$musts"; "$fv" down || rc=1; exit $rc' EXIT
+
+if on pairing; then
+	echo "== pairing-devices"
+	"$fv" pair phone >/dev/null
+	out=$("$fv" --as phone call GET /api/v1/devices 2>/dev/null)
+	check pair-code has "$out" '"name":"phone"'
+	code=$("$fv" code)
+	# Codes go on stdin, never on a command line (ps shows those).
+	r=0
+	printf '{"code":"%s","name":"one"}' "$code" | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1 || r=$?
+	check pair-once-first eq "$r" 0
+	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>&1)
+	check pair-once-second has "$out" pairing_code_invalid
+	"$fv" --as phone follow ph device_revoked
+	"$fv" follow v device_revoked
+	check device-revoke-204 "$fv" revoke phone
+	sleep 1
+	check device-revoke-closed has "$(must "$fv" follow-show ph)" '(closed: curl exit 0)'
+	out=$(must "$fv" follow-show v)
+	check device-revoke-seen has "$out" device_revoked
+	check device-revoke-other-open has "$out" '(open)'
+	check device-revoke-401 has "$("$fv" --as phone call GET /api/v1/agents 2>&1)" 'HTTP 401'
+	"$fv" follow-stop v
+	ag=$("$fv" spawn lead)
+	"$fv" runner "$ag" >/dev/null
+	for c in "GET /api/v1/devices" "POST /api/v1/pairings {}" "POST /api/v1/agents/$ag/turns {\"input\":\"hi\"}" "GET /api/v1/follow"; do
+		# shellcheck disable=SC2086
+		check "pod-token $c" has "$("$fv" --as "pod:$ag" call $c 2>&1)" 'HTTP 403'
+	done
+	check pod-token-runner-port has "$("$fv" --runner-port call GET / 2>&1)" 'HTTP 401'
+fi
+
+if on ask; then
+	echo "== turns-ask"
+	ag=$("$fv" spawn asker)
+	"$fv" runner "$ag" -step-wait 2s >/dev/null
+	sent=$("$fv" ask "$ag" "code word is plum" --key k1 2>&1)
+	t=$(tail -n 1 <<<"$sent" | jq -r .id)
+	check turns-send-201 has "$sent" 'HTTP 201'
+	check turns-send-queued eq "$(tail -n 1 <<<"$sent" | jq -r .state.type)" queued
+	rm -f "$FV_DIR/.at_step_end"
+	# Live: once another reader has the first step_end, the turn is still
+	# running (its second step takes 2s), so the record came as it happened.
+	at_step_end "$fv" "$t" >"$FV_DIR/.at_step_end" &
+	live=$!
+	recs=$(must "$fv" stream "$t")
+	live_rc=0
+	wait $live || live_rc=$?
+	check turns-stream-order eq "$(settled "$recs")" "$one_turn"
+	check turns-stream-states eq "$(grep -o 'turn_state server [a-z/]*' <<<"$recs" | awk '{print $3}' | uniq | tr '\n' ' ')" "queued running done/completed "
+	check turns-stream-seqs eq "$(grep -o 'seq=[0-9]*' <<<"$recs" | cut -d= -f2 | tr '\n' ' ')" "1 2 3 4 5 6 7 8 "
+	last=$(tail -n 1 <<<"$recs" | cut -d' ' -f1)
+	te=$(grep ' turn_end ' <<<"$recs" | cut -d' ' -f1)
+	check turns-stream-done-after-turn-end eq "$last" "$((te + 1))"
+	check turns-stream-live bash -c '[ "$1" = 0 ] && [ "$2" = running ]' _ "$live_rc" "$(cat "$FV_DIR/.at_step_end" 2>/dev/null)"
+	check turns-final has "$(must "$fv" wait "$t")" '"final_text":"Seen in this session: code word is plum"'
+	again=$("$fv" ask "$ag" "code word is plum" --key k1 2>&1)
+	check turns-key-repeat has "$again" 'HTTP 200'
+	check turns-key-same-turn eq "$(tail -n 1 <<<"$again" | jq -r .id)" "$t"
+	check turns-key-reused has "$("$fv" ask "$ag" other --key k1 2>&1)" key_reused
+	t2=$("$fv" ask "$ag" "what was it?" 2>/dev/null | jq -r .id)
+	check turns-session-continues has "$(must "$fv" wait "$t2" 20)" 'code word is plum | what was it?'
+	t3=$("$fv" ask "$ag" "anything?" --new 2>/dev/null | jq -r .id)
+	st3=$(must "$fv" wait "$t3" 20)
+	check turns-session-new-done has "$st3" '"outcome":"completed"'
+	check turns-session-new lacks "$st3" plum
+	s1=$(session_of "$fv" "$t") || s1=""
+	s3=$(session_of "$fv" "$t3") || s3=""
+	check turns-session-new-id two_sessions "$s1" "$s3"
+	all=$(must "$fv" stream "$t" | cut -d' ' -f1)
+	mid=$(sed -n 4p <<<"$all")
+	rest=$(must "$fv" stream "$t" "$mid" | cut -d' ' -f1)
+	check turns-resume eq "$(printf '%s\n%s\n' "$(head -n 4 <<<"$all")" "$rest")" "$all"
+	check turns-blob has "$("$fv" blob "$t")" 'held, 17 bytes, hash ok'
+fi
+
+if on follow; then
+	echo "== follow"
+	"$fv" pair phone2 >/dev/null
+	ag=$("$fv" spawn followed)
+	"$fv" runner "$ag" >/dev/null
+	t0=$("$fv" ask "$ag" "before the follow" 2>/dev/null | jq -r .id)
+	must "$fv" wait "$t0" 20 >/dev/null
+	"$fv" --as phone2 follow ph turn_input,turn_state
+	t=$("$fv" ask "$ag" "hi from laptop" 2>/dev/null | jq -r .id)
+	"$fv" wait "$t" 20 >/dev/null
+	sleep 0.3
+	out=$(must "$fv" follow-show ph)
+	check follow-turn eq "$(grep -v '^(' <<<"$out" | awk '{print $2, $4}' | tr '\n' ' ')" "turn_input turn=$t turn_state queued turn_state running turn_state done/completed "
+	check follow-turn-only-this-turn eq "$(grep -v '^(' <<<"$out" | awk '{print $NF}' | sort -u)" "turn=$t"
+	check follow-turn-no-adapter lacks "$out" adapter
+	check follow-turn-open has "$out" '(open)'
+	dev=$(sed -n 's/^data: //p' "$FV_DIR/evidence/streams/follow-ph.current" | head -n 1 | jq -r .payload.from.device)
+	check follow-turn-device eq "$dev" "$(cat "$FV_DIR/devices/verify.id")"
+	ids=$(grep -v '^(' <<<"$out" | cut -d' ' -f1)
+	last=$(sed -n 2p <<<"$ids")
+	"$fv" follow-stop ph
+	"$fv" --as phone2 follow ph2 turn_input,turn_state "$last"
+	"$fv" --as phone2 follow ph3 turn_input,turn_state
+	sleep 0.5
+	out2=$(must "$fv" follow-show ph2)
+	check follow-resume eq "$(grep -v '^(' <<<"$out2" | cut -d' ' -f1 | tr '\n' ' ')" "$(sed -n '3,4p' <<<"$ids" | tr '\n' ' ')"
+	check follow-resume-this-turn eq "$(grep -v '^(' <<<"$out2" | awk '{print $NF}' | sort -u)" "turn=$t"
+	check follow-new-sees-nothing-past eq "$(must "$fv" follow-show ph3)" "(open)"
+	"$fv" follow-stop ph2
+	"$fv" follow-stop ph3
+fi
+
+if on abort; then
+	echo "== turns-abort"
+	ag=$("$fv" spawn stopper)
+	"$fv" runner "$ag" -step-wait 5s >/dev/null
+	t=$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)
+	"$fv" stream-until "$t" step_start >/dev/null
+	asked=$(now)
+	check abort-running-answer eq "$("$fv" abort "$t" 2>/dev/null | jq -r .state.type)" running
+	done_state=$(must "$fv" wait "$t")
+	took=$(awk -v a="$asked" -v b="$(now)" 'BEGIN{print b-a}')
+	check abort-running-aborted has "$done_state" '"outcome":"aborted"'
+	check "abort-running-fast (${took}s)" lt "$took" 4
+	recs=$(must "$fv" stream "$t")
+	check abort-stream-one-abort eq "$(grep -c ' turn_abort ' <<<"$recs")" 1
+	check abort-stream-one-end eq "$(grep -c ' turn_end ' <<<"$recs")" 1
+	check abort-stream-last has "$(tail -n 1 <<<"$recs")" done/aborted
+	t2=$("$fv" ask "$ag" again 2>/dev/null | jq -r .id)
+	check abort-next-completed has "$(must "$fv" wait "$t2" 20)" '"outcome":"completed"'
+	check abort-twice eq "$("$fv" abort "$t" 2>/dev/null | jq -r '.state.type + "/" + .state.outcome')" done/aborted
+	check abort-twice-one-abort eq "$(must "$fv" stream "$t" | grep -c ' turn_abort ')" 1
+	check abort-human-only has "$("$fv" --as "pod:$ag" abort "$t2" 2>&1)" 'HTTP 403'
+	ag2=$("$fv" spawn early)
+	t3=$("$fv" ask "$ag2" hi 2>/dev/null | jq -r .id)
+	check abort-queued eq "$("$fv" abort "$t3" 2>/dev/null | jq -r '.state.type + "/" + .state.outcome')" done/aborted
+	"$fv" runner "$ag2" >/dev/null
+	sleep 2
+	recs=$(must "$fv" stream "$t3")
+	check abort-queued-stream-done has "$(tail -n 1 <<<"$recs")" done/aborted
+	check abort-queued-no-adapter lacks "$recs" ' adapter '
+	ag3=$("$fv" spawn deaf)
+	"$fv" runner "$ag3" >/dev/null
+	"$fv" wait "$("$fv" ask "$ag3" warm 2>/dev/null | jq -r .id)" >/dev/null
+	"$fv" runner-pause "$ag3"
+	t4=$("$fv" ask "$ag3" "never received" 2>/dev/null | jq -r .id)
+	sleep 1.5
+	check abort-paused-running eq "$(must "$fv" turn "$t4" 2>/dev/null | jq -r .state.type)" running
+	check abort-paused-answer eq "$("$fv" abort "$t4" 2>/dev/null | jq -r .state.type)" running
+	"$fv" runner-kill "$ag3"
+	"$fv" runner-again "$ag3" >/dev/null
+	check abort-paused-aborted has "$(must "$fv" wait "$t4")" '"outcome":"aborted"'
+	recs=$(must "$fv" stream "$t4")
+	check abort-paused-one-end eq "$(grep -c ' turn_end ' <<<"$recs")" 1
+	check abort-paused-only-runner-end eq "$(grep ' adapter ' <<<"$recs" | awk '{print $2}' | tr '\n' ' ')" "turn_end "
+fi
 
 if on guards; then
 	echo "== guards (fv itself)"
+	# The live check (turns-stream-live) sees a failed state read: a fake fv
+	# whose turn prints a running body, with exit 0, 1, or a body jq refuses.
+	fake=$(mktemp -d)
+	printf '#!/usr/bin/env bash\n[ "$1" = turn ] || exit 0\nprintf "%%s\\n" "$FAKE_BODY"\nexit "$FAKE_RC"\n' >"$fake/fv"
+	chmod +x "$fake/fv"
+	live_says() { FAKE_RC=$1 FAKE_BODY=$2 at_step_end "$fake/fv" t && echo "exit 0"; }
+	check guard-live-ok eq "$(live_says 0 '{"state":{"type":"running"}}')" "running
+exit 0"
+	check guard-live-failed-turn eq "$(live_says 1 '{"state":{"type":"running"}}')" ""
+	check guard-live-not-json eq "$(live_says 0 running)" ""
+	# The same for the new-session check (turns-session-new-id): a session
+	# read that fails, with a body or empty, gives no id, and no id is no
+	# second session.
+	sess_says() { FAKE_RC=$1 FAKE_BODY=$2 session_of "$fake/fv" t && echo "exit 0"; }
+	check guard-session-ok eq "$(sess_says 0 '{"session":"se_a"}')" "se_a
+exit 0"
+	check guard-session-failed-turn eq "$(sess_says 1 '{"session":"se_a"}')" ""
+	check guard-session-failed-empty eq "$(sess_says 1 '')" ""
+	check guard-session-missing eq "$(sess_says 0 '{"id":"tu_x"}')" ""
+	check guard-session-one-unread not two_sessions "" se_b
+	check guard-session-differ two_sessions se_a se_b
+	check guard-session-same not two_sessions se_a se_a
+	rm -rf "$fake"
 	d=$(mktemp -d)
 	mkdir "$d/data" && echo keep >"$d/data/mine"
 	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
@@ -224,9 +436,9 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	"$fv" runner "$ag" >/dev/null
 	tg=$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)
 	"$fv" wait "$tg" >/dev/null
-	full=$("$fv" stream "$tg")
+	full=$(must "$fv" stream "$tg")
 	cur=$(tail -n 2 <<<"$full" | head -n 1 | cut -d' ' -f1)
-	alone=$("$fv" stream "$tg" "$cur")
+	alone=$(must "$fv" stream "$tg" "$cur")
 	caps() { find "$FV_DIR/evidence/streams" -name "$tg.*.sse" | wc -l | tr -d ' '; }
 	n0=$(caps)
 	"$fv" stream "$tg" >"$FV_DIR/.s1" 2>/dev/null & s1=$!
@@ -326,6 +538,109 @@ b"
 	check guard-server-back "$fv" doctor
 fi
 
+if on adapter; then
+	echo "== adapter-protocol"
+	out=$("$fv" adapter-test)
+	check adapter-test-pass has "$(tail -n 1 <<<"$out")" 'conforms to adapter protocol 1'
+	out=$("$fv" adapter-test -- -break bad-json)
+	rc=$?
+	check adapter-test-fail-exit eq "$rc" 1
+	check adapter-test-fail-lines has "$out" 'violation(s)'
+	ag=$("$fv" spawn bad)
+	"$fv" runner "$ag" -break bad-json >/dev/null
+	t=$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)
+	st=$(must "$fv" wait "$t")
+	check adapter-bad-line-failed has "$st" '"outcome":"failed"'
+	check adapter-bad-line-rule has "$st" 'adapter broke line.json'
+	check adapter-bad-line-records eq "$(must "$fv" stream "$t" | grep ' adapter ' | awk '{print $2}' | tr '\n' ' ')" "turn_end "
+	t2=$("$fv" ask "$ag" again 2>/dev/null | jq -r .id)
+	check adapter-bad-line-run-lives has "$(must "$fv" wait "$t2" 20)" '"type":"done"'
+	check adapter-bad-line-runner-running has "$("$fv" doctor)" "runner-$ag: running"
+fi
+
+if on restarts; then # last: it stops the server
+	echo "== restarts"
+	ag=$("$fv" spawn restarted)
+	"$fv" runner "$ag" -step-wait 2s >/dev/null
+	t=$("$fv" ask "$ag" survive 2>/dev/null | jq -r .id)
+	"$fv" stream-until "$t" tool_start >/dev/null
+	api=$(. "$FV_DIR/state.env" && echo "$FV_API")
+	# factoryd starts again no earlier than 3s after this (down 3s): a time
+	# before it is before the restart (E6 takes the time just before).
+	before_up=$(date +%s)
+	out=$("$fv" server-restart KILL 3 2>&1)
+	check server-restart-same-ports has "$out" "up again on $api"
+	recs=$(must "$fv" stream "$t")
+	check server-restart-records eq "$(settled "$recs")" "$one_turn"
+	check server-restart-seqs eq "$(grep -o 'seq=[0-9]*' <<<"$recs" | cut -d= -f2 | tr '\n' ' ')" "1 2 3 4 5 6 7 8 "
+	check server-restart-completed has "$(tail -n 1 <<<"$recs")" done/completed
+	cap=$(ls -t "$FV_DIR/evidence/streams/$t".*.sse | head -n 1)
+	times=$(python3 - "$cap" "$((before_up + 3))" <<'PYT'
+import json, re, sys
+from datetime import datetime, timezone
+def ts(s):  # RFC 3339 with up to 9 digits: to seconds
+    m = re.match(r"(.*T\d\d:\d\d:\d\d)(\.\d+)?Z$", s)
+    return datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() + float(m.group(2) or 0)
+recs = [json.loads(l[6:]) for l in open(sys.argv[1]) if l.startswith("data: ")]
+up = float(sys.argv[2])
+steps = [r for r in recs if r["type"] == "step_start"]
+step_end = next(r for r in recs if r["type"] == "step_end")
+end = next(r for r in recs if r["type"] == "turn_end")
+states = [r["payload"]["state"] for r in recs if r["type"] == "turn_state"]
+started = ts(next(s["started_at"] for s in states if s["type"] == "running"))
+ended = ts(next(s["ended_at"] for s in states if s["type"] == "done"))
+bad = []
+if not (ts(steps[1]["at"]) < up and ts(end["at"]) < up): bad.append("step or turn_end not before the restart")
+if not 1.5 <= ts(steps[1]["at"]) - ts(step_end["at"]) <= 3: bad.append("steps not about 2s apart")
+if not (3 <= ended - started <= 6 and ended < up): bad.append("turn took %.1fs or ended after the restart" % (ended - started))
+print("; ".join(bad) or "ok")
+PYT
+)
+	check "server-restart-runner-times ($times)" eq "$times" ok
+	check server-restart-doctor "$fv" doctor
+	"$fv" runner "$ag" -step-wait 2s >/dev/null
+	t=$("$fv" ask "$ag" first 2>/dev/null | jq -r .id)
+	"$fv" stream-until "$t" tool_start >/dev/null
+	"$fv" runner-kill "$ag"
+	check runner-restart-running eq "$("$fv" runner-again "$ag")" running
+	st=$(must "$fv" wait "$t")
+	check runner-restart-failed has "$st" '"outcome":"failed"'
+	check runner-restart-reason has "$st" 'runner restarted'
+	check runner-restart-one-end eq "$(must "$fv" stream "$t" | grep -c ' turn_end ')" 1
+	check runner-restart-seqs eq "$(must "$fv" stream "$t" | grep ' adapter ' | grep -o 'seq=[0-9]*' | cut -d= -f2 | awk '$1!=NR{bad=1} END{print bad?"gap":"ok"}')" ok
+	t2=$("$fv" ask "$ag" second 2>/dev/null | jq -r .id)
+	st=$(must "$fv" wait "$t2" 20)
+	check runner-restart-next has "$st" 'first'
+	check runner-restart-next2 has "$st" 'second'
+	"$fv" runner "$ag" >/dev/null
+	t=$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)
+	"$fv" wait "$t" 20 >/dev/null
+	n=$(must "$fv" stream "$t" | wc -l)
+	"$fv" runner-kill "$ag"
+	check runner-other-spool-exit4 eq "$("$fv" runner-again "$ag" --spool "$FV_DIR/pods/$ag/other-spool")" "exited 4"
+	check runner-other-spool-log has "$("$fv" log "runner-$ag")" 'the spool is not the one this pod run has been writing'
+	check runner-other-spool-records eq "$(must "$fv" stream "$t" | wc -l)" "$n"
+	pr1=$(sed -n 's/^FACTORY_POD_RUN=//p' "$FV_DIR/pods/$ag/env")
+	"$fv" follow pods pod_stopped
+	pr2=$("$fv" runner "$ag")
+	check runner-replace-new-run bash -c '[ "'"$pr1"'" != "'"$pr2"'" ]'
+	# written by the operator command into the database: the server's feed
+	# polls it within a second (pollEvery in internal/api/streams.go)
+	for _ in $(seq 50); do grep -q pod_stopped "$FV_DIR/evidence/streams/follow-pods.current" && break; sleep 0.1; done
+	stopped=$(sed -n 's/^data: //p' "$FV_DIR/evidence/streams/follow-pods.current" | jq -r '.payload.pod_run + " " + .payload.reason')
+	check runner-replace-old-run-stopped eq "$stopped" "$pr1 replaced"
+	"$fv" follow-stop pods
+	t=$("$fv" ask "$ag" "after replace" 2>/dev/null | jq -r .id)
+	check runner-replace-completed has "$(must "$fv" wait "$t" 20)" '"outcome":"completed"'
+	"$fv" follow open turn_state
+	out=$("$fv" server-stop TERM)
+	check "server-sigterm-fast ($out)" lt "$(grep -o '[0-9]*' <<<"$out")" 6
+	sleep 0.3
+	check server-sigterm-follow-closed has "$(must "$fv" follow-show open)" '(closed'
+fi
+
+fails=$((fails + $(wc -l <"$musts")))
+rm -f "$musts"
 echo "evidence: $FV_DIR/evidence"
 [ "$fails" = 0 ] && echo "selftest: all checks held" || echo "selftest: $fails check(s) failed"
 [ "$fails" = 0 ]
