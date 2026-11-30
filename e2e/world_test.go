@@ -31,7 +31,7 @@ import (
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
-var bin struct{ factoryd, runner, adapter string }
+var bin struct{ factoryd, runner, adapter, cli string }
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "factory-e2e-")
@@ -39,8 +39,8 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	bin.factoryd, bin.runner, bin.adapter = filepath.Join(dir, "factoryd"), filepath.Join(dir, "factory-runner"), filepath.Join(dir, "fakeadapter")
-	for out, pkg := range map[string]string{bin.factoryd: "../cmd/factoryd", bin.runner: "../cmd/factory-runner", bin.adapter: "../proto/adapter/fakeadapter"} {
+	bin.factoryd, bin.runner, bin.adapter, bin.cli = filepath.Join(dir, "factoryd"), filepath.Join(dir, "factory-runner"), filepath.Join(dir, "fakeadapter"), filepath.Join(dir, "factory")
+	for out, pkg := range map[string]string{bin.factoryd: "../cmd/factoryd", bin.runner: "../cmd/factory-runner", bin.adapter: "../proto/adapter/fakeadapter", bin.cli: "../cmd/factory"} {
 		if b, err := exec.Command("go", "build", "-o", out, pkg).CombinedOutput(); err != nil {
 			fmt.Fprintf(os.Stderr, "build %s: %v\n%s", pkg, err, b)
 			os.RemoveAll(dir)

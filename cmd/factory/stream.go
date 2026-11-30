@@ -186,7 +186,7 @@ func (cl *client) streamOnce(ctx context.Context, path, turn string, last *int64
 func record(data []byte, id, turn string, last *int64, each func(api.Record) error) error {
 	var r api.Record
 	switch {
-	case !readAnswer(data, &r) || !validRecord(r):
+	case !readAnswer(data, &r) || !turnRecord(r):
 		return fmt.Errorf("%w: a record that is not whole, after %d", errBadStream, *last)
 	case r.Turn != turn:
 		return fmt.Errorf("%w: record %d is of turn %q", errBadStream, r.ID, r.Turn)
@@ -227,17 +227,9 @@ func sseLine(br *bufio.Reader) ([]byte, error) {
 	}
 }
 
-// validRecord: what the API always sends with a record of a turn; an
-// adapter's has its pod run and a seq from 1.
-func validRecord(r api.Record) bool {
-	ok := r.ID > 0 && isID(r.Agent) && r.Turn != "" && r.Type != "" && !r.At.IsZero() && len(r.Payload) > 0
-	switch r.Source {
-	case "server", "derived":
-		return ok
-	case "adapter":
-		return ok && r.PodRun != "" && r.Seq >= 1
-	}
-	return false
+// turnRecord: a whole record (validRecord) of a turn of an agent.
+func turnRecord(r api.Record) bool {
+	return validRecord(r) && isID(r.Agent) && r.Turn != ""
 }
 
 // turnState reads a turn_state record's state: whole, as readTurn takes

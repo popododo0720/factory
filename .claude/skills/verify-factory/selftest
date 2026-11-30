@@ -809,6 +809,23 @@ if on cli; then
 	log=$(must "$fv" cli laptop log "$t")
 	check cli-ask-restart-log-whole eq "$(grep -c '^+' <<<"$log")" "$(must "$fv" stream "$t" | grep -c .)"
 	check cli-ask-restart-stderr-whole eq "$(grep -c '^+' "$FV_DIR/tmp/ask.err")" "$(grep -c '^+' <<<"$log")"
+	# audit: E16 through the CLI (a changed instruction, a turn in the same
+	# conversation), then read to the end on a live server.
+	ag=$("$fv" spawn auditee)
+	"$fv" runner "$ag" >/dev/null
+	"$fv" wait "$("$fv" ask "$ag" one 2>/dev/null | jq -r .id)" >/dev/null
+	"$fv" call PATCH "/api/v1/agents/$ag" '{"instructions":"be long"}' >/dev/null 2>&1
+	"$fv" wait "$("$fv" ask "$ag" two 2>/dev/null | jq -r .id)" >/dev/null
+	out=$(must "$fv" cli laptop audit auditee)
+	check cli-audit-agent-changed has "$out" "  $ag  -  agent_changed  instructions changed (8 → 7 chars)$"
+	check cli-audit-context-change has "$out" "  $ag  tu_[^ ]*  context_change  system prompt changed$"
+	check cli-audit-only-its-agent eq "$(awk -F'  ' '{print $4}' <<<"$out" | sort -u)" "$ag"
+	check cli-audit-types eq "$(must "$fv" cli laptop audit auditee --types agent_changed,context_change --json | jq -r .type | paste -sd ' ')" "agent_changed context_change"
+	first=$(head -n 1 <<<"$out" | awk -F'  ' '{print $1}')
+	check cli-audit-after eq "$(must "$fv" cli laptop audit auditee --after "$first" | wc -l | tr -d ' ')" "$(($(wc -l <<<"$out") - 1))"
+	check cli-audit-all-device has "$(must "$fv" cli laptop audit --types device_paired)" '  server  -  -  device_paired$'
+	"$fv" cli laptop audit --subtree >/dev/null 2>&1
+	check cli-audit-subtree-needs-agent-2 eq "$?" 2
 	tok=$(jq -r .token "$FV_DIR/cli/laptop.json")
 	check cli-token-saved has "$tok" .
 	check cli-token-not-in-evidence eq "$(grep -rlF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs" | wc -l | tr -d ' ')" 0

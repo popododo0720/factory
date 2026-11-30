@@ -84,6 +84,15 @@ var websocketOnlyIn = []string{"internal/gateway", "internal/runner"}
 
 const websocketLib = "github.com/coder/websocket"
 
+// yamlOnlyIn is the one directory that may import yamlLib, and that no
+// package imports: tests read openapi.yaml through it (Shared
+// agent-update-cli rationale 4-9), and neither goes into a binary. This
+// check does not look at test files, which may import it.
+const (
+	yamlOnlyIn = "internal/openapidoc"
+	yamlLib    = "go.yaml.in/yaml/v3"
+)
+
 // runnerIn holds the runner; runnerNot are the server's packages it must not
 // import (module-map.md).
 var (
@@ -124,11 +133,13 @@ func TestDependencyRules(t *testing.T) {
 
 type listedPackage struct {
 	ImportPath string
+	Name       string
 	Dir        string
 	Standard   bool
 	GoFiles    []string
 	CgoFiles   []string
 	Imports    []string
+	Deps       []string // every package it needs, indirect ones too
 	Export     string
 	Module     *struct{ Path string }
 	Error      *struct{ Err string }
@@ -502,6 +513,11 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 				out = append(out, v)
 			}
 		}
+		if p.Name == "main" {
+			if v := checkBinary(dir, p.Deps); v != "" {
+				out = append(out, v)
+			}
+		}
 		msgs, err := harnessBranches(p, lookup, sizes)
 		if err != nil {
 			out = append(out, fmt.Sprintf("%s: cannot type-check, so the harness-name rule was not checked: %v. Make the package build.", dir, err))
@@ -573,6 +589,12 @@ func checkImport(dir, path string, standard bool) string {
 	if under(path, websocketLib) && !slices.ContainsFunc(websocketOnlyIn, func(d string) bool { return under(dir, d) }) {
 		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, strings.Join(websocketOnlyIn, " and "))
 	}
+	if under(path, yamlLib) && !under(dir, yamlOnlyIn) {
+		return fmt.Sprintf("%s imports %s, but only %s may import the YAML parser, and only tests use it (rationale 4-9). Read the YAML in a test through %s.", dir, path, yamlOnlyIn, yamlOnlyIn)
+	}
+	if under(path, module+"/"+yamlOnlyIn) {
+		return fmt.Sprintf("%s imports %s, which is for tests only: it would put the YAML parser in a binary. Import it from a _test.go file.", dir, path)
+	}
 	for _, r := range runnerIn {
 		for _, n := range runnerNot {
 			if under(dir, r) && under(path, module+"/"+n) {
@@ -586,6 +608,18 @@ func checkImport(dir, path string, standard bool) string {
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
 			return fmt.Sprintf("%s imports %s, but %s imports neither %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, " nor "), controlIn)
+		}
+	}
+	return ""
+}
+
+// checkBinary: a command (package main) links neither the YAML parser nor
+// internal/openapidoc, however indirectly (review #72 r1: a module of
+// another path may bring it). deps is its whole list from go list -deps.
+func checkBinary(dir string, deps []string) string {
+	for _, d := range deps {
+		if under(d, yamlLib) || under(d, module+"/"+yamlOnlyIn) {
+			return fmt.Sprintf("%s links %s through its dependencies, but the YAML parser is for tests only (rationale 4-9). Find the import with `go mod why %s` and drop it.", dir, d, d)
 		}
 	}
 	return ""

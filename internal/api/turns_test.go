@@ -4,13 +4,13 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
-	"os"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/openapidoc"
 	"github.com/popododo0720/factory/proto/adapter"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -229,17 +229,11 @@ func TestTurnsOverHTTP(t *testing.T) {
 
 // The key pattern in openapi.yaml is the server's check.
 func TestKeyPatternIsTheServers(t *testing.T) {
-	b, err := os.ReadFile("../../proto/api/openapi.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, block, _ := strings.Cut(string(b), "\n    SendRequest:\n")
-	block, _, _ = strings.Cut(block, "\n    SessionRef:")
-	m := regexp.MustCompile(`(?m)^ +pattern: '([^']*)'$`).FindStringSubmatch(block)
-	if m == nil {
+	pattern, _ := openapidoc.At(openapidoc.Schema(t, openapidoc.Load(t), "SendRequest"), "properties", "key", "pattern").(string)
+	if pattern == "" {
 		t.Fatal("SendRequest.key has no pattern")
 	}
-	re := regexp.MustCompile(m[1])
+	re := regexp.MustCompile(pattern)
 	for _, k := range []string{"a", "A9", "0.b_c-d", strings.Repeat("k", 128), strings.Repeat("k", 129), "", ".a", "-a", "_a", "a b", "a/b", "é", "a\n", "a\x00"} {
 		if re.MatchString(k) != adapter.ValidID(k) {
 			t.Errorf("%q: pattern %v, server %v", k, re.MatchString(k), adapter.ValidID(k))

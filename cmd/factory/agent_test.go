@@ -326,6 +326,7 @@ func TestEveryWriteChecksItsAnswer(t *testing.T) {
 		"device revoke": {why: "204, no body"},
 		"device ls":     {why: "a read"},
 		"agent ls":      {why: "a read"},
+		"audit":         {why: "a read"},
 		"adapter-test":  {why: "no server"},
 	}
 	for _, c := range commands {

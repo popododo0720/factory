@@ -252,7 +252,7 @@ func TestCheckCatchesEachRule(t *testing.T) {
 	}
 }
 
-// The Kubernetes and WebSocket rules read import paths only, so it is checked without
+// The Kubernetes, WebSocket and YAML rules read import paths only, so it is checked without
 // downloading a client.
 func TestKubernetesImportRule(t *testing.T) {
 	for _, c := range []struct {
@@ -271,9 +271,27 @@ func TestKubernetesImportRule(t *testing.T) {
 		{"internal/gateway", "github.com/coder/websocket", false},
 		{"internal/gateway/x", "github.com/coder/websocket/wsjson", false},
 		{"internal/api", "github.com/coder/websocketx", false},
+		{"internal/api", "go.yaml.in/yaml/v3", true},
+		{"cmd/factoryd", "go.yaml.in/yaml/v3", true},
+		{"internal/openapidoc", "go.yaml.in/yaml/v3", false},
+		{"internal/api", "github.com/popododo0720/factory/internal/openapidoc", true},
+		{"proto/api", "github.com/popododo0720/factory/internal/openapidoc", true},
 	} {
 		if got := checkImport(c.dir, c.path, false) != ""; got != c.bad {
 			t.Errorf("%s importing %s: flagged=%v", c.dir, c.path, got)
+		}
+	}
+	// A command's whole dependency list, not only its imports (review #72 r1).
+	for _, c := range []struct {
+		deps []string
+		bad  bool
+	}{
+		{[]string{"fmt", "example.com/other", "go.yaml.in/yaml/v3"}, true},
+		{[]string{"github.com/popododo0720/factory/internal/openapidoc"}, true},
+		{[]string{"fmt", "sigs.k8s.io/yaml", "github.com/popododo0720/factory/proto/api"}, false},
+	} {
+		if got := checkBinary("cmd/factoryd", c.deps) != ""; got != c.bad {
+			t.Errorf("cmd/factoryd with %v: flagged=%v", c.deps, got)
 		}
 	}
 }

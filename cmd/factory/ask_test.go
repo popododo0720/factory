@@ -20,7 +20,8 @@ var t0 = time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
 
 // rec is one record of turn tu_1 of ag_1, ms after t0, as the stream sends
 // its data.
-func rec(id int64, ms int, source, typ, payload string) string {
+// turnRec is a record of turn tu_1 of ag_1, ms after t0.
+func turnRec(id int64, ms int, source, typ, payload string) string {
 	extra := ""
 	if source == "adapter" {
 		extra = fmt.Sprintf(`"pod_run":"pr_1","seq":%d,`, id)
@@ -36,16 +37,16 @@ func done(outcome, text, errText string) string {
 // aTurn is the records of one turn, cli.md's example.
 func aTurn(final string) []string {
 	return []string{
-		rec(1, 0, "server", "turn_input", `{"from":{"type":"user","device":"dv_1"},"session":"se_1","input":"hi"}`),
-		rec(2, 1, "server", "turn_state", `{"state":{"type":"queued","reason":"pod_starting"}}`),
-		rec(3, 312, "server", "turn_state", `{"state":{"type":"running","started_at":"2026-11-30T00:00:00.312Z"}}`),
-		rec(4, 320, "adapter", "context", `{"model":"m1","tools":[{"name":"a"},{"name":"b"}]}`),
-		rec(5, 321, "adapter", "step_start", `{"step":1}`),
-		rec(6, 1121, "adapter", "tool_start", `{"step":1,"call_id":"c1","name":"bash"}`),
-		rec(7, 1921, "adapter", "tool_end", `{"step":1,"call_id":"c1","result":"ok"}`),
-		rec(8, 4521, "adapter", "step_end", `{"step":1,"usage":{"input":1200,"output":80,"cost_usd":0.0031}}`),
-		rec(9, 4530, "adapter", "turn_end", `{"outcome":"completed","final_text":"4"}`),
-		rec(10, 4531, "server", "turn_state", done("completed", final, "")),
+		turnRec(1, 0, "server", "turn_input", `{"from":{"type":"user","device":"dv_1"},"session":"se_1","input":"hi"}`),
+		turnRec(2, 1, "server", "turn_state", `{"state":{"type":"queued","reason":"pod_starting"}}`),
+		turnRec(3, 312, "server", "turn_state", `{"state":{"type":"running","started_at":"2026-11-30T00:00:00.312Z"}}`),
+		turnRec(4, 320, "adapter", "context", `{"model":"m1","tools":[{"name":"a"},{"name":"b"}]}`),
+		turnRec(5, 321, "adapter", "step_start", `{"step":1}`),
+		turnRec(6, 1121, "adapter", "tool_start", `{"step":1,"call_id":"c1","name":"bash"}`),
+		turnRec(7, 1921, "adapter", "tool_end", `{"step":1,"call_id":"c1","result":"ok"}`),
+		turnRec(8, 4521, "adapter", "step_end", `{"step":1,"usage":{"input":1200,"output":80,"cost_usd":0.0031}}`),
+		turnRec(9, 4530, "adapter", "turn_end", `{"outcome":"completed","final_text":"4"}`),
+		turnRec(10, 4531, "server", "turn_state", done("completed", final, "")),
 	}
 }
 
@@ -168,7 +169,7 @@ func TestAskWaitsForTheServer(t *testing.T) {
 // A turn that does not complete: 1, its outcome and error on stderr,
 // nothing on stdout. --json prints the done Turn, also then.
 func TestAskATurnThatFailed(t *testing.T) {
-	recs := append(aTurn("")[:9], rec(10, 4531, "server", "turn_state", done("failed", "half", "pod gone")))
+	recs := append(aTurn("")[:9], turnRec(10, 4531, "server", "turn_state", done("failed", "half", "pod gone")))
 	srv, _ := streamServer(t, askRoutes, dial{records: recs})
 	code, out, errs := cli(t, connected(t, srv), "ask", "ag_1", "hi")
 	if code != exitNo || out != "" || !strings.Contains(errs, "factory: turn not completed: tu_1 failed: pod gone") {
@@ -375,7 +376,7 @@ func TestLog(t *testing.T) {
 			t.Errorf("line %d is record %d", i, r.ID)
 		}
 	}
-	recs := append(all[:9], rec(10, 4531, "server", "turn_state", done("failed", "", "pod gone")))
+	recs := append(all[:9], turnRec(10, 4531, "server", "turn_state", done("failed", "", "pod gone")))
 	srv, _ = streamServer(t, nil, dial{records: recs})
 	if code, out, _ := cli(t, connected(t, srv), "log", "tu_1"); code != exitOK || !strings.HasSuffix(out, "\n\nerror: pod gone\n") {
 		t.Errorf("a failed turn: exit %d\n%s", code, out)
@@ -391,10 +392,10 @@ func TestPrinterUnknown(t *testing.T) {
 	var b strings.Builder
 	p := &printer{w: &b}
 	for i, r := range []string{
-		rec(1, 0, "server", "turn_input", `{"from":{"type":"user","device":"dv_1"},"session":"se_1","input":"hi"}`),
-		rec(2, 10, "server", "something_new", `{}`),
-		rec(3, 20, "adapter", "step_start", `"not an object"`),
-		rec(4, 30, "adapter", "note", `{"kind":"retry","detail":"a\nb"}`),
+		turnRec(1, 0, "server", "turn_input", `{"from":{"type":"user","device":"dv_1"},"session":"se_1","input":"hi"}`),
+		turnRec(2, 10, "server", "something_new", `{}`),
+		turnRec(3, 20, "adapter", "step_start", `"not an object"`),
+		turnRec(4, 30, "adapter", "note", `{"kind":"retry","detail":"a\nb"}`),
 	} {
 		var x wire.Record
 		if err := json.Unmarshal([]byte(r), &x); err != nil {

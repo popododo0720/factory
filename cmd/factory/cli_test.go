@@ -378,6 +378,7 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 			}
 			return []string{id}
 		},
+		"audit": func() []string { return nil },
 		"adapter-test": func() []string {
 			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}
 		},

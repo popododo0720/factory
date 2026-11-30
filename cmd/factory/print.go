@@ -72,23 +72,13 @@ func word(w string, rest ...string) string {
 
 func secs(d time.Duration) string { return fmt.Sprintf("%.3fs", d.Seconds()) }
 
-func principal(p api.Principal) string {
-	switch p.Type {
-	case api.PrincipalUser:
-		return "user " + cell(p.Device)
-	case api.PrincipalAgent:
-		return "agent " + cell(p.Agent)
-	}
-	return cell(p.Type)
-}
-
 // line is r's line, after the time.
 func (p *printer) line(r api.Record) string {
 	switch r.Type {
 	case api.RecordTurnInput:
 		var in api.TurnInputPayload
 		if json.Unmarshal(r.Payload, &in) == nil {
-			return word("input", principal(in.From))
+			return word("input", cell(principal(in.From)))
 		}
 	case api.RecordTurnState:
 		if st, ok := turnState(r); ok {
@@ -108,7 +98,7 @@ func (p *printer) line(r api.Record) string {
 	case api.RecordTurnAbort:
 		var a api.TurnAbortPayload
 		if json.Unmarshal(r.Payload, &a) == nil {
-			return word("abort", principal(a.By))
+			return word("abort", cell(principal(a.By)))
 		}
 	case api.RecordContextChange:
 		var c api.ContextChangePayload
