@@ -10,6 +10,8 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 |---|---|---|
 | `internal/api/devices.go`, 페어링 (`cmd/factoryd` 의 `pair`) | E9, E7, E8 | `pair-code`, `pair-once`, `device-revoke`, `pod-token` |
 | `internal/api/agents.go` 바꾸기 (`UpdateAgent`, `agentPatchFrom`), `store.UpdateAgent` | E15, E17 | `change-model`, `change-same`, `change-next-turn`, `change-while-running`, `change-refusals` |
+| `internal/api/records.go` (`GET /api/v1/records`, `AgentSet`), `store.EventFilter.Agents` | E18 | `records-all`, `records-agent`, `records-types`, `records-empty-page`, `records-refusals` |
+| `store.AppendAdapterEvents` 의 `contextChange`, `sessions.context_event` (마이그레이션 7) | E16 | `change-context` |
 | `internal/api/turns.go` 보내기·key | E1, E2, E4 | `turns-send`, `turns-key`, `turns-session` |
 | `internal/api/turns.go` 중단 (`Service.Abort`) | E10, E11 | `abort-running`, `abort-queued`, `abort-never-received`, `abort-twice`, `abort-human-only` |
 | `internal/api/streams.go` 턴 스트림·Follow·Last-Event-ID | E1, E3, E5, E7 | `turns-stream`, `turns-resume`, `follow-turn`, `follow-from-now`, `follow-resume`, `device-revoke` |
@@ -58,7 +60,8 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 - [메시지와 턴 스트림](turns-ask.md): 보내기, 스트림, 대화 잇기, key, Last-Event-ID 로 잇기, blob.
 - [Follow](follow.md): 다른 기기에서 보기, 잇기, 해지 알림.
 - [턴 중단](turns-abort.md): 도는 턴, 러너가 받기 전 턴.
-- [에이전트 바꾸기](agent-change.md): 모델·지시문 PATCH, 같은 값, 다음 턴, 도는 턴, 거절.
+- [기록 읽기](records.md): 끝까지 한 쪽씩, 에이전트·하위·종류로 거르기, 빈 쪽.
+- [에이전트 바꾸기](agent-change.md): 모델·지시문 PATCH, 같은 값, 다음 턴, 도는 턴, `context_change`, 거절.
 - [재시작](restarts.md): 서버 죽였다 살리기, SIGTERM, 러너 재시작, 다른 스풀, 새 pod run.
 - [factory CLI](cli.md): connect, device pair·ls·revoke, 종료 코드.
 - [어댑터 규격](adapter-protocol.md): `factory adapter-test`, 규격을 깬 어댑터.

@@ -337,6 +337,49 @@ func (s *Store) Agents(ctx context.Context) ([]domain.Agent, error) {
 	return scanAgents(s.db.QueryContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE deleted_at IS NULL ORDER BY created_at, id`))
 }
 
+// AgentSet is root and, when below, every live agent under it, with the
+// newest record id, read in ONE transaction: no agent made after that id is
+// in the set, and every agent made up to it is. ErrNotFound for no such
+// root; a deleted root is found.
+func (s *Store) AgentSet(ctx context.Context, root domain.AgentID, below bool) (AgentSet, error) {
+	// Read only: a snapshot without the write lock (_txlock=immediate would
+	// take it, and wait behind another process's write).
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return AgentSet{}, err
+	}
+	defer tx.Rollback()
+	set := AgentSet{ids: []domain.AgentID{root}}
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&set.asOf); err != nil {
+		return AgentSet{}, err
+	}
+	var one int
+	switch err := tx.QueryRowContext(ctx, `SELECT 1 FROM agents WHERE id = ?`, string(root)).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return AgentSet{}, ErrNotFound
+	case err != nil:
+		return AgentSet{}, err
+	}
+	if !below {
+		return set, nil // a read: the deferred Rollback ends it
+	}
+	// Until agents can be deleted, the live agents are all there are; the
+	// change that adds deleting reads the deleted ones here too.
+	as, err := scanAgents(tx.QueryContext(ctx, `SELECT `+agentColumns+` FROM agents WHERE deleted_at IS NULL`))
+	if err != nil {
+		return AgentSet{}, err
+	}
+	m := make(map[domain.AgentID]domain.Agent, len(as))
+	for _, a := range as {
+		m[a.ID] = a
+	}
+	tree := domain.NewTree(m)
+	for i := 0; i < len(set.ids); i++ {
+		set.ids = append(set.ids, tree.Children(set.ids[i])...)
+	}
+	return set, nil
+}
+
 // UpdateAgent changes an agent's model and instructions in ONE write
 // transaction:
 //

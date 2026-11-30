@@ -174,7 +174,9 @@ type ContextChange struct {
 // DiffContext compares two consecutive adapter "context" snapshots of a session
 // and returns the derived record to append, or nil when nothing changed. A nil
 // prev (the session's first snapshot) or a payload that does not decode gives
-// nil: there is nothing to compare.
+// nil: there is nothing to compare. Tools are compared by the names of the
+// items that are objects with a string "name"; an item of another shape
+// (the schema allows any) names no tool and changes nothing here.
 func DiffContext(prev, next json.RawMessage) *ContextChange {
 	if prev == nil {
 		return nil
@@ -187,16 +189,7 @@ func DiffContext(prev, next json.RawMessage) *ContextChange {
 	if a.Model != b.Model {
 		c.ModelFrom, c.ModelTo = a.Model, b.Model
 	}
-	names := func(l adapterLine) map[string]bool {
-		m := map[string]bool{}
-		for _, t := range l.Tools {
-			if t.Name != "" {
-				m[t.Name] = true
-			}
-		}
-		return m
-	}
-	was, now := names(a), names(b)
+	was, now := toolNames(a.Tools), toolNames(b.Tools)
 	for n := range now {
 		if !was[n] {
 			c.ToolsAdded = append(c.ToolsAdded, n)

@@ -90,7 +90,13 @@ const (
 	adapterStepEnd   = "step_end"
 	adapterNote      = "note"
 	adapterTurnEnd   = "turn_end"
+	adapterContext   = "context"
 )
+
+// IsContext reports whether e is an adapter "context" record: a full
+// snapshot of what the next step runs with, which the store compares with
+// the conversation's one before (DiffContext).
+func IsContext(e Event) bool { return e.Source == SourceAdapter && e.Type == adapterContext }
 
 // TurnEnd reads an adapter turn_end record for OnTurnEnd. ok is false for
 // any other record. A turn_end whose payload does not read gives outcome "",
@@ -126,9 +132,24 @@ type adapterLine struct {
 	Result       json.RawMessage `json:"result"`
 	IsError      bool            `json:"is_error"`
 	SystemPrompt string          `json:"system_prompt"`
-	Tools        []struct {
-		Name string `json:"name"`
-	} `json:"tools"`
+	// Tools: the schema says only "an array", so an item may be anything;
+	// toolNames reads the names it can (TestAdapterLineTakesWhatTheSchemaAllows).
+	Tools []json.RawMessage `json:"tools"`
+}
+
+// toolNames is the set of names of the tools that are objects with a
+// string "name", spelled exactly so: an item is free-form, and a struct
+// decoder would also take "Name" or "NAME" for it. Other items name no tool.
+func toolNames(tools []json.RawMessage) map[string]bool {
+	m := map[string]bool{}
+	for _, raw := range tools {
+		var obj map[string]json.RawMessage
+		var name string
+		if json.Unmarshal(raw, &obj) == nil && json.Unmarshal(obj["name"], &name) == nil && name != "" {
+			m[name] = true
+		}
+	}
+	return m
 }
 
 type adapterUsage struct {

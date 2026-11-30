@@ -333,6 +333,39 @@ type Record struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
+// Reading records back, with an end, where /follow has none:
+//
+//	GET /api/v1/records?agent=ag_…&subtree=true&types=a,b&after=N&limit=N   -> RecordPage
+//
+// The human only, for now.
+//
+//	agent     absent = every record the caller may see, the ones of no agent
+//	          too (devices); set = that agent's only. 404 for an agent that
+//	          never existed.
+//	subtree   true: the agent and every agent below it; only with agent.
+//	          false is the same as absent.
+//	types     as /follow: up to 32 record types, comma separated.
+//	after     read the records with an id above it; absent = from the first.
+//	limit     1 to 500; absent = 100. A page also ends before the record
+//	          that would bring its payloads over 1 MiB; a record larger than
+//	          that is a page alone.
+//
+// Records come oldest first. With agent, a page looks at no record newer
+// than the agents it read: an agent made below during the read has its
+// records come on reading again from next.
+
+// RecordPage answers GET /api/v1/records.
+type RecordPage struct {
+	Records []Record `json:"records"` // in id order; [] for none
+	// Next is the id to pass as after for the next page. It may move on
+	// while Records is empty: a read with types or agent looks at a bounded
+	// span of ids each time.
+	Next int64 `json:"next"`
+	// End is true once every record that existed when this read began has
+	// been looked at. A reader that wants "all of it" asks again until End.
+	End bool `json:"end"`
+}
+
 // ---- Record payloads ---------------------------------------------------------------
 
 // Server record types this part writes. Their payloads follow.
@@ -348,6 +381,9 @@ const (
 	RecordTurnState     = "turn_state"
 	RecordTurnAbort     = "turn_abort"
 )
+
+// RecordContextChange is the one record type with source "derived".
+const RecordContextChange = "context_change"
 
 // TurnInputPayload is the payload of turn_input, written when a turn is
 // made. The record's agent and turn are the turn's. The model and the
@@ -397,6 +433,33 @@ type AgentChangedPayload struct {
 type Change struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+// ContextChangePayload is the payload of context_change, the one record with
+// source "derived": the server computed it from two adapter "context"
+// records, and it is as true as they are.
+//
+// It follows, as the next record, the adapter "context" record that differs
+// from the one before it in the same conversation (session), and carries
+// that record's agent, turn and time. A conversation's first "context" has
+// nothing before it and gets none. A "context" equal to the one before gets
+// none.
+//
+// It compares three things the harness reported, and nothing else: the
+// model string, the system_prompt string, and the set of tool names (the
+// "name" of each tool that is an object with a string "name"). It says
+// neither why they differ nor whether a change of the agent's settings
+// (agent_changed, source "server") took effect: a setting the harness does
+// not report, or reports one turn and leaves out the next, may show as a
+// change or not at all; a tool whose description or parameters change under
+// the same name shows as none; and a conversation's first turn has nothing
+// to compare with.
+type ContextChangePayload struct {
+	SystemPromptChanged bool     `json:"system_prompt_changed"`
+	ToolsAdded          []string `json:"tools_added,omitempty"`   // names, sorted
+	ToolsRemoved        []string `json:"tools_removed,omitempty"` // names, sorted
+	ModelFrom           string   `json:"model_from,omitempty"`    // both absent when the model is the same
+	ModelTo             string   `json:"model_to,omitempty"`
 }
 
 // SpawnRefusedPayload is the payload of spawn_refused: a request the creation
