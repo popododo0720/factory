@@ -84,6 +84,7 @@ func init() {
 		{name: "device pair", short: "a pairing code for the next device", needsConn: true, run: devicePair},
 		{name: "device ls", short: "the devices, revoked ones too", needsConn: true, run: deviceList},
 		{name: "device revoke", args: "<device id>", short: "revoke a device (this one too)", needsConn: true, run: deviceRevoke},
+		{name: "audit", args: "[<agent>] [--subtree] [--types a,b] [--after N]", short: "the records, from the first to the end, of the agent (and below it) or all", needsConn: true, run: audit},
 		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)", run: adapterTest},
 	}
 }
