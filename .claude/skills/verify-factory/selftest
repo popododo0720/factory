@@ -248,6 +248,17 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-spool-path-settings eq "$(grep '^FACTORY_SPOOL_DIR=' "$FV_DIR/pods/$ag/env")" "FACTORY_SPOOL_DIR=$sp"
 	check guard-spool-path-used test -f "$sp/.factory-spool"
 	check guard-spool-path-why has "$("$fv" log "runner-$ag")" 'the spool is not the one this pod run has been writing'
+	# A newline in the path is refused before anything changes: the
+	# settings stay as they were and the running runner goes on.
+	ag=$("$fv" spawn newline)
+	"$fv" runner "$ag" >/dev/null
+	before=$(cat "$FV_DIR/pods/$ag/env")
+	check guard-spool-newline-refused bash -c '! "$1" runner-again "$2" --spool "$3"' _ "$fv" "$ag" "$FV_DIR/pods/$ag/a
+b"
+	check guard-spool-newline-settings-kept eq "$(cat "$FV_DIR/pods/$ag/env")" "$before"
+	check guard-spool-newline-no-dir test ! -e "$FV_DIR/pods/$ag/a"
+	check guard-spool-newline-runner-running has "$("$fv" doctor)" "runner-$ag: running"
+	check guard-spool-newline-run-works has "$("$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" 20 2>/dev/null)" '"outcome":"completed"'
 	# curl goes straight to the checked address: no proxy from the
 	# environment or a .curlrc gets a token.
 	taker 127.0.0.1:0 3 >"$FV_DIR/.proxy" 2>&1 &

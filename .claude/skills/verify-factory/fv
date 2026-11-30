@@ -528,6 +528,9 @@ cmd_runner_again() { # AGENT [--spool DIR]: the same pod run's runner again
 	shift
 	local home="$FV_DIR/pods/$ag" spool="" l t
 	[ "${1:-}" = --spool ] && spool=${2:?--spool DIR}
+	# The settings are one VAR=value per line: a newline in the path would
+	# start a line of its own. Refused before anything is stopped or written.
+	case $spool in *$'\n'*) die "runner-again --spool: a path with a newline cannot go into the runner's settings; nothing changed" ;; esac
 	stop "runner-$ag" KILL
 	if [ -n "$spool" ]; then
 		mkdir -p "$spool"
