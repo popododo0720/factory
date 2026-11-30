@@ -59,14 +59,15 @@ func (h *handler) records(w http.ResponseWriter, r *http.Request) {
 	ctx, q := r.Context(), req.query
 	// last: the newest id BEFORE the read, so End never says "all" of a
 	// record committed after the read began. With an agent, the set's own:
-	// the read looks no further.
+	// the read looks no further. Reading down (before), the end is 1.
 	var last int64
-	if req.agent != "" {
+	switch {
+	case req.agent != "":
 		q.Agents, err = h.svc.AgentSet(ctx, by, req.agent, req.subtree)
 		if q.Agents != nil {
 			last = q.Agents.AsOf()
 		}
-	} else {
+	case !q.Back:
 		last, err = h.svc.LastRecord(ctx, by)
 	}
 	if err != nil {
@@ -78,7 +79,11 @@ func (h *handler) records(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	page := wire.RecordPage{Records: make([]wire.Record, 0, len(evs)), Next: next, End: next >= last}
+	end := next >= last
+	if q.Back {
+		end = next <= 1
+	}
+	page := wire.RecordPage{Records: make([]wire.Record, 0, len(evs)), Next: next, End: end}
 	for _, e := range evs {
 		page.Records = append(page.Records, towire.Record(e))
 	}
@@ -87,7 +92,7 @@ func (h *handler) records(w http.ResponseWriter, r *http.Request) {
 
 // recordsRequest is the query of GET /api/v1/records, read.
 type recordsRequest struct {
-	query   RecordQuery // After and Types; Agents comes from agent and subtree
+	query   RecordQuery // After or Before, and Types; Agents comes from agent and subtree
 	limit   int
 	agent   domain.AgentID // "" = any
 	subtree bool           // only with agent
@@ -105,8 +110,15 @@ func recordsRequestFrom(r *http.Request) (recordsRequest, error) {
 	if req.query.Types, err = typesFrom(vs); err != nil {
 		return req, err
 	}
-	if req.query.After, _, err = numParam(vs, "after", 0, math.MaxInt64); err != nil {
+	after := false
+	if req.query.After, after, err = numParam(vs, "after", 0, math.MaxInt64); err != nil {
 		return req, err
+	}
+	if req.query.Before, req.query.Back, err = numParam(vs, "before", 0, math.MaxInt64); err != nil {
+		return req, err
+	}
+	if after && req.query.Back {
+		return req, invalid("before: not with after")
 	}
 	limit, set, err := numParam(vs, "limit", 1, maxRecordLimit)
 	if err != nil {

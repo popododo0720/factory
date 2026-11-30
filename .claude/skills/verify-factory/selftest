@@ -284,7 +284,12 @@ if on change; then
 	check change-context-first-none eq "$(must "$fv" record "$t1" context_change | grep -c .)" 0
 	cc2=$(must "$fv" record "$t2" context_change)
 	check change-context-one eq "$(grep -c . <<<"$cc2")" 1
-	check change-context-payload eq "$(jq -c .payload <<<"$cc2")" '{"system_prompt_changed":true,"model_from":"m2","model_to":"m3"}'
+	check change-context-payload eq "$(jq -c '.payload | del(.context_from, .context_to)' <<<"$cc2")" '{"system_prompt_changed":true,"model_from":"m2","model_to":"m3"}'
+	check change-context-to eq "$(jq -r .payload.context_to <<<"$cc2")" "$(jq -r .id <<<"$c2")"
+	check change-context-from eq "$(jq -r .payload.context_from <<<"$cc2")" "$(jq -r .id <<<"$c1")"
+	for id in $(jq -r '.payload | "\(.context_from) \(.context_to)"' <<<"$cc2"); do
+		check "change-context-by-id $id" eq "$(must "$fv" call GET "/api/v1/records?after=$((id - 1))&limit=1" | jq -r '.records[0] | "\(.id) \(.type)"')" "$id context"
+	done
 	check change-context-derived eq "$(jq -r '.source + " " + .turn + " " + .at' <<<"$cc2")" "derived $t2 $(jq -r .at <<<"$c2")"
 	check change-context-right-after eq "$(jq -r .id <<<"$cc2")" "$(($(jq -r .id <<<"$c2") + 1))"
 	"$fv" runner "$ag" -step-wait 5s >/dev/null
@@ -301,7 +306,9 @@ if on change; then
 	check change-running-next-completed has "$(must "$fv" wait "$t4" 30)" '"outcome":"completed"'
 	check change-running-next-model eq "$(must "$fv" record "$t4" context | jq -r .payload.model)" m4
 	check change-context-same-none eq "$(must "$fv" record "$t3" context_change | grep -c .)" 0
-	check change-context-model eq "$(must "$fv" record "$t4" context_change | jq -c .payload)" '{"system_prompt_changed":false,"model_from":"m3","model_to":"m4"}'
+	cc4=$(must "$fv" record "$t4" context_change)
+	check change-context-model eq "$(jq -c '.payload | del(.context_from, .context_to)' <<<"$cc4")" '{"system_prompt_changed":false,"model_from":"m3","model_to":"m4"}'
+	check change-context-from-last eq "$(jq -r .payload.context_from <<<"$cc4")" "$(jq -r .id <<<"$c3")"
 	check change-running-no-server-bug lacks "$(must "$fv" log "runner-$ag")" 'server bug'
 	out=$("$fv" call PATCH "/api/v1/agents/$ag" '{"name":"x"}' 2>&1)
 	check change-refuse-name has "$out" 'HTTP 400'
@@ -350,6 +357,21 @@ if on records; then
 	check records-refusals-no-agent has "$("$fv" call GET '/api/v1/records?agent=ag_nope' 2>&1)" 'HTTP 404'
 	check records-refusals-limit has "$("$fv" call GET '/api/v1/records?limit=501' 2>&1)" 'HTTP 400'
 	check records-refusals-subtree has "$("$fv" call GET '/api/v1/records?subtree=true' 2>&1)" 'HTTP 400'
+	# down QUERY: every id read with before=next from 0 until end (E1b)
+	down() {
+		local before=0 p
+		while :; do
+			p=$("$fv" call GET "/api/v1/records?$1&before=$before" 2>/dev/null) || return 1
+			jq -r '.records[].id' <<<"$p"
+			before=$(jq .next <<<"$p")
+			[ "$before" -ge 1 ] || return 1
+			[ "$(jq .end <<<"$p")" = true ] && return 0
+		done
+	}
+	check records-before-all eq "$(must down limit=10)" "$(sort -rn <<<"$ids")"
+	check records-before-subtree eq "$(must down "agent=$lead&subtree=true&limit=3")" "$(jq -r '.records[].id' <<<"$tree" | sort -rn)"
+	check records-before-with-after has "$("$fv" call GET '/api/v1/records?before=5&after=1' 2>&1)" 'HTTP 400'
+	check records-before-none eq "$(must "$fv" call GET '/api/v1/records?before=1' | jq -c .)" '{"records":[],"next":1,"end":true}'
 	# More than one span (4096 ids) of records nothing matches, from another
 	# connection, as another process would.
 	python3 -c '
@@ -361,6 +383,10 @@ with db:
 	empty=$(must "$fv" call GET "/api/v1/records?types=nope&after=$last")
 	check records-empty-page eq "$(jq -c '[.records, .next - '"$last"', .end]' <<<"$empty")" '[[],4096,false]'
 	check records-empty-page-then-end eq "$(must "$fv" call GET "/api/v1/records?types=nope&after=$(jq .next <<<"$empty")" | jq -c '[.records, .end]')" '[[],true]'
+	top=$(must "$fv" call GET '/api/v1/records?before=0&limit=1' | jq '.records[0].id')
+	empty=$(must "$fv" call GET "/api/v1/records?types=nope&before=0")
+	check records-before-empty-page eq "$(jq -c '[.records, '"$top"' - .next, .end]' <<<"$empty")" '[[],4095,false]'
+	check records-before-empty-page-then-end eq "$(must "$fv" call GET "/api/v1/records?types=nope&before=$(jq .next <<<"$empty")" | jq -c .)" '{"records":[],"next":1,"end":true}'
 fi
 
 if on guards; then

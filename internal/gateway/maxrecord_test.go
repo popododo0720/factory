@@ -122,6 +122,7 @@ func TestTheLargestRecordFitsMaxRecordBytes(t *testing.T) {
 // JSON) all different on each side, through the real gateway, store and
 // GET /records, is at most 300 KiB: it lists names up to a size and counts
 // the rest, so it is never a page alone and never near MaxRecordBytes.
+// The bound keeps context_from and context_to (rationale 4-8, D2b).
 func TestTheLargestContextChange(t *testing.T) {
 	var names []string
 	for i := 1; i < 0x20; i++ {
@@ -152,9 +153,15 @@ func TestTheLargestContextChange(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("%d context_change", len(recs))
 	}
-	var c struct{ Payload wire.ContextChangePayload }
+	var c struct {
+		ID      int64
+		Payload wire.ContextChangePayload
+	}
 	if err := json.Unmarshal(recs[0], &c); err != nil || c.Payload.ToolsAddedOmitted == 0 || c.Payload.ToolsRemovedOmitted == 0 || c.Payload.ModelTo == "" {
 		t.Fatalf("%v: %+v", err, c.Payload.ToolsAddedOmitted)
+	}
+	if c.Payload.ContextTo != c.ID-1 || c.Payload.ContextFrom < 1 || c.Payload.ContextFrom >= c.Payload.ContextTo {
+		t.Errorf("record %d: context_from %d, context_to %d", c.ID, c.Payload.ContextFrom, c.Payload.ContextTo)
 	}
 	if n := len(recs[0]); n > 300<<10 {
 		t.Errorf("a context_change of %d bytes", n)
@@ -168,7 +175,8 @@ func TestTheLargestContextChange(t *testing.T) {
 // factoryd (every tool name of two snapshots, written with HTML escaping:
 // 37,748,807 bytes for two lists of 3 MiB of "<"), is sent bounded, within
 // 300 KiB and without HTML escaping, and the record after it is read too. Records are append-only, so
-// the bound is applied on the way out (towire.Record).
+// the bound is applied on the way out (towire.Record). It had no
+// context_from or context_to and is sent without them.
 func TestAContextChangeStoredBeforeTheBound(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "factory.db")
 	st, err := store.Open(context.Background(), path)
@@ -207,8 +215,8 @@ func TestAContextChangeStoredBeforeTheBound(t *testing.T) {
 	var c struct{ Payload wire.ContextChangePayload }
 	if err := json.Unmarshal(recs[0], &c); err != nil || len(recs[0]) > 300<<10 ||
 		c.Payload.ToolsAddedOmitted+len(c.Payload.ToolsAdded) != 4 || !strings.Contains(string(recs[0]), `"<x>"`) || c.Payload.ToolsRemovedOmitted+len(c.Payload.ToolsRemoved) != 3 ||
-		!c.Payload.ModelOmitted || c.Payload.ModelFrom != "" {
-		t.Errorf("stored %d bytes, sent %d: %+v %v", len(old), len(recs[0]), c.Payload.ToolsAddedOmitted, err)
+		!c.Payload.ModelOmitted || c.Payload.ModelFrom != "" || strings.Contains(string(recs[0]), `"context_from"`) || strings.Contains(string(recs[0]), `"context_to"`) {
+		t.Errorf("stored %d bytes, sent %d: %+v %v %.300s", len(old), len(recs[0]), c.Payload.ToolsAddedOmitted, err, recs[0])
 	} else {
 		t.Logf("stored %d bytes, sent %d", len(old), len(recs[0]))
 	}

@@ -34,6 +34,35 @@ func readAll(t *testing.T, c *client, tok, query string, after int64) ([]wire.Re
 	}
 }
 
+// readBack reads GET /api/v1/records?<query>&before=… from before=0, page
+// by page until End (rationale 4-8, E1b): newest first within and across
+// pages, next never below 1, end exactly when next is 1.
+func readBack(t *testing.T, c *client, tok, query string) []wire.Record {
+	t.Helper()
+	var out []wire.Record
+	var before int64
+	for pages := 1; ; pages++ {
+		var p wire.RecordPage
+		read(t, c.do("GET", fmt.Sprintf("/api/v1/records?%s&before=%d", query, before), "", bearer(tok)...), http.StatusOK, &p)
+		for _, r := range p.Records {
+			if len(out) > 0 && r.ID >= out[len(out)-1].ID || before > 0 && r.ID >= before {
+				t.Fatalf("%s before %d: %d not newest first", query, before, r.ID)
+			}
+			out = append(out, r)
+		}
+		if p.Next < 1 || p.End != (p.Next == 1) || before > 0 && p.Next >= before {
+			t.Fatalf("%s before %d: next %d end %v", query, before, p.Next, p.End)
+		}
+		if p.End {
+			return out
+		}
+		before = p.Next
+		if pages > 100 {
+			t.Fatalf("%s: no end after %d pages", query, pages)
+		}
+	}
+}
+
 func recordIDs(recs []wire.Record) []int64 {
 	var out []int64
 	for _, r := range recs {
@@ -85,8 +114,15 @@ func TestRecords(t *testing.T) {
 		{"unknown=1", func(domain.Event) bool { return true }}, // ignored
 	} {
 		got, next, _ := readAll(t, c, tok, c2.query, 0)
-		if want := eventIDs(all, c2.keep); !slices.Equal(recordIDs(got), want) || next != all[len(all)-1].ID {
+		want := eventIDs(all, c2.keep)
+		if !slices.Equal(recordIDs(got), want) || next != all[len(all)-1].ID {
 			t.Errorf("%s: %v next %d, want %v next %d", c2.query, recordIDs(got), next, want, all[len(all)-1].ID)
+		}
+		// Read down from the newest: the same, reversed (E1b).
+		back := recordIDs(readBack(t, c, tok, c2.query))
+		slices.Reverse(back)
+		if !slices.Equal(back, want) {
+			t.Errorf("%s before: %v reversed, want %v", c2.query, back, want)
 		}
 	}
 	// A record as the streams send it.
@@ -110,6 +146,25 @@ func TestRecords(t *testing.T) {
 	read(t, c.do("GET", "/api/v1/records?limit=500", "", bearer(tok)...), http.StatusOK, &p)
 	if len(p.Records) != len(all) || !p.End {
 		t.Errorf("limit=500: %d records, end %v", len(p.Records), p.End)
+	}
+	// Nothing below: next 1, not 0 ("from the newest" again), and the end.
+	for _, q := range []string{"before=1", "before=0&types=nope", "before=0&agent=" + other.ID + "&types=nope"} {
+		resp := c.do("GET", "/api/v1/records?"+q, "", bearer(tok)...)
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 || string(b) != `{"records":[],"next":1,"end":true}`+"\n" {
+			t.Errorf("%s: %d %s", q, resp.StatusCode, b)
+		}
+	}
+	// Above the newest: from the newest. A record added since is not read
+	// down to (its id is above): Follow has it.
+	read(t, c.do("GET", fmt.Sprintf("/api/v1/records?before=%d&limit=1", all[len(all)-1].ID+5), "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 1 || p.Records[0].ID != all[len(all)-1].ID || p.Next != p.Records[0].ID || p.End {
+		t.Errorf("before above the newest: %+v", p)
+	}
+	read(t, c.do("POST", "/api/v1/agents/"+lead.ID+"/turns", `{"input":"later"}`, bearer(tok)...), http.StatusCreated, nil)
+	read(t, c.do("GET", fmt.Sprintf("/api/v1/records?before=%d&limit=500", p.Next), "", bearer(tok)...), http.StatusOK, &p)
+	if got := recordIDs(p.Records); len(got) != len(all)-1 || got[0] != all[len(all)-2].ID || !p.End {
+		t.Errorf("read on down after a new record: %v end %v", got, p.End)
 	}
 }
 
@@ -144,6 +199,13 @@ func TestRecordsRefusals(t *testing.T) {
 		{"after=", tok, 400, wire.ErrInvalid},
 		{"after=1&after=2", tok, 400, wire.ErrInvalid},
 		{"after=9223372036854775808", tok, 400, wire.ErrInvalid},
+		{"before=-1", tok, 400, wire.ErrInvalid},
+		{"before=01", tok, 400, wire.ErrInvalid},
+		{"before=", tok, 400, wire.ErrInvalid},
+		{"before=1&before=2", tok, 400, wire.ErrInvalid},
+		{"before=9223372036854775808", tok, 400, wire.ErrInvalid},
+		{"before=0&after=0", tok, 400, wire.ErrInvalid}, // E1b: one way or the other
+		{"after=5&before=9", tok, 400, wire.ErrInvalid},
 		{"limit=0", tok, 400, wire.ErrInvalid},
 		{"limit=501", tok, 400, wire.ErrInvalid},
 		{"limit=+5", tok, 400, wire.ErrInvalid},
@@ -202,6 +264,19 @@ func TestRecordsOverManyIDs(t *testing.T) {
 	read(t, c.do("GET", fmt.Sprintf("/api/v1/records?types=nope&after=%d", p.Next), "", bearer(tok)...), http.StatusOK, &p)
 	if len(p.Records) != 0 || !p.End || p.Next != last {
 		t.Errorf("second page %+v, last %d", p, last)
+	}
+	// Down from the newest, the same span: an empty page that is not the
+	// end, then the end at 1.
+	read(t, c.do("GET", "/api/v1/records?types=nope&before=0", "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 0 || p.End || p.Next != last-4096+1 {
+		t.Errorf("first page down %+v, last %d", p, last)
+	}
+	read(t, c.do("GET", fmt.Sprintf("/api/v1/records?types=nope&before=%d", p.Next), "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 0 || !p.End || p.Next != 1 {
+		t.Errorf("second page down %+v", p)
+	}
+	if down := typesOf(readBack(t, c, tok, "agent="+a.ID)); down != "turn_state turn_input agent_created" {
+		t.Errorf("down: %s", down)
 	}
 	got, _, pages := readAll(t, c, tok, "agent="+a.ID, 0)
 	var created []int64
@@ -332,5 +407,39 @@ func TestRecordsChildMadeWhileReading(t *testing.T) {
 	more, _, _ := readAll(t, c, tok, "agent="+lead.ID+"&subtree=true", next)
 	if types := typesOf(more); types != "agent_created" || more[0].Agent != string(kid.ID) {
 		t.Errorf("read again from next %d: %s %+v", next, types, more)
+	}
+}
+
+// Read down (E1b), a page ends at 1 MiB of payloads as it does reading up:
+// before the record that would bring it over, and a record larger than
+// that is a page alone.
+func TestRecordsBeforeByteBound(t *testing.T) {
+	f, c, tok, _, _ := streams(t)
+	db := sql2(t, f)
+	var ids []int64
+	for _, size := range []int{600 << 10, 600 << 10, 2 << 20, 10} {
+		r, err := db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', 1, 'big', ?)`,
+			[]byte(`"`+strings.Repeat("x", size-2)+`"`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := r.LastInsertId()
+		ids = append(ids, id)
+	}
+	var pages [][]int64
+	for before := int64(0); ; {
+		var p wire.RecordPage
+		read(t, c.do("GET", fmt.Sprintf("/api/v1/records?types=big&limit=500&before=%d", before), "", bearer(tok)...), http.StatusOK, &p)
+		if len(p.Records) > 0 {
+			pages = append(pages, recordIDs(p.Records))
+		}
+		if p.End {
+			break
+		}
+		before = p.Next
+	}
+	want := [][]int64{{ids[3]}, {ids[2]}, {ids[1]}, {ids[0]}} // 10 B then 2 MiB would be over; 2 MiB alone; 600+600 KiB over
+	if fmt.Sprint(pages) != fmt.Sprint(want) {
+		t.Errorf("pages %v, want %v", pages, want)
 	}
 }
