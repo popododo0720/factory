@@ -216,6 +216,7 @@ func TestAskRefusesABadStream(t *testing.T) {
 		"another agent":       {{records: []string{all[0], strings.Replace(all[1], `"agent":"ag_1"`, `"agent":"ag_2"`, 1)}}},
 		"a payload not an {}": {{records: []string{all[0], strings.Replace(all[4], `{"step":1}`, `[]`, 1)}}},
 		"a line too long":     {{records: []string{strings.Repeat("x", maxSSELine+1)}}},
+		"a second done":       {{records: append(append([]string{}, all...), turnRec(11, 4600, "server", "turn_state", done("completed", "5", "")))}},
 		"an event too long":   {{records: []string{strings.Repeat("x", maxSSELine/2) + "\ndata: " + strings.Repeat("x", maxSSELine/2)}}},
 	} {
 		srv, ids := streamServer(t, askRoutes, d...)
@@ -262,6 +263,20 @@ func TestAskRefusesABadStream(t *testing.T) {
 	}
 }
 
+// The turn's state is the server's turn_state: an adapter's record of that
+// type is a record, not the end (review #75 r2).
+func TestAskTakesTheServersState(t *testing.T) {
+	fast(t)
+	all := aTurn("4")
+	fake := turnRec(10, 4531, "adapter", "turn_state", done("completed", "the adapter's", ""))
+	srv, ids := streamServer(t, askRoutes, dial{records: append(append([]string{}, all[:9]...), fake)},
+		dial{records: []string{strings.Replace(all[9], `"id":10`, `"id":11`, 1)}})
+	code, out, errs := cli(t, connected(t, srv), "ask", "ag_1", "hi")
+	if code != exitOK || out != "4\n" || len(ids()) != 2 || strings.Count(errs, "done      completed") != 1 {
+		t.Errorf("exit %d, stdout %q, %d dials; stderr:\n%s", code, out, len(ids()), errs)
+	}
+}
+
 // The POST is sent again, with the same key, while it gets no answer: one
 // turn. When none of sendTries gets one: 4, and stderr names the key and
 // the command that sends it again.
@@ -281,10 +296,18 @@ func TestAskSendsAgainWithTheSameKey(t *testing.T) {
 		w.WriteHeader(a.status)
 		io.WriteString(w, a.body)
 	}))
-	code, _, errs := cli(t, connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
+	// The saved server has a password: it is not on stderr (review #75 r2).
+	// The flags are given false: the again command has their values.
+	p := connected(t, strings.Replace(hs.URL, "http://", "http://me:pw-secret@", 1))
+	code, _, errs := cli(t, p, "ask", "ag_1", "hi", "--key", "k1", "--new=false", "--no-wait=false", "--json=false")
 	hs.Close()
-	if code != exitNoAnswer || !strings.Contains(errs, "server was not reached") || !strings.HasSuffix(errs, " --key k1 --server "+hs.URL+" --device dv_1 -- ag_1 hi\n") {
+	if code != exitNoAnswer || !strings.Contains(errs, "server was not reached") || strings.Contains(errs, "pw-secret") ||
+		!strings.HasSuffix(errs, "factory ask --key k1 --server "+hs.URL+" --token-hash "+tokenHash("tok")+" -- ag_1 hi\n") {
 		t.Errorf("one lost, then unreached: exit %d; stderr:\n%s", code, errs)
+	}
+	code, _, errs = cli(t, p, "ask", "--key", "k1", "--server", "http://elsewhere", "--", "ag_1", "hi")
+	if code != exitNotConnected || strings.Contains(errs, "pw-secret") || !strings.Contains(errs, "this connection is to "+hs.URL+" with token") {
+		t.Errorf("another server: exit %d; stderr:\n%s", code, errs)
 	}
 	for _, lost := range []int{1, sendTries} {
 		var mu sync.Mutex
@@ -327,7 +350,7 @@ func TestAskSendsAgainWithTheSameKey(t *testing.T) {
 			}
 			continue
 		}
-		want := fmt.Sprintf("factory ask --key %s --server %s --device dv_1 -- ag_1 'it'\\''s me'\n", keys[0], hs.URL)
+		want := fmt.Sprintf("factory ask --key %s --server %s --token-hash %s -- ag_1 'it'\\''s me'\n", keys[0], hs.URL, tokenHash("tok"))
 		if code != exitNoAnswer || len(keys) != sendTries || keys[0] != keys[sendTries-1] || !strings.HasSuffix(errs, want) {
 			t.Errorf("lost all: exit %d; keys %q; stderr:\n%s\nwant it to end %q", code, keys, errs, want)
 		}
@@ -380,8 +403,18 @@ func TestAskInterruptedWhileSending(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(200*time.Millisecond, cancel)
 	code, _, errs := cliCtx(ctx, connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
-	if code != exitInterrupted || !strings.HasSuffix(errs, "factory ask --key k1 --server "+hs.URL+" --device dv_1 -- ag_1 hi\n") {
+	if code != exitInterrupted || !strings.HasSuffix(errs, "factory ask --key k1 --server "+hs.URL+" --token-hash "+tokenHash("tok")+" -- ag_1 hi\n") {
 		t.Errorf("exit %d; stderr:\n%s", code, errs)
+	}
+	// The message from stdin: the again command reads it there too, and
+	// stderr says so (review #75 r2).
+	p := connected(t, hs.URL)
+	p.stdin = strings.NewReader("line 1\nline 2\n")
+	ctx, cancel = context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	code, _, errs = cliCtx(ctx, p, "ask", "ag_1", "-", "--key", "k1")
+	if code != exitInterrupted || !strings.Contains(errs, "Give it the same message on stdin.") || !strings.HasSuffix(errs, " -- ag_1 -\n") {
+		t.Errorf("stdin: exit %d; stderr:\n%s", code, errs)
 	}
 }
 
@@ -543,14 +576,20 @@ func TestAskAgainReachesTheTurn(t *testing.T) {
 	if code, _, errs := cli(t, p, "ask", "lead", "hi", "--no-wait"); code != exitNo {
 		t.Fatalf("lead is not two agents' name: exit %d, %s", code, errs)
 	}
-	for why, other := range map[string]conn{
-		"another server": {Server: s.url, Token: c.Token, Device: c.Device},
-		"another device": {Server: proxy.URL, Token: c.Token, Device: "dv_other"},
-	} {
+	// Another connection: another server; another device's token, saved
+	// with this device's id or given in FACTORY_TOKEN, which has no device
+	// to compare (review #75 r2).
+	other := mustConn(t, paired(t, s)).Token
+	viaEnv := func(server, token string) *testProc {
 		q := testEnv(t)
-		if err := saveConn(q.env, other); err != nil {
-			t.Fatal(err)
-		}
+		q.vars["FACTORY_SERVER_URL"], q.vars["FACTORY_TOKEN"] = server, token
+		return q
+	}
+	for why, q := range map[string]*testProc{
+		"another server":                  connectedAs(t, conn{Server: s.url, Token: c.Token, Device: c.Device}),
+		"another device's token":          connectedAs(t, conn{Server: proxy.URL, Token: other, Device: c.Device}),
+		"another device's token, env var": viaEnv(proxy.URL, other),
+	} {
 		mu.Lock()
 		before := len(made)
 		mu.Unlock()
@@ -566,7 +605,7 @@ func TestAskAgainReachesTheTurn(t *testing.T) {
 	lose.Store(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // without --no-wait it would wait: no runner
 	defer cancel()
-	code, out, errs := cliCtx(ctx, p, args...)
+	code, out, errs := cliCtx(ctx, viaEnv(proxy.URL, c.Token), args...) // this token, given in FACTORY_TOKEN
 	if code != exitOK {
 		t.Fatalf("again: exit %d; %s", code, errs)
 	}

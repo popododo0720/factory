@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -134,12 +135,14 @@ func validState(s api.TurnState) bool {
 const sendTries = 3
 
 // ask <agent> <message|-> [--new] [--key K] [--no-wait] [--json]
-// [--server URL] [--device D]
+// [--server S --token-hash H]
 //
 //  1. the agent (resolveAgent); the message, the argument or all of stdin
-//     for "-". --server and --device: the connection must be that one (3
-//     if not, before any call): the command stderr gives to send a turn
-//     again has them;
+//     for "-". --server and --token-hash: the connection must be that one,
+//     its server as shown (serverShown) and its token's tokenHash (3 if
+//     not, before any call): the command stderr gives to send a turn again
+//     has them. The token, not the device: a device token in
+//     FACTORY_TOKEN has no device in the connection (review #75 r2);
 //  2. POST /agents/{id}/turns with a key (K, or 16 random bytes): sent again
 //     while it gets no answer, sendTries in all. When it ends without the
 //     turn and any try may have made it (not only the last, review #75
@@ -161,7 +164,7 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	key := fs.String("key", "", "")
 	noWait := fs.Bool("no-wait", false, "")
 	server := fs.String("server", "", "")
-	device := fs.String("device", "", "")
+	tokHash := fs.String("token-hash", "", "")
 	pos, err := parse(fs, args)
 	if err == nil {
 		err = want(pos, 2)
@@ -199,9 +202,9 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	if err := cl.loaded(); err != nil {
 		return err
 	}
-	if set := isSet(fs); (set["server"] && *server != cl.c.Server) || (set["device"] && *device != cl.c.Device) {
-		return fmt.Errorf("%w: this connection is to %s as %s, not to %s as %s: connect there again (factory connect), then run this again",
-			errNotConnected, cl.c.Server, orDash(cl.c.Device), *server, orDash(*device))
+	if set := isSet(fs); (set["server"] && *server != serverShown(cl.c.Server)) || (set["token-hash"] && *tokHash != tokenHash(cl.c.Token)) {
+		return fmt.Errorf("%w: this connection is to %s with token %s, not to %s with token %s: connect there again (factory connect), then run this again",
+			errNotConnected, serverShown(cl.c.Server), tokenHash(cl.c.Token), serverShown(*server), cell(*tokHash))
 	}
 	target, err := resolveAgent(ctx, cl, ref)
 	if err != nil {
@@ -224,8 +227,12 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 		fmt.Fprintf(e.stderr, "factory: no answer (%v); sending again with the same key\n", err)
 	}
 	if err != nil && maybe {
-		cmd := again(e.getenv("FACTORY_CONFIG"), cl.c, *key, target.ID, pos[1], isSet(fs))
-		return fmt.Errorf("%w\nfactory: the turn may have been made. Run this, which sends it again with the same key and makes no second turn:\nfactory:   %s", err, cmd)
+		cmd := again(e.getenv("FACTORY_CONFIG"), cl.c, *key, target.ID, pos[1], *newSession, *noWait, *asJSON)
+		stdin := ""
+		if pos[1] == "-" {
+			stdin = " Give it the same message on stdin."
+		}
+		return fmt.Errorf("%w\nfactory: the turn may have been made. Run this, which sends it again with the same key and makes no second turn.%s\nfactory:   %s", err, stdin, cmd)
 	}
 	if err != nil {
 		return err
@@ -281,21 +288,19 @@ func sent(t api.Turn, agent, input, device string) bool {
 }
 
 // again is the command that sends the turn of ask again: the same key and
-// flags, to the agent by its id (a name may be another agent's by then),
-// on this connection only (--server, --device), the agent and the message
-// after "--" (a message may start with "-"; review #75 r1).
-func again(config string, c conn, key, agent, message string, set map[string]bool) string {
+// flags (their values, review #75 r2), to the agent by its id (a name may
+// be another agent's by then), on this connection only (--server,
+// --token-hash), the agent and the message after "--" (a message may
+// start with "-"; review #75 r1).
+func again(config string, c conn, key, agent, message string, newSession, noWait, asJSON bool) string {
 	w := []string{"factory", "ask", "--key", key}
-	for _, f := range []string{"new", "no-wait", "json"} {
-		if set[f] {
-			w = append(w, "--"+f)
+	for f, on := range map[string]bool{"--new": newSession, "--no-wait": noWait, "--json": asJSON} {
+		if on {
+			w = append(w, f)
 		}
 	}
-	w = append(w, "--server", c.Server)
-	if c.Device != "" {
-		w = append(w, "--device", c.Device)
-	}
-	w = append(w, "--", agent, message)
+	slices.Sort(w[4:])
+	w = append(w, "--server", serverShown(c.Server), "--token-hash", tokenHash(c.Token), "--", agent, message)
 	for i := range w {
 		w[i] = shellQuote(w[i])
 	}
@@ -303,6 +308,25 @@ func again(config string, c conn, key, agent, message string, set map[string]boo
 		w = append([]string{"FACTORY_CONFIG=" + shellQuote(config)}, w...)
 	}
 	return strings.Join(w, " ")
+}
+
+// serverShown is the server's address without what may be a secret: no
+// user, password, query or fragment (review #74 r3, #75 r2). What does not
+// read as a URL is not shown.
+func serverShown(server string) string {
+	u, err := url.Parse(server)
+	if err != nil || u.Host == "" {
+		return "(the saved server)"
+	}
+	return strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/")
+}
+
+// tokenHash names a token without showing it: the first 16 hex digits of
+// its SHA-256. A device's or a pod's token is 32 random bytes from the
+// server (internal/api randomText): the hash gives nothing to call with.
+func tokenHash(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:8])
 }
 
 // sameTurn: a and b are one turn as it was sent: the GET of the done turn

@@ -196,8 +196,14 @@ func fake(t *testing.T, status int, ctype, body string) (string, *atomic.Int32) 
 // connected is a process whose saved connection is server.
 func connected(t *testing.T, server string) *testProc {
 	t.Helper()
+	return connectedAs(t, conn{Server: server, Token: "tok", Device: "dv_1"})
+}
+
+// connectedAs is a process whose saved connection is c.
+func connectedAs(t *testing.T, c conn) *testProc {
+	t.Helper()
 	p := testEnv(t)
-	if err := saveConn(p.env, conn{Server: server, Token: "tok", Device: "dv_1"}); err != nil {
+	if err := saveConn(p.env, c); err != nil {
 		t.Fatal(err)
 	}
 	return p
