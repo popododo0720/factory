@@ -5,7 +5,7 @@
 ## Sub-features
 
 - `turns-send`: `POST /api/v1/agents/{id}/turns` 가 201 과 queued 턴을 준다 (E1).
-- `turns-stream`: 스트림이 `turn_input`, `turn_state` queued·running, 어댑터 기록(`context` … `turn_end`), `turn_state` done 순으로 오고, done 뒤 서버가 닫는다. `turn_end` 바로 다음 id 가 done. 기록은 끝에 몰리지 않고 생기는 대로 (E1).
+- `turns-stream`: 스트림이 `turn_input`, `turn_state` queued·running, 어댑터 기록(`context` … `turn_end`), `turn_state` done 순으로 오고, done 뒤 서버가 닫는다. `turn_end` 바로 다음 id 가 done. 기록은 끝에 몰리지 않고 생기는 대로: 첫 `step_end` 를 받은 때 턴이 아직 running (E1).
 - `turns-session`: 같은 세션의 두 번째 턴은 앞 턴이 끝난 뒤 돌고 앞 입력을 본다. `--new` 는 새 세션 (E2).
 - `turns-key`: 같은 key 두 번은 같은 턴(201 다음 200), 다른 입력에 같은 key 는 409 `key_reused` (E4).
 - `turns-resume`: `Last-Event-ID` 로 다시 열면 그 뒤 기록부터, 빠짐도 반복도 없이 (E5).
@@ -24,9 +24,9 @@ Preconditions:
 - `$fv doctor` exit 0.
 - `ag=$($fv spawn lead)` 로 새 에이전트.
 
-- **파드.** `$fv runner $ag -step-wait 1s`. `pr_…` 가 나오고 `$fv doctor` 에 `runner-$ag: running`.
+- **파드.** `$fv runner $ag -step-wait 2s`. `pr_…` 가 나오고 `$fv doctor` 에 `runner-$ag: running`.
 - **보내기.** `t=$($fv ask $ag "code word is plum" --key k1 | jq -r .id)`. stderr `HTTP 201`, transcript 의 답에 `"state":{"type":"queued"`.
-- **스트림.** `$fv stream $t`. 기록이 `turn_input`, `turn_state … queued`, `turn_state … running`, `context`, `step_start`, `tool_start`, `tool_end`, `step_end`, `step_start`, `step_end`, `turn_end`, `turn_state … done/completed` 순이고, 어댑터 기록의 seq 가 1 부터 하나씩 는다. exit 0 (서버가 닫음). 생기는 대로 오는지는 `-step-wait 1s` 로, 다른 셸에서 `$fv stream-until $t step_end` 가 exit 0 으로 끝난 시각이 `$fv stream $t` 가 끝난 시각보다 앞인 것으로 본다(`stream-until` 이 실패하면 시각이 없으니 증명도 없다).
+- **스트림.** `$fv stream $t`. 기록이 `turn_input`, `turn_state … queued`, `turn_state … running`, `context`, `step_start`, `tool_start`, `tool_end`, `step_end`, `step_start`, `step_end`, `turn_end`, `turn_state … done/completed` 순이고(바로 이어 반복된 queued 하나는 같은 것으로 셈: 파드가 뜨는 동안 다시 기다린 것), 어댑터 기록의 seq 가 1 부터 하나씩 는다. exit 0 (서버가 닫음). 생기는 대로 오는지는: 다른 셸에서 `$fv stream-until $t step_end` 가 exit 0 으로 끝난 바로 뒤 `$fv turn $t | jq -r .state.type` 이 아직 `running` 이다(둘째 스텝이 2초). 첫 `step_end` 가 턴이 도는 동안 왔다는 뜻이다.
 - **결과.** `$fv wait $t` 가 `"outcome":"completed","final_text":"Seen in this session: code word is plum"`.
 - **같은 key.** `$fv ask $ag "code word is plum" --key k1` 은 `HTTP 200` 이고 id 가 `$t`. `$fv ask $ag "other" --key k1` 은 `HTTP 409` 와 `key_reused`.
 - **대화 잇기.** `t2=$($fv ask $ag "what was it?" | jq -r .id)`, `$fv wait $t2` 의 `final_text` 에 `code word is plum | what was it?`. `t3=$($fv ask $ag "anything?" --new | jq -r .id)`, `$fv wait $t3` 가 completed 이고 그 `final_text` 에 `plum` 이 없고 `$fv turn $t3 | jq -r .session` 이 `$t` 의 세션과 다르다.

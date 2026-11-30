@@ -21,13 +21,19 @@ check() { # NAME COND...: COND is a command; its exit status is the check
 }
 # must CMD...: CMD's stdout; if CMD fails, that is a failed check too (an
 # observation that did not happen proves nothing, also for lacks).
-musts=$(mktemp)
 must() {
 	local rc=0
 	"$@" 2>/dev/null || rc=$?
 	[ $rc = 0 ] || { echo "FAIL ran: ${*##*/} (exit $rc)" >&2; echo x >>"$musts"; }
 }
 has() { grep -q -- "$2" <<<"$1"; }
+# settled RECORDS: the types in order, turn_state with its state; a queued
+# repeated right after itself (a turn waits again while its pod starts, as
+# E6 settles it) counts once. Every other record counts.
+settled() {
+	awk '{ t = $2; if (t == "turn_state") t = t ":" $4; if (t == "turn_state:queued" && t == prev) next; printf "%s ", t; prev = t }' <<<"$1"
+}
+one_turn="turn_input turn_state:queued turn_state:running context step_start tool_start tool_end step_end step_start step_end turn_end turn_state:done/completed "
 lacks() { ! grep -q -- "$2" <<<"$1"; }
 eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
@@ -43,6 +49,7 @@ on() { [[ " $want " == *" $1 "* ]]; }
 # needs it only where there is no setsid or flock): without it the checks
 # would not run, so there is no selftest.
 command -v python3 >/dev/null || { echo "selftest: needs python3 (fv does not)" >&2; exit 2; }
+musts=$(mktemp) # the failed observations (must), counted at the end
 
 # taker ADDR SECONDS: listen on ADDR (port 0: any) for SECONDS, print
 # "listening PORT" at once and "accepted N" at the end: did anyone come?
@@ -59,9 +66,9 @@ print("accepted", n, flush=True)' "$1" "$2"
 waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 
 unset FV_DIR
-run=$("$fv" up) || exit 1 # a failed up cleans itself and prints nothing
+run=$("$fv" up) || { rm -f "$musts"; exit 1; } # a failed up cleans itself and prints nothing
 eval "$run"
-trap 'rc=$?; "$fv" down || rc=1; exit $rc' EXIT
+trap 'rc=$?; rm -f "$musts"; "$fv" down || rc=1; exit $rc' EXIT
 
 if on pairing; then
 	echo "== pairing-devices"
@@ -97,26 +104,24 @@ fi
 if on ask; then
 	echo "== turns-ask"
 	ag=$("$fv" spawn asker)
-	"$fv" runner "$ag" -step-wait 1s >/dev/null
+	"$fv" runner "$ag" -step-wait 2s >/dev/null
 	sent=$("$fv" ask "$ag" "code word is plum" --key k1 2>&1)
 	t=$(tail -n 1 <<<"$sent" | jq -r .id)
 	check turns-send-201 has "$sent" 'HTTP 201'
 	check turns-send-queued eq "$(tail -n 1 <<<"$sent" | jq -r .state.type)" queued
-	rm -f "$FV_DIR/.step_end_seen"
-	# the time is written only once stream-until read a step_end
-	(sleep 0.3; "$fv" stream-until "$t" step_end >/dev/null && now >"$FV_DIR/.step_end_seen") &
+	rm -f "$FV_DIR/.at_step_end"
+	# Live: once another reader has the first step_end, the turn is still
+	# running (its second step takes 2s), so the record came as it happened.
+	(sleep 0.3; "$fv" stream-until "$t" step_end >/dev/null && "$fv" turn "$t" 2>/dev/null | jq -r .state.type >"$FV_DIR/.at_step_end") &
 	recs=$(must "$fv" stream "$t")
-	end_seen=$(now)
 	wait
-	seen=$(cat "$FV_DIR/.step_end_seen" 2>/dev/null)
-	types=$(awk '{print $2}' <<<"$recs" | uniq | tr '\n' ' ')
-	check turns-stream-order eq "$types" "turn_input turn_state context step_start tool_start tool_end step_end step_start step_end turn_end turn_state "
+	check turns-stream-order eq "$(settled "$recs")" "$one_turn"
 	check turns-stream-states eq "$(grep -o 'turn_state server [a-z/]*' <<<"$recs" | awk '{print $3}' | uniq | tr '\n' ' ')" "queued running done/completed "
 	check turns-stream-seqs eq "$(grep -o 'seq=[0-9]*' <<<"$recs" | cut -d= -f2 | tr '\n' ' ')" "1 2 3 4 5 6 7 8 "
 	last=$(tail -n 1 <<<"$recs" | cut -d' ' -f1)
 	te=$(grep ' turn_end ' <<<"$recs" | cut -d' ' -f1)
 	check turns-stream-done-after-turn-end eq "$last" "$((te + 1))"
-	check turns-stream-live bash -c '[ -n "$1" ] && awk -v a="$1" -v b="$2" "BEGIN{exit !(a<b)}"' _ "$seen" "$end_seen"
+	check turns-stream-live eq "$(cat "$FV_DIR/.at_step_end" 2>/dev/null)" running
 	check turns-final has "$(must "$fv" wait "$t")" '"final_text":"Seen in this session: code word is plum"'
 	again=$("$fv" ask "$ag" "code word is plum" --key k1 2>&1)
 	check turns-key-repeat has "$again" 'HTTP 200'
@@ -446,12 +451,11 @@ if on restarts; then # last: it stops the server
 	out=$("$fv" server-restart KILL 3 2>&1)
 	check server-restart-same-ports has "$out" "up again on $api"
 	recs=$(must "$fv" stream "$t")
-	check server-restart-records eq "$(awk '{print $2}' <<<"$recs" | uniq | tr '\n' ' ')" "turn_input turn_state context step_start tool_start tool_end step_end step_start step_end turn_end turn_state "
+	check server-restart-records eq "$(settled "$recs")" "$one_turn"
 	check server-restart-seqs eq "$(grep -o 'seq=[0-9]*' <<<"$recs" | cut -d= -f2 | tr '\n' ' ')" "1 2 3 4 5 6 7 8 "
 	check server-restart-completed has "$(tail -n 1 <<<"$recs")" done/completed
 	cap=$(ls -t "$FV_DIR/evidence/streams/$t".*.sse | head -n 1)
-	if command -v python3 >/dev/null; then
-		times=$(python3 - "$cap" "$((before_up + 3))" <<'PYT'
+	times=$(python3 - "$cap" "$((before_up + 3))" <<'PYT'
 import json, re, sys
 from datetime import datetime, timezone
 def ts(s):  # RFC 3339 with up to 9 digits: to seconds
@@ -472,8 +476,7 @@ if not (3 <= ended - started <= 6 and ended < up): bad.append("turn took %.1fs o
 print("; ".join(bad) or "ok")
 PYT
 )
-		check "server-restart-runner-times ($times)" eq "$times" ok
-	fi
+	check "server-restart-runner-times ($times)" eq "$times" ok
 	check server-restart-doctor "$fv" doctor
 	"$fv" runner "$ag" -step-wait 2s >/dev/null
 	t=$("$fv" ask "$ag" first 2>/dev/null | jq -r .id)
