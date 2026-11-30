@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -217,6 +218,11 @@ func TestExitCodes(t *testing.T) {
 	new4xx, _ := fake(t, http.StatusConflict, "application/json", `{"error":{"code":"brand_new","message":"x"}}`)
 	down := closedAddr(t)
 	nullPair, _ := fake(t, http.StatusCreated, "application/json", `null`)
+	const dev = `{"id":"dv_9","name":"x","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z"}`
+	blankToken, _ := fake(t, http.StatusCreated, "application/json", `{"device":`+dev+`,"token":" "}`)
+	noTime, _ := fake(t, http.StatusCreated, "application/json", `{"device":{"id":"dv_9","name":"x"},"token":"t0k"}`)
+	nullDevice, _ := fake(t, http.StatusOK, "application/json", `{"devices":[null]}`)
+	huge, _ := fake(t, http.StatusOK, "application/json", strings.Repeat(" ", maxAnswer)+`{"devices":[]}`)
 	okPair, _ := fake(t, http.StatusOK, "application/json", `{"device":{"id":"dv_9","name":"x"},"token":"t"}`)
 	noToken, _ := fake(t, http.StatusCreated, "application/json", `{"device":{"id":"dv_9","name":"x"}}`)
 	emptyPairing, _ := fake(t, http.StatusCreated, "application/json", `{}`)
@@ -248,13 +254,18 @@ func TestExitCodes(t *testing.T) {
 		{"missing argument, no connection", testEnv(t), []string{"device", "revoke"}, exitUsage, "usage: factory device revoke"},
 		{"redirect", connected(t, redirect), []string{"device", "ls"}, exitNoAnswer, "302 Found from something that is not factoryd"},
 		{"pair answers null", testEnv(t), []string{"connect", nullPair, "--code", "C"}, exitNoAnswer, "may be used up"},
+		{"pair answers unavailable", testEnv(t), []string{"connect", unavailable, "--code", "C"}, exitNoAnswer, "may be used up"},
+		{"pair answers a blank token", testEnv(t), []string{"connect", blankToken, "--code", "C"}, exitNoAnswer, "not the API's answer"},
+		{"pair answers a device with no time", testEnv(t), []string{"connect", noTime, "--code", "C"}, exitNoAnswer, "not the API's answer"},
+		{"devices answer [null]", connected(t, nullDevice), []string{"device", "ls"}, exitNoAnswer, "not the API's answer"},
+		{"an answer over the limit", connected(t, huge), []string{"device", "ls"}, exitNoAnswer, "an answer over"},
 		{"pair answers 200", testEnv(t), []string{"connect", okPair, "--code", "C"}, exitNoAnswer, "200 OK from something that is not factoryd"},
 		{"pair answers no token", testEnv(t), []string{"connect", noToken, "--code", "C"}, exitNoAnswer, "not the API's answer"},
 		{"pairings answer {}", connected(t, emptyPairing), []string{"device", "pair"}, exitNoAnswer, "not the API's answer"},
 		{"devices answer null", connected(t, nullList), []string{"device", "ls"}, exitNoAnswer, "not the API's answer"},
 		{"revoke answers a 200 page", connected(t, html200), []string{"device", "revoke", "dv_2"}, exitNoAnswer, "200 OK from something that is not factoryd"},
-		{"server down, connect", testEnv(t), []string{"connect", down, "--code", "C"}, exitNoAnswer, "factory: no answer: POST /api/v1/pair"},
-		{"server down", connected(t, down), []string{"device", "ls"}, exitNoAnswer, "factory: no answer: GET /api/v1/devices"},
+		{"server down, connect", testEnv(t), []string{"connect", down, "--code", "C"}, exitNoAnswer, "the server was not reached): POST /api/v1/pair"},
+		{"server down", connected(t, down), []string{"device", "ls"}, exitNoAnswer, "the server was not reached): GET /api/v1/devices"},
 		{"a proxy's HTML", connected(t, html), []string{"device", "ls"}, exitNoAnswer, "502 Bad Gateway from something that is not factoryd"},
 		{"a proxy's HTML with 200", connected(t, html200), []string{"device", "pair"}, exitNoAnswer, "200 OK from something that is not factoryd"},
 		{"unavailable", connected(t, unavailable), []string{"device", "ls"}, exitNoAnswer, "factory: unavailable: starting"},
@@ -273,6 +284,9 @@ func TestExitCodes(t *testing.T) {
 	if n := farCalls.Load(); n != 0 {
 		t.Errorf("a wrong command line sent %d requests", n)
 	}
+	if _, _, errs := cli(t, testEnv(t), "connect", down, "--code", "C"); strings.Contains(errs, "may be used up") {
+		t.Error("a pair that never reached the server says the code may be used up")
+	}
 	if n := goodCalls.Load(); n != 0 {
 		t.Errorf("the redirect was followed (%d requests)", n)
 	}
@@ -284,8 +298,12 @@ func TestABadPairAnswerKeepsTheConnection(t *testing.T) {
 	nullPair, _ := fake(t, http.StatusCreated, "application/json", `null`)
 	p := connected(t, "https://old.example")
 	before, _ := os.ReadFile(p.configFile())
-	if code, _, _ := cli(t, p, "connect", nullPair, "--code", "C"); code != exitNoAnswer {
-		t.Errorf("exit %d", code)
+	blank, _ := fake(t, http.StatusCreated, "application/json",
+		`{"device":{"id":"dv_9","name":"x","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z"},"token":" "}`)
+	for _, srv := range []string{nullPair, blank} {
+		if code, _, _ := cli(t, p, "connect", srv, "--code", "C"); code != exitNoAnswer {
+			t.Errorf("exit %d", code)
+		}
 	}
 	if after, _ := os.ReadFile(p.configFile()); string(after) != string(before) {
 		t.Errorf("the connection changed: %s", after)
@@ -374,6 +392,53 @@ func cmpBool(a, b bool) int {
 		return 1
 	}
 	return -1
+}
+
+// Review #61 r2: the default path too, from a config directory with "..".
+func TestDefaultConfigPathUnderASymlink(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "a", "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "a", "b"), filepath.Join(root, "link")); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	p := testEnv(t)
+	p.dir = root + "/link/.."
+	if err := saveConn(p.env, conn{Server: "https://a.example", Token: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a", "factory", "config.json")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "factory")); err == nil {
+		t.Error("saved beside the link")
+	}
+}
+
+// Review #41 r2, #61 r1 and r2: the CLI never cleans a path before the OS
+// reads it. filepath.Join, Dir, Clean, Abs and Rel all fold ".." first; use
+// joinRaw and parentOf (conn.go).
+func TestNoPathCleaning(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := regexp.MustCompile(`filepath\.(Join|Dir|Clean|Abs|Rel)\(`)
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if bad.MatchString(line) && !strings.HasPrefix(strings.TrimSpace(line), "//") {
+				t.Errorf("%s:%d: %s cleans the path before the OS reads it; use joinRaw or parentOf (conn.go)", f, i+1, bad.FindString(line))
+			}
+		}
+	}
 }
 
 // Review #61 r1: config paths are used as the OS reads them. Under a

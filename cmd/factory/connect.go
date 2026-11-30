@@ -52,10 +52,11 @@ func connect(ctx context.Context, e env, _ *client, args []string) error {
 	cl := &client{c: conn{Server: server}, http: e.http}
 	var p api.Paired
 	err = cl.call(ctx, "POST", "/api/v1/pair", api.PairRequest{Code: *code, Name: *name}, http.StatusCreated, &p,
-		func() bool { return p.Token != "" && p.Device.ID != "" && p.Device.Name != "" })
-	if errors.Is(err, errNoAnswer) {
-		// Not safe to repeat: the server may have used the code.
-		return fmt.Errorf("%w; the code may be used up: if `factory device ls` on another device shows %q, revoke it there, then connect with a new code", err, *name)
+		func() bool { return validPaired(p) })
+	if exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached) {
+		// Not safe to repeat: the server may have used the code and made a
+		// device whose token nobody got.
+		return fmt.Errorf("%w\n%s", err, pairUnknown)
 	}
 	if err != nil {
 		return err
@@ -69,6 +70,12 @@ func connect(ctx context.Context, e env, _ *client, args []string) error {
 	_, err = fmt.Fprintf(e.stdout, "connected to %s as %s (%s)\n", server, p.Device.ID, p.Device.Name)
 	return err
 }
+
+// pairUnknown is what connect adds when it cannot tell whether the pairing
+// happened.
+const pairUnknown = `factory: the code may be used up, and the server may now have a device whose token nobody holds.
+factory: connect again with a new code (factory device pair on a paired device, or factoryd pair on the server);
+factory: then factory device ls shows every device: revoke by its id one you do not use.`
 
 // readCode reads one line from stdin, asking for it when stdin is a
 // terminal. An interrupt ends the wait (the read is left behind: the
@@ -124,7 +131,8 @@ func noArgs(name string, args []string) (bool, error) {
 }
 
 // device pair [--json]: a code for the next device, as `factoryd pair`
-// prints it.
+// prints it. Run again (after a 4 too), it makes another code; one whose
+// answer was lost stays good until it expires.
 func devicePair(ctx context.Context, e env, cl *client, args []string) error {
 	asJSON, err := noArgs("device pair", args)
 	if err != nil {
@@ -132,7 +140,7 @@ func devicePair(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	var p api.Pairing
 	if err := cl.call(ctx, "POST", "/api/v1/pairings", nil, http.StatusCreated, &p,
-		func() bool { return p.Code != "" && !p.ExpiresAt.IsZero() }); err != nil {
+		func() bool { return validPairing(p) }); err != nil {
 		return err
 	}
 	if asJSON {
@@ -153,7 +161,7 @@ func deviceList(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	var l api.DeviceList
-	if err := cl.call(ctx, "GET", "/api/v1/devices", nil, http.StatusOK, &l, func() bool { return l.Devices != nil }); err != nil {
+	if err := cl.call(ctx, "GET", "/api/v1/devices", nil, http.StatusOK, &l, func() bool { return validDeviceList(l) }); err != nil {
 		return err
 	}
 	if asJSON {

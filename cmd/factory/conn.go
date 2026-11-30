@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -32,7 +31,7 @@ func configPath(e env) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("no config directory (%v): set FACTORY_CONFIG", err)
 	}
-	return filepath.Join(d, "factory", "config.json"), nil
+	return joinRaw(d, "factory", "config.json"), nil
 }
 
 // loadConn finds the connection, in this order:
@@ -113,6 +112,20 @@ func saveConn(e env, c conn) error {
 		return err
 	}
 	return os.Rename(f.Name(), p)
+}
+
+// joinRaw joins path elements with the separator and nothing else: no
+// cleaning, so ".." stays for the OS to resolve after the symlinks before it
+// (filepath.Join would fold it first).
+func joinRaw(elem ...string) string {
+	out := elem[0]
+	for _, e := range elem[1:] {
+		if out != "" && !os.IsPathSeparator(out[len(out)-1]) {
+			out += string(os.PathSeparator)
+		}
+		out += e
+	}
+	return out
 }
 
 // parentOf is the directory p is in as the OS finds it: p up to its last

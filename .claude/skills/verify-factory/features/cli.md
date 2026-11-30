@@ -6,7 +6,7 @@
 
 - `cli-connect`: `factory connect <url>` 이 코드(표준 입력 한 줄 또는 `--code`)를 토큰으로 바꿔 파일에 저장. 파일 `0600`, 만든 폴더 `0700`. 출력 `connected to <url> as dv_… (<name>)`, `--json` 이면 `Device`. 토큰은 어디에도 안 찍힌다.
 - `cli-devices`: `device pair` 는 `code:`·`expires:` 줄 (`--json` 은 `Pairing`), `device ls` 는 표와 `this device`·`revoked <시각>` (`--json` 은 `DeviceList`), `device revoke <id>` 는 `revoked <id>`.
-- `cli-exit-codes`: 틀린 코드 1 과 `pairing_code_invalid`, 끊긴 기기 3 과 `unauthenticated`, 연결 없음 3, 서버 꺼짐 4, 루프백이 아닌 `http://` 를 `--allow-http` 없이 2.
+- `cli-exit-codes`: 틀린 코드 1 과 `pairing_code_invalid`, 끊긴 기기 3 과 `unauthenticated`, 연결 없음 3, 서버 꺼짐 4, 루프백이 아닌 `http://` 를 `--allow-http` 없이 2. 4 뒤에 다시 하면: `device revoke` 는 같은 결과, `device pair` 는 새 코드(잃은 코드도 만료까지 유효), `connect` 는 같은 코드로 다시 하지 말고 안내대로 새 코드로 (서버에 닿지도 못한 경우는 안내 없음).
 
 ## How to get to it (user POV)
 
@@ -26,6 +26,8 @@ Preconditions: `$fv doctor` exit 0. `api=http://$FV_API` (`. $FV_DIR/state.env`)
 
 ## Gotchas
 
+- 서버 답이 온전하지 않으면(빈 토큰, 시각 없는 기기, `[null]`, 16 MiB 넘는 본문, 리다이렉트) 4 이고 연결 파일은 그대로인 것은 `TestExitCodes`, `TestABadPairAnswerKeepsTheConnection` 이 원본이다.
+- Ctrl-C 는 코드 입력 대기와 읽히지 않는 출력 중에도 130 으로 끝난다(`TestCtrlC`, `TestCtrlCWithStdoutBlocked`, 진짜 바이너리). `adapter-test` 는 신호를 안 가로채고 어댑터도 같이 끝난다.
 - 130(SIGINT·SIGTERM)과 프록시의 HTML 답(4), 저장 중 죽어도 옛 파일이 온전함, 환경변수 쌍이 파일보다 먼저이고 하나만 있으면 오류인 것은 `go test ./cmd/factory` (`TestInterrupted`, `TestExitCodes`, `TestSaveConnKeepsTheOldFileOnACrash`, `TestConnectionFromTheEnvironment`) 가 원본이다.
 - `connect` 는 표준 입력이 터미널일 때만 `pairing code: ` 를 묻는다.
 - `cmd/factory` 가 `internal/*` 를 import 하면 `go test ./internal/archtest` 가 실패한다.

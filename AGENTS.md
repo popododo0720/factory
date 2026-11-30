@@ -37,6 +37,6 @@ go test -count=1 ./...
 | 어댑터 줄을 읽는 코드는 스키마(`proto/adapter/schema/`)가 허용하는 모양을 다 받는다. 스키마가 모양을 안 정한 값(`context.tools` 의 항목 등)은 `json.RawMessage` 로 받는다 (리뷰 #42 r1, #59 r1) | `TestAdapterLineTakesWhatTheSchemaAllows` (`go test ./internal/domain`) |
 | 모양이 자유로운 JSON(스키마가 키를 안 정한 객체)은 구조체로 풀지 않고 `map[string]json.RawMessage` 의 정확한 키로 읽는다: Go 구조체 디코더는 키의 대소문자를 안 가린다 (리뷰 #27 r1, #59 r2) | `TestToolNamesReadTheExactKey` (`go test ./internal/domain`). 바깥 입력은 `internal/jsonin` |
 | 명령은 출력 쓰기 오류를 버리지 않는다: 결과를 못 내보냈으면 0 으로 끝나지 않는다 (리뷰 #37 r1, #61 r1) | `TestEveryCommandFailsWhenStdoutFails` (`go test ./cmd/factory`): 명령 표의 모든 명령을 실패하는 표준 출력으로 돌린다. 새 명령은 거기 한 줄이 없으면 실패 |
-| 사용자가 준 경로는 OS 가 읽는 그대로 쓴다. `filepath.Dir`·`Clean` 으로 `..` 를 먼저 지우지 않는다: 심볼릭 링크 아래에서 다른 곳이 된다 (리뷰 #41 r2, #61 r1) | `TestSaveConnUnderASymlink` (`go test ./cmd/factory`). 그 밖의 곳은 판단: 리뷰 |
+| 사용자가 준 경로는 OS 가 읽는 그대로 쓴다. `filepath.Dir`·`Clean` 으로 `..` 를 먼저 지우지 않는다: 심볼릭 링크 아래에서 다른 곳이 된다 (리뷰 #41 r2, #61 r1) | `cmd/factory` 는 `TestNoPathCleaning` 이 `filepath.Join·Dir·Clean·Abs·Rel` 을 막고 `joinRaw`·`parentOf` 를 가리킴, `TestSaveConnUnderASymlink`·`TestDefaultConfigPathUnderASymlink`. 그 밖의 곳은 판단: 리뷰 |
 | 공개 주석(`proto/api`, `openapi.yaml`)은 코드가 보장하는 것만 말한다. 기록이 "없다"는 것에서 결론을 내리게 쓰지 않는다 (리뷰 #45 r1, #59 r1) | 판단: 리뷰 |
 | 다른 읽기로 얻은 집합(에이전트 목록 등)으로 기록을 거를 때, 그 집합을 읽은 순간의 최신 기록 id 를 넘어 읽지 않는다. 넘으면 커서가 걸러진 기록을 지나쳐 영영 못 본다 | `store.AgentSet`: 집합과 id 를 한 트랜잭션에서 읽고, 필드가 숨어 있어 store 밖에서는 id 없는 집합을 못 만든다. `EventsAfter` 가 그 id 를 상한으로 쓴다. `TestAgentSet`, `TestAgentSetIsARead`, `TestRecordsChildMadeWhileReading` |

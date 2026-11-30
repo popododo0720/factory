@@ -4,8 +4,15 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -45,7 +52,8 @@ func interrupt(t *testing.T, cmd *exec.Cmd) error {
 
 // Review #61 r1: Ctrl-C ends a connect that waits for the code (130), and
 // an adapter-test that waits for its adapter (the signal ends it, as
-// before the CLI took signals).
+// before the CLI took signals). The adapter goes with it: here one that
+// ends when its stdin closes, checked by its pid (review #61 r2).
 func TestCtrlC(t *testing.T) {
 	factory := build(t, ".")
 	cmd := exec.Command(factory, "connect", "http://127.0.0.1:1")
@@ -60,12 +68,54 @@ func TestCtrlC(t *testing.T) {
 		t.Errorf("connect: %v, want exit %d", err, exitInterrupted)
 	}
 
-	cmd = exec.Command(factory, "adapter-test", "-ready-timeout=60s", "--", "sleep", "600")
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	cmd = exec.Command(factory, "adapter-test", "-ready-timeout=60s", "--", "sh", "-c", `echo $$ > "$0"; exec cat >/dev/null`, pidFile)
 	start := time.Now()
 	if err := interrupt(t, cmd); err == nil {
 		t.Error("adapter-test: exit 0")
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("adapter-test took %s to stop", d)
+	}
+	raw, err := os.ReadFile(pidFile)
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid == 0 {
+		t.Fatalf("the adapter did not start: %v", err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatal("the adapter outlived adapter-test")
+		}
+	}
+}
+
+// Review #61 r2: Ctrl-C ends a command whose output nobody reads (a full
+// pipe): 130, not a wait for ever.
+func TestCtrlCWithStdoutBlocked(t *testing.T) {
+	factory := build(t, ".")
+	var list strings.Builder
+	list.WriteString(`{"devices":[`)
+	for i := range 3000 {
+		if i > 0 {
+			list.WriteString(",")
+		}
+		fmt.Fprintf(&list, `{"id":"dv_%d","name":"device number %d","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z"}`, i, i)
+	}
+	list.WriteString("]}")
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, list.String()) }))
+	defer hs.Close()
+	for _, args := range [][]string{{"device", "ls"}, {"device", "ls", "--json"}} {
+		cmd := exec.Command(factory, args...)
+		cmd.Env = []string{"FACTORY_SERVER_URL=" + hs.URL, "FACTORY_TOKEN=t"}
+		out, err := cmd.StdoutPipe() // never read
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ee *exec.ExitError
+		if err := interrupt(t, cmd); !errors.As(err, &ee) || ee.ExitCode() != exitInterrupted {
+			t.Errorf("%v: %v, want exit %d", args, err, exitInterrupted)
+		}
+		out.Close()
 	}
 }

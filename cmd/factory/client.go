@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"regexp"
 	"time"
 
 	"github.com/popododo0720/factory/proto/api"
@@ -69,15 +72,21 @@ func (cl *client) call(ctx context.Context, method, path string, in any, want in
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if op := (*net.OpError)(nil); errors.As(err, &op) && op.Op == "dial" {
+			return fmt.Errorf("%w: %s %s: %v", errUnreached, method, path, err)
+		}
 		return fmt.Errorf("%w: %s %s: %v", errNoAnswer, method, path, err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return fmt.Errorf("%w: %s %s: %v", errNoAnswer, method, path, err)
+	}
+	if len(raw) > maxAnswer {
+		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errNoAnswer, method, path, maxAnswer)
 	}
 	if resp.StatusCode == want {
 		if want == http.StatusNoContent || (out != nil && json.Unmarshal(raw, out) == nil && (ok == nil || ok())) {
@@ -90,4 +99,33 @@ func (cl *client) call(ctx context.Context, method, path string, in any, want in
 		return fmt.Errorf("%w: %s %s: %s from something that is not factoryd", errNoAnswer, method, path, resp.Status)
 	}
 	return &apiError{Status: resp.StatusCode, Body: er.Error}
+}
+
+// errUnreached: the request never got to a server (no connection was made),
+// so nothing happened there. It is errNoAnswer too.
+var errUnreached = fmt.Errorf("%w (the server was not reached)", errNoAnswer)
+
+// Checks of what a command needs from an answer, beyond its decoding.
+
+// bearer is a token as RFC 6750 lets it travel in the Authorization header.
+var bearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+
+func validDevice(d api.Device) bool {
+	return d.ID != "" && d.Name != "" && !d.CreatedAt.IsZero() && !d.LastSeen.IsZero() && (d.RevokedAt == nil || !d.RevokedAt.IsZero())
+}
+
+func validPaired(p api.Paired) bool { return bearer.MatchString(p.Token) && validDevice(p.Device) }
+
+func validPairing(p api.Pairing) bool { return p.Code != "" && !p.ExpiresAt.IsZero() }
+
+func validDeviceList(l api.DeviceList) bool {
+	if l.Devices == nil {
+		return false
+	}
+	for _, d := range l.Devices {
+		if !validDevice(d) {
+			return false
+		}
+	}
+	return true
 }

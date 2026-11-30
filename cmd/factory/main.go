@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/popododo0720/factory/proto/api"
 )
@@ -36,9 +37,12 @@ const (
 	exitNotConnected = 3
 	// exitNoAnswer: no ErrorResponse and no success: the server cannot be
 	// reached, answered unavailable, or something else answered (a proxy's
-	// HTML, a redirect). For a call that writes, whether it happened is not
-	// known. Every command but connect may be run again as it is; connect
-	// (the code may be used up) says what to do instead.
+	// HTML, a redirect, an answer that is not whole). For a call that
+	// writes, whether it happened is not known. Run again: device revoke
+	// ends the same; device pair makes another code (a lost one stays good
+	// until it expires); connect is not safe to repeat with the same code
+	// and says what to do (pairUnknown). Each new command that writes says
+	// here what running it again does.
 	exitNoAnswer = 4
 	// exitInterrupted: SIGINT or SIGTERM, in a command that can stop on
 	// them (all but adapter-test, which the signal ends as it always did).
@@ -141,6 +145,9 @@ func run(ctx context.Context, args []string, e env) int {
 		var stop context.CancelFunc
 		ctx, stop = e.interrupts(ctx)
 		defer stop()
+		// A write to a pipe nobody reads blocks; the interrupt must still
+		// end the command.
+		e.stdout, e.stderr = cancelWriter{ctx, e.stdout}, cancelWriter{ctx, e.stderr}
 	}
 	err := c.run(ctx, e, cl, rest)
 	if err != nil {
@@ -152,6 +159,37 @@ func run(ctx context.Context, args []string, e env) int {
 		}
 	}
 	return exitCode(err)
+}
+
+// cancelWriter is w for a command that stops on ctx: a write that is still
+// blocked a second after ctx ends gives up with ctx's error (the process is
+// about to exit; the write is left behind).
+type cancelWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (c cancelWriter) Write(b []byte) (int, error) {
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := c.w.Write(b)
+		done <- result{n, err}
+	}()
+	select {
+	case r := <-done:
+		return r.n, r.err
+	case <-c.ctx.Done():
+	}
+	select {
+	case r := <-done:
+		return r.n, r.err
+	case <-time.After(time.Second):
+		return 0, c.ctx.Err()
+	}
 }
 
 // Errors a command returns. exitCode maps them; nothing else decides an
