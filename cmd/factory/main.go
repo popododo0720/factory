@@ -16,7 +16,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/popododo0720/factory/proto/api"
 )
@@ -41,14 +44,15 @@ const (
 	// until it expires); connect is not safe to repeat with the same code
 	// and says what to do (pairUnknown); agent create never makes a second
 	// agent, but is refused (name_taken, children_limit, ...) if the first
-	// one happened: agent ls tells, and it says so; agent set ends the same.
-	// Each new command
-	// that writes says
-	// here what running it again does.
+	// one happened: agent ls tells, and it says so; agent set and abort end
+	// the same. Each new command that writes says here what running it
+	// again does.
 	exitNoAnswer = 4
-	// exitInterrupted: the command's context ended. Today nothing ends it
-	// but a test: SIGINT and SIGTERM end the process as the OS does, and
-	// turning them into this code comes with its own change.
+	// exitInterrupted: SIGINT or SIGTERM came while a command ran (run), or
+	// a test ended the command's context. What the command had done by
+	// then stays done; its output may be cut. Before a command runs (help,
+	// usage, an unknown command) and in adapter-test the signal ends the
+	// process as the OS does.
 	exitInterrupted = 130
 )
 
@@ -61,11 +65,17 @@ type env struct {
 	getenv         func(string) string
 	configDir      func() (string, error) // os.UserConfigDir
 	http           *http.Client
+	// interrupts turns SIGINT and SIGTERM into the end of ctx while a
+	// command runs; nil = leave the signals alone (a test ends ctx itself).
+	interrupts func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 func main() {
 	os.Exit(run(context.Background(), os.Args[1:], env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
-		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{}}))
+		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{},
+		interrupts: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		}}))
 }
 
 // command is one entry of the table: "connect", "device pair", ...
@@ -78,7 +88,11 @@ type command struct {
 	// command line is told as such with no connection; else the client is
 	// nil.
 	needsConn bool
-	run       func(ctx context.Context, e env, cl *client, args []string) error
+	// keepSignals: run leaves SIGINT and SIGTERM to end the process as the
+	// OS does. adapter-test: it waits in proto/adapter, which takes no
+	// context, and its adapter ends when its stdin closes with the process.
+	keepSignals bool
+	run         func(ctx context.Context, e env, cl *client, args []string) error
 }
 
 var commands []command // set in init: the commands refer to usage, which reads the table
@@ -93,7 +107,9 @@ func init() {
 			short: "create an agent (a child names both --harness and --model or neither)", needsConn: true, run: agentCreate},
 		{name: "agent ls", short: "the live agents, as a tree", needsConn: true, run: agentList},
 		{name: "agent set", args: "<agent> [--model M] [--instructions T|@file]", short: "change an agent's model or instructions, from its next turn", needsConn: true, run: agentSet},
-		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)", run: adapterTest},
+		{name: "abort", args: "<turn id>", short: "ask a turn to stop", needsConn: true, run: abort},
+		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)",
+			keepSignals: true, run: adapterTest},
 	}
 }
 
@@ -115,8 +131,13 @@ func find(args []string) (command, []string, bool) {
 	return command{}, nil, false
 }
 
-// run is the whole CLI: it finds the command, runs it, prints its error on
-// stderr and turns it into an exit code with exitCode.
+// run is the whole CLI: it finds the command and runs it (runOne).
+//
+// A signal (interrupts) ends the command's context. The command stops at
+// the next thing that takes ctx; one that waits where nothing does (a
+// config file on a FIFO, a pipe nobody reads, a terminal) is not waited
+// for: run gives it signalGrace to print what it has to say, then returns
+// 130 and the process exits, leaving it behind (review #62 r1).
 func run(ctx context.Context, args []string, e env) int {
 	if len(args) == 0 {
 		usage(e.stderr)
@@ -137,7 +158,36 @@ func run(ctx context.Context, args []string, e env) int {
 	if c.needsConn {
 		cl = &client{load: func() (conn, error) { return loadConn(e) }, http: e.http}
 	}
-	err := c.run(ctx, e, cl, rest)
+	if e.interrupts == nil || c.keepSignals {
+		return runOne(ctx, c, e, cl, rest)
+	}
+	ctx, stop := e.interrupts(ctx)
+	defer stop()
+	done := make(chan int, 1)
+	go func() { done <- runOne(ctx, c, e, cl, rest) }()
+	select {
+	case code := <-done:
+		return code
+	case <-ctx.Done():
+	}
+	select {
+	case <-done:
+	case <-time.After(signalGrace):
+	}
+	return exitInterrupted
+}
+
+// signalGrace is how long run waits, after a signal, for the command to
+// end on its own.
+const signalGrace = time.Second
+
+// runOne runs c, prints its error on stderr and turns it into an exit code
+// with exitCode. The code is decided after the error is printed: a context
+// that has ended by then is 130 whatever the command made of it (a write the
+// signal cut, an answer that came after it), so a signal that came while
+// the error was being written is not lost (review #62 r1).
+func runOne(ctx context.Context, c command, e env, cl *client, args []string) int {
+	err := c.run(ctx, e, cl, args)
 	if err != nil {
 		if q := (quiet{}); !errors.As(err, &q) {
 			fmt.Fprintf(e.stderr, "factory: %v\n", err)
@@ -145,6 +195,9 @@ func run(ctx context.Context, args []string, e env) int {
 				fmt.Fprintf(e.stderr, "usage: factory %s %s\n", c.name, c.args)
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return exitInterrupted
 	}
 	return exitCode(err)
 }

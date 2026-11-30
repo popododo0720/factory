@@ -323,6 +323,13 @@ const (
 	TurnDone    = "done"
 )
 
+// The outcomes of a done turn.
+const (
+	OutcomeCompleted = "completed"
+	OutcomeAborted   = "aborted"
+	OutcomeFailed    = "failed"
+)
+
 // Turn is one message to an agent and everything the agent does until it
 // stops.
 type Turn struct {

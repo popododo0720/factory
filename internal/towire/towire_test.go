@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	wire "github.com/popododo0720/factory/proto/api"
 )
 
 var t0 = time.Date(2026, 11, 25, 10, 0, 0, 123456789, time.FixedZone("KST", 9*3600))
@@ -43,6 +44,16 @@ func TestTurnState(t *testing.T) {
 	for _, bad := range []domain.TurnState{nil, &domain.Queued{}, &domain.Done{}} {
 		if _, err := TurnState(bad); err == nil {
 			t.Errorf("%#v converted", bad)
+		}
+	}
+}
+
+// The CLI reads a done turn's outcome by proto/api's names: they are the
+// domain's.
+func TestOutcomesAreTheWires(t *testing.T) {
+	for d, w := range map[domain.Outcome]string{domain.Completed: wire.OutcomeCompleted, domain.Aborted: wire.OutcomeAborted, domain.Failed: wire.OutcomeFailed} {
+		if s, err := TurnState(domain.Done{Outcome: d}); err != nil || s.Outcome != w {
+			t.Errorf("%s goes out as %q, %v; proto/api says %q", d, s.Outcome, err, w)
 		}
 	}
 }
