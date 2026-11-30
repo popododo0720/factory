@@ -694,7 +694,7 @@ components:
         session:
           description: Absent = current.
           allOf: [{ $ref: "#/components/schemas/SessionRef" }]
-        input: { type: string, minLength: 1, description: The message, taken as it is (not trimmed). }
+        input: { type: string, minLength: 1, description: 'The message, taken as it is (not trimmed).' }
         key:
           type: string
           pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
@@ -705,7 +705,7 @@ components:
       description: 'current: the agent''s newest conversation, a new one if it has none. new: a new one. this: the conversation id names.'
       properties:
         type: { type: string, enum: [current, new, this] }
-        id: { type: string, minLength: 1, description: With this, and only with it. }
+        id: { type: string, minLength: 1, description: 'With this, and only with it.' }
       if: { properties: { type: { const: this } } }
       then: { required: [id] }
       else: { not: { required: [id] } }
@@ -717,7 +717,7 @@ components:
         session: { type: string, description: '"se_…"' }
         agent: { type: string }
         from: { $ref: "#/components/schemas/Principal" }
-        parent_turn: { type: string, description: When from is an agent, its turn that sent this one. }
+        parent_turn: { type: string, description: 'When from is an agent, its turn that sent this one.' }
         input: { type: string }
         state: { $ref: "#/components/schemas/TurnState" }
         created_at: { type: string, format: date-time }
@@ -791,7 +791,7 @@ components:
             One of ErrorCode today. Not an enum here on purpose: a later
             server may send a code this client does not know, and the
             response must still decode (see "Reading failures").
-        message: { type: string, description: English, for logs. }
+        message: { type: string, description: 'English, for logs.' }
         reason: { type: string, minLength: 1, description: 'With refused, always: why (for POST /agents, a creation rule such as name_taken; for a send, agent_deleted, one_task_target or key_reused).' }
         retry_after_s:
           type: integer
