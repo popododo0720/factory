@@ -6,7 +6,7 @@
 #   .claude/skills/verify-factory/selftest guards  only these (guards)
 #
 # guards checks fv itself (the run directory, process records, secrets in
-# the transcript, concurrent calls, the server's ports).
+# the transcript, concurrent calls, failed streams).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -60,6 +60,21 @@ if on guards; then
 	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
 	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
 	rm -rf "$d"
+	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
+	"$fv" follow g turn_state
+	"$fv" follow g turn_state
+	check guard-follow-reuse-one-curl eq "$(curls g)" 1
+	"$fv" follow-stop g
+	check guard-follow-stop-none-left eq "$(curls g)" 0
+	"$fv" follow c turn_state & p1=$!
+	"$fv" follow c turn_state & p2=$!
+	r1=0 r2=0
+	wait $p1 || r1=$?
+	wait $p2 || r2=$?
+	check guard-follow-concurrent-both-ok eq "$r1 $r2" "0 0"
+	check guard-follow-concurrent-one-curl eq "$(curls c)" 1
+	"$fv" follow-stop c
+	check guard-follow-concurrent-stop-none-left eq "$(curls c)" 0
 	code=$("$fv" code)
 	printf '%s' "$code" | jq -R '{code: ., name: "pretty"}' | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1
 	code2=$("$fv" code)
@@ -77,6 +92,8 @@ if on guards; then
 	wait
 	check guard-concurrent-calls eq "$(grep -c bad "$FV_DIR/.guard")" 0
 	rm -f "$FV_DIR/.guard"
+	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
+	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
 	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
 	before=$(snap)
 	"$fv" doctor >/dev/null
@@ -148,8 +165,10 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# of its own, up to down, nothing left.
 	out=$(FV_NO_SETSID=1 "$fv" up 2>/dev/null) && (
 		eval "$out"
-		"$fv" call GET /api/v1/devices >/dev/null
-		FV_NO_SETSID=1 "$fv" server-restart TERM 0 >/dev/null
+		ag=$("$fv" spawn nosetsid)
+		"$fv" runner "$ag" >/dev/null
+		"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null
+		"$fv" follow n turn_state
 		FV_NO_SETSID=1 "$fv" down 2>/dev/null
 		echo "left $(ps -eo args | grep -F "$FV_DIR/" | grep -v grep | grep -c .)"
 	) >"$FV_DIR/.nosetsid" 2>&1
@@ -161,13 +180,33 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	out=$("$fv" up "$d" 2>/dev/null) && (
 		eval "$out"
 		[ "$FV_DIR" = "$d" ] || exit 1
-		"$fv" call GET /api/v1/devices >/dev/null || exit 1
+		ag=$("$fv" spawn spaced)
+		"$fv" runner "$ag" >/dev/null || exit 1
+		"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null || exit 1
 		"$fv" doctor >/dev/null || exit 1
 		"$fv" down 2>/dev/null
 	) >/dev/null 2>&1
 	check guard-space-path-up-to-down eq "$?" 0
 	check guard-space-path-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
 	rm -rf "$(dirname "$d")"
+	# Two streams of one turn at once, from different cursors: a capture each,
+	# and each prints what it prints alone.
+	ag=$("$fv" spawn captured)
+	"$fv" runner "$ag" >/dev/null
+	tg=$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)
+	"$fv" wait "$tg" >/dev/null
+	full=$("$fv" stream "$tg")
+	cur=$(tail -n 2 <<<"$full" | head -n 1 | cut -d' ' -f1)
+	alone=$("$fv" stream "$tg" "$cur")
+	caps() { find "$FV_DIR/evidence/streams" -name "$tg.*.sse" | wc -l | tr -d ' '; }
+	n0=$(caps)
+	"$fv" stream "$tg" >"$FV_DIR/.s1" 2>/dev/null & s1=$!
+	"$fv" stream "$tg" "$cur" >"$FV_DIR/.s2" 2>/dev/null & s2=$!
+	wait $s1 $s2
+	check guard-stream-concurrent-two-captures eq "$(caps)" "$((n0 + 2))"
+	check guard-stream-concurrent-full eq "$(cat "$FV_DIR/.s1")" "$full"
+	check guard-stream-concurrent-resume eq "$(cat "$FV_DIR/.s2")" "$alone"
+	rm -f "$FV_DIR/.s1" "$FV_DIR/.s2"
 	# curl goes straight to the checked address: no proxy from the
 	# environment or a .curlrc gets a token.
 	taker 127.0.0.1:0 3 >"$FV_DIR/.proxy" 2>&1 &
@@ -180,11 +219,25 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	r=0
 	proxied "$fv" call GET /api/v1/devices >/dev/null 2>&1 || r=$?
 	check guard-proxy-call-direct eq "$r" 0
+	r=0
+	proxied "$fv" stream "$tg" >/dev/null 2>&1 || r=$?
+	check guard-proxy-stream-direct eq "$r" 0
+	proxied "$fv" follow px turn_state >/dev/null 2>&1
+	check guard-proxy-follow-direct has "$("$fv" follow-show px)" '(open)'
+	"$fv" follow-stop px
 	wait $px
 	check guard-proxy-nothing-to-proxy has "$(cat "$FV_DIR/.proxy")" 'accepted 0'
 	rm -rf "$home" "$FV_DIR/.proxy"
+	# A capture file that cannot be made is an error, not a search for a
+	# free number (which never ends).
+	chmod a-w "$FV_DIR/evidence/streams"
+	rc=0
+	err=$(timeout 10 "$fv" stream "$tg" 2>&1 >/dev/null) || rc=$?
+	chmod u+w "$FV_DIR/evidence/streams"
+	check guard-capture-unwritable-fails eq "$rc" 1
+	check guard-capture-unwritable-says has "$err" 'cannot create'
 	# A call while the server restarts waits for it and goes to the new
-	# factoryd.
+	# factoryd; a stream that is connected does not hold a stop up.
 	"$fv" server-restart TERM 2 >/dev/null 2>&1 &
 	rs=$!
 	sleep 0.5
@@ -192,7 +245,17 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-restart-call-waits "$fv" call GET /api/v1/devices
 	check "guard-restart-call-waited" lt 1 "$(awk -v a="$t0" -v b="$(now)" 'BEGIN{print b-a}')"
 	wait $rs
+	ag=$("$fv" spawn slow)
+	"$fv" runner "$ag" -step-wait 4s >/dev/null
+	tl=$("$fv" ask "$ag" slow 2>/dev/null | jq -r .id)
+	"$fv" stream-until "$tl" step_start >/dev/null
+	"$fv" stream "$tl" >/dev/null 2>&1 &
+	sl=$!
+	sleep 0.3
+	t0=$(now)
 	"$fv" server-stop TERM >/dev/null
+	check "guard-stop-not-held-by-stream" lt "$(awk -v a="$t0" -v b="$(now)" 'BEGIN{print b-a}')" 3
+	wait $sl
 	# With this run's factoryd down and its api port taken by another
 	# process, nothing with a token or a code goes there.
 	api=$(. "$FV_DIR/state.env" && echo "$FV_API")
@@ -202,6 +265,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-server-down-doctor-fails bash -c '! "$1" doctor' _ "$fv"
 	check guard-server-down-call-refused bash -c '! "$1" call GET /api/v1/devices' _ "$fv"
 	check guard-server-down-pair-refused bash -c '! "$1" pair late' _ "$fv"
+	check guard-server-down-stream-refused bash -c '! "$1" stream "$2"' _ "$fv" "$tg"
+	check guard-server-down-follow-refused bash -c '! "$1" follow late turn_state' _ "$fv"
 	wait $tk
 	check guard-server-down-nothing-sent has "$(cat "$FV_DIR/.taken")" 'accepted 0'
 	rm -f "$FV_DIR/.taken"
