@@ -243,8 +243,8 @@ func DiffContext(prev, next json.RawMessage) *ContextChange {
 // Bound leaves out of c what a context_change does not carry: of each
 // sorted list, the names past maxListedNames (counted), and model names over
 // maxModelName (ModelOmitted). Bound of a bounded c is c. DiffContext gives
-// bounded ones; a record stored before there was a bound is bounded by the
-// store's migration 8.
+// bounded ones; a record stored before there was a bound is bounded with it
+// on the way out (towire.Record).
 func Bound(c ContextChange) ContextChange {
 	var omitted int
 	c.ToolsAdded, omitted = listed(c.ToolsAdded)

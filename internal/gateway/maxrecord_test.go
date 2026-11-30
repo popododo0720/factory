@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -99,6 +100,21 @@ func TestTheLargestRecordFitsMaxRecordBytes(t *testing.T) {
 			t.Logf("%q: %d bytes from a line of %d: %.4f a byte", c, n, len(ev), float64(n)/float64(len(ev)))
 		}
 	}
+	// The server's own record of the most of an adapter line: the turn_state
+	// that copies a turn_end's final text.
+	head := `{"type":"turn_end","turn_id":"tu_1","outcome":"completed","final_text":"`
+	ev := head + strings.Repeat("\u2028", (adapter.MaxLineBytes-len(head)-2)/3) + `"}`
+	r.sendRaw(3, ev)
+	if r.ack() != 3 {
+		t.Fatal("turn_end not acked")
+	}
+	recs := recordsOf(t, f.st, "turn_state")
+	n := len(recs[len(recs)-1])
+	if n > grows*len(ev)+fields || n > wire.MaxRecordBytes {
+		t.Errorf("turn_state: a record of %d bytes from a line of %d", n, len(ev))
+	} else {
+		t.Logf("turn_state: %d bytes from a line of %d", n, len(ev))
+	}
 }
 
 // Rationale 4-6 (b): a context_change between the two snapshots that grow
@@ -196,6 +212,85 @@ func TestAContextChangeStoredBeforeTheBound(t *testing.T) {
 	} else {
 		t.Logf("stored %d bytes, sent %d", len(old), len(recs[0]))
 	}
+}
+
+// Review #66 r2: a turn_state an earlier factoryd stored escaped for HTML
+// (a final text of 7 MiB of "<": 44 MB) goes out unescaped, the same text
+// within api.MaxRecordBytes, over GET /records and Follow, and so does the
+// record after it.
+func TestATurnStateStoredEscaped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "factory.db")
+	st, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	seed(t, st)
+	text := strings.Repeat("<", 7<<20)
+	old, _ := json.Marshal(wire.TurnStatePayload{State: wire.TurnState{Type: "done", Outcome: "completed", FinalText: &text}}) // as factoryd wrote it before
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var before int64 // seed's records come first
+	if err := db.QueryRow(`SELECT max(id) FROM events`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range [][2]string{{"turn_state", string(old)}, {"note_after", `{"a":"x"}`}} {
+		if _, err := db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('ag_1', 'tu_1', 'server', 1, ?, ?)`, r[0], []byte(r[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(how string, all []json.RawMessage) {
+		t.Helper()
+		var recs []json.RawMessage
+		for _, raw := range all {
+			var r struct{ ID int64 }
+			if json.Unmarshal(raw, &r) == nil && r.ID > before {
+				recs = append(recs, raw)
+			}
+		}
+		var r struct{ Payload wire.TurnStatePayload }
+		if len(recs) != 2 || json.Unmarshal(recs[0], &r) != nil || r.Payload.State.FinalText == nil || *r.Payload.State.FinalText != text || len(recs[0]) > wire.MaxRecordBytes ||
+			!strings.Contains(string(recs[1]), `"note_after"`) {
+			t.Errorf("%s: %d records, the first %d bytes (stored %d)", how, len(recs), len(recs[0]), len(old))
+		} else {
+			t.Logf("%s: stored %d bytes, sent %d", how, len(old), len(recs[0]))
+		}
+	}
+	check("GET /records", recordsOf(t, st, "turn_state,note_after"))
+	check("Follow", follow(t, st, "turn_state,note_after", len(recordsOf(t, st, "turn_state,note_after"))))
+}
+
+// follow reads n records of GET /api/v1/follow?types=… from the first.
+func follow(t *testing.T, st *store.Store, types string, n int) []json.RawMessage {
+	t.Helper()
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}}, nil, nil)
+	hs := httptest.NewServer(api.NewHandler(svc, ""))
+	t.Cleanup(hs.Close)
+	pr, _ := svc.NewLocalPairing(context.Background())
+	var paired wire.Paired
+	do(t, "POST", hs.URL+"/api/v1/pair", `{"code":"`+pr.Code+`","name":"phone"}`, "", http.StatusCreated, &paired)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", hs.URL+"/api/v1/follow?types="+types, nil)
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Last-Event-ID", "0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(nil, wire.MaxRecordBytes+1<<20)
+	var recs []json.RawMessage
+	for len(recs) < n && sc.Scan() {
+		if d, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+			recs = append(recs, json.RawMessage(d))
+		}
+	}
+	return recs
 }
 
 func do(t *testing.T, method, url, body, token string, want int, out any) {

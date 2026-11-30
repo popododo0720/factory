@@ -1,6 +1,7 @@
 package towire
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -44,6 +45,32 @@ func TestServerWritesJSONThroughJSON(t *testing.T) {
 					t.Errorf("%s:%d: %s: write JSON with towire.JSON, which does not escape <>& as six bytes each (rationale 4-6)", f, i+1, strings.TrimSpace(line))
 				}
 			}
+		}
+	}
+}
+
+// Review #66 r2: a payload an earlier factoryd escaped for HTML goes out
+// with the characters again, as the same JSON text; anything else is kept.
+func TestUnescapeHTML(t *testing.T) {
+	// BS is one backslash, for the eye.
+	for in, want := range map[string]string{
+		`{"a":"BSu003cbBSu003e BSu0026"}`: `{"a":"<b> &"}`,
+		`{"a":"BSu003C"}`:                 `{"a":"<"}`,
+		`{"a":"BSBSu003c"}`:               `{"a":"BSBSu003c"}`,
+		`{"a":"BSBSBSu003c"}`:             `{"a":"BSBS<"}`,
+		`{"a":"BSu2028BSnBS"BSu0041"}`:    `{"a":"BSu2028BSnBS"BSu0041"}`,
+		`{"a":"x"}`:                       `{"a":"x"}`,
+	} {
+		in, want = strings.ReplaceAll(in, "BS", `\`), strings.ReplaceAll(want, "BS", `\`)
+		if got := string(unescapeHTML(json.RawMessage(in))); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+	for _, text := range []string{"<script>&amp;</script>", "\\u003c is text", "a\"<\\>&\u2028\x00"} {
+		old, _ := json.Marshal(map[string]string{"t": text})
+		var a, b map[string]string
+		if json.Unmarshal(old, &a) != nil || json.Unmarshal(unescapeHTML(old), &b) != nil || a["t"] != b["t"] || len(unescapeHTML(old)) > len(old) {
+			t.Errorf("%q: %s became %s", text, old, unescapeHTML(old))
 		}
 	}
 }

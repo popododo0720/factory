@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/popododo0720/factory/internal/domain"
 	wire "github.com/popododo0720/factory/proto/api"
@@ -85,11 +86,49 @@ func ContextChange(c domain.ContextChange) wire.ContextChangePayload {
 // Record is a stored record as Stream, Follow and GET /records send it.
 func Record(e domain.Event) wire.Record {
 	p := e.Payload
-	if e.Source == domain.SourceDerived && e.Type == domain.DerivedContextChange {
+	switch {
+	case e.Source == domain.SourceDerived && e.Type == domain.DerivedContextChange:
 		p = boundedContextChange(p)
+	case e.Source != domain.SourceAdapter:
+		p = unescapeHTML(p)
 	}
 	return wire.Record{ID: e.ID, Agent: string(e.Agent), Turn: string(e.Turn), Source: string(e.Source), PodRun: string(e.PodRun),
 		Seq: e.Seq, At: e.At.UTC(), Type: e.Type, Payload: p}
+}
+
+// unescapeHTML is a stored payload of the server's own with the escapes
+// for HTML an earlier factoryd wrote (json.Marshal: "<" as \u003c, six
+// bytes) back to the characters: the same JSON text, at most its size. A
+// final text of "<" stored as 44 MB in a turn_state goes out as 7 MB, within
+// api.MaxRecordBytes (review #66 r2). Records are append-only, so this is
+// done on the way out. An escaped backslash before "u003c" is left as it
+// is. An adapter's payload is sent as the adapter wrote it.
+func unescapeHTML(p json.RawMessage) json.RawMessage {
+	if !bytes.Contains(p, []byte(`\u00`)) {
+		return p
+	}
+	out := make([]byte, 0, len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] != '\\' || i+1 == len(p) {
+			out = append(out, p[i])
+			continue
+		}
+		if i+5 < len(p) && p[i+1] == 'u' {
+			switch strings.ToLower(string(p[i+2 : i+6])) {
+			case "003c":
+				out, i = append(out, '<'), i+5
+				continue
+			case "003e":
+				out, i = append(out, '>'), i+5
+				continue
+			case "0026":
+				out, i = append(out, '&'), i+5
+				continue
+			}
+		}
+		out, i = append(out, p[i], p[i+1]), i+1 // any other escape, kept
+	}
+	return out
 }
 
 // boundedContextChange is a stored context_change payload as it is sent:
