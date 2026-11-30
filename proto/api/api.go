@@ -485,6 +485,12 @@ type ContextChangePayload struct {
 	ToolsAddedOmitted   int  `json:"tools_added_omitted,omitempty"`   // added names not in tools_added
 	ToolsRemovedOmitted int  `json:"tools_removed_omitted,omitempty"` // removed names not in tools_removed
 	ModelOmitted        bool `json:"model_omitted,omitempty"`         // the model changed; its names are too long to repeat here
+	// The two "context" records compared, by id: ContextTo is the one this
+	// record follows, ContextFrom the one before it in the same
+	// conversation (it may be of the same turn). Absent in a record from
+	// before they were written. Read one with GET /records?after=<id-1>&limit=1.
+	ContextFrom int64 `json:"context_from,omitempty"`
+	ContextTo   int64 `json:"context_to,omitempty"`
 }
 
 // SpawnRefusedPayload is the payload of spawn_refused: a request the creation

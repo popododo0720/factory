@@ -284,7 +284,12 @@ if on change; then
 	check change-context-first-none eq "$(must "$fv" record "$t1" context_change | grep -c .)" 0
 	cc2=$(must "$fv" record "$t2" context_change)
 	check change-context-one eq "$(grep -c . <<<"$cc2")" 1
-	check change-context-payload eq "$(jq -c .payload <<<"$cc2")" '{"system_prompt_changed":true,"model_from":"m2","model_to":"m3"}'
+	check change-context-payload eq "$(jq -c '.payload | del(.context_from, .context_to)' <<<"$cc2")" '{"system_prompt_changed":true,"model_from":"m2","model_to":"m3"}'
+	check change-context-to eq "$(jq -r .payload.context_to <<<"$cc2")" "$(jq -r .id <<<"$c2")"
+	check change-context-from eq "$(jq -r .payload.context_from <<<"$cc2")" "$(jq -r .id <<<"$c1")"
+	for id in $(jq -r '.payload | "\(.context_from) \(.context_to)"' <<<"$cc2"); do
+		check "change-context-by-id $id" eq "$(must "$fv" call GET "/api/v1/records?after=$((id - 1))&limit=1" | jq -r '.records[0] | "\(.id) \(.type)"')" "$id context"
+	done
 	check change-context-derived eq "$(jq -r '.source + " " + .turn + " " + .at' <<<"$cc2")" "derived $t2 $(jq -r .at <<<"$c2")"
 	check change-context-right-after eq "$(jq -r .id <<<"$cc2")" "$(($(jq -r .id <<<"$c2") + 1))"
 	"$fv" runner "$ag" -step-wait 5s >/dev/null
@@ -301,7 +306,9 @@ if on change; then
 	check change-running-next-completed has "$(must "$fv" wait "$t4" 30)" '"outcome":"completed"'
 	check change-running-next-model eq "$(must "$fv" record "$t4" context | jq -r .payload.model)" m4
 	check change-context-same-none eq "$(must "$fv" record "$t3" context_change | grep -c .)" 0
-	check change-context-model eq "$(must "$fv" record "$t4" context_change | jq -c .payload)" '{"system_prompt_changed":false,"model_from":"m3","model_to":"m4"}'
+	cc4=$(must "$fv" record "$t4" context_change)
+	check change-context-model eq "$(jq -c '.payload | del(.context_from, .context_to)' <<<"$cc4")" '{"system_prompt_changed":false,"model_from":"m3","model_to":"m4"}'
+	check change-context-from-last eq "$(jq -r .payload.context_from <<<"$cc4")" "$(jq -r .id <<<"$c3")"
 	check change-running-no-server-bug lacks "$(must "$fv" log "runner-$ag")" 'server bug'
 	out=$("$fv" call PATCH "/api/v1/agents/$ag" '{"name":"x"}' 2>&1)
 	check change-refuse-name has "$out" 'HTTP 400'

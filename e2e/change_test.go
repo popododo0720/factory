@@ -5,6 +5,7 @@ package e2e
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -217,6 +218,9 @@ func TestE17ChangeWhileATurnRuns(t *testing.T) {
 // Follow has the agent_changed; the turn's stream has, right after its
 // context, a context_change that says the system prompt changed, with the
 // context's turn and time. Follow has it too. The first turn has none.
+// context_from and context_to are the last context of turn 1 and this one,
+// and each id reads back, by GET /records?after=<id-1>&limit=1, as a
+// context (rationale 4-8, D2b).
 func TestE16ContextChange(t *testing.T) {
 	w := start(t)
 	a := w.pair("laptop")
@@ -242,9 +246,22 @@ func TestE16ContextChange(t *testing.T) {
 		t.Fatalf("no context_change right after the context: %s", adapterTypes(recs2))
 	}
 	cc := recs2[i+1]
+	var from int64 // turn 1's last context
+	for _, r := range recs1 {
+		if r.Source == "adapter" && r.Type == "context" {
+			from = r.ID
+		}
+	}
 	if cc.ID != ctx.ID+1 || cc.Source != "derived" || cc.Agent != ag || cc.Turn != t2.ID || !cc.At.Equal(ctx.At) ||
-		string(cc.Payload) != `{"system_prompt_changed":true}` {
-		t.Errorf("context_change %+v %s after context %d", cc, cc.Payload, ctx.ID)
+		string(cc.Payload) != fmt.Sprintf(`{"system_prompt_changed":true,"context_from":%d,"context_to":%d}`, from, ctx.ID) {
+		t.Errorf("context_change %+v %s after context %d, from %d", cc, cc.Payload, ctx.ID, from)
+	}
+	for _, id := range []int64{from, ctx.ID} {
+		var p wire.RecordPage
+		if st := a.call("GET", fmt.Sprintf("/api/v1/records?after=%d&limit=1", id-1), nil, &p); st != http.StatusOK ||
+			len(p.Records) != 1 || p.Records[0].ID != id || p.Records[0].Type != "context" {
+			t.Errorf("record %d: %d %+v", id, st, p.Records)
+		}
 	}
 	f := a.follow(wire.RecordAgentChanged+","+wire.RecordContextChange, "0")
 	defer f.close()

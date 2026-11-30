@@ -442,12 +442,15 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 // becomes the session's last. A session's first has nothing to compare with.
 func contextChange(ctx context.Context, tx *sql.Tx, t domain.Turn, e domain.Event, id int64) error {
 	var prev []byte // nil: no context before
+	var prevID int64
 	if err := tx.QueryRowContext(ctx,
-		`SELECT e.payload FROM sessions s JOIN events e ON e.id = s.context_event WHERE s.id = ?`, string(t.Session)).Scan(&prev); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		`SELECT e.id, e.payload FROM sessions s JOIN events e ON e.id = s.context_event WHERE s.id = ?`, string(t.Session)).Scan(&prevID, &prev); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if c := domain.DiffContext(prev, e.Payload); c != nil {
-		payload, err := towire.JSON(towire.ContextChange(*c))
+		p := towire.ContextChange(*c)
+		p.ContextFrom, p.ContextTo = prevID, id // what it was computed from (rationale 4-8)
+		payload, err := towire.JSON(p)
 		if err != nil {
 			return err
 		}

@@ -136,8 +136,9 @@ func unescapeHTML(p json.RawMessage) json.RawMessage {
 // bound (or with HTML escaping) may hold every tool name of two snapshots,
 // over api.MaxRecordBytes; records are append-only, so it is bounded here,
 // on the way out, and the two "context" records keep all of it. A bounded
-// one comes out the same. A payload that does not decode is sent as
-// stored.
+// one comes out the same, context_from and context_to too (one stored
+// without them is sent without them). A payload that does not decode is
+// sent as stored.
 func boundedContextChange(p json.RawMessage) json.RawMessage {
 	var w wire.ContextChangePayload
 	if json.Unmarshal(p, &w) != nil {
@@ -145,7 +146,9 @@ func boundedContextChange(p json.RawMessage) json.RawMessage {
 	}
 	c := domain.Bound(domain.ContextChange{SystemPromptChanged: w.SystemPromptChanged, ToolsAdded: w.ToolsAdded, ToolsRemoved: w.ToolsRemoved,
 		ModelFrom: w.ModelFrom, ModelTo: w.ModelTo, ToolsAddedOmitted: w.ToolsAddedOmitted, ToolsRemovedOmitted: w.ToolsRemovedOmitted, ModelOmitted: w.ModelOmitted})
-	b, err := JSON(ContextChange(c))
+	out := ContextChange(c)
+	out.ContextFrom, out.ContextTo = w.ContextFrom, w.ContextTo
+	b, err := JSON(out)
 	if err != nil {
 		return p
 	}
