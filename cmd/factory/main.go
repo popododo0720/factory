@@ -1,5 +1,6 @@
 // Command factory is the factory CLI. It talks to factoryd over the public
 // API (proto/api) and imports nothing else of this module but proto/adapter
+// and internal/jsonin, a standard-library-only leaf it reads answers with
 // (internal/archtest): it goes into every agent's pod, and a server package
 // would bring the store and SQLite with it.
 //

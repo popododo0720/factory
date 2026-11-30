@@ -60,47 +60,73 @@ func Object(data []byte) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
+// Check refuses what Object refuses, for any one JSON value, and keeps
+// nothing: data that is not valid UTF-8, a string with an escape of half a
+// surrogate pair, an object with a key twice at any depth, and anything but
+// space after the value. It reads data token by token, so a large value is
+// not held a second time. For a reader of JSON it did not ask for (the CLI
+// reading the server's answers) before encoding/json sees it.
+func Check(data []byte) error {
+	if !utf8.Valid(data) {
+		return errors.New("not valid UTF-8")
+	}
+	if err := surrogates(data); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := noDuplicateKeysIn(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("data after the value")
+	}
+	return nil
+}
+
 // noDuplicateKeys walks a JSON value that is known to be well formed.
 func noDuplicateKeys(v json.RawMessage) error {
 	dec := json.NewDecoder(bytes.NewReader(v))
 	dec.UseNumber() // a number is not read as float64: 1e1000 is JSON, and fine here
-	var walk func() error
-	walk = func() error {
-		tok, err := dec.Token()
-		if err != nil {
-			return errors.New("malformed")
-		}
-		switch tok {
-		case json.Delim('{'):
-			seen := map[string]bool{}
-			for dec.More() {
-				k, err := dec.Token()
-				if err != nil {
-					return errors.New("malformed")
-				}
-				if seen[k.(string)] {
-					return errors.New("a key twice")
-				}
-				seen[k.(string)] = true
-				if err := walk(); err != nil {
-					return err
-				}
-			}
-			_, err = dec.Token()
-		case json.Delim('['):
-			for dec.More() {
-				if err := walk(); err != nil {
-					return err
-				}
-			}
-			_, err = dec.Token()
-		}
-		if err != nil {
-			return errors.New("malformed")
-		}
-		return nil
+	return noDuplicateKeysIn(dec)
+}
+
+// noDuplicateKeysIn reads the next value of dec, refusing a key twice in
+// any object of it.
+func noDuplicateKeysIn(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("malformed")
 	}
-	return walk()
+	switch tok {
+	case json.Delim('{'):
+		seen := map[string]bool{}
+		for dec.More() {
+			k, err := dec.Token()
+			if err != nil {
+				return errors.New("malformed")
+			}
+			if seen[k.(string)] {
+				return errors.New("a key twice")
+			}
+			seen[k.(string)] = true
+			if err := noDuplicateKeysIn(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+	case json.Delim('['):
+		for dec.More() {
+			if err := noDuplicateKeysIn(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+	}
+	if err != nil {
+		return errors.New("malformed")
+	}
+	return nil
 }
 
 // surrogates refuses a \uD800-\uDFFF escape that is not a high one followed
