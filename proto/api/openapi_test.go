@@ -38,7 +38,7 @@ func schemaBlocks(t *testing.T) map[string][]string {
 func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 	blocks := schemaBlocks(t)
 	for _, v := range []any{Pairing{}, PairRequest{}, Paired{}, DeviceList{}, Device{}, ErrorResponse{}, Error{},
-		SpawnRequest{}, AgentList{}, Agent{}, Lifetime{}, Grants{}, SpawnPolicy{},
+		SpawnRequest{}, AgentPatch{}, AgentList{}, Agent{}, Lifetime{}, Grants{}, SpawnPolicy{},
 		SendRequest{}, SessionRef{}, Turn{}, TurnState{}, Principal{}, Record{}} {
 		typ := reflect.TypeOf(v)
 		var want []string

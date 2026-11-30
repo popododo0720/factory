@@ -287,7 +287,7 @@ func TestRoutesAreInOpenAPI(t *testing.T) {
 	}
 	for route, methods := range map[string][]string{
 		"/api/v1/pairings": {"post"}, "/api/v1/pair": {"post"}, "/api/v1/devices": {"get"}, "/api/v1/devices/{id}": {"delete"},
-		"/api/v1/agents": {"post", "get"}, "/api/v1/agents/{id}": {"get"},
+		"/api/v1/agents": {"post", "get"}, "/api/v1/agents/{id}": {"get", "patch"},
 		"/api/v1/agents/{id}/turns": {"post"}, "/api/v1/turns/{id}": {"get"},
 		"/api/v1/turns/{id}/stream": {"get"}, "/api/v1/turns/{id}/abort": {"post"}, "/api/v1/follow": {"get"},
 	} {
@@ -316,7 +316,7 @@ func TestCORS(t *testing.T) {
 	read(t, resp, http.StatusNoContent, nil)
 	h := resp.Header
 	if h.Get("Access-Control-Allow-Origin") != "*" || !strings.Contains(h.Get("Access-Control-Allow-Headers"), "Authorization") ||
-		!strings.Contains(h.Get("Access-Control-Allow-Methods"), "DELETE") || h.Get("Access-Control-Allow-Credentials") != "" {
+		h.Get("Access-Control-Allow-Methods") != "GET, POST, PATCH, DELETE" || h.Get("Access-Control-Allow-Credentials") != "" {
 		t.Errorf("preflight headers %v", h)
 	}
 	first, _ := f.svc.NewLocalPairing(ctx)

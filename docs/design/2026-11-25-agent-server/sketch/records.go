@@ -181,7 +181,6 @@ type AgentCreatedPayload struct {
 // agent_changed. agent = the changed agent. Only the fields that changed are present.
 type AgentChangedPayload struct {
 	By           Principal `json:"by"`
-	Name         *Change   `json:"name,omitempty"`
 	Model        *Change   `json:"model,omitempty"`
 	Instructions *Change   `json:"instructions,omitempty"`
 }

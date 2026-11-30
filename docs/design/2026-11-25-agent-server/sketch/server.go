@@ -162,8 +162,15 @@ type Service interface {
 	// SpawnOptions is what a create form needs for a child of `parent`
 	// (nil = a root agent): what may be chosen and how much room is left.
 	SpawnOptions(ctx context.Context, by domain.Principal, parent *domain.AgentID) (SpawnOptions, error)
-	// UpdateAgent changes name, model or instructions. The new model and
-	// instructions go out with the agent's next turn; no pod restart is needed.
+	// UpdateAgent changes model or instructions (no name, for now). One
+	// commit: the agent and agent_changed; no turn is touched. The boundary
+	// is the control loop's read of the values (once per pass, with the
+	// running turns): a pass that reads after the commit sends the new
+	// values. A pass that read before may send the old ones after the
+	// commit; the next pass repeats the turn with the new ones, which a
+	// runner that already received the turn ignores (a message still in the
+	// gateway's slot may be replaced instead; one the writer took arrives). What a turn ran with is in its adapter
+	// "context" record. No pod restart is needed.
 	UpdateAgent(ctx context.Context, by domain.Principal, id domain.AgentID, patch AgentPatch) (domain.Agent, error)
 	// RestartPod replaces the agent's pod. Needed for an always-on agent to
 	// pick up a rotated Secret, since env is read at pod start.
@@ -337,7 +344,7 @@ type AuditQuery struct {
 }
 
 type AgentPatch struct {
-	Name, Model, Instructions *string
+	Model, Instructions *string // nil = leave as it is
 }
 
 // ---- Store (SQLite) ------------------------------------------------------------

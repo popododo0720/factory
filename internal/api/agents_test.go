@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -352,5 +354,199 @@ func TestNamePatternIsTheServers(t *testing.T) {
 		if (err == nil) != (re.MatchString(n) && utf8.RuneCountInString(n) <= 64) {
 			t.Errorf("%q: server ok %v, pattern %v", n, err == nil, re.MatchString(n))
 		}
+	}
+}
+
+func patch(t *testing.T, body string) AgentPatch {
+	t.Helper()
+	p, err := agentPatchFrom([]byte(body))
+	if err != nil {
+		t.Fatalf("%s: %v", body, err)
+	}
+	return p
+}
+
+// A change of the model, of the instructions, or of both: the agent after
+// it, GET shows it, and agent_changed has only the fields that changed,
+// before and after, and who changed them.
+func TestUpdateAgent(t *testing.T) {
+	f, by, a := lead(t)
+	dev := mustDevice(t, by)
+	for _, c := range []struct {
+		body, model, instructions string
+		changed                   wire.AgentChangedPayload
+	}{
+		{`{"model":"m2"}`, "m2", "be brief", wire.AgentChangedPayload{Model: &wire.Change{From: "m1", To: "m2"}}},
+		{`{"instructions":"be long"}`, "m2", "be long", wire.AgentChangedPayload{Instructions: &wire.Change{From: "be brief", To: "be long"}}},
+		{`{"model":"m3","instructions":""}`, "m3", "", wire.AgentChangedPayload{
+			Model: &wire.Change{From: "m2", To: "m3"}, Instructions: &wire.Change{From: "be long", To: ""}}},
+		{`{"model":"m4","instructions":""}`, "m4", "", wire.AgentChangedPayload{Model: &wire.Change{From: "m3", To: "m4"}}},
+	} {
+		f.clk.add(time.Second)
+		got, err := f.svc.UpdateAgent(ctx, by, a.ID, patch(t, c.body))
+		want := a
+		want.Model, want.Instructions = c.model, c.instructions
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: %+v, %v; want %+v", c.body, got, err, want)
+		}
+		if read, err := f.svc.GetAgent(ctx, by, a.ID); err != nil || !reflect.DeepEqual(read, want) {
+			t.Errorf("%s: GET %+v, %v", c.body, read, err)
+		}
+		evs := f.records(t)
+		e := evs[len(evs)-1]
+		c.changed.By = wire.Principal{Type: "user", Device: string(dev)}
+		var p wire.AgentChangedPayload
+		if err := json.Unmarshal(e.Payload, &p); err != nil || e.Type != wire.RecordAgentChanged || e.Agent != a.ID || e.Turn != "" ||
+			!e.At.Equal(f.clk.now()) || !reflect.DeepEqual(p, c.changed) {
+			t.Errorf("%s: record %+v %s, want %+v", c.body, e, e.Payload, c.changed)
+		}
+	}
+}
+
+// The same values again: the agent as it is, and nothing written, not even
+// a commit (so nothing is woken).
+func TestUpdateAgentToTheSameValues(t *testing.T) {
+	f, by, a := lead(t)
+	commits := 0
+	f.st.AfterCommit(func() { commits++ })
+	before := len(f.records(t))
+	for _, body := range []string{`{"model":"m1"}`, `{"instructions":"be brief"}`, `{"model":"m1","instructions":"be brief"}`} {
+		if got, err := f.svc.UpdateAgent(ctx, by, a.ID, patch(t, body)); err != nil || !reflect.DeepEqual(got, a) {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+	}
+	if len(f.records(t)) != before || commits != 0 {
+		t.Errorf("%d records more, %d commits", len(f.records(t))-before, commits)
+	}
+}
+
+// Who first: an agent or the system may not change an agent, and nothing is
+// read; then no such agent, and a deleted one.
+func TestUpdateAgentRefusals(t *testing.T) {
+	f, by, a := lead(t)
+	m := "m2"
+	before := len(f.records(t))
+	for _, p := range []domain.Principal{domain.AgentPrincipal(a.ID), domain.SystemPrincipal(), {}} {
+		if _, err := f.svc.UpdateAgent(ctx, p, "ag_nope", AgentPatch{Model: &m}); code(t, err) != wire.ErrForbidden {
+			t.Errorf("%+v: %v", p, err)
+		}
+	}
+	if _, err := f.svc.UpdateAgent(ctx, by, "ag_nope", AgentPatch{Model: &m}); code(t, err) != wire.ErrNotFound {
+		t.Errorf("no such agent: %v", err)
+	}
+	deleteAgent(t, f.path, a.ID)
+	if _, err := f.svc.UpdateAgent(ctx, by, a.ID, AgentPatch{Model: &m}); reason(t, err) != "agent_deleted" {
+		t.Errorf("deleted agent: %v", err)
+	}
+	if got, _ := f.svc.GetAgent(ctx, by, a.ID); got.Model != "m1" || len(f.records(t)) != before {
+		t.Errorf("after the refusals: %+v, %d records more", got, len(f.records(t))-before)
+	}
+}
+
+func TestAgentPatchShape(t *testing.T) {
+	for body, want := range map[string][2]string{
+		`{"model":"m"}`:                    {"m", "-"},
+		`{"instructions":""}`:              {"-", ""},
+		`{"model":"m","instructions":"i"}`: {"m", "i"},
+	} {
+		p := patch(t, body)
+		got := [2]string{"-", "-"}
+		if p.Model != nil {
+			got[0] = *p.Model
+		}
+		if p.Instructions != nil {
+			got[1] = *p.Instructions
+		}
+		if got != want {
+			t.Errorf("%s: %v, want %v", body, got, want)
+		}
+	}
+	for body, msg := range map[string]string{
+		``:                                    "body",
+		`[]`:                                  "body",
+		`{}`:                                  "body",
+		`{"model":""}`:                        "model",
+		`{"model":null}`:                      "model",
+		`{"model":1}`:                         "model",
+		`{"instructions":null}`:               "instructions",
+		`{"instructions":["x"]}`:              "instructions",
+		`{"name":"x"}`:                        "name: cannot be changed",
+		`{"model":"m","harness":"pi"}`:        "harness: cannot be changed",
+		`{"model":"m","secret-value":"x"}`:    "body: a field this server does not know",
+		`{"model":"m","model":"m"}`:           "body",
+		`{"Model":"m"}`:                       "body: a field this server does not know",
+		`{"model":"m","grants":{"secret":1}}`: "grants: cannot be changed",
+	} {
+		_, err := agentPatchFrom([]byte(body))
+		var e *Error
+		if !errors.As(err, &e) || e.Code != wire.ErrInvalid || !strings.HasPrefix(e.Message, msg) || strings.Contains(e.Message, "secret") {
+			t.Errorf("%s: %v, want invalid %q…", body, err, msg)
+		}
+	}
+}
+
+// fixedAgentFields with model and instructions are the fields of wire.Agent.
+func TestFixedAgentFieldsAreTheAgents(t *testing.T) {
+	var want []string
+	for f := range reflect.TypeOf(wire.Agent{}).Fields() {
+		want = append(want, strings.Split(f.Tag.Get("json"), ",")[0])
+	}
+	got := append([]string{"model", "instructions"}, fixedAgentFields...)
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("fixedAgentFields and model, instructions: %v; wire.Agent: %v", got, want)
+	}
+}
+
+func TestUpdateAgentOverHTTP(t *testing.T) {
+	f := newFixture(t)
+	c := f.serve(t)
+	first, _ := f.svc.NewLocalPairing(ctx)
+	tok := c.pair(first.Code, "laptop").Token
+	var a wire.Agent
+	read(t, c.do("POST", "/api/v1/agents", rootBody, bearer(tok)...), http.StatusCreated, &a)
+	var got wire.Agent
+	read(t, c.do("PATCH", "/api/v1/agents/"+a.ID, `{"model":"m2"}`, bearer(tok)...), http.StatusOK, &got)
+	if got.ID != a.ID || got.Model != "m2" || got.Instructions != "be brief" || got.Name != "lead" {
+		t.Errorf("patched %+v", got)
+	}
+	read(t, c.do("PATCH", "/api/v1/agents/"+a.ID, `{"model":"m2"}`, bearer(tok)...), http.StatusOK, &got)
+	e := failure(t, c.do("PATCH", "/api/v1/agents/"+a.ID, `{"name":"x"}`, bearer(tok)...), http.StatusBadRequest, wire.ErrInvalid)
+	if !strings.HasPrefix(e.Message, "name:") {
+		t.Errorf("refusal of name: %+v", e)
+	}
+	for _, body := range []string{`{}`, `{"model":""}`, `{"model":null}`, `nope`, strings.Repeat("x", maxBody+1)} {
+		failure(t, c.do("PATCH", "/api/v1/agents/"+a.ID, body, bearer(tok)...), http.StatusBadRequest, wire.ErrInvalid)
+	}
+	failure(t, c.do("PATCH", "/api/v1/agents/"+a.ID, `{"model":"m3"}`), http.StatusUnauthorized, wire.ErrUnauthenticated)
+	failure(t, c.do("PATCH", "/api/v1/agents/ag_nope", `{"model":"m3"}`, bearer(tok)...), http.StatusNotFound, wire.ErrNotFound)
+	resp := c.do("PUT", "/api/v1/agents/"+a.ID, `{"model":"m3"}`, bearer(tok)...)
+	if resp.Header.Get("Allow") != "GET, PATCH" {
+		t.Errorf("Allow %q", resp.Header.Get("Allow"))
+	}
+	failure(t, resp, http.StatusMethodNotAllowed, wire.ErrInvalid)
+
+	_, pod, err := f.svc.NewPodRun(ctx, domain.AgentID(a.ID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Who may comes before what: any body from a pod token is forbidden.
+	for _, body := range []string{`{"model":"m3"}`, `{}`, `{"name":"x"}`, `nope`} {
+		failure(t, c.do("PATCH", "/api/v1/agents/"+a.ID, body, bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	}
+	deleteAgent(t, f.path, domain.AgentID(a.ID))
+	e = failure(t, c.do("PATCH", "/api/v1/agents/"+a.ID, `{"model":"m3"}`, bearer(tok)...), http.StatusConflict, wire.ErrRefused)
+	if e.Reason != "agent_deleted" {
+		t.Errorf("deleted: %+v", e)
+	}
+	changed := 0
+	for _, e := range f.records(t) {
+		if e.Type == wire.RecordAgentChanged {
+			changed++
+		}
+	}
+	if changed != 1 {
+		t.Errorf("%d agent_changed records, want 1", changed)
 	}
 }

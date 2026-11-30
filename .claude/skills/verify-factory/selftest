@@ -4,7 +4,7 @@
 # evidence stays. Exit 0 only if every check held.
 #
 #   .claude/skills/verify-factory/selftest            all features
-#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort restarts adapter guards)
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change adapter guards restarts)
 #
 # guards checks fv itself (the run directory, process records, secrets in
 # the transcript, concurrent calls, failed streams); the others check the
@@ -59,7 +59,7 @@ eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="pairing ask follow abort adapter guards restarts"
+all="pairing ask follow abort change adapter guards restarts"
 want=${*:-$all}
 for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
@@ -249,6 +249,64 @@ if on abort; then
 	check abort-paused-only-runner-end eq "$(grep ' adapter ' <<<"$recs" | awk '{print $2}' | tr '\n' ' ')" "turn_end "
 fi
 
+if on change; then
+	echo "== agent-change"
+	ag=$("$fv" spawn changer)
+	"$fv" follow ch agent_changed
+	out=$("$fv" call PATCH "/api/v1/agents/$ag" '{"model":"m2"}' 2>&1)
+	check change-model-200 has "$out" 'HTTP 200'
+	check change-model-answer eq "$(tail -n 1 <<<"$out" | jq -r .model)" m2
+	check change-model-get eq "$(must "$fv" call GET "/api/v1/agents/$ag" | jq -r .model)" m2
+	waitfor agent_changed "$FV_DIR/evidence/streams/follow-ch.current"
+	check change-model-one-record eq "$(must "$fv" follow-show ch | grep -c ' agent_changed server ')" 1
+	changed=$(sed -n 's/^data: //p' "$FV_DIR/evidence/streams/follow-ch.current" | head -n 1)
+	check change-model-payload eq "$(jq -c '.payload | del(.by.device)' <<<"$changed")" '{"by":{"type":"user"},"model":{"from":"m1","to":"m2"}}'
+	check change-model-by-device has "$(jq -r .payload.by.device <<<"$changed")" '^dv_'
+	check change-model-on-agent eq "$(jq -r '.agent + " " + (.turn // "-")' <<<"$changed")" "$ag -"
+	check change-same-200 has "$("$fv" call PATCH "/api/v1/agents/$ag" '{"model":"m2"}' 2>&1)" 'HTTP 200'
+	sleep 0.5
+	check change-same-no-record eq "$(must "$fv" follow-show ch | grep -c ' agent_changed ')" 1
+	"$fv" runner "$ag" >/dev/null
+	t1=$("$fv" ask "$ag" one 2>/dev/null | jq -r .id)
+	"$fv" wait "$t1" >/dev/null
+	c1=$(must "$fv" record "$t1" context)
+	check change-next-first-model eq "$(jq -r .payload.model <<<"$c1")" m2
+	pid=$(cat "$FV_DIR/pids/runner-$ag")
+	"$fv" call PATCH "/api/v1/agents/$ag" '{"model":"m3","instructions":"be long"}' >/dev/null 2>&1
+	t2=$("$fv" ask "$ag" two 2>/dev/null | jq -r .id)
+	check change-next-completed has "$(must "$fv" wait "$t2")" '"outcome":"completed"'
+	c2=$(must "$fv" record "$t2" context)
+	check change-next-model eq "$(jq -r .payload.model <<<"$c2")" m3
+	check change-next-instructions has "$(jq -r .payload.system_prompt <<<"$c2")" 'be long'
+	check change-next-old-gone lacks "$(jq -r .payload.system_prompt <<<"$c2")" 'be brief'
+	check change-next-same-run eq "$(jq -r .pod_run <<<"$c2")" "$(jq -r .pod_run <<<"$c1")"
+	check change-next-same-runner eq "$(cat "$FV_DIR/pids/runner-$ag")" "$pid"
+	"$fv" runner "$ag" -step-wait 5s >/dev/null
+	t3=$("$fv" ask "$ag" three 2>/dev/null | jq -r .id)
+	"$fv" stream-until "$t3" step_start >/dev/null
+	"$fv" call PATCH "/api/v1/agents/$ag" '{"model":"m4"}' >/dev/null 2>&1
+	check change-running-running eq "$(must "$fv" turn "$t3" | jq -r .state.type)" running
+	check change-running-completed has "$(must "$fv" wait "$t3")" '"outcome":"completed"'
+	c3=$(must "$fv" record "$t3" context)
+	check change-running-one-context eq "$(wc -l <<<"$c3" | tr -d ' ')" 1
+	check change-running-old-model eq "$(jq -r .payload.model <<<"$c3")" m3
+	check change-running-one-end eq "$(must "$fv" stream "$t3" | grep -c ' turn_end ')" 1
+	t4=$("$fv" ask "$ag" four 2>/dev/null | jq -r .id)
+	check change-running-next-completed has "$(must "$fv" wait "$t4" 30)" '"outcome":"completed"'
+	check change-running-next-model eq "$(must "$fv" record "$t4" context | jq -r .payload.model)" m4
+	check change-running-no-server-bug lacks "$(must "$fv" log "runner-$ag")" 'server bug'
+	out=$("$fv" call PATCH "/api/v1/agents/$ag" '{"name":"x"}' 2>&1)
+	check change-refuse-name has "$out" 'HTTP 400'
+	check change-refuse-name-named eq "$(tail -n 1 <<<"$out" | jq -r '.error.message | split(":")[0]')" name
+	for body in '{}' '{"model":""}' '{"model":null}'; do
+		check "change-refuse-400 $body" has "$("$fv" call PATCH "/api/v1/agents/$ag" "$body" 2>&1)" 'HTTP 400'
+	done
+	check change-refuse-pod has "$("$fv" --as "pod:$ag" call PATCH "/api/v1/agents/$ag" '{"model":"m9"}' 2>&1)" 'HTTP 403'
+	check change-refuse-404 has "$("$fv" call PATCH /api/v1/agents/ag_nope '{"model":"m9"}' 2>&1)" 'HTTP 404'
+	check change-refused-unchanged eq "$(must "$fv" call GET "/api/v1/agents/$ag" | jq -r .model)" m4
+	"$fv" follow-stop ch
+fi
+
 if on guards; then
 	echo "== guards (fv itself)"
 	# The live check (turns-stream-live) sees a failed state read: a fake fv
@@ -313,6 +371,7 @@ exit 0"
 	rm -f "$FV_DIR/.guard"
 	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
 	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
+	check guard-record-missing-turn-fails bash -c '! "'"$fv"'" record tu_nonexistent00 context'
 	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
 	before=$(snap)
 	"$fv" doctor >/dev/null

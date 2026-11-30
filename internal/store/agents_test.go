@@ -315,3 +315,102 @@ func TestEndPodRunIsOneTransaction(t *testing.T) {
 		t.Errorf("after the retry: %v, %d pod_stopped records", err, stopped)
 	}
 }
+
+// set is an UpdateAgent callback that asks for these values and payload.
+func set(model, instructions string, payload json.RawMessage) func(domain.Agent) (string, string, json.RawMessage, error) {
+	return func(domain.Agent) (string, string, json.RawMessage, error) { return model, instructions, payload, nil }
+}
+
+// UpdateAgent writes the two values and agent_changed in one commit, and
+// changes nothing else of the agent.
+func TestUpdateAgent(t *testing.T) {
+	s := newStore(t)
+	createAgent(s, agent("ag_1"), created)
+	commits := 0
+	s.AfterCommit(func() { commits++ })
+	var seen domain.Agent
+	changed := json.RawMessage(`{"by":{"type":"user","device":"dv_1"},"model":{"from":"m1","to":"m2"}}`)
+	at := t0.Add(time.Minute)
+	got, err := s.UpdateAgent(ctx, at, "ag_1", func(a domain.Agent) (string, string, json.RawMessage, error) {
+		seen = a
+		return "m2", "be long", changed, nil
+	})
+	want := agent("ag_1")
+	if err != nil || !reflect.DeepEqual(seen, want) {
+		t.Fatalf("the callback saw %+v, %v; want %+v", seen, err, want)
+	}
+	want.Model, want.Instructions = "m2", "be long"
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("returned %+v, want %+v", got, want)
+	}
+	if read, err := s.Agent(ctx, "ag_1"); err != nil || !reflect.DeepEqual(read, want) {
+		t.Errorf("stored %+v, %v; want %+v", read, err, want)
+	}
+	evs := all(t, s)
+	last := evs[len(evs)-1]
+	if len(evs) != 2 || last.Type != domain.ServerAgentChanged || last.Source != domain.SourceServer || last.Agent != "ag_1" ||
+		last.Turn != "" || !last.At.Equal(at) || string(last.Payload) != string(changed) || commits != 1 {
+		t.Errorf("records %+v, %d commits", evs, commits)
+	}
+}
+
+// A nil payload writes nothing and commits nothing; an error from the
+// callback comes back as it is, and nothing is written either.
+func TestUpdateAgentWithoutAChange(t *testing.T) {
+	s := newStore(t)
+	createAgent(s, agent("ag_1"), created)
+	commits := 0
+	s.AfterCommit(func() { commits++ })
+	if got, err := s.UpdateAgent(ctx, t0, "ag_1", set("m2", "x", nil)); err != nil || !reflect.DeepEqual(got, agent("ag_1")) {
+		t.Errorf("nil payload: %+v, %v", got, err)
+	}
+	refused := errors.New("refused")
+	if _, err := s.UpdateAgent(ctx, t0, "ag_1", func(domain.Agent) (string, string, json.RawMessage, error) {
+		return "m2", "x", json.RawMessage(`{}`), refused
+	}); err != refused {
+		t.Errorf("callback error: %v", err)
+	}
+	if a, _ := s.Agent(ctx, "ag_1"); !reflect.DeepEqual(a, agent("ag_1")) || len(all(t, s)) != 1 || commits != 0 {
+		t.Errorf("agent %+v, %d records, %d commits", a, len(all(t, s)), commits)
+	}
+	called := false
+	if _, err := s.UpdateAgent(ctx, t0, "ag_nope", func(domain.Agent) (string, string, json.RawMessage, error) {
+		called = true
+		return "", "", nil, nil
+	}); !errors.Is(err, ErrNotFound) || called {
+		t.Errorf("unknown agent: %v, called %v", err, called)
+	}
+}
+
+// A deleted agent is read and handed to the callback, which refuses it
+// (internal/api's agent_deleted); the store does not decide that.
+func TestUpdateAgentSeesADeletedAgent(t *testing.T) {
+	s := newStore(t)
+	createAgent(s, agent("ag_1"), created)
+	if _, err := s.db.Exec(`UPDATE agents SET deleted_at = ? WHERE id = 'ag_1'`, nanos(t0)); err != nil {
+		t.Fatal(err)
+	}
+	var seen domain.Agent
+	s.UpdateAgent(ctx, t0, "ag_1", func(a domain.Agent) (string, string, json.RawMessage, error) {
+		seen = a
+		return "", "", nil, nil
+	})
+	if seen.DeletedAt == nil || !seen.DeletedAt.Equal(t0) {
+		t.Errorf("the callback saw %+v", seen)
+	}
+}
+
+// The row and the record are one transaction: when the record cannot be
+// written, the row does not change.
+func TestUpdateAgentIsOneTransaction(t *testing.T) {
+	s := newStore(t)
+	createAgent(s, agent("ag_1"), created)
+	for _, bad := range []string{`[]`, `null`, `"x"`, `{`} {
+		if _, err := s.UpdateAgent(ctx, t0, "ag_1", set("m2", "be long", json.RawMessage(bad))); err == nil {
+			t.Errorf("payload %q: updated", bad)
+		}
+	}
+	if a, _ := s.Agent(ctx, "ag_1"); !reflect.DeepEqual(a, agent("ag_1")) || len(all(t, s)) != 1 {
+		t.Errorf("after failed updates: %+v, %d records", a, len(all(t, s)))
+	}
+}

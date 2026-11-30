@@ -43,7 +43,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/devices", h.method(http.MethodGet, h.listDevices))
 	mux.HandleFunc("/api/v1/devices/{id}", h.method(http.MethodDelete, h.revokeDevice))
 	mux.HandleFunc("/api/v1/agents", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.listAgents, http.MethodPost: h.spawn}))
-	mux.HandleFunc("/api/v1/agents/{id}", h.method(http.MethodGet, h.getAgent))
+	mux.HandleFunc("/api/v1/agents/{id}", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.getAgent, http.MethodPatch: h.updateAgent}))
 	mux.HandleFunc("/api/v1/agents/{id}/turns", h.method(http.MethodPost, h.send))
 	mux.HandleFunc("/api/v1/turns/{id}", h.method(http.MethodGet, h.getTurn))
 	mux.HandleFunc("/api/v1/turns/{id}/stream", h.method(http.MethodGet, h.streamTurn))
@@ -56,7 +56,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Expose-Headers", "Retry-After")
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
@@ -228,6 +228,33 @@ func (h *handler) getAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a, err := h.svc.GetAgent(r.Context(), by, domain.AgentID(r.PathValue("id")))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, wireAgent(a))
+}
+
+func (h *handler) updateAgent(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	if err := humanOnly(by); err != nil { // a pod token is forbidden whatever its body
+		writeError(w, r, err)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
+		return
+	}
+	p, err := agentPatchFrom(body)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	a, err := h.svc.UpdateAgent(r.Context(), by, domain.AgentID(r.PathValue("id")), p)
 	if err != nil {
 		writeError(w, r, err)
 		return
