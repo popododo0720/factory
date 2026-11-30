@@ -91,6 +91,9 @@ func TestAbortAnswers(t *testing.T) {
 		{`{"type":"done","outcome":"fine","final_text":"","error":"","ended_at":"2026-11-30T00:00:02Z"}`, exitNoAnswer, ""},
 		{`{"type":"done","outcome":"completed","final_text":"","error":"","ended_at":"2026-11-30T00:00:02Z","started_at":"2026-11-30T00:00:01Z"}`, exitNoAnswer, ""},
 		{`{"type":"paused"}`, exitNoAnswer, ""},
+		{`{"type":"running","started_at":"2026-11-30T00:00:01Z","outcome":""}`, exitNoAnswer, ""}, // review #73 r1: a key of another type, empty
+		{`{"type":"running","started_at":"2026-11-30T00:00:01Z","reason":null}`, exitNoAnswer, ""},
+		{`{"type":"done","outcome":"completed","final_text":"","error":"","ended_at":"2026-11-30T00:00:02Z","reason":null}`, exitNoAnswer, ""},
 	} {
 		srv, _ := script(t, map[string]answer{"POST /api/v1/turns/tu_1/abort": {200, turnJSON("tu_1", c.state)}})
 		if code, out, errs := cli(t, connected(t, srv), "abort", "tu_1"); code != c.code || out != c.out {

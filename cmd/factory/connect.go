@@ -53,7 +53,7 @@ func connect(ctx context.Context, e env, _ *client, args []string) error {
 	var p api.Paired
 	err = cl.call(ctx, "POST", "/api/v1/pair", api.PairRequest{Code: *code, Name: *name}, http.StatusCreated, &p,
 		func() bool { return validPaired(p) })
-	if exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached) {
+	if mayHaveHappened(err) {
 		// Not safe to repeat: the server may have used the code and made a
 		// device whose token nobody got.
 		return fmt.Errorf("%w\n%s", err, pairUnknown)
@@ -193,4 +193,11 @@ func deviceRevoke(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	_, err = fmt.Fprintf(e.stdout, "revoked %s\n", pos[0])
 	return err
+}
+
+// mayHaveHappened: err leaves a write's fate unknown: no answer from a
+// server that was reached, or an interrupt while the request was out
+// (review #73 r1). What a command says then is the same either way.
+func mayHaveHappened(err error) bool {
+	return (exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached)) || errors.Is(err, context.Canceled)
 }

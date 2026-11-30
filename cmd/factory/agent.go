@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -133,7 +132,7 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	var a api.Agent
 	err = cl.call(ctx, "POST", "/api/v1/agents", req, http.StatusCreated, &a, func() bool { return created(a, req, from) })
-	if exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached) {
+	if mayHaveHappened(err) {
 		where := "among the roots"
 		if req.Parent != nil {
 			where = "under " + *req.Parent

@@ -65,17 +65,28 @@ type env struct {
 	getenv         func(string) string
 	configDir      func() (string, error) // os.UserConfigDir
 	http           *http.Client
-	// interrupts turns SIGINT and SIGTERM into the end of ctx while a
-	// command runs; nil = leave the signals alone (a test ends ctx itself).
-	interrupts func(ctx context.Context) (context.Context, context.CancelFunc)
+	// interrupts hooks SIGINT and SIGTERM while a command runs: they come
+	// on sigs. stop unhooks them and returns once every signal the process
+	// got before is on sigs (signal.Stop). nil = leave the signals alone (a
+	// test ends ctx itself).
+	interrupts func() (sigs <-chan os.Signal, stop func())
 }
 
 func main() {
 	os.Exit(run(context.Background(), os.Args[1:], env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
-		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{},
-		interrupts: func(ctx context.Context) (context.Context, context.CancelFunc) {
-			return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-		}}))
+		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{}, interrupts: interrupts}))
+}
+
+// interrupts is env.interrupts of the process. It also takes SIGPIPE, for
+// good: a write to a pipe whose reader has gone then fails with EPIPE, which
+// the command returns, where the OS would end the process with SIGPIPE
+// (141), after an interrupt too (review #73 r1). It stays taken after stop:
+// a write left behind by run may still fail until the process exits.
+func interrupts() (<-chan os.Signal, func()) {
+	sigs, pipe := make(chan os.Signal, 1), make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	return sigs, func() { signal.Stop(sigs) }
 }
 
 // command is one entry of the table: "connect", "device pair", ...
@@ -137,7 +148,10 @@ func find(args []string) (command, []string, bool) {
 // the next thing that takes ctx; one that waits where nothing does (a
 // config file on a FIFO, a pipe nobody reads, a terminal) is not waited
 // for: run gives it signalGrace to print what it has to say, then returns
-// 130 and the process exits, leaving it behind (review #62 r1).
+// 130 and the process exits, leaving it behind (review #62 r1). A command
+// that ends on its own is 130 too when a signal came before: run unhooks
+// the signals, which waits for one on its way, before it decides (review
+// #73 r1).
 func run(ctx context.Context, args []string, e env) int {
 	if len(args) == 0 {
 		usage(e.stderr)
@@ -161,15 +175,24 @@ func run(ctx context.Context, args []string, e env) int {
 	if e.interrupts == nil || c.keepSignals {
 		return runOne(ctx, c, e, cl, rest)
 	}
-	ctx, stop := e.interrupts(ctx)
-	defer stop()
+	sigs, stop := e.interrupts()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	done := make(chan int, 1)
 	go func() { done <- runOne(ctx, c, e, cl, rest) }()
 	select {
 	case code := <-done:
-		return code
-	case <-ctx.Done():
+		stop()
+		select {
+		case <-sigs:
+			return exitInterrupted
+		default:
+			return code
+		}
+	case <-sigs:
 	}
+	stop()
+	cancel()
 	select {
 	case <-done:
 	case <-time.After(signalGrace):

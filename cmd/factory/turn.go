@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -27,9 +28,10 @@ func abort(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	id := pos[0]
+	var raw json.RawMessage
 	var t api.Turn
-	if err := cl.call(ctx, "POST", "/api/v1/turns/"+url.PathEscape(id)+"/abort", nil, http.StatusOK, &t,
-		func() bool { return aborted(t, id) }); err != nil {
+	if err := cl.callUpTo(ctx, api.MaxTurnBytes, "POST", "/api/v1/turns/"+url.PathEscape(id)+"/abort", nil, http.StatusOK, &raw,
+		func() bool { return readTurn(raw, &t) && aborted(t, id) }); err != nil {
 		return err
 	}
 	if *asJSON {
@@ -52,6 +54,34 @@ func abort(ctx context.Context, e env, cl *client, args []string) error {
 // done, never queued (openapi.yaml, abortTurn).
 func aborted(t api.Turn, id string) bool {
 	return validTurn(t) && t.ID == id && t.State.Type != api.TurnQueued
+}
+
+// readTurn reads a Turn answer into t: readAnswer, validTurn, and its
+// state has the keys of its type and no other (validState cannot tell a key
+// left out from an empty value, and "reason":null from no reason; review
+// #73 r1).
+func readTurn(raw []byte, t *api.Turn) bool {
+	var keys struct{ State map[string]json.RawMessage }
+	return readAnswer(raw, t) && validTurn(*t) && json.Unmarshal(raw, &keys) == nil && stateKeys(t.State.Type, keys.State)
+}
+
+// stateKeys: keys are exactly those of a state of type typ (proto/api
+// TurnState).
+func stateKeys(typ string, keys map[string]json.RawMessage) bool {
+	want := map[string][]string{
+		api.TurnQueued:  {"type", "reason"},
+		api.TurnRunning: {"type", "started_at"},
+		api.TurnDone:    {"type", "outcome", "final_text", "error", "ended_at"},
+	}[typ]
+	if len(keys) != len(want) {
+		return false
+	}
+	for _, k := range want {
+		if _, ok := keys[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // validTurn: t has what the API always sends, its state one of the three

@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Review #62 r1: the exit code is decided after the error is printed. A
@@ -18,8 +22,9 @@ func TestTheCodeIsDecidedAfterPrinting(t *testing.T) {
 		for _, signal := range []bool{false, true} {
 			ctx, cancel := context.WithCancel(context.Background())
 			p := connected(t, srv)
+			sigs := make(chan os.Signal, 1)
 			if hooked {
-				p.interrupts = func(c context.Context) (context.Context, context.CancelFunc) { return c, func() {} }
+				p.interrupts = func() (<-chan os.Signal, func()) { return sigs, func() {} }
 			}
 			var errs strings.Builder
 			var once sync.Once
@@ -27,7 +32,7 @@ func TestTheCodeIsDecidedAfterPrinting(t *testing.T) {
 			e.stdout = &strings.Builder{}
 			e.stderr = writerFunc(func(b []byte) (int, error) {
 				if signal {
-					once.Do(cancel)
+					once.Do(func() { cancel(); sigs <- os.Interrupt })
 				}
 				return errs.Write(b)
 			})
@@ -43,6 +48,44 @@ func TestTheCodeIsDecidedAfterPrinting(t *testing.T) {
 	}
 }
 
+// Review #73 r1: a signal that has come but not yet reached the command
+// when it ends on its own is 130: run takes it after it unhooks.
+func TestASignalOnItsWay(t *testing.T) {
+	srv, _ := fake(t, http.StatusOK, "application/json", `{"devices":[]}`)
+	p := connected(t, srv)
+	sigs := make(chan os.Signal, 1)
+	p.interrupts = func() (<-chan os.Signal, func()) {
+		return sigs, func() { sigs <- os.Interrupt } // it reaches sigs as the signals are unhooked
+	}
+	if code, _, errs := cli(t, p, "device", "ls"); code != exitInterrupted {
+		t.Errorf("exit %d: %s", code, errs)
+	}
+}
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+// Review #73 r1: interrupted while a write is out, connect and agent create
+// say what they say when the answer is lost: it may have happened.
+func TestInterruptedWhileAWriteIsOut(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body) // then the server sees the client go
+		<-r.Context().Done()
+	}))
+	defer hs.Close()
+	for _, c := range []struct {
+		p    *testProc
+		args []string
+		says string
+	}{
+		{testEnv(t), []string{"connect", hs.URL, "--code", "C"}, "the code may be used up"},
+		{connected(t, hs.URL), []string{"agent", "create", "k", "--harness", "pi", "--model", "m"}, "the agent may have been made"},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, cancel)
+		if code, _, errs := cliCtx(ctx, c.p, c.args...); code != exitInterrupted || !strings.Contains(errs, c.says) {
+			t.Errorf("%v: exit %d, stderr %q", c.args, code, errs)
+		}
+	}
+}
