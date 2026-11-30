@@ -752,6 +752,25 @@ if on cli; then
 	check cli-agent-page-name-not-utf8 has "$("$fv" call GET '/api/v1/agents?name=x%FF' 2>&1)" 'HTTP 400'
 	check cli-agent-ls-json-lines eq "$(must "$fv" cli laptop agent ls --json | jq -s 'length')" "$(must "$fv" cli laptop agent ls | tail -n +2 | wc -l | tr -d ' ')"
 	check cli-agent-id-only-untouched eq "$(agentjs ag_nope .model)" m1
+	# abort: the three answers, and the same again (E4, cli.md 2절)
+	t=$("$fv" ask "$(agentjs cli-lead .id)" hi 2>/dev/null | jq -r .id)
+	check cli-abort-queued eq "$(must "$fv" cli laptop abort "$t")" "$t aborted"
+	check cli-abort-queued-again eq "$(must "$fv" cli laptop abort "$t")" "$t aborted"
+	check cli-abort-json eq "$(must "$fv" cli laptop abort "$t" --json | jq -r '.id + " " + .state.type + "/" + .state.outcome')" "$t done/aborted"
+	other=$(agentjs cli-other .id)
+	"$fv" runner "$other" -step-wait 5s >/dev/null
+	t=$("$fv" ask "$other" hi 2>/dev/null | jq -r .id)
+	"$fv" stream-until "$t" step_start >/dev/null
+	check cli-abort-running eq "$(must "$fv" cli laptop abort "$t")" "$t asked to stop, still running"
+	check cli-abort-running-ends has "$(must "$fv" wait "$t")" '"outcome":"aborted"'
+	check cli-abort-running-again eq "$(must "$fv" cli laptop abort "$t")" "$t aborted"
+	t=$("$fv" ask "$other" again 2>/dev/null | jq -r .id)
+	"$fv" wait "$t" 30 >/dev/null
+	check cli-abort-done eq "$(must "$fv" cli laptop abort "$t")" "$t already done (completed)"
+	"$fv" cli laptop abort tu_nope >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-abort-unknown-1 eq "$rc" 1
+	check cli-abort-unknown-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
 	# audit: E16 through the CLI (a changed instruction, a turn in the same
 	# conversation), then read to the end on a live server.
 	ag=$("$fv" spawn auditee)

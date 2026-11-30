@@ -315,6 +315,8 @@ func TestEveryWriteChecksItsAnswer(t *testing.T) {
 			"GET /api/v1/agents/ag_1":   {200, agentJSON("ag_1", "lead", "m1", "")},
 			"PATCH /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m1", "")}},
 			args: []string{"ag_1", "--model", "m2"}},
+		"abort": {routes: map[string]answer{"POST /api/v1/turns/tu_1/abort": {200, turnJSON("tu_2", stRunning)}},
+			args: []string{"tu_1"}},
 		"device pair":   {why: "the request has no field: any whole Pairing is the answer (validPairing)"},
 		"device revoke": {why: "204, no body"},
 		"device ls":     {why: "a read"},

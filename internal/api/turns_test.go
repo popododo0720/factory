@@ -293,3 +293,15 @@ func TestAbort(t *testing.T) {
 	failure(t, c.do("POST", "/api/v1/turns/"+string(run.ID)+"/abort", "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
 	failure(t, c.do("GET", "/api/v1/turns/"+string(run.ID)+"/abort", "", bearer(tok)...), http.StatusMethodNotAllowed, wire.ErrInvalid)
 }
+
+// Review #73 r1 (proto/api MaxTurnBytes): a Turn answer is its done state,
+// which a turn_state record holds too (at most MaxRecordBytes), its input,
+// a request body of at most maxBody that JSON writes at most six times
+// over, and fields of a few hundred bytes. Raising maxBody or
+// MaxRecordBytes past MaxTurnBytes breaks this.
+func TestTheLargestInputFitsMaxTurnBytes(t *testing.T) {
+	const fields = 1 << 10
+	if most := wire.MaxRecordBytes + 6*maxBody + fields; most > wire.MaxTurnBytes {
+		t.Errorf("a Turn may take %d bytes, over MaxTurnBytes %d", most, wire.MaxTurnBytes)
+	}
+}

@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,9 +41,8 @@ func (r *runner) sendRaw(seq int64, ev string) {
 	}
 }
 
-// recordsOf reads GET /api/v1/records?types=typ, every page, through a
-// real API on st, and gives each record as the JSON it was sent as.
-func recordsOf(t *testing.T, st *store.Store, typ string) []json.RawMessage {
+// apiOn is a real API on st and a device token for it.
+func apiOn(t *testing.T, st *store.Store) (url, token string) {
 	t.Helper()
 	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}}, nil, nil)
 	hs := httptest.NewServer(api.NewHandler(svc, ""))
@@ -52,6 +53,14 @@ func recordsOf(t *testing.T, st *store.Store, typ string) []json.RawMessage {
 	}
 	var paired wire.Paired
 	do(t, "POST", hs.URL+"/api/v1/pair", `{"code":"`+pr.Code+`","name":"laptop"}`, "", http.StatusCreated, &paired)
+	return hs.URL, paired.Token
+}
+
+// recordsOf reads GET /api/v1/records?types=typ, every page, through a
+// real API on st, and gives each record as the JSON it was sent as.
+func recordsOf(t *testing.T, st *store.Store, typ string) []json.RawMessage {
+	t.Helper()
+	url, token := apiOn(t, st)
 	var recs []json.RawMessage
 	for after := int64(0); ; {
 		var page struct {
@@ -59,7 +68,7 @@ func recordsOf(t *testing.T, st *store.Store, typ string) []json.RawMessage {
 			Next    int64
 			End     bool
 		}
-		do(t, "GET", fmt.Sprintf("%s/api/v1/records?types=%s&after=%d", hs.URL, typ, after), "", paired.Token, http.StatusOK, &page)
+		do(t, "GET", fmt.Sprintf("%s/api/v1/records?types=%s&after=%d", url, typ, after), "", token, http.StatusOK, &page)
 		recs = append(recs, page.Records...)
 		if page.End {
 			return recs
@@ -114,6 +123,60 @@ func TestTheLargestRecordFitsMaxRecordBytes(t *testing.T) {
 		t.Errorf("turn_state: a record of %d bytes from a line of %d", n, len(ev))
 	} else {
 		t.Logf("turn_state: %d bytes from a line of %d", n, len(ev))
+	}
+}
+
+// Review #73 r1: a Turn answer (GET /turns/{id}, abort) is at most
+// api.MaxTurnBytes, and the CLI reads one that large. The largest done
+// state is a turn_end of adapter.MaxLineBytes all U+2028 in final_text,
+// through the real gateway and store; the CLI's abort of that turn, run as
+// a process against the real API, takes it in both modes. A Turn answer
+// was read up to the 16 MiB of other answers, and this one is 32 MiB.
+func TestTheLargestTurnFitsMaxTurnBytes(t *testing.T) {
+	f := newFixture(t)
+	r := f.connect(t)
+	head := `{"type":"turn_end","turn_id":"tu_1","outcome":"completed","final_text":"`
+	n := (adapter.MaxLineBytes - len(head) - 2) / 3
+	r.sendRaw(1, head+strings.Repeat("\u2028", n)+`"}`)
+	if r.ack() != 1 {
+		t.Fatal("turn_end not acked")
+	}
+	url, token := apiOn(t, f.st)
+	req, _ := http.NewRequest("GET", url+"/api/v1/turns/tu_1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || len(raw) > wire.MaxTurnBytes || len(raw) < 32<<20 {
+		t.Fatalf("GET /turns/tu_1: %s, %d bytes (MaxTurnBytes %d), %v", resp.Status, len(raw), wire.MaxTurnBytes, err)
+	}
+	t.Logf("the Turn is %d bytes", len(raw))
+	bin := filepath.Join(t.TempDir(), "factory")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/factory").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	for _, args := range [][]string{{"abort", "tu_1"}, {"abort", "tu_1", "--json"}} {
+		cmd := exec.Command(bin, args...)
+		cmd.Env = []string{"FACTORY_SERVER_URL=" + url, "FACTORY_TOKEN=" + token}
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, stderr.String())
+		}
+		if len(args) == 2 {
+			if string(out) != "tu_1 already done (completed)\n" {
+				t.Errorf("%v: %q", args, out)
+			}
+			continue
+		}
+		var turn wire.Turn
+		if err := json.Unmarshal(out, &turn); err != nil || turn.State.FinalText == nil || len([]rune(*turn.State.FinalText)) != n {
+			t.Errorf("%v: %d bytes, %v", args, len(out), err)
+		}
 	}
 }
 

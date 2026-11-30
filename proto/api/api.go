@@ -323,6 +323,13 @@ const (
 	TurnDone    = "done"
 )
 
+// The outcomes of a done turn.
+const (
+	OutcomeCompleted = "completed"
+	OutcomeAborted   = "aborted"
+	OutcomeFailed    = "failed"
+)
+
 // Turn is one message to an agent and everything the agent does until it
 // stops.
 type Turn struct {
@@ -379,6 +386,17 @@ type Record struct {
 // gateway's TestTheLargestRecordFitsMaxRecordBytes holds the server to it.
 // The value may go down in a later version, never up.
 const MaxRecordBytes = 33 << 20
+
+// MaxTurnBytes is the most one Turn takes, as JSON, in an answer of this
+// API (POST /agents/{id}/turns, GET /turns/{id}, abort). A client reads a
+// Turn answer up to this; other answers are far smaller. A done state
+// holds the final text and the error of one adapter line, which its
+// turn_state record holds too (MaxRecordBytes); the input is a request body
+// of at most 64 KiB, which JSON writes at most six times over (a control
+// character is \u0001). internal/api's TestTheLargestInputFitsMaxTurnBytes
+// and the gateway's TestTheLargestTurnFitsMaxTurnBytes hold the server to
+// it. The value may go down in a later version, never up.
+const MaxTurnBytes = MaxRecordBytes + 1<<20
 
 // Reading records back, with an end, where /follow has none:
 //

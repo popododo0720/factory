@@ -369,6 +369,7 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 		"agent create":  func() []string { n++; return []string{fmt.Sprint("a", n), "--harness", "pi", "--model", "m"} },
 		"agent ls":      func() []string { return nil },
 		"agent set":     func() []string { n++; return []string{"a1", "--model", fmt.Sprint("m", n)} },
+		"abort":         func() []string { return []string{sendTurn(t, a, "a1")} },
 		"audit":         func() []string { return nil },
 		"adapter-test": func() []string {
 			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}
