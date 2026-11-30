@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -210,4 +211,47 @@ func TestE17ChangeWhileATurnRuns(t *testing.T) {
 		t.Errorf("turn messages sent during the turn: %v, want %v", sent, want)
 	}
 	r.alive(t)
+}
+
+// E16: a change of the instructions, then a turn in the same conversation.
+// Follow has the agent_changed; the turn's stream has, right after its
+// context, a context_change that says the system prompt changed, with the
+// context's turn and time. Follow has it too. The first turn has none.
+func TestE16ContextChange(t *testing.T) {
+	w := start(t)
+	a := w.pair("laptop")
+	ag := a.spawn("lead")
+	w.runner(ag)
+	t1 := a.send(ag, "one", "")
+	recs1 := a.stream(t1.ID).all()
+	a.waitDone(t1.ID)
+	a.patch(ag, `{"instructions":"be long"}`)
+	t2 := a.send(ag, "two", "") // the current conversation
+	recs2 := a.stream(t2.ID).all()
+	if d := a.waitDone(t2.ID); d.State.Outcome != "completed" {
+		t.Fatalf("turn 2: %+v", d.State)
+	}
+	for _, r := range recs1 {
+		if r.Type == wire.RecordContextChange {
+			t.Errorf("the conversation's first turn has a context_change: %s", r.Payload)
+		}
+	}
+	_, ctx := contextOf(t, recs2)
+	i := slices.IndexFunc(recs2, func(r wire.Record) bool { return r.ID == ctx.ID })
+	if i+1 >= len(recs2) || recs2[i+1].Type != wire.RecordContextChange {
+		t.Fatalf("no context_change right after the context: %s", adapterTypes(recs2))
+	}
+	cc := recs2[i+1]
+	if cc.ID != ctx.ID+1 || cc.Source != "derived" || cc.Agent != ag || cc.Turn != t2.ID || !cc.At.Equal(ctx.At) ||
+		string(cc.Payload) != `{"system_prompt_changed":true}` {
+		t.Errorf("context_change %+v %s after context %d", cc, cc.Payload, ctx.ID)
+	}
+	f := a.follow(wire.RecordAgentChanged+","+wire.RecordContextChange, "0")
+	defer f.close()
+	if e := f.next(); e.Type != wire.RecordAgentChanged || e.Agent != ag {
+		t.Errorf("first followed: %+v", e)
+	}
+	if e := f.next(); e.ID != cc.ID || string(e.Payload) != string(cc.Payload) {
+		t.Errorf("then: %+v %s, want the context_change %d", e, e.Payload, cc.ID)
+	}
 }
