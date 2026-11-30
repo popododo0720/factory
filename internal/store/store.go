@@ -204,10 +204,9 @@ var migrations = []string{
 	// key. NULL = none yet, so a session from before this version starts
 	// again from its next "context".
 	`ALTER TABLE sessions ADD COLUMN context_event INTEGER REFERENCES events (id);`,
-	// 8: Agents reads a page of the live agents in order, by name or not,
-	// from the cursor (agentPageQuery).
-	`CREATE INDEX agents_live_order ON agents (created_at, id) WHERE deleted_at IS NULL;
-	CREATE INDEX agents_live_name_order ON agents (name, created_at, id) WHERE deleted_at IS NULL;`,
+	// 8: Agents reads a page of the live agents in order from the cursor
+	// (agentPageQuery).
+	`CREATE INDEX agents_live_order ON agents (created_at, id) WHERE deleted_at IS NULL;`,
 }
 
 // migrationHints[v] is added to the error when the migration to version v

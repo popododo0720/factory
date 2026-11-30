@@ -188,9 +188,9 @@ func agentList(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	if asJSON { // one Agent a line, as the pages come
-		return agentPages(ctx, cl, "", func(a api.Agent) error { return printJSON(e.stdout, a) })
+		return agentPages(ctx, cl, func(a api.Agent) error { return printJSON(e.stdout, a) })
 	}
-	as, err := listAgents(ctx, cl, "")
+	as, err := listAgents(ctx, cl)
 	if err != nil {
 		return err
 	}

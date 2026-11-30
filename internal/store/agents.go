@@ -337,7 +337,6 @@ func (s *Store) Agent(ctx context.Context, id domain.AgentID) (domain.Agent, err
 // then id).
 type AgentPage struct {
 	After domain.AgentID // "" = from the first; else after that agent, a deleted one too
-	Name  string         // "" = any; else exactly that name
 	Limit int            // the most agents in the page, 1 and up
 	// Fits is asked of each agent before it is put in the page: false ends
 	// the page before it, unless the page is empty (an agent alone is a
@@ -345,15 +344,12 @@ type AgentPage struct {
 	Fits func(domain.Agent) bool
 }
 
-// agentPageQuery is Agents' read: by name (?), after (?, ?), limit (?).
-// Migration 8's indexes serve each of its four shapes: a page reads its
-// rows in order from the cursor and stops, it does not sort all live agents
+// agentPageQuery is Agents' read: after (?, ?), limit (?). Migration 8's
+// index serves both its shapes: a page reads its rows in order from the
+// cursor and stops, it does not sort all live agents
 // (TestAgentPagesUseAnIndex).
-func agentPageQuery(byName, after bool) string {
+func agentPageQuery(after bool) string {
 	q := `SELECT ` + agentColumns + ` FROM agents WHERE deleted_at IS NULL`
-	if byName {
-		q += ` AND name = ?`
-	}
 	if after {
 		q += ` AND (created_at, id) > (?, ?)`
 	}
@@ -367,9 +363,6 @@ func agentPageQuery(byName, after bool) string {
 // deleted in between. ErrNotFound for an After that is no agent's id.
 func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, end bool, err error) {
 	args := []any{}
-	if p.Name != "" {
-		args = append(args, p.Name)
-	}
 	if p.After != "" {
 		var at int64
 		err := s.db.QueryRowContext(ctx, `SELECT created_at FROM agents WHERE id = ?`, string(p.After)).Scan(&at)
@@ -381,7 +374,7 @@ func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, e
 		}
 		args = append(args, at, string(p.After))
 	}
-	q := agentPageQuery(p.Name != "", p.After != "")
+	q := agentPageQuery(p.After != "")
 	rows, err := s.db.QueryContext(ctx, q, append(args, p.Limit+1)...)
 	if err != nil {
 		return nil, false, err

@@ -106,15 +106,13 @@ type DeviceList struct {
 //
 // The list comes a page at a time, as records do:
 //
-//	GET /api/v1/agents?after=ag_…&limit=N&name=…   -> AgentList
+//	GET /api/v1/agents?after=ag_…&limit=N   -> AgentList
 //
 //	after  the agents after that one; absent = from the first. Any agent's
 //	       id, a deleted one's too (it may be deleted while you read); the
 //	       id of no agent is 400 invalid.
 //	limit  1 to 500; absent = 100. A page also ends before the agent that
 //	       would bring the answer over 1 MiB.
-//	name   only the agents of exactly that name (several parents may each
-//	       have one).
 //
 // No parameter is the first page, not every agent. An agent live all
 // through a read until End is in it once.
@@ -228,9 +226,6 @@ type AgentList struct {
 	// After is the after this page was read from, as asked ("" for the
 	// first page): a reader takes a page only for the cursor it sent.
 	After string `json:"after"`
-	// Name is the name filter this page was read with, as asked ("" for
-	// none): an empty page has no agent to tell it by.
-	Name string `json:"name"`
 	// Next is the after of the next page: the last agent's id, or the
 	// after asked when the page is empty ("" for none).
 	Next string `json:"next"`

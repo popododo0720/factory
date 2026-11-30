@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -556,8 +555,8 @@ func TestUpdateAgentOverHTTP(t *testing.T) {
 
 // GET /agents a page at a time (Shared agent-update-cli 4-5): pages until
 // end give every live agent once, in the unpaged order; a page is at most 1
-// MiB however long the instructions; no parameter is the first page; name
-// finds that name under every parent; a bad parameter is 400; a pod token
+// MiB however long the instructions; no parameter is the first page; a
+// bad parameter is 400; a pod token
 // is 403 whatever it asks.
 func TestAgentListPagesOverHTTP(t *testing.T) {
 	f := newFixture(t)
@@ -606,8 +605,7 @@ func TestAgentListPagesOverHTTP(t *testing.T) {
 				q += "&after=" + after
 			}
 			l, size := page("?" + q)
-			vs, _ := url.ParseQuery(query)
-			if size > 1<<20 || pages > 200 || (!l.End && len(l.Agents) == 0) || l.After != after || l.Name != vs.Get("name") {
+			if size > 1<<20 || pages > 200 || (!l.End && len(l.Agents) == 0) || l.After != after {
 				t.Fatalf("%s: page %d of %d bytes, %d agents, after %q, end %v", q, pages, size, len(l.Agents), l.After, l.End)
 			}
 			for _, a := range l.Agents {
@@ -638,18 +636,12 @@ func TestAgentListPagesOverHTTP(t *testing.T) {
 	if l, _ := page("?after=" + want[14]); len(l.Agents) != 100 || l.End || l.Next != want[114] {
 		t.Errorf("default limit: %d agents, next %q, end %v", len(l.Agents), l.Next, l.End)
 	}
-	if kids, pages := readAll("name=kid&limit=2"); len(kids) != 3 || pages != 2 {
-		t.Errorf("name: %v in %d pages", kids, pages)
-	}
-	if l, _ := page("?name=nobody"); len(l.Agents) != 0 || !l.End || l.Next != "" {
-		t.Errorf("no such name: %+v", l)
-	}
 	// A deleted agent's id goes on; it is in no page.
 	deleteAgent(t, f.path, domain.AgentID(want[20]))
 	if l, _ := page("?limit=1&after=" + want[20]); len(l.Agents) != 1 || l.Agents[0].ID != want[21] {
 		t.Errorf("after a deleted agent: %+v", l.Agents)
 	}
-	for _, q := range []string{"after=ag_nope", "after=", "after=" + want[0] + "&after=" + want[1], "limit=0", "limit=501", "limit=01", "limit=x", "name=", "name=a&name=b"} {
+	for _, q := range []string{"after=ag_nope", "after=", "after=" + want[0] + "&after=" + want[1], "limit=0", "limit=501", "limit=01", "limit=x"} {
 		failure(t, c.do("GET", "/api/v1/agents?"+q, "", bearer(tok)...), http.StatusBadRequest, wire.ErrInvalid)
 	}
 	_, pod, err := f.svc.NewPodRun(ctx, domain.AgentID(want[0]), "")

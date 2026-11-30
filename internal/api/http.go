@@ -222,7 +222,7 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	out := wire.AgentList{Agents: []wire.Agent{}, After: string(p.After), Name: p.Name, Next: string(p.After)}
+	out := wire.AgentList{Agents: []wire.Agent{}, After: string(p.After), Next: string(p.After)}
 	used := 0
 	p.Fits = func(a domain.Agent) bool {
 		b, err := towire.JSON(wireAgent(a))
@@ -258,9 +258,9 @@ const (
 	agentPageBytes = 1<<20 - 1<<10
 )
 
-// agentPageFrom reads the query of GET /api/v1/agents: after (an agent id),
-// limit (1 to 500; absent = 100) and name, each once at most. Parameters it
-// does not know are ignored.
+// agentPageFrom reads the query of GET /api/v1/agents: after (an agent id)
+// and limit (1 to 500; absent = 100), each once at most. Parameters it does
+// not know are ignored.
 func agentPageFrom(r *http.Request) (store.AgentPage, error) {
 	p := store.AgentPage{Limit: defaultAgentLimit}
 	vs, err := query(r)
@@ -282,14 +282,6 @@ func agentPageFrom(r *http.Request) (store.AgentPage, error) {
 	if set {
 		p.Limit = int(limit)
 	}
-	name, set, err := oneParam(vs, "name")
-	switch {
-	case err != nil:
-		return p, err
-	case set && name == "":
-		return p, invalid("name: an agent's name")
-	}
-	p.Name = name
 	return p, nil
 }
 

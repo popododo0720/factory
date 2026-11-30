@@ -719,7 +719,7 @@ if on cli; then
 	# E3b: GET /agents comes a page at a time, to the end; ls --json is an
 	# Agent a line (rationale 4-5).
 	p1=$("$fv" call GET '/api/v1/agents?limit=1' 2>/dev/null)
-	check cli-agent-page-one eq "$(jq -r '[(.agents|length), .after, .name, (.next == .agents[0].id), .end] | @tsv' <<<"$p1")" "$(printf '1\t\t\ttrue\tfalse')"
+	check cli-agent-page-one eq "$(jq -r '[(.agents|length), .after, (.next == .agents[0].id), .end] | @tsv' <<<"$p1")" "$(printf '1\t\ttrue\tfalse')"
 	p2=$("$fv" call GET "/api/v1/agents?limit=1&after=$(jq -r .next <<<"$p1")" 2>/dev/null)
 	check cli-agent-page-goes-on eq "$(jq -r '.agents[0].id != null and .after == $a' --arg a "$(jq -r .next <<<"$p1")" <<<"$p2")" true
 	check cli-agent-page-after-unknown has "$("$fv" call GET '/api/v1/agents?after=ag_nope' 2>&1)" 'HTTP 400'
