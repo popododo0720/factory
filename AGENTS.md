@@ -13,7 +13,7 @@ factory: 에이전트 서버(factoryd), CLI, 러너, 헬름 차트.
 - `internal/domain` 과 `proto/adapter` 는 표준 라이브러리만 import 한다.
 - Kubernetes 클라이언트는 `internal/compute` 만 import 한다.
 - `harness/` 에는 Go 코드를 두지 않는다. 플러그인은 `proto/adapter/SPEC.md` 와 `schema/` 만 보고 만든다.
-- `cmd/factory` (CLI) 는 `internal/*` 를 import 하지 않는다. 공개 패키지(`proto/api`, `proto/adapter`)만 쓴다.
+- `cmd/factory` (CLI) 는 `internal/*` 를 import 하지 않는다. 공개 패키지(`proto/api`, `proto/adapter`)와, 답을 읽는 표준 라이브러리 잎 `internal/jsonin` 만 쓴다.
 - 하네스 이름으로 분기하지 않는다 (`if harness == "pi"` 금지).
 
 다섯 줄 모두 `internal/archtest` 테스트가 검사한다.
@@ -37,6 +37,7 @@ go test -count=1 ./...
 | 어댑터 줄을 읽는 코드는 스키마(`proto/adapter/schema/`)가 허용하는 모양을 다 받는다. 스키마가 모양을 안 정한 값(`context.tools` 의 항목 등)은 `json.RawMessage` 로 받는다 (리뷰 #42 r1, #59 r1) | `TestAdapterLineTakesWhatTheSchemaAllows` (`go test ./internal/domain`) |
 | 모양이 자유로운 JSON(스키마가 키를 안 정한 객체)은 구조체로 풀지 않고 `map[string]json.RawMessage` 의 정확한 키로 읽는다: Go 구조체 디코더는 키의 대소문자를 안 가린다 (리뷰 #27 r1, #59 r2) | `TestToolNamesReadTheExactKey` (`go test ./internal/domain`). 바깥 입력은 `internal/jsonin` |
 | 명령은 출력 쓰기 오류를 버리지 않는다: 결과를 못 내보냈으면 0 으로 끝나지 않는다 (리뷰 #37 r1, #61 r1) | `TestEveryCommandFailsWhenStdoutFails` (`go test ./cmd/factory`): 명령 표의 모든 명령을 실패하는 표준 출력으로 돌린다. 새 명령은 거기 한 줄이 없으면 실패 |
+| CLI 는 서버의 답을 한 길로만 읽는다: `readAnswer` = UTF-8 → 디코드 → 타입을 따라 걷기 (CLI 가 읽는 부분에 중복 키·짝 없는 서로게이트(`jsonin.Surrogates`)·대소문자만 다른 키가 없고, 필수 필드가 정확한 이름으로 null 아니게). `json.RawMessage` (기록의 payload, 어댑터 원문)는 저장된 그대로 넘긴다: 거절하면 저장된 기록을 못 읽는다 (리뷰 #65 r1). `encoding/json` 은 바이트에 적힌 것과 다른 값을 조용히 읽어서, 경우마다 따로 막으면 라운드마다 구멍이 나왔다 (리뷰 #61 r2, #63 r2~r4, Shared agent-update-cli rationale 4-7) | `client.call` 이 성공 답과 오류 답을 모두 `readAnswer` 로 읽는다. `TestReadAnswer`, `TestEveryWriteRefusesAnAnswerThatIsNotText`, `TestARawPayloadPassesAsStored`, `TestPairingLockedNeedsItsWait`. 서로게이트 규칙은 `jsonin` 의 `TestObject` 가 원본 |
 | 사용자가 준 경로는 OS 가 읽는 그대로 쓴다. `filepath.Dir`·`Clean` 으로 `..` 를 먼저 지우지 않는다: 심볼릭 링크 아래에서 다른 곳이 된다 (리뷰 #41 r2, #61 r1) | `cmd/factory` 는 `TestNoPathCleaning` 이 `filepath.Join·Dir·Clean·Abs·Rel` 을 막고 `joinRaw`·`parentOf` 를 가리킴, `TestSaveConnUnderASymlink`·`TestDefaultConfigPathUnderASymlink`. 그 밖의 곳은 판단: 리뷰 |
 | 공개 주석(`proto/api`, `openapi.yaml`)은 코드가 보장하는 것만 말한다. 기록이 "없다"는 것에서 결론을 내리게 쓰지 않는다 (리뷰 #45 r1, #59 r1) | 판단: 리뷰 |
 | 다른 읽기로 얻은 집합(에이전트 목록 등)으로 기록을 거를 때, 그 집합을 읽은 순간의 최신 기록 id 를 넘어 읽지 않는다. 넘으면 커서가 걸러진 기록을 지나쳐 영영 못 본다 | `store.AgentSet`: 집합과 id 를 한 트랜잭션에서 읽고, 필드가 숨어 있어 store 밖에서는 id 없는 집합을 못 만든다. `EventsAfter` 가 그 id 를 상한으로 쓴다. `TestAgentSet`, `TestAgentSetIsARead`, `TestRecordsChildMadeWhileReading` |

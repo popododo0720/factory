@@ -29,5 +29,6 @@ Preconditions: `$fv doctor` exit 0. `api=http://$FV_API` (`. $FV_DIR/state.env`)
 - 서버 답이 온전하지 않으면(빈 토큰, 시각 없는 기기, `[null]`, 16 MiB 넘는 본문, 리다이렉트) 4 이고 연결 파일은 그대로인 것은 `TestExitCodes`, `TestABadPairAnswerKeepsTheConnection` 이 원본이다.
 - Ctrl-C(SIGINT)와 SIGTERM 은 아직 가로채지 않는다: OS 가 프로세스를 끝낸다(종료 코드는 신호). 130 으로 바꾸는 것은 따로 들어온다.
 - 취소된 context 의 130 과 프록시의 HTML 답(4), 저장 중 죽어도 옛 파일이 온전함, 환경변수 쌍이 파일보다 먼저이고 하나만 있으면 오류인 것은 `go test ./cmd/factory` (`TestInterrupted`, `TestExitCodes`, `TestSaveConnKeepsTheOldFileOnACrash`, `TestConnectionFromTheEnvironment`) 가 원본이다.
+- 서버의 답은 `readAnswer` 한 길로만 읽는다: 잘못된 UTF-8, CLI 가 읽는 부분의 짝 없는 서로게이트·중복 키·대소문자만 다른 키, 빠지거나 null 인 필수 필드, `retry_after_s` 없는 `pairing_locked` 이면 4 (`TestReadAnswer`, `TestEveryWriteRefusesAnAnswerThatIsNotText`, `TestPairingLockedNeedsItsWait`). 기록의 payload(어댑터 원문)는 저장된 그대로 넘긴다 (`TestARawPayloadPassesAsStored`). CLI 는 온전하고 요청과 맞는 답을 믿는다: 상대가 일을 실제로 했는지는 약속하지 않는다 (rationale 4-7).
 - `connect` 는 표준 입력이 터미널일 때만 `pairing code: ` 를 묻는다.
 - `cmd/factory` 가 `internal/*` 를 import 하면 `go test ./internal/archtest` 가 실패한다.
