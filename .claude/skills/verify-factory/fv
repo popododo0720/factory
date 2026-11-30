@@ -9,6 +9,7 @@
 # devices/ (device tokens), pids/, logs/, evidence/. `down` removes all of
 # it except logs/ and evidence/.
 set -euo pipefail
+unset CDPATH # cd goes where it is told, and prints nothing
 
 me=$(basename "$0")
 die() { echo "$me: $*" >&2; exit 1; }
@@ -381,7 +382,7 @@ cmd_up() {
 		mkdir -p "$FV_DIR"
 		# Absolute from here on: the build runs in the repo root, and the
 		# printed FV_DIR is used from other directories and shells.
-		FV_DIR=$(cd "$FV_DIR" && pwd -P)
+		FV_DIR=$(cd -- "$FV_DIR" && pwd -P)
 	else
 		FV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-XXXXXX")
 	fi
