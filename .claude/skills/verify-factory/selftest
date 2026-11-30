@@ -783,7 +783,7 @@ if on cli; then
 	check cli-ask-no-wait has "$t" '^tu_'
 	"$fv" cli laptop ask cli-other "elsewhere" --server http://127.0.0.1:1 >/dev/null 2>"$FV_DIR/tmp/cli.err"
 	check cli-ask-other-connection-3 eq "$?" 3
-	check cli-ask-other-connection-word has "$(cat "$FV_DIR/tmp/cli.err")" 'connect there again'
+	check cli-ask-other-connection-word has "$(cat "$FV_DIR/tmp/cli.err")" 'is not the one the turn was sent with'
 	"$fv" wait "$t" 30 >/dev/null
 	nrec=$(must "$fv" stream "$t" | grep -c .)
 	log=$(must "$fv" cli laptop log "$t")

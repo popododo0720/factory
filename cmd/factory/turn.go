@@ -139,8 +139,8 @@ const sendTries = 3
 //
 //  1. the agent (resolveAgent); the message, the argument or all of stdin
 //     for "-". --server and --token-hash: the connection must be that one,
-//     its server as shown (serverShown) and its token's tokenHash (3 if
-//     not, before any call): the command stderr gives to send a turn again
+//     its server (as loadConn reads it: no user, query or fragment) and its
+//     token's tokenHash (3 if not, before any call): the command stderr gives to send a turn again
 //     has them. The token, not the device: a device token in
 //     FACTORY_TOKEN has no device in the connection (review #75 r2);
 //  2. POST /agents/{id}/turns with a key (K, or 16 random bytes): sent again
@@ -199,12 +199,17 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 		}
 		*key = hex.EncodeToString(b)
 	}
+	if set := isSet(fs); set["token-hash"] && !isTokenHash(*tokHash) {
+		return fmt.Errorf("%w: --token-hash: want the 16 hex digits factory printed", errUsage) // not the value: it may be a token
+	}
 	if err := cl.loaded(); err != nil {
 		return err
 	}
-	if set := isSet(fs); (set["server"] && *server != serverShown(cl.c.Server)) || (set["token-hash"] && *tokHash != tokenHash(cl.c.Token)) {
-		return fmt.Errorf("%w: this connection is to %s with token %s, not to %s with token %s: connect there again (factory connect), then run this again",
-			errNotConnected, serverShown(cl.c.Server), tokenHash(cl.c.Token), serverShown(*server), cell(*tokHash))
+	if set := isSet(fs); (set["server"] && *server != cl.c.Server) || (set["token-hash"] && *tokHash != tokenHash(cl.c.Token)) {
+		// The given values are not repeated: one may be a secret (review #75 r3).
+		return fmt.Errorf("%w: this connection (%s, token %s) is not the one the turn was sent with. "+
+			"Run this with that connection: the same FACTORY_CONFIG file, or FACTORY_SERVER_URL and FACTORY_TOKEN. "+
+			"factory connect makes a new token, which is not that one", errNotConnected, cl.c.Server, tokenHash(cl.c.Token))
 	}
 	target, err := resolveAgent(ctx, cl, ref)
 	if err != nil {
@@ -300,7 +305,7 @@ func again(config string, c conn, key, agent, message string, newSession, noWait
 		}
 	}
 	slices.Sort(w[4:])
-	w = append(w, "--server", serverShown(c.Server), "--token-hash", tokenHash(c.Token), "--", agent, message)
+	w = append(w, "--server", c.Server, "--token-hash", tokenHash(c.Token), "--", agent, message)
 	for i := range w {
 		w[i] = shellQuote(w[i])
 	}
@@ -310,23 +315,17 @@ func again(config string, c conn, key, agent, message string, newSession, noWait
 	return strings.Join(w, " ")
 }
 
-// serverShown is the server's address without what may be a secret: no
-// user, password, query or fragment (review #74 r3, #75 r2). What does not
-// read as a URL is not shown.
-func serverShown(server string) string {
-	u, err := url.Parse(server)
-	if err != nil || u.Host == "" {
-		return "(the saved server)"
-	}
-	return strings.TrimRight(u.Scheme+"://"+u.Host+u.EscapedPath(), "/")
-}
-
 // tokenHash names a token without showing it: the first 16 hex digits of
 // its SHA-256. A device's or a pod's token is 32 random bytes from the
 // server (internal/api randomText): the hash gives nothing to call with.
 func tokenHash(token string) string {
 	h := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(h[:8])
+}
+
+// isTokenHash: s has tokenHash's shape.
+func isTokenHash(s string) bool {
+	return len(s) == 16 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
 // sameTurn: a and b are one turn as it was sent: the GET of the done turn

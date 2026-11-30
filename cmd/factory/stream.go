@@ -62,9 +62,11 @@ func (cl *client) stream(ctx context.Context, turn, agent string, progress io.Wr
 			if r.Agent != agent {
 				return fmt.Errorf("%w: record %d is of agent %q, the turn's is %q", errBadStream, r.ID, r.Agent, agent)
 			}
-			if r.Type == api.RecordTurnState && r.Source == "server" { // the server's is the state (review #75 r2)
+			if r.Type == api.RecordTurnState {
 				st, ok := turnState(r)
 				switch {
+				case r.Source != "server": // only the server writes the state; not given, not passed (review #75 r2, r3)
+					return fmt.Errorf("%w: record %d: a turn_state from %q", errBadStream, r.ID, r.Source)
 				case !ok:
 					return fmt.Errorf("%w: record %d: a turn_state that is not whole", errBadStream, r.ID)
 				case done != nil:

@@ -216,8 +216,11 @@ func TestAskRefusesABadStream(t *testing.T) {
 		"another agent":       {{records: []string{all[0], strings.Replace(all[1], `"agent":"ag_1"`, `"agent":"ag_2"`, 1)}}},
 		"a payload not an {}": {{records: []string{all[0], strings.Replace(all[4], `{"step":1}`, `[]`, 1)}}},
 		"a line too long":     {{records: []string{strings.Repeat("x", maxSSELine+1)}}},
-		"a second done":       {{records: append(append([]string{}, all...), turnRec(11, 4600, "server", "turn_state", done("completed", "5", "")))}},
-		"an event too long":   {{records: []string{strings.Repeat("x", maxSSELine/2) + "\ndata: " + strings.Repeat("x", maxSSELine/2)}}},
+		// Only the server writes a turn_state (review #75 r2, r3).
+		"a turn_state from the adapter": {{records: []string{all[0], turnRec(2, 1, "adapter", "turn_state", done("completed", "the adapter's", ""))}}},
+		"a turn_state derived":          {{records: []string{all[0], strings.Replace(all[9], `"source":"server"`, `"source":"derived"`, 1)}}},
+		"a second done":                 {{records: append(append([]string{}, all...), turnRec(11, 4600, "server", "turn_state", done("completed", "5", "")))}},
+		"an event too long":             {{records: []string{strings.Repeat("x", maxSSELine/2) + "\ndata: " + strings.Repeat("x", maxSSELine/2)}}},
 	} {
 		srv, ids := streamServer(t, askRoutes, d...)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // a stream dialled again and again ends
@@ -263,20 +266,6 @@ func TestAskRefusesABadStream(t *testing.T) {
 	}
 }
 
-// The turn's state is the server's turn_state: an adapter's record of that
-// type is a record, not the end (review #75 r2).
-func TestAskTakesTheServersState(t *testing.T) {
-	fast(t)
-	all := aTurn("4")
-	fake := turnRec(10, 4531, "adapter", "turn_state", done("completed", "the adapter's", ""))
-	srv, ids := streamServer(t, askRoutes, dial{records: append(append([]string{}, all[:9]...), fake)},
-		dial{records: []string{strings.Replace(all[9], `"id":10`, `"id":11`, 1)}})
-	code, out, errs := cli(t, connected(t, srv), "ask", "ag_1", "hi")
-	if code != exitOK || out != "4\n" || len(ids()) != 2 || strings.Count(errs, "done      completed") != 1 {
-		t.Errorf("exit %d, stdout %q, %d dials; stderr:\n%s", code, out, len(ids()), errs)
-	}
-}
-
 // The POST is sent again, with the same key, while it gets no answer: one
 // turn. When none of sendTries gets one: 4, and stderr names the key and
 // the command that sends it again.
@@ -296,18 +285,27 @@ func TestAskSendsAgainWithTheSameKey(t *testing.T) {
 		w.WriteHeader(a.status)
 		io.WriteString(w, a.body)
 	}))
-	// The saved server has a password: it is not on stderr (review #75 r2).
-	// The flags are given false: the again command has their values.
-	p := connected(t, strings.Replace(hs.URL, "http://", "http://me:pw-secret@", 1))
+	// The flags are given false: the again command has their values
+	// (review #75 r2).
+	p := connected(t, hs.URL)
 	code, _, errs := cli(t, p, "ask", "ag_1", "hi", "--key", "k1", "--new=false", "--no-wait=false", "--json=false")
 	hs.Close()
-	if code != exitNoAnswer || !strings.Contains(errs, "server was not reached") || strings.Contains(errs, "pw-secret") ||
+	if code != exitNoAnswer || !strings.Contains(errs, "server was not reached") ||
 		!strings.HasSuffix(errs, "factory ask --key k1 --server "+hs.URL+" --token-hash "+tokenHash("tok")+" -- ag_1 hi\n") {
 		t.Errorf("one lost, then unreached: exit %d; stderr:\n%s", code, errs)
 	}
-	code, _, errs = cli(t, p, "ask", "--key", "k1", "--server", "http://elsewhere", "--", "ag_1", "hi")
-	if code != exitNotConnected || strings.Contains(errs, "pw-secret") || !strings.Contains(errs, "this connection is to "+hs.URL+" with token") {
+	// Another connection: 3, and what was given is not repeated (it may be
+	// a secret); a --token-hash that is not a hash: 2, not repeated either
+	// (review #75 r3).
+	code, _, errs = cli(t, p, "ask", "--key", "k1", "--server", "http://me:pw-secret@elsewhere", "--", "ag_1", "hi")
+	if code != exitNotConnected || strings.Contains(errs, "pw-secret") || !strings.Contains(errs, "("+hs.URL+", token "+tokenHash("tok")+") is not the one the turn was sent with") ||
+		!strings.Contains(errs, "factory connect makes a new token") {
 		t.Errorf("another server: exit %d; stderr:\n%s", code, errs)
+	}
+	for _, h := range []string{"tok-secret", strings.ToUpper(tokenHash("tok")), tokenHash("tok") + "0"} {
+		if code, _, errs = cli(t, p, "ask", "--key", "k1", "--token-hash", h, "--", "ag_1", "hi"); code != exitUsage || strings.Contains(errs, h) {
+			t.Errorf("--token-hash %s: exit %d; stderr:\n%s", h, code, errs)
+		}
 	}
 	for _, lost := range []int{1, sendTries} {
 		var mu sync.Mutex
@@ -480,6 +478,13 @@ func TestLog(t *testing.T) {
 			t.Errorf("%q, another agent: exit %d\n%s%s", args, code, out, errs)
 		}
 	}
+	// A turn_state the server did not write is neither printed nor passed:
+	// 4 (review #75 r3).
+	derived := append(append([]string{}, all[:9]...), strings.Replace(all[9], `"source":"server"`, `"source":"derived"`, 1))
+	srv, ids := streamServer(t, nil, dial{records: derived})
+	if code, out, errs := cli(t, connected(t, srv), "log", "tu_1", "--json"); code != exitNoAnswer || strings.Contains(out, `"derived"`) || len(ids()) != 1 {
+		t.Errorf("a derived turn_state: exit %d, %d dials\n%s%s", code, len(ids()), out, errs)
+	}
 	// --json passes a payload as stored: no HTML escaping (review #75 r1,
 	// as #64 r4).
 	stored := append(append([]string{}, all[:3]...), turnRec(4, 320, "adapter", "note", `{"kind":"x","detail":"<old>&"}`), all[9])
@@ -593,7 +598,7 @@ func TestAskAgainReachesTheTurn(t *testing.T) {
 		mu.Lock()
 		before := len(made)
 		mu.Unlock()
-		if code, out, errs := cli(t, q, args...); code != exitNotConnected || out != "" || !strings.Contains(errs, "connect there again") {
+		if code, out, errs := cli(t, q, args...); code != exitNotConnected || out != "" || !strings.Contains(errs, "is not the one the turn was sent with") {
 			t.Errorf("%s: exit %d, %q, %s", why, code, out, errs)
 		}
 		if mu.Lock(); len(made) != before {

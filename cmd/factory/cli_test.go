@@ -552,6 +552,22 @@ func TestConnectionFromTheEnvironment(t *testing.T) {
 	if code, _, _ := cli(t, p, "device", "ls"); code != exitOK || fileCalls.Load() != 1 {
 		t.Errorf("FACTORY_CONFIG: exit %d", code)
 	}
+	// A server with a user, a query or a fragment is not called, from the
+	// environment or the file, and the error does not repeat it: the CLI
+	// prints the server and pins to it (review #75 r3).
+	for _, bad := range []string{"http://me:pw-secret@127.0.0.1:1", file + "/?route=pw-secret", file + "#pw-secret", "pw-secret"} {
+		p := testEnv(t)
+		p.vars["FACTORY_SERVER_URL"], p.vars["FACTORY_TOKEN"] = bad, "t"
+		q := connectedAs(t, conn{Server: bad, Token: "t"})
+		for _, r := range []*testProc{p, q} {
+			if code, _, errs := cli(t, r, "device", "ls"); code != exitNo || strings.Contains(errs, "pw-secret") {
+				t.Errorf("%q: exit %d, %q", bad, code, errs)
+			}
+		}
+	}
+	if n := fileCalls.Load(); n != 1 {
+		t.Errorf("the file's server got %d requests", n)
+	}
 	// A file that is not a connection names its path, not its content.
 	p = testEnv(t)
 	os.MkdirAll(filepath.Dir(p.configFile()), 0o700)

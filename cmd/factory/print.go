@@ -81,7 +81,7 @@ func (p *printer) line(r api.Record) string {
 			return word("input", cell(principal(in.From)))
 		}
 	case api.RecordTurnState:
-		if st, ok := turnState(r); ok && r.Source == "server" {
+		if st, ok := turnState(r); ok {
 			switch st.Type {
 			case api.TurnQueued:
 				return word("queued", cell(*st.Reason))
