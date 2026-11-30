@@ -35,7 +35,7 @@ const maxRecordsAnswer = api.MaxRecordBytes + 1<<20
 // them. An agent is an id (a deleted agent's too) or the name of one live
 // agent (resolveAgent: GET /agents?name=). One line a record: recordLine, or with --json the Record as the API
 // sends it. It only reads: when a page gets no answer (4), what was printed
-// stands; --after with the last id printed goes on from there.
+// stands, and stderr gives the command that goes on, with the agent's id.
 func audit(ctx context.Context, e env, cl *client, args []string) error {
 	fs, asJSON := flags("audit")
 	subtree := fs.Bool("subtree", false, "the agent and every agent below it")
@@ -55,6 +55,7 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 		return fmt.Errorf("%w: --after: a record id, 0 or more", errUsage)
 	}
 	q := url.Values{"limit": {strconv.Itoa(auditPage)}}
+	again := []string{"factory", "audit"} // the command that goes on, for stderr
 	var f recordFilter
 	if len(pos) == 1 {
 		a, err := resolveAgent(ctx, cl, pos[0])
@@ -63,26 +64,35 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 		}
 		f.agent, f.subtree = a.ID, *subtree
 		q.Set("agent", a.ID)
+		again = append(again, a.ID)
 		if *subtree {
 			q.Set("subtree", "true")
+			again = append(again, "--subtree")
 		}
 	}
 	// An empty --types is sent, and the server refuses it: not read as "all".
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "types" {
 			q.Set("types", *types)
+			again = append(again, "--types", *types)
 			f.types = map[string]bool{}
 			for _, t := range strings.Split(*types, ",") {
 				f.types[t] = true
 			}
 		}
 	})
+	if *asJSON {
+		again = append(again, "--json")
+	}
 	cur := *after
 	for {
 		q.Set("after", strconv.FormatInt(cur, 10))
 		var p recordPage
 		if err := cl.callUpTo(ctx, maxRecordsAnswer, "GET", "/api/v1/records?"+q.Encode(), nil, http.StatusOK, &p,
 			func() bool { return validPage(p, cur, f) }); err != nil {
+			if exitCode(err) == exitNoAnswer && cur > *after {
+				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with: %s\n", cur, sameConn(e, fmt.Sprintf("%s --after %d", shellWords(again), cur)))
+			}
 			return err
 		}
 		for _, r := range p.Records {
@@ -167,6 +177,34 @@ func validRecord(r api.Record) bool {
 	}
 	p := bytes.TrimLeft(r.Payload, " \t\r\n")
 	return r.ID >= 1 && !r.At.IsZero() && r.Type != "" && len(p) > 0 && p[0] == '{'
+}
+
+// sameConn is cmd made to use the connection this process used, as
+// loadConn chose it: with FACTORY_SERVER_URL and FACTORY_TOKEN both set,
+// the same pair, said in words (the token is never printed, and the file
+// was not read, so FACTORY_CONFIG is not named); else FACTORY_CONFIG as
+// this process had it, if it had it.
+func sameConn(e env, cmd string) string {
+	switch {
+	case e.getenv("FACTORY_SERVER_URL") != "" && e.getenv("FACTORY_TOKEN") != "":
+		return cmd + "   (with the same FACTORY_SERVER_URL and FACTORY_TOKEN)"
+	case e.getenv("FACTORY_CONFIG") != "":
+		return "FACTORY_CONFIG=" + shellWords([]string{e.getenv("FACTORY_CONFIG")}) + " " + cmd
+	}
+	return cmd
+}
+
+// shellWords joins args into one line a POSIX shell splits back into args:
+// a word with anything but [A-Za-z0-9_./,:=@%+-] is put in single quotes.
+func shellWords(args []string) string {
+	ws := make([]string, len(args))
+	for i, a := range args {
+		ws[i] = a
+		if a == "" || strings.Trim(a, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./,:=@%+-") != "" {
+			ws[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(ws, " ")
 }
 
 // recordLine is one record for audit, on one line:

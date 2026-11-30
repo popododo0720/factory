@@ -358,7 +358,8 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 		{"no filter, records left out", []string{`{"records":[` + rec(1) + `],"next":3,"end":true}`}, nil, exitNoAnswer, "", "not the API's answer", ""},
 		{"no filter, none and moved", []string{`{"records":[],"next":3,"end":true}`}, nil, exitNoAnswer, "", "not the API's answer", ""},
 		{"no filter, whole", []string{`{"records":[` + rec(1) + `,` + rec(2) + `],"next":2,"end":false}`, `{"records":[],"next":2,"end":true}`}, nil, exitOK, "1  ", "", ""},
-		{"lost midway", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":7,"end":false}`, ""}, []string{"solo", "--types", "x"}, exitNoAnswer, "1  ", "", ""},
+		{"lost midway", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":7,"end":false}`, ""}, []string{"solo", "--types", "x,it's done"}, exitNoAnswer, "1  ",
+			`go on with: factory audit ag_3 --types 'x,it'\''s done' --after 7` + "\n", ""},
 		{"two pages", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":7,"end":false}`, `{"records":[],"next":9,"end":false}`, `{"records":[` + recBy(10, "ag_3") + `],"next":10,"end":true}`},
 			[]string{"solo"}, exitOK, "1  ", "", ""},
 		{"another agent's record", []string{`{"records":[` + recBy(1, "ag_1") + `],"next":1,"end":true}`}, []string{"solo"}, exitNoAnswer, "", "not the API's answer", ""},
@@ -386,6 +387,32 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 				t.Errorf("asked %q, want %q", got, c.asked)
 			}
 		})
+	}
+}
+
+// Review #64 r3: the command that goes on uses the connection this one
+// used, FACTORY_CONFIG included, quoted for a shell.
+func TestAuditGoesOnWithTheSameConfig(t *testing.T) {
+	p := testEnv(t)
+	p.vars["FACTORY_CONFIG"] = filepath.Join(p.dir, "server a", "it's.json")
+	pages := []string{`{"records":[` + rec(1) + `],"next":1,"end":false}`, ""}
+	if err := saveConn(p.env, conn{Server: fakeAPI(t, fakeAgents, new([]string), pages...), Token: "tok", Device: "dv_1"}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := cli(t, p, "audit")
+	want := `go on with: FACTORY_CONFIG='` + filepath.Join(p.dir, "server a", `it'\''s.json`) + `' factory audit --after 1` + "\n"
+	if code != exitNoAnswer || !strings.Contains(errs, want) {
+		t.Errorf("exit %d, stderr %q, want %q in it", code, errs, want)
+	}
+	// Review #64 r4: connected by FACTORY_SERVER_URL and FACTORY_TOKEN (a
+	// server A) while FACTORY_CONFIG names server B: the command that goes
+	// on says to use the same pair, names no file, and prints no token.
+	p.vars["FACTORY_SERVER_URL"] = fakeAPI(t, fakeAgents, new([]string), pages...)
+	p.vars["FACTORY_TOKEN"] = "secret-a"
+	code, _, errs = cli(t, p, "audit")
+	want = "go on with: factory audit --after 1   (with the same FACTORY_SERVER_URL and FACTORY_TOKEN)\n"
+	if code != exitNoAnswer || !strings.Contains(errs, want) || strings.Contains(errs, "FACTORY_CONFIG") || strings.Contains(errs, "secret-a") {
+		t.Errorf("by the pair: exit %d, stderr %q, want %q in it", code, errs, want)
 	}
 }
 
