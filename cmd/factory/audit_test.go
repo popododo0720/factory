@@ -404,6 +404,16 @@ func TestAuditGoesOnWithTheSameConfig(t *testing.T) {
 	if code != exitNoAnswer || !strings.Contains(errs, want) {
 		t.Errorf("exit %d, stderr %q, want %q in it", code, errs, want)
 	}
+	// Review #64 r4: connected by FACTORY_SERVER_URL and FACTORY_TOKEN (a
+	// server A) while FACTORY_CONFIG names server B: the command that goes
+	// on says to use the same pair, names no file, and prints no token.
+	p.vars["FACTORY_SERVER_URL"] = fakeAPI(t, fakeAgents, new([]string), pages...)
+	p.vars["FACTORY_TOKEN"] = "secret-a"
+	code, _, errs = cli(t, p, "audit")
+	want = "go on with: factory audit --after 1   (with the same FACTORY_SERVER_URL and FACTORY_TOKEN)\n"
+	if code != exitNoAnswer || !strings.Contains(errs, want) || strings.Contains(errs, "FACTORY_CONFIG") || strings.Contains(errs, "secret-a") {
+		t.Errorf("by the pair: exit %d, stderr %q, want %q in it", code, errs, want)
+	}
 }
 
 // required is the list `required: [...]` of a schema in openapi.yaml.
@@ -524,11 +534,11 @@ func TestRecordLineOfABoundedContextChange(t *testing.T) {
 }
 
 // Review #66 follow-up (#65 r1): a payload is passed as stored, one with a
-// key twice or half a surrogate pair too: audit prints it, in both modes,
+// key twice, half a surrogate pair or "<old>&" too: audit prints it, in both modes,
 // and reads on to the next page. Through the real server, and a page at a
 // time.
 func TestAuditPassesAPayloadAsStored(t *testing.T) {
-	odd := []string{`{"a":1,"a":2}`, `{"t":"\ud800"}`}
+	odd := []string{`{"a":1,"a":2}`, `{"t":"\ud800","h":"<old>&"}`} // review #64 r4: "<", ">", "&" as stored, not \u003c
 	w := newAuditWorld(t)
 	for _, p := range odd {
 		w.insert(t, 1, "", "", "server", "odd", p)
