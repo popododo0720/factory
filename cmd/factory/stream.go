@@ -40,14 +40,15 @@ const maxSSELine = api.MaxRecordBytes + 1<<20
 var errBadStream = fmt.Errorf("%w (not the API's stream)", errNoAnswer)
 
 // stream reads the records of turn, from its first, and calls each for
-// every one, in id order, once. It returns the state of the turn_state done
+// every one, in id order, once. Every record is of agent (or, when it is
+// "", of the first record's agent): else errBadStream (review #75 r1). It returns the state of the turn_state done
 // record once the stream that carried it ends. A stream that ends or
 // breaks before is dialled again with Last-Event-ID (the waits above, each
 // told on progress); so is an answer that is not factoryd's (a proxy while
 // the server restarts) and unavailable. It ends on any other ErrorResponse
 // (a revoked device is 3, an unknown turn 1), on errBadStream, on each's
 // error, or with ctx.
-func (cl *client) stream(ctx context.Context, turn string, progress io.Writer, each func(api.Record) error) (api.TurnState, error) {
+func (cl *client) stream(ctx context.Context, turn, agent string, progress io.Writer, each func(api.Record) error) (api.TurnState, error) {
 	path := "/api/v1/turns/" + url.PathEscape(turn) + "/stream"
 	var last int64 // the last record given to each
 	var done *api.TurnState
@@ -55,6 +56,12 @@ func (cl *client) stream(ctx context.Context, turn string, progress io.Writer, e
 	for {
 		from := last
 		err := cl.streamOnce(ctx, path, turn, &last, func(r api.Record) error {
+			if agent == "" {
+				agent = r.Agent
+			}
+			if r.Agent != agent {
+				return fmt.Errorf("%w: record %d is of agent %q, the turn's is %q", errBadStream, r.ID, r.Agent, agent)
+			}
 			if r.Type == api.RecordTurnState {
 				st, ok := turnState(r)
 				if !ok {
@@ -146,10 +153,12 @@ func (cl *client) streamOnce(ctx context.Context, path, turn string, last *int64
 	var data bytes.Buffer
 	for {
 		line, err := sseLine(br)
-		if err == io.EOF {
+		switch {
+		case err == io.EOF:
 			return nil
-		}
-		if err != nil {
+		case errors.Is(err, errBadStream):
+			return err
+		case err != nil:
 			return fmt.Errorf("%w: GET %s: %v", errNoAnswer, path, err)
 		}
 		idle.Reset(streamIdle)
@@ -222,7 +231,7 @@ func sseLine(br *bufio.Reader) ([]byte, error) {
 			return line, nil
 		}
 		if line = append(line, b); len(line) > maxSSELine {
-			return nil, fmt.Errorf("a line over %d bytes", maxSSELine)
+			return nil, fmt.Errorf("%w: a line over %d bytes", errBadStream, maxSSELine) // review #75 r1
 		}
 	}
 }

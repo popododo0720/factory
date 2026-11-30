@@ -134,13 +134,18 @@ func validState(s api.TurnState) bool {
 const sendTries = 3
 
 // ask <agent> <message|-> [--new] [--key K] [--no-wait] [--json]
+// [--server URL] [--device D]
 //
 //  1. the agent (resolveAgent); the message, the argument or all of stdin
-//     for "-";
+//     for "-". --server and --device: the connection must be that one (3
+//     if not, before any call): the command stderr gives to send a turn
+//     again has them;
 //  2. POST /agents/{id}/turns with a key (K, or 16 random bytes): sent again
-//     while it gets no answer, sendTries in all. When none gets one: 4, and
-//     stderr names the key and the same command with --key: run again
-//     without it, a new key may make a second turn (cli.md 3절);
+//     while it gets no answer, sendTries in all. When it ends without the
+//     turn and any try may have made it (not only the last, review #75
+//     r1): stderr names the key and the command that sends it again
+//     (again): run again without the key, a new one may make a second turn
+//     (cli.md 3절);
 //  3. --no-wait: the turn's id (--json: the Turn), done;
 //  4. the turn's stream, a line a record on stderr (printer), to its
 //     turn_state done; a server that goes away is waited for;
@@ -155,6 +160,8 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	newSession := fs.Bool("new", false, "")
 	key := fs.String("key", "", "")
 	noWait := fs.Bool("no-wait", false, "")
+	server := fs.String("server", "", "")
+	device := fs.String("device", "", "")
 	pos, err := parse(fs, args)
 	if err == nil {
 		err = want(pos, 2)
@@ -189,6 +196,13 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 		}
 		*key = hex.EncodeToString(b)
 	}
+	if err := cl.loaded(); err != nil {
+		return err
+	}
+	if set := isSet(fs); (set["server"] && *server != cl.c.Server) || (set["device"] && *device != cl.c.Device) {
+		return fmt.Errorf("%w: this connection is to %s as %s, not to %s as %s: connect there again (factory connect), then run this again",
+			errNotConnected, cl.c.Server, orDash(cl.c.Device), *server, orDash(*device))
+	}
 	target, err := resolveAgent(ctx, cl, ref)
 	if err != nil {
 		return err
@@ -199,23 +213,19 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	}
 	var raw json.RawMessage
 	var t api.Turn
+	var maybe bool // a try may have made the turn
 	for try := 1; ; try++ {
 		err = cl.callFor(ctx, api.MaxTurnBytes, "POST", "/api/v1/agents/"+url.PathEscape(target.ID)+"/turns", req,
 			[]int{http.StatusCreated, http.StatusOK}, &raw, func() bool { return readTurn(raw, &t) && sent(t, target.ID, input, cl.c.Device) })
+		maybe = maybe || mayHaveHappened(err)
 		if err == nil || exitCode(err) != exitNoAnswer || ctx.Err() != nil || try == sendTries {
 			break
 		}
 		fmt.Fprintf(e.stderr, "factory: no answer (%v); sending again with the same key\n", err)
 	}
-	if mayHaveHappened(err) {
-		again := "factory ask " + shellQuote(ref) + " " + shellQuote(pos[1])
-		if *newSession {
-			again += " --new"
-		}
-		if p := e.getenv("FACTORY_CONFIG"); p != "" {
-			again = "FACTORY_CONFIG=" + shellQuote(p) + " " + again
-		}
-		return fmt.Errorf("%w\nfactory: the turn may have been made. Run again with the same key, which makes no second turn:\nfactory:   %s --key %s", err, again, *key)
+	if err != nil && maybe {
+		cmd := again(e.getenv("FACTORY_CONFIG"), cl.c, *key, target.ID, pos[1], isSet(fs))
+		return fmt.Errorf("%w\nfactory: the turn may have been made. Run this, which sends it again with the same key and makes no second turn:\nfactory:   %s", err, cmd)
 	}
 	if err != nil {
 		return err
@@ -228,7 +238,7 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	p := &printer{w: e.stderr, agent: target.Name + " (" + target.ID + ")"}
-	st, err := cl.stream(ctx, t.ID, e.stderr, func(r api.Record) error { p.record(r); return nil })
+	st, err := cl.stream(ctx, t.ID, t.Agent, e.stderr, func(r api.Record) error { p.record(r); return nil })
 	if err != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintf(e.stderr, "factory: %s goes on: factory log %s follows it, factory abort %s stops it\n", t.ID, t.ID, t.ID)
@@ -238,7 +248,7 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	if *asJSON {
 		var done api.Turn
 		if err := cl.callUpTo(ctx, api.MaxTurnBytes, "GET", "/api/v1/turns/"+url.PathEscape(t.ID), nil, http.StatusOK, &raw,
-			func() bool { return readTurn(raw, &done) && done.ID == t.ID && done.State.Type == api.TurnDone }); err != nil {
+			func() bool { return readTurn(raw, &done) && sameTurn(done, t) && sameState(done.State, st) }); err != nil {
 			return err
 		}
 		if err := printJSON(e.stdout, done); err != nil {
@@ -270,6 +280,44 @@ func sent(t api.Turn, agent, input, device string) bool {
 		(device == "" || (t.From.Type == api.PrincipalUser && t.From.Device == device))
 }
 
+// again is the command that sends the turn of ask again: the same key and
+// flags, to the agent by its id (a name may be another agent's by then),
+// on this connection only (--server, --device), the agent and the message
+// after "--" (a message may start with "-"; review #75 r1).
+func again(config string, c conn, key, agent, message string, set map[string]bool) string {
+	w := []string{"factory", "ask", "--key", key}
+	for _, f := range []string{"new", "no-wait", "json"} {
+		if set[f] {
+			w = append(w, "--"+f)
+		}
+	}
+	w = append(w, "--server", c.Server)
+	if c.Device != "" {
+		w = append(w, "--device", c.Device)
+	}
+	w = append(w, "--", agent, message)
+	for i := range w {
+		w[i] = shellQuote(w[i])
+	}
+	if config != "" {
+		w = append([]string{"FACTORY_CONFIG=" + shellQuote(config)}, w...)
+	}
+	return strings.Join(w, " ")
+}
+
+// sameTurn: a and b are one turn as it was sent: the GET of the done turn
+// against the POST's answer (review #75 r1).
+func sameTurn(a, b api.Turn) bool {
+	return a.ID == b.ID && a.Session == b.Session && a.Agent == b.Agent && a.From == b.From && a.Input == b.Input &&
+		a.CreatedAt.Equal(b.CreatedAt) && (a.ParentTurn == nil) == (b.ParentTurn == nil) && (a.ParentTurn == nil || *a.ParentTurn == *b.ParentTurn)
+}
+
+// sameState: a and b are one done state: the GET's and the stream's.
+func sameState(a, b api.TurnState) bool {
+	return a.Type == api.TurnDone && b.Type == api.TurnDone && a.Outcome == b.Outcome && *a.FinalText == *b.FinalText &&
+		*a.Error == *b.Error && a.EndedAt.Equal(*b.EndedAt)
+}
+
 // shellQuote is s as one word for a POSIX shell.
 func shellQuote(s string) string {
 	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.,/:@%+=") == "" {
@@ -295,7 +343,7 @@ func logTurn(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	p := &printer{w: e.stdout}
-	st, err := cl.stream(ctx, pos[0], e.stderr, func(r api.Record) error {
+	st, err := cl.stream(ctx, pos[0], "", e.stderr, func(r api.Record) error {
 		if *asJSON {
 			return printJSON(e.stdout, r)
 		}

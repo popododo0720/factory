@@ -7,9 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,8 +108,11 @@ func fast(t *testing.T) {
 var askRoutes = map[string]answer{
 	"GET /api/v1/agents/ag_1":        {200, agentJSON("ag_1", "lead", "m", "")},
 	"POST /api/v1/agents/ag_1/turns": {201, turnJSON("tu_1", `{"type":"queued","reason":""}`)},
-	"GET /api/v1/turns/tu_1":         {200, turnJSON("tu_1", stCompleted)},
+	"GET /api/v1/turns/tu_1":         {200, turnJSON("tu_1", stDone4)},
 }
+
+// stDone4 is the done state of aTurn("4").
+const stDone4 = `{"type":"done","outcome":"completed","final_text":"4","error":"","ended_at":"2026-11-30T00:00:05Z"}`
 
 // ask: stdout is final_text and a line break only; the records go to
 // stderr, one line each, in cli.md's shape.
@@ -207,13 +212,43 @@ func TestAskRefusesABadStream(t *testing.T) {
 		"a done without error": {{records: []string{all[0], strings.Replace(all[9], `,"error":""`, ``, 1)}}},
 		"a done with a reason": {{records: []string{all[0], strings.Replace(all[9], `"type":"done",`, `"type":"done","reason":null,`, 1)}}},
 		"not UTF-8":            {{records: []string{strings.Replace(all[0], "hi", "h\xff", 1)}}},
+		// review #75 r1
+		"another agent":       {{records: []string{all[0], strings.Replace(all[1], `"agent":"ag_1"`, `"agent":"ag_2"`, 1)}}},
+		"a payload not an {}": {{records: []string{all[0], strings.Replace(all[4], `{"step":1}`, `[]`, 1)}}},
+		"a line too long":     {{records: []string{strings.Repeat("x", maxSSELine+1)}}},
+		"an event too long":   {{records: []string{strings.Repeat("x", maxSSELine/2) + "\ndata: " + strings.Repeat("x", maxSSELine/2)}}},
 	} {
 		srv, ids := streamServer(t, askRoutes, d...)
-		if code, out, errs := cli(t, connected(t, srv), "ask", "ag_1", "hi"); code != exitNoAnswer || out != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // a stream dialled again and again ends
+		code, out, errs := cliCtx(ctx, connected(t, srv), "ask", "ag_1", "hi")
+		cancel()
+		if code != exitNoAnswer || out != "" {
 			t.Errorf("%s: exit %d, stdout %q; stderr:\n%s", why, code, out, errs)
 		}
 		if n := len(ids()); n != len(d) {
 			t.Errorf("%s: %d dials, want %d", why, n, len(d))
+		}
+	}
+	// --json: the done Turn's GET is the turn that was sent, done as its
+	// stream said (review #75 r1).
+	for why, got := range map[string]string{
+		"another agent":      strings.Replace(turnJSON("tu_1", stDone4), `"agent":"ag_1"`, `"agent":"ag_2"`, 1),
+		"another input":      strings.Replace(turnJSON("tu_1", stDone4), `"input":"hi"`, `"input":"ho"`, 1),
+		"another session":    strings.Replace(turnJSON("tu_1", stDone4), `"session":"se_1"`, `"session":"se_2"`, 1),
+		"another sender":     strings.Replace(turnJSON("tu_1", stDone4), `"dv_1"`, `"dv_2"`, 1),
+		"another final_text": turnJSON("tu_1", strings.Replace(stDone4, `"final_text":"4"`, `"final_text":"5"`, 1)),
+		"another outcome":    turnJSON("tu_1", strings.Replace(stDone4, `"completed"`, `"failed"`, 1)),
+		"another ended_at":   turnJSON("tu_1", strings.Replace(stDone4, `05Z`, `06Z`, 1)),
+		"not done":           turnJSON("tu_1", stRunning),
+	} {
+		routes := map[string]answer{}
+		for k, v := range askRoutes {
+			routes[k] = v
+		}
+		routes["GET /api/v1/turns/tu_1"] = answer{200, got}
+		srv, _ := streamServer(t, routes, dial{records: all})
+		if code, out, errs := cli(t, connected(t, srv), "ask", "ag_1", "hi", "--json"); code != exitNoAnswer || out != "" {
+			t.Errorf("--json, %s: exit %d, stdout %q; stderr:\n%s", why, code, out, errs)
 		}
 	}
 	for status, code := range map[string]int{
@@ -231,6 +266,26 @@ func TestAskRefusesABadStream(t *testing.T) {
 // turn. When none of sendTries gets one: 4, and stderr names the key and
 // the command that sends it again.
 func TestAskSendsAgainWithTheSameKey(t *testing.T) {
+	// The first may have made the turn, the others reached no server: the
+	// key is still named (review #75 r1).
+	var hs *httptest.Server
+	hs = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			io.Copy(io.Discard, r.Body)
+			hs.Listener.Close() // the next dials are refused
+			c, _, _ := w.(http.Hijacker).Hijack()
+			c.Close()
+			return
+		}
+		a := askRoutes[r.Method+" "+r.URL.Path]
+		w.WriteHeader(a.status)
+		io.WriteString(w, a.body)
+	}))
+	code, _, errs := cli(t, connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
+	hs.Close()
+	if code != exitNoAnswer || !strings.Contains(errs, "server was not reached") || !strings.HasSuffix(errs, " --key k1 --server "+hs.URL+" --device dv_1 -- ag_1 hi\n") {
+		t.Errorf("one lost, then unreached: exit %d; stderr:\n%s", code, errs)
+	}
 	for _, lost := range []int{1, sendTries} {
 		var mu sync.Mutex
 		var keys []string
@@ -272,7 +327,7 @@ func TestAskSendsAgainWithTheSameKey(t *testing.T) {
 			}
 			continue
 		}
-		want := fmt.Sprintf("factory ask ag_1 'it'\\''s me' --key %s\n", keys[0])
+		want := fmt.Sprintf("factory ask --key %s --server %s --device dv_1 -- ag_1 'it'\\''s me'\n", keys[0], hs.URL)
 		if code != exitNoAnswer || len(keys) != sendTries || keys[0] != keys[sendTries-1] || !strings.HasSuffix(errs, want) {
 			t.Errorf("lost all: exit %d; keys %q; stderr:\n%s\nwant it to end %q", code, keys, errs, want)
 		}
@@ -325,7 +380,7 @@ func TestAskInterruptedWhileSending(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(200*time.Millisecond, cancel)
 	code, _, errs := cliCtx(ctx, connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
-	if code != exitInterrupted || !strings.HasSuffix(errs, "factory ask ag_1 hi --key k1\n") {
+	if code != exitInterrupted || !strings.HasSuffix(errs, "factory ask --key k1 --server "+hs.URL+" --device dv_1 -- ag_1 hi\n") {
 		t.Errorf("exit %d; stderr:\n%s", code, errs)
 	}
 }
@@ -383,6 +438,22 @@ func TestLog(t *testing.T) {
 	for _, args := range [][]string{{"log"}, {"log", ""}, {"log", "a", "b"}} {
 		do(t, p, exitUsage, args...)
 	}
+	// The turn's agent is its first record's: a record of another is 4,
+	// in both modes (review #75 r1).
+	other := append(append([]string{}, all[:3]...), strings.Replace(all[3], `"agent":"ag_1"`, `"agent":"ag_2"`, 1))
+	srv, _ = streamServer(t, nil, dial{records: other})
+	for _, args := range [][]string{{"log", "tu_1"}, {"log", "tu_1", "--json"}} {
+		if code, out, errs := cli(t, connected(t, srv), args...); code != exitNoAnswer || strings.Contains(out, `"ag_2"`) {
+			t.Errorf("%q, another agent: exit %d\n%s%s", args, code, out, errs)
+		}
+	}
+	// --json passes a payload as stored: no HTML escaping (review #75 r1,
+	// as #64 r4).
+	stored := append(append([]string{}, all[:3]...), turnRec(4, 320, "adapter", "note", `{"kind":"x","detail":"<old>&"}`), all[9])
+	srv, _ = streamServer(t, nil, dial{records: stored})
+	if code, out, _ := cli(t, connected(t, srv), "log", "tu_1", "--json"); code != exitOK || !strings.Contains(out, `"detail":"<old>&"`) {
+		t.Errorf("--json, <old>&: exit %d\n%s", code, out)
+	}
 }
 
 // A record type the printer does not know, or a payload it cannot read,
@@ -405,5 +476,110 @@ func TestPrinterUnknown(t *testing.T) {
 	want := "tu_1  ag_1  se_1\n+0.000  input     user dv_1\n+0.010  something_new\n+0.020  step_start\n+0.030  note      retry  " + strconv.Quote("a\nb") + "\n"
 	if b.String() != want {
 		t.Errorf("got:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+// The command stderr gives when the answers are lost sends the same turn
+// again on a real server: one turn, though a second agent took the name
+// meanwhile, the message starting with "-", --no-wait and --json kept.
+// On another connection (another server, another device) it is 3 and
+// sends nothing (review #75 r1).
+func TestAskAgainReachesTheTurn(t *testing.T) {
+	s := newServer(t)
+	p := paired(t, s)
+	do(t, p, exitOK, "agent", "create", "lead", "--harness", "pi", "--model", "m")
+	var lose atomic.Bool
+	lose.Store(true)
+	var mu sync.Mutex
+	var made []string // the turns the server answered each POST with
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, s.url+r.URL.RequestURI(), r.Body)
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/turns") {
+			var turn wire.Turn
+			json.Unmarshal(body, &turn)
+			mu.Lock()
+			made = append(made, turn.ID)
+			mu.Unlock()
+			if lose.Load() { // stored, and the answer lost
+				c, _, _ := w.(http.Hijacker).Hijack()
+				c.Close()
+				return
+			}
+		}
+		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		w.WriteHeader(resp.StatusCode)
+		w.Write(body)
+	}))
+	defer proxy.Close()
+	c := mustConn(t, p)
+	c.Server = proxy.URL
+	if err := saveConn(p.env, c); err != nil {
+		t.Fatal(err)
+	}
+	const msg = "-1 + 1 is?"
+	_, errs := do(t, p, exitNoAnswer, "ask", "lead", "--no-wait", "--json", "--", msg)
+	lines := strings.Split(strings.TrimSuffix(errs, "\n"), "\n")
+	cmd, ok := strings.CutPrefix(lines[len(lines)-1], "factory:   ")
+	if !ok {
+		t.Fatalf("no command on stderr:\n%s", errs)
+	}
+	// The words a POSIX shell makes of it.
+	words, err := exec.Command("sh", "-c", `factory() { printf '%s\0' "$@"; }; `+cmd).Output()
+	if err != nil {
+		t.Fatal(cmd, err)
+	}
+	args := strings.Split(strings.TrimSuffix(string(words), "\x00"), "\x00")
+
+	lead := agents(t, p)["lead"].ID
+	do(t, p, exitOK, "agent", "create", "lead", "--parent", lead, "--harness", "pi", "--model", "m") // the name is two agents' now
+	if code, _, errs := cli(t, p, "ask", "lead", "hi", "--no-wait"); code != exitNo {
+		t.Fatalf("lead is not two agents' name: exit %d, %s", code, errs)
+	}
+	for why, other := range map[string]conn{
+		"another server": {Server: s.url, Token: c.Token, Device: c.Device},
+		"another device": {Server: proxy.URL, Token: c.Token, Device: "dv_other"},
+	} {
+		q := testEnv(t)
+		if err := saveConn(q.env, other); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		before := len(made)
+		mu.Unlock()
+		if code, out, errs := cli(t, q, args...); code != exitNotConnected || out != "" || !strings.Contains(errs, "connect there again") {
+			t.Errorf("%s: exit %d, %q, %s", why, code, out, errs)
+		}
+		if mu.Lock(); len(made) != before {
+			t.Errorf("%s: a POST was sent", why)
+		}
+		mu.Unlock()
+	}
+
+	lose.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // without --no-wait it would wait: no runner
+	defer cancel()
+	code, out, errs := cliCtx(ctx, p, args...)
+	if code != exitOK {
+		t.Fatalf("again: exit %d; %s", code, errs)
+	}
+	var turn wire.Turn
+	strict(t, out, &turn)
+	mu.Lock()
+	defer mu.Unlock()
+	if turn.Input != msg || turn.Agent != lead || len(made) != sendTries+1 || turn.ID == "" {
+		t.Fatalf("again: %+v; the server made %q", turn, made)
+	}
+	for _, id := range made {
+		if id != turn.ID {
+			t.Errorf("the server made %q, again got %s", made, turn.ID)
+		}
 	}
 }

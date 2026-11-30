@@ -120,7 +120,7 @@ func init() {
 			short: "create an agent (a child names both --harness and --model or neither)", needsConn: true, run: agentCreate},
 		{name: "agent ls", short: "the live agents, as a tree", needsConn: true, run: agentList},
 		{name: "agent set", args: "<agent> [--model M] [--instructions T|@file]", short: "change an agent's model or instructions, from its next turn", needsConn: true, run: agentSet},
-		{name: "ask", args: "<agent> <message|-> [--new] [--key K] [--no-wait]", short: "send a message; wait for the answer (stdout), the turn's records on stderr", needsConn: true, run: ask},
+		{name: "ask", args: "<agent> <message|-> [--new] [--key K] [--no-wait] [--server URL --device D]", short: "send a message; wait for the answer (stdout), the turn's records on stderr", needsConn: true, run: ask},
 		{name: "log", args: "<turn id>", short: "a turn's records, a line each; follows a turn that is not done", needsConn: true, run: logTurn},
 		{name: "abort", args: "<turn id>", short: "ask a turn to stop", needsConn: true, run: abort},
 		{name: "audit", args: "[<agent>] [--subtree] [--types a,b] [--after N]", short: "the records, from the first to the end, of the agent (and below it) or all", needsConn: true, run: audit},
