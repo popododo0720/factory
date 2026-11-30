@@ -412,13 +412,15 @@ type Change struct {
 // nothing before it and gets none. A "context" equal to the one before gets
 // none.
 //
-// It is a difference seen between two snapshots the harness reported, no
-// more: not why, and not whether a change of the agent's settings
-// (agent_changed, source "server") took effect. Where there is no snapshot
-// before to compare with (a conversation's first turn) or the harness leaves
-// out what changed (an empty system_prompt, tools that are not objects with
-// a "name"), there is no context_change even when the turn ran with new
-// settings.
+// It compares three things the harness reported, and nothing else: the
+// model string, the system_prompt string, and the set of tool names (the
+// "name" of each tool that is an object with a string "name"). It says
+// neither why they differ nor whether a change of the agent's settings
+// (agent_changed, source "server") took effect: a setting the harness does
+// not report, or reports one turn and leaves out the next, may show as a
+// change or not at all; a tool whose description or parameters change under
+// the same name shows as none; and a conversation's first turn has nothing
+// to compare with.
 type ContextChangePayload struct {
 	SystemPromptChanged bool     `json:"system_prompt_changed"`
 	ToolsAdded          []string `json:"tools_added,omitempty"`   // names, sorted

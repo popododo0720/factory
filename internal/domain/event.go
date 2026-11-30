@@ -138,15 +138,15 @@ type adapterLine struct {
 }
 
 // toolNames is the set of names of the tools that are objects with a
-// string "name"; other items name no tool.
+// string "name", spelled exactly so: an item is free-form, and a struct
+// decoder would also take "Name" or "NAME" for it. Other items name no tool.
 func toolNames(tools []json.RawMessage) map[string]bool {
 	m := map[string]bool{}
 	for _, raw := range tools {
-		var t struct {
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(raw, &t) == nil && t.Name != "" {
-			m[t.Name] = true
+		var obj map[string]json.RawMessage
+		var name string
+		if json.Unmarshal(raw, &obj) == nil && json.Unmarshal(obj["name"], &name) == nil && name != "" {
+			m[name] = true
 		}
 	}
 	return m

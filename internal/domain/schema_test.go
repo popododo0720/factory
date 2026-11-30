@@ -83,6 +83,21 @@ func TestAdapterLineTakesWhatTheSchemaAllows(t *testing.T) {
 	}
 }
 
+// Review #59 r2: a tool's name is its "name" key spelled exactly; another
+// spelling in a free-form item ("Name", "NAME") names nothing and changes
+// nothing.
+func TestToolNamesReadTheExactKey(t *testing.T) {
+	a := json.RawMessage(`{"type":"context","turn_id":"t","model":"m","system_prompt":"p","tools":[{"name":"echo"},{"NAME":"x"}]}`)
+	for _, b := range []string{
+		`{"type":"context","turn_id":"t","model":"m","system_prompt":"p","tools":[{"name":"echo","Name":123},{"NAME":"y"}]}`,
+		`{"type":"context","turn_id":"t","model":"m","system_prompt":"p","tools":[{"name":"echo","Name":"Echo text"}]}`,
+	} {
+		if c := DiffContext(a, json.RawMessage(b)); c != nil {
+			t.Errorf("%s: %+v", b, c)
+		}
+	}
+}
+
 // Review #59 r1: tools whose items are not objects do not hide a change of
 // the prompt or the model.
 func TestDiffContextWithToolsOfAnyShape(t *testing.T) {
