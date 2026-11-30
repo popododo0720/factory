@@ -59,6 +59,9 @@ func errorValid(t *testing.T, schema, body map[string]any) bool {
 		return true
 	}
 	openapidoc.Only(t, "Error", schema, "type", "required", "properties", "allOf", "description")
+	if schema["type"] != "object" { // every keyword it allows, it applies (review #72 r2): a body is an object
+		t.Fatalf("Error has type %v; this test judges objects", schema["type"])
+	}
 	if !has(openapidoc.Strings(t, schema["required"])) {
 		return false
 	}

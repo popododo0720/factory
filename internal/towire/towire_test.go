@@ -90,6 +90,9 @@ func TestTurnAndInput(t *testing.T) {
 func TestOpenAPITurnStateIsWhatIsWritten(t *testing.T) {
 	schema := openapidoc.Schema(t, openapidoc.Load(t), "TurnState")
 	openapidoc.Only(t, "TurnState", schema, "type", "required", "description", "properties", "allOf")
+	if schema["type"] != "object" || !slices.Equal(openapidoc.Strings(t, schema["required"]), []string{"type"}) {
+		t.Fatalf("TurnState: type %v, required %v; this test judges objects that require type", schema["type"], schema["required"])
+	}
 	rules := map[string][2][]string{} // type -> required, forbidden
 	all, _ := schema["allOf"].([]any)
 	for _, item := range all {

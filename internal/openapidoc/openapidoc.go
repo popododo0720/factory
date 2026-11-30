@@ -47,8 +47,10 @@ func Load(t testing.TB) map[string]any {
 	return doc
 }
 
-// parse reads exactly one YAML document, then the end of the input. Every
-// mapping key, at any depth, is a string with a value: in a flow mapping an
+// parse reads exactly one YAML document, then the end of the input, of what
+// JSON can say: no anchor or alias (an alias may stand for null, or for
+// anything, where the node shows none; review #72 r2), and every mapping
+// key, at any depth, a string with a value. In a flow mapping an
 // unquoted comma ends the value, so `{ description: English, for logs. }`
 // is a description "English" and a key "for logs." with none (review #68,
 // rationale 4-9). Tools that read the document read it that way.
@@ -73,6 +75,9 @@ func parse(b []byte) (map[string]any, error) {
 }
 
 func keys(n *yaml.Node, path string) error {
+	if n.Kind == yaml.AliasNode || n.Anchor != "" {
+		return fmt.Errorf("line %d: %s: an anchor or alias (&, *), which JSON has none of: write the value out", n.Line, path)
+	}
 	if n.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			k, v := n.Content[i], n.Content[i+1]
