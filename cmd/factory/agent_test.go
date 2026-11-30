@@ -446,6 +446,28 @@ func TestAnIDReachesOnlyItsAgent(t *testing.T) {
 		t.Errorf("%d writes for an id the server did not know", n)
 	}
 
+	// Review #63 split r3: a list with an id, or a parent, that is no id is
+	// not the API's answer: 4, nothing written.
+	for _, l := range []string{
+		agentJSON("lead2", "x", "m1", ""),
+		strings.Replace(agentJSON("ag_9", "x", "m1", ""), `"id":"ag_9",`, `"id":"ag_9","parent":"lead",`, 1),
+	} {
+		bad, badWrites := script(t, map[string]answer{
+			"GET /api/v1/agents":         {200, `{"agents":[` + l + `]}`},
+			"PATCH /api/v1/agents/lead2": {200, agentJSON("lead2", "x", "m2", "")},
+			"PATCH /api/v1/agents/ag_9":  {200, agentJSON("ag_9", "x", "m2", "")},
+		})
+		q := connected(t, bad)
+		for _, args := range [][]string{{"agent", "ls"}, {"agent", "set", "x", "--model", "m2"}} {
+			if code, _, errs := cli(t, q, args...); code != exitNoAnswer || !strings.Contains(errs, "not the API's answer") {
+				t.Errorf("%v on %s: exit %d, %q; want 4", args, l, code, errs)
+			}
+		}
+		if n := badWrites.Load(); n != 0 {
+			t.Errorf("%d writes after a list with an id that is no id", n)
+		}
+	}
+
 	deleted := strings.TrimSuffix(agentJSON("ag_1", "lead", "m1", ""), "}") + `,"deleted_at":"2026-11-30T00:00:01Z"}`
 	noList, _ := script(t, map[string]answer{
 		"GET /api/v1/agents":        {503, `{"error":{"code":"unavailable","message":"down"}}`},
@@ -577,6 +599,9 @@ func TestCreateChecksWhatTheServerFillsIn(t *testing.T) {
 		{"child as its parent", child(none, nono), []string{"kid", "--parent", "ag_p"}, exitOK},
 		{"child with other grants", child(`"grants":{"secret_refs":["s"]}`, nono), []string{"kid", "--parent", "ag_p"}, exitNoAnswer},
 		{"child with other spawn", child(none, `"spawn":{"disposable":"yes","standing":"no"}`), []string{"kid", "--parent", "ag_p"}, exitNoAnswer},
+		// Review #63 split r3: an id that is no id would be taken for a name.
+		{"root with an id that is no id", strings.Replace(root(none, nono), `"id":"ag_r"`, `"id":"other-name"`, 1), []string{"solo", "--harness", "pi", "--model", "m1"}, exitNoAnswer},
+		{"root with the prefix alone", strings.Replace(root(none, nono), `"id":"ag_r"`, `"id":"ag_"`, 1), []string{"solo", "--harness", "pi", "--model", "m1"}, exitNoAnswer},
 	} {
 		srv, _ := script(t, map[string]answer{
 			"GET /api/v1/agents/ag_p": {200, parent},

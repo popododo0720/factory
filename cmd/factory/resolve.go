@@ -21,7 +21,7 @@ import (
 // Anything else is a name: the one live agent with it. No match, or a name
 // several agents have, is an error; several lists the ids to use instead.
 func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error) {
-	if strings.HasPrefix(ref, api.AgentIDPrefix) {
+	if isID(ref) {
 		var a api.Agent
 		err := cl.call(ctx, "GET", "/api/v1/agents/"+url.PathEscape(ref), nil, http.StatusOK, &a,
 			func() bool { return validAgent(a) && a.ID == ref })
@@ -72,9 +72,17 @@ func listAgents(ctx context.Context, cl *client) (api.AgentList, error) {
 	return l, err
 }
 
+// validAgent: whole, and its ids are ids (api.AgentIDPrefix): an id that
+// is not would be read as a name when the user types it back (review #63
+// split r3).
 func validAgent(a api.Agent) bool {
-	return a.ID != "" && a.Name != "" && a.Harness != "" && a.Model != "" && a.Lifetime.Type != "" && !a.CreatedAt.IsZero() &&
-		(a.Parent == nil || *a.Parent != "") && (a.DeletedAt == nil || !a.DeletedAt.IsZero())
+	return isID(a.ID) && a.Name != "" && a.Harness != "" && a.Model != "" && a.Lifetime.Type != "" && !a.CreatedAt.IsZero() &&
+		(a.Parent == nil || isID(*a.Parent)) && (a.DeletedAt == nil || !a.DeletedAt.IsZero())
+}
+
+// isID: what resolveAgent takes for an id and only an id.
+func isID(s string) bool {
+	return strings.HasPrefix(s, api.AgentIDPrefix) && len(s) > len(api.AgentIDPrefix)
 }
 
 // validAgentList: every agent whole and live (the list has no deleted ones).
