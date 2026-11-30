@@ -40,11 +40,12 @@ func instructions(v string) (string, error) {
 
 // texts is errUsage unless every value (an argument, a file's text) is
 // UTF-8: JSON would send another text in its place (U+FFFD for each bad
-// byte).
-func texts(vs ...string) error {
-	for _, v := range vs {
-		if !utf8.ValidString(v) {
-			return fmt.Errorf("%w: %q is not UTF-8 text", errUsage, v)
+// byte). It takes pairs, what the value is and the value, and names only
+// the first: a value may be a whole file.
+func texts(pairs ...string) error {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if !utf8.ValidString(pairs[i+1]) {
+			return fmt.Errorf("%w: %s is not UTF-8 text", errUsage, pairs[i])
 		}
 	}
 	return nil
@@ -110,7 +111,12 @@ func agentCreate(ctx context.Context, e env, cl *client, args []string) error {
 	if set["parent"] && *parent == "" {
 		return fmt.Errorf("%w: an empty --parent", errUsage)
 	}
-	if err := texts(append([]string{req.Name, req.Harness, req.Model, req.Instructions, *loginGroup, *spawnDisposable, *spawnStanding}, secrets...)...); err != nil {
+	what := []string{"the name", req.Name, "--harness", req.Harness, "--model", req.Model, "--instructions", req.Instructions,
+		"--login-group", *loginGroup, "--spawn-disposable", *spawnDisposable, "--spawn-standing", *spawnStanding}
+	for _, s := range secrets {
+		what = append(what, "--secret", s)
+	}
+	if err := texts(what...); err != nil {
 		return err
 	}
 	if set["parent"] {
@@ -229,13 +235,12 @@ func agentSet(ctx context.Context, e env, cl *client, args []string) error {
 	case pos[0] == "":
 		return fmt.Errorf("%w: an empty agent", errUsage)
 	}
-	if err := texts(*model); err != nil {
-		return err
-	}
+	what := []string{"--model", *model}
 	if p.Instructions != nil {
-		if err := texts(*p.Instructions); err != nil {
-			return err
-		}
+		what = append(what, "--instructions", *p.Instructions)
+	}
+	if err := texts(what...); err != nil {
+		return err
 	}
 	target, err := resolveAgent(ctx, cl, pos[0])
 	if err != nil {

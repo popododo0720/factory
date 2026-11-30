@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -208,7 +209,9 @@ type answer struct {
 // not_found) and counts the requests that are not GET.
 func script(t *testing.T, routes map[string]answer) (string, *atomic.Int32) {
 	var writes atomic.Int32
-	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux() // it cleans a path as a proxy may: /x/.. is a redirect
+	hs := httptest.NewServer(mux)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			writes.Add(1)
 		}
@@ -219,7 +222,7 @@ func script(t *testing.T, routes map[string]answer) (string, *atomic.Int32) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(a.status)
 		io.WriteString(w, a.body)
-	}))
+	})
 	t.Cleanup(hs.Close)
 	return hs.URL, &writes
 }
@@ -349,5 +352,78 @@ func TestAgentRefs(t *testing.T) {
 	}
 	if n := farWrites.Load(); n != 0 {
 		t.Errorf("%d writes for text that is not UTF-8", n)
+	}
+	// Review #63 r2: the error names the flag, not the file's text.
+	os.WriteFile(f, []byte("SECRET-MARK \xff"), 0o600)
+	if _, _, errs := cli(t, q, "agent", "set", "ag_1", "--instructions", "@"+f); strings.Contains(errs, "SECRET-MARK") || !strings.Contains(errs, "--instructions is not UTF-8") {
+		t.Errorf("stderr %q", errs)
+	}
+}
+
+// Review #63 r2: a 404 for an id, then a list that has that id live (it
+// came between): the id still comes before an agent with that name.
+func TestAStaleNotFoundStillPutsTheIDFirst(t *testing.T) {
+	srv, _ := script(t, map[string]answer{
+		"GET /api/v1/agents":        {200, `{"agents":[` + agentJSON("ag_1", "lead", "m1", "") + `,` + agentJSON("ag_2", "ag_1", "m1", "") + `]}`},
+		"PATCH /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m2", "")},
+	})
+	if code, out, errs := cli(t, connected(t, srv), "agent", "set", "ag_1", "--model", "m2"); code != exitOK || !strings.HasPrefix(out, "ag_1 lead\n") {
+		t.Errorf("exit %d, %q %q", code, out, errs)
+	}
+}
+
+// Review #63 r2: "." and ".." are names an agent may have, and no id: they
+// are looked for in the list, not in a path a proxy (here ServeMux) cleans.
+func TestDotNames(t *testing.T) {
+	for _, name := range []string{".", ".."} {
+		srv, _ := script(t, map[string]answer{
+			"GET /api/v1/agents":        {200, `{"agents":[` + agentJSON("ag_d", name, "m1", "") + `]}`},
+			"PATCH /api/v1/agents/ag_d": {200, agentJSON("ag_d", name, "m2", "")},
+		})
+		if code, _, errs := cli(t, connected(t, srv), "agent", "set", name, "--model", "m2"); code != exitOK {
+			t.Errorf("%q: exit %d, %q", name, code, errs)
+		}
+	}
+}
+
+// Review #63 r2 (and #61 r2 before it): an answer without a field the API
+// always sends, or with it null, is not the API's answer, whatever the
+// field (repeat:encode: client.call checks every answer with whole). An
+// empty value that is there is taken.
+func TestAnswersNeedEveryField(t *testing.T) {
+	var full map[string]json.RawMessage
+	json.Unmarshal([]byte(agentJSON("ag_1", "lead", "m1", "")), &full)
+	at := reflect.TypeFor[wire.Agent]()
+	for i := range at.NumField() {
+		name, opts, _ := strings.Cut(at.Field(i).Tag.Get("json"), ",")
+		if strings.Contains(opts, "omitempty") {
+			continue
+		}
+		for _, v := range []string{"", "null"} {
+			cut := map[string]json.RawMessage{}
+			for k, x := range full {
+				cut[k] = x
+			}
+			if v == "" {
+				delete(cut, name)
+			} else {
+				cut[name] = json.RawMessage(v)
+			}
+			b, _ := json.Marshal(cut)
+			srv, _ := script(t, map[string]answer{
+				"GET /api/v1/agents/ag_1":   {200, agentJSON("ag_1", "lead", "m1", "be brief")},
+				"PATCH /api/v1/agents/ag_1": {200, string(b)},
+			})
+			if code, _, errs := cli(t, connected(t, srv), "agent", "set", "ag_1", "--instructions", ""); code != exitNoAnswer {
+				t.Errorf("%s %q: exit %d, %q; want 4", name, v, code, errs)
+			}
+		}
+	}
+	srv, _ := script(t, map[string]answer{
+		"GET /api/v1/agents/ag_1":   {200, agentJSON("ag_1", "lead", "m1", "be brief")},
+		"PATCH /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m1", "")},
+	})
+	if code, out, errs := cli(t, connected(t, srv), "agent", "set", "ag_1", "--instructions", ""); code != exitOK || !strings.Contains(out, "instructions 0 chars\n") {
+		t.Errorf("empty instructions stored: exit %d, %q %q", code, out, errs)
 	}
 }

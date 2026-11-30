@@ -21,8 +21,11 @@ import (
 // another id than ref is not the API's.
 func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error) {
 	var byID api.Agent
-	err := cl.call(ctx, "GET", "/api/v1/agents/"+url.PathEscape(ref), nil, http.StatusOK, &byID,
-		func() bool { return validAgent(byID) && byID.ID == ref })
+	err := refusal(api.ErrNotFound, "no such agent")
+	if ref != "." && ref != ".." { // no id; a path would lose them (a proxy cleans it)
+		err = cl.call(ctx, "GET", "/api/v1/agents/"+url.PathEscape(ref), nil, http.StatusOK, &byID,
+			func() bool { return validAgent(byID) && byID.ID == ref })
+	}
 	var ae *apiError
 	switch {
 	case err == nil && byID.DeletedAt == nil:
@@ -36,6 +39,9 @@ func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error
 	}
 	var named []api.Agent
 	for _, a := range l.Agents {
+		if a.ID == ref { // the list is newer than a 404 before it: an id still comes first
+			return a, nil
+		}
 		if a.Name == ref {
 			named = append(named, a)
 		}
@@ -79,4 +85,9 @@ func validAgentList(l api.AgentList) bool {
 		}
 	}
 	return true
+}
+
+// refusal is the not_found a lookup that asked nothing ends with.
+func refusal(code api.ErrorCode, msg string) error {
+	return &apiError{Status: http.StatusNotFound, Body: api.Error{Code: code, Message: msg}}
 }
