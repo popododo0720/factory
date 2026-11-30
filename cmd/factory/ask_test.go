@@ -18,9 +18,8 @@ import (
 
 var t0 = time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
 
-// rec is one record of turn tu_1 of ag_1, ms after t0, as the stream sends
-// its data.
-// turnRec is a record of turn tu_1 of ag_1, ms after t0.
+// turnRec is one record of turn tu_1 of ag_1, ms after t0, as the stream
+// sends its data.
 func turnRec(id int64, ms int, source, typ, payload string) string {
 	extra := ""
 	if source == "adapter" {
