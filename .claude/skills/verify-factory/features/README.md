@@ -10,12 +10,13 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 |---|---|---|
 | `internal/api/devices.go`, 페어링 (`cmd/factoryd` 의 `pair`) | E9, E7, E8 | `pair-code`, `pair-once`, `device-revoke`, `pod-token` |
 | `internal/api/turns.go` 보내기·key | E1, E2, E4 | `turns-send`, `turns-key`, `turns-session` |
-| `internal/api/turns.go` 중단 (`Service.Abort`) | E10, E11 | `abort-running`, `abort-queued` |
+| `internal/api/turns.go` 중단 (`Service.Abort`) | E10, E11 | `abort-running`, `abort-queued`, `abort-never-received`, `abort-twice`, `abort-human-only` |
 | `internal/api/streams.go` 턴 스트림·Follow·Last-Event-ID | E1, E3, E5, E7 | `turns-stream`, `turns-resume`, `follow-turn`, `follow-resume`, `device-revoke` |
 | `internal/api/http.go` 라우트·인증 (`domain/authz.go`) | E8, E7 + 해당 기능 | `pod-token`, `device-revoke` |
 | `internal/gateway/gateway.go` 러너 연결·hello·저장·교체·`CheckLine` | E1, E6, E12, E13, E14 | `turns-stream`, `server-restart`, `runner-restart`, `adapter-bad-line`, `runner-other-spool` |
 | `internal/gateway/blobs.go`, `internal/blobfile` | 없음 (e2e 는 blob 을 안 봄) | `turns-blob` |
-| `internal/control/control.go` 루프 (Tell run/stop, 기한) | E2, E10, E11, E12 | `turns-session`, `abort-running`, `abort-queued`, `runner-restart` |
+| `internal/control/control.go` 루프 (Tell run/stop) | E2, E10, E11, E12 | `turns-session`, `abort-running`, `abort-queued`, `abort-never-received`, `runner-restart` |
+| `internal/control/control.go` 기한 (중단 기한, 연결 잃은 run) | 없음: `TestAbortGrace`, `TestAbortGraceLosesToTurnEnd`, `TestLostRunEnds` (`go test ./internal/control`) | 없음 (기다림이 김) |
 | `internal/runner/*` (spool, link, 어댑터 프로세스, blob 올리기) | E6, E11, E12, E13, E14 | `server-restart`, `runner-restart`, `runner-other-spool`, `adapter-bad-line`, `turns-blob` |
 | `internal/store/*` | E1–E14 전부 (저장 없이 되는 시나리오 없음) | 바뀐 테이블을 쓰는 feature |
 | `cmd/factoryd` serve (`fd:N`, 종료, `--config`, `--blob-dir`) | E6 (재시작·SIGTERM) + 전부 (띄우기) | `server-restart`, `server-sigterm` |

@@ -4,7 +4,11 @@
 # evidence stays. Exit 0 only if every check held.
 #
 #   .claude/skills/verify-factory/selftest            all features
-#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort restarts adapter)
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort restarts adapter guards)
+#
+# guards checks fv itself (the run directory, process records, secrets in
+# the transcript, concurrent calls, failed streams); the others check the
+# map.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,10 +25,15 @@ eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-eval "$("$fv" up)" || exit 1
-trap '"$fv" down' EXIT
-want=${*:-pairing ask follow abort restarts adapter}
+all="pairing ask follow abort adapter guards restarts"
+want=${*:-$all}
+for w in $want; do
+	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
+done
 on() { [[ " $want " == *" $1 "* ]]; }
+
+eval "$("$fv" up)" || exit 1
+trap 'rc=$?; "$fv" down || rc=1; exit $rc' EXIT
 
 if on pairing; then
 	echo "== pairing-devices"
@@ -142,6 +151,67 @@ if on abort; then
 	"$fv" runner "$ag2" >/dev/null
 	sleep 2
 	check abort-queued-no-adapter lacks "$("$fv" stream "$t3")" ' adapter '
+	ag3=$("$fv" spawn deaf)
+	"$fv" runner "$ag3" >/dev/null
+	"$fv" wait "$("$fv" ask "$ag3" warm 2>/dev/null | jq -r .id)" >/dev/null
+	"$fv" runner-pause "$ag3"
+	t4=$("$fv" ask "$ag3" "never received" 2>/dev/null | jq -r .id)
+	sleep 1.5
+	check abort-paused-running eq "$("$fv" turn "$t4" 2>/dev/null | jq -r .state.type)" running
+	check abort-paused-answer eq "$("$fv" abort "$t4" 2>/dev/null | jq -r .state.type)" running
+	"$fv" runner-kill "$ag3"
+	"$fv" runner-again "$ag3" >/dev/null
+	check abort-paused-aborted has "$("$fv" wait "$t4")" '"outcome":"aborted"'
+	recs=$("$fv" stream "$t4")
+	check abort-paused-one-end eq "$(grep -c ' turn_end ' <<<"$recs")" 1
+	check abort-paused-only-runner-end eq "$(grep ' adapter ' <<<"$recs" | awk '{print $2}' | tr '\n' ' ')" "turn_end "
+fi
+
+if on guards; then
+	echo "== guards (fv itself)"
+	d=$(mktemp -d)
+	mkdir "$d/data" && echo keep >"$d/data/mine"
+	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
+	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
+	rm -rf "$d"
+	"$fv" follow g turn_state
+	"$fv" follow g turn_state
+	check guard-follow-reuse-one-curl eq "$(ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-g" | grep -v grep | grep -c '^curl')" 1
+	"$fv" follow-stop g
+	check guard-follow-stop-none-left eq "$(ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-g" | grep -v grep | grep -c .)" 0
+	code=$("$fv" code)
+	"$fv" --as none call POST /api/v1/pair "$(jq -n --arg c "$code" '{code: $c, name: "pretty"}')" >/dev/null 2>&1
+	check guard-pairing-code-not-written bash -c '! grep -qF "'"$code"'" "'"$FV_DIR"'/evidence/transcript.md"'
+	check guard-no-token-in-evidence bash -c '! grep -rhoE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
+	bad=0
+	for _ in $(seq 20); do
+		("$fv" call GET /api/v1/devices 2>/dev/null | jq -e .devices >/dev/null || echo bad) &
+		("$fv" call GET /api/v1/agents 2>/dev/null | jq -e .agents >/dev/null || echo bad) &
+	done >"$FV_DIR/.guard" 2>&1
+	wait
+	check guard-concurrent-calls eq "$(grep -c bad "$FV_DIR/.guard")" 0
+	rm -f "$FV_DIR/.guard"
+	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
+	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
+	n=$(wc -l <"$FV_DIR/evidence/transcript.md")
+	"$fv" doctor >/dev/null
+	check guard-doctor-writes-nothing eq "$(wc -l <"$FV_DIR/evidence/transcript.md")" "$n"
+	check guard-unknown-feature eq "$("$here/selftest" nosuch >/dev/null 2>&1; echo $?)" 2
+	# The python3 way of making sessions (no setsid, as on macOS): a run
+	# of its own, up to down, nothing left.
+	if command -v python3 >/dev/null; then
+		out=$(FV_NO_SETSID=1 "$fv" up 2>/dev/null) && (
+			eval "$out"
+			ag=$("$fv" spawn nosetsid)
+			"$fv" runner "$ag" >/dev/null
+			"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null
+			"$fv" follow n turn_state
+			FV_NO_SETSID=1 "$fv" down 2>/dev/null
+			echo "left $(ps -eo args | grep -F "$FV_DIR/" | grep -v grep | grep -c .)"
+		) >"$FV_DIR/.nosetsid" 2>&1
+		check guard-no-setsid-down-leaves-nothing has "$(cat "$FV_DIR/.nosetsid")" 'left 0'
+		rm -f "$FV_DIR/.nosetsid"
+	fi
 fi
 
 if on adapter; then
