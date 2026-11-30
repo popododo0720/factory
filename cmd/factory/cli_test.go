@@ -646,6 +646,9 @@ func TestCheckServerURL(t *testing.T) {
 		if (err == nil) != (want != "") || got != want {
 			t.Errorf("%q: %q, %v; want %q", raw, got, err, want)
 		}
+		if err == nil {
+			readsBack(t, got)
+		}
 		if err != nil && strings.Contains(err.Error(), "pw") {
 			t.Errorf("%q: the error repeats the URL", raw)
 		}
@@ -660,8 +663,24 @@ func TestCheckServerURL(t *testing.T) {
 		if err != nil || got != strings.TrimSuffix(raw, "/") {
 			t.Errorf("%q: %q, %v", raw, got, err)
 		}
-		if again, err := checkServerURL(got, true); err != nil || again != got {
-			t.Errorf("%q again: %q, %v", got, again, err)
+		readsBack(t, got)
+	}
+}
+
+// readsBack: server, as connect saves it (checkServerURL's), is read back
+// as it is from the file and from FACTORY_SERVER_URL: the one address
+// rule gives the same on every path (review #75 r4).
+func readsBack(t *testing.T, server string) {
+	t.Helper()
+	p := testEnv(t)
+	if err := saveConn(p.env, conn{Server: server, Token: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	q := testEnv(t)
+	q.vars["FACTORY_SERVER_URL"], q.vars["FACTORY_TOKEN"] = server, "t"
+	for _, r := range []*testProc{p, q} {
+		if c, err := loadConn(r.env); err != nil || c.Server != server {
+			t.Errorf("%q read back: %q, %v", server, c.Server, err)
 		}
 	}
 }
