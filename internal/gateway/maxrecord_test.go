@@ -1,0 +1,165 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/proto/adapter"
+	wire "github.com/popododo0720/factory/proto/api"
+)
+
+// grows is the most bytes of JSON the server writes, stored and then sent,
+// for one byte of an adapter line: U+2028 (three bytes) is written as
+// \u2028 (six), which encoding/json does even without escaping for HTML.
+const grows = 2
+
+// sendRaw sends one record of the runner with ev as it is: json.Marshal
+// would escape U+2028 already here, and the line would not fit the read
+// limit.
+func (r *runner) sendRaw(seq int64, ev string) {
+	r.t.Helper()
+	m := fmt.Sprintf(`{"pod_run":%q,"seq":%d,"at":"2026-11-25T08:00:00Z","event":%s}`, pod.Run, seq, ev)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := r.c.Write(ctx, websocket.MessageText, []byte(m)); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// recordsOf reads GET /api/v1/records?types=typ, every page, through a
+// real API on f's store, and gives each record as the JSON it was sent as.
+func recordsOf(t *testing.T, f *fixture, typ string) []json.RawMessage {
+	t.Helper()
+	svc := api.New(f.st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}}, nil, nil)
+	hs := httptest.NewServer(api.NewHandler(svc, ""))
+	t.Cleanup(hs.Close)
+	pr, err := svc.NewLocalPairing(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paired wire.Paired
+	do(t, "POST", hs.URL+"/api/v1/pair", `{"code":"`+pr.Code+`","name":"laptop"}`, "", http.StatusCreated, &paired)
+	var recs []json.RawMessage
+	for after := int64(0); ; {
+		var page struct {
+			Records []json.RawMessage
+			Next    int64
+			End     bool
+		}
+		do(t, "GET", fmt.Sprintf("%s/api/v1/records?types=%s&after=%d", hs.URL, typ, after), "", paired.Token, http.StatusOK, &page)
+		recs = append(recs, page.Records...)
+		if page.End {
+			return recs
+		}
+		after = page.Next
+	}
+}
+
+// Rationale 4-6: the server writes no record as JSON larger than
+// api.MaxRecordBytes. The largest is an adapter line of adapter.MaxLineBytes
+// all U+2028, through the real gateway, store and GET /records: at most
+// grows bytes for each of the line's, and grows times MaxLineBytes, with
+// the record's other fields, is within MaxRecordBytes. Raising
+// MaxLineBytes, or writing JSON larger, breaks this.
+func TestTheLargestRecordFitsMaxRecordBytes(t *testing.T) {
+	const fields = 1 << 10 // id, agent, turn, source, pod_run, seq, at, type
+	if grows*adapter.MaxLineBytes+fields > wire.MaxRecordBytes {
+		t.Fatalf("a line of %d bytes may take %d, over MaxRecordBytes %d", adapter.MaxLineBytes, grows*adapter.MaxLineBytes+fields, wire.MaxRecordBytes)
+	}
+	f := newFixture(t)
+	r := f.connect(t)
+	// U+2028 grows the most; "<" grew six times while the server escaped for
+	// HTML.
+	for i, c := range []string{"\u2028", "<"} {
+		head := fmt.Sprintf(`{"type":"tool_end","turn_id":"tu_1","call_id":"c%d","result":"`, i)
+		ev := head + strings.Repeat(c, (adapter.MaxLineBytes-len(head)-2)/len(c)) + `"}`
+		r.sendRaw(int64(i+1), ev)
+		if r.ack() != int64(i+1) {
+			t.Fatal("not acked")
+		}
+		recs := recordsOf(t, f, "tool_end")
+		if len(recs) != i+1 {
+			t.Fatalf("%d tool_end", len(recs))
+		}
+		if n := len(recs[i]); n > grows*len(ev)+fields || n > wire.MaxRecordBytes {
+			t.Errorf("%q: a record of %d bytes from a line of %d", c, n, len(ev))
+		} else {
+			t.Logf("%q: %d bytes from a line of %d: %.4f a byte", c, n, len(ev), float64(n)/float64(len(ev)))
+		}
+	}
+}
+
+// Rationale 4-6 (b): a context_change between the two snapshots that grow
+// the most, names of control characters (one byte of a name is six of
+// JSON) all different on each side, through the real gateway, store and
+// GET /records, is at most 300 KiB: it lists names up to a size and counts
+// the rest, so it is never a page alone and never near MaxRecordBytes.
+func TestTheLargestContextChange(t *testing.T) {
+	var names []string
+	for i := 1; i < 0x20; i++ {
+		names = append(names, string(rune(i)))
+		for j := 1; j < 0x20; j++ {
+			names = append(names, string([]rune{rune(i), rune(j)}))
+			for k := 1; k < 0x20; k++ {
+				names = append(names, string([]rune{rune(i), rune(j), rune(k)}))
+			}
+		}
+	}
+	line := func(model, prefix string) string {
+		tools := make([]map[string]string, len(names))
+		for i, n := range names {
+			tools[i] = map[string]string{"name": prefix + n}
+		}
+		b, _ := json.Marshal(map[string]any{"type": "context", "turn_id": "tu_1", "model": model, "system_prompt": prefix, "tools": tools})
+		return string(b)
+	}
+	f := newFixture(t)
+	r := f.connect(t)
+	r.sendRaw(1, line(strings.Repeat("\x01", 256), ""))
+	r.sendRaw(2, line(strings.Repeat("\x02", 256), "\x7f"))
+	if r.ack() != 1 || r.ack() != 2 {
+		t.Fatal("not acked")
+	}
+	recs := recordsOf(t, f, wire.RecordContextChange)
+	if len(recs) != 1 {
+		t.Fatalf("%d context_change", len(recs))
+	}
+	var c struct{ Payload wire.ContextChangePayload }
+	if err := json.Unmarshal(recs[0], &c); err != nil || c.Payload.ToolsAddedOmitted == 0 || c.Payload.ToolsRemovedOmitted == 0 || c.Payload.ModelTo == "" {
+		t.Fatalf("%v: %+v", err, c.Payload.ToolsAddedOmitted)
+	}
+	if n := len(recs[0]); n > 300<<10 {
+		t.Errorf("a context_change of %d bytes", n)
+	} else {
+		t.Logf("a context_change of %d bytes: %d and %d names listed, %d and %d counted", n,
+			len(c.Payload.ToolsAdded), len(c.Payload.ToolsRemoved), c.Payload.ToolsAddedOmitted, c.Payload.ToolsRemovedOmitted)
+	}
+}
+
+func do(t *testing.T, method, url, body, token string, want int, out any) {
+	t.Helper()
+	req, _ := http.NewRequest(method, url, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		t.Fatalf("%s %s: %s", method, url, resp.Status)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		t.Fatal(err)
+	}
+}

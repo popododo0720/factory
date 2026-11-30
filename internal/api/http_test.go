@@ -58,6 +58,11 @@ func read(t *testing.T, resp *http.Response, status int, v any) {
 	if resp.StatusCode != status {
 		t.Fatalf("%s %s: status %d, want %d: %s", resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, status, b)
 	}
+	// Rationale 4-6: the JSON is not escaped for HTML, so no browser may
+	// read an answer as HTML.
+	if resp.Header.Get("Content-Type") == "application/json" && resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("%s %s: JSON without X-Content-Type-Options: nosniff", resp.Request.Method, resp.Request.URL.Path)
+	}
 	if v != nil {
 		if err := json.Unmarshal(b, v); err != nil {
 			t.Fatalf("%s: %v", b, err)

@@ -145,6 +145,68 @@ func TestDiffContext(t *testing.T) {
 	}
 }
 
+// Rationale 4-6: a context_change is a line, so it lists names up to a
+// size and counts the rest, per list; a model name over maxModelName is left
+// out, never cut; and whether anything changed is asked of the whole
+// difference, so a change of one long name still gives a record.
+func TestDiffContextLeavesOutWhatIsTooLong(t *testing.T) {
+	snap := func(model string, names ...string) json.RawMessage {
+		tools := make([]map[string]string, len(names))
+		for i, n := range names {
+			tools[i] = map[string]string{"name": n}
+		}
+		b, _ := json.Marshal(map[string]any{"system_prompt": "p", "model": model, "tools": tools})
+		return b
+	}
+	giant := "!" + strings.Repeat("x", maxListedNames)
+	fits := strings.Repeat("f", maxListedNames-len("bash")-len("edit"))
+	for _, c := range []struct {
+		name       string
+		prev, next json.RawMessage
+		want       *ContextChange
+	}{
+		{"a giant name does not push out the ones after it", snap("m", "bash"), snap("m", "bash", giant, "edit", "web"),
+			&ContextChange{ToolsAdded: []string{"edit", "web"}, ToolsAddedOmitted: 1}},
+		{"only a giant name: a record that counts it", snap("m", "bash"), snap("m", "bash", giant),
+			&ContextChange{ToolsAddedOmitted: 1}},
+		{"exactly the limit is listed", snap("m"), snap("m", "bash", "edit", fits),
+			&ContextChange{ToolsAdded: []string{"bash", "edit", fits}}},
+		{"one byte over: the last that does not fit is counted", snap("m"), snap("m", "bash", "edit", fits+"g"),
+			&ContextChange{ToolsAdded: []string{"bash", "edit"}, ToolsAddedOmitted: 1}},
+		{"each list has its own limit", snap("m", giant, "old"), snap("m", "new", giant+"2"),
+			&ContextChange{ToolsAdded: []string{"new"}, ToolsAddedOmitted: 1, ToolsRemoved: []string{"old"}, ToolsRemovedOmitted: 1}},
+		{"a model name at the limit", snap(strings.Repeat("a", maxModelName)), snap(strings.Repeat("b", maxModelName)),
+			&ContextChange{ModelFrom: strings.Repeat("a", maxModelName), ModelTo: strings.Repeat("b", maxModelName)}},
+		{"a model name over it, either side", snap("m1"), snap(strings.Repeat("b", maxModelName+1)),
+			&ContextChange{ModelOmitted: true}},
+		{"a long model that did not change", snap(strings.Repeat("a", 1<<20), "x"), snap(strings.Repeat("a", 1<<20), "x"), nil},
+	} {
+		if got := DiffContext(c.prev, c.next); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\n got %+v\nwant %+v", c.name, short(got), short(c.want))
+		}
+	}
+}
+
+// short is c with its long names cut, for a failure message.
+func short(c *ContextChange) any {
+	if c == nil {
+		return nil
+	}
+	cut := func(ns []string) (out []string) {
+		for _, n := range ns {
+			if len(n) > 20 {
+				n = n[:20] + "…"
+			}
+			out = append(out, n)
+		}
+		return out
+	}
+	d := *c
+	d.ToolsAdded, d.ToolsRemoved = cut(c.ToolsAdded), cut(c.ToolsRemoved)
+	d.ModelFrom, d.ModelTo = cut([]string{c.ModelFrom})[0], cut([]string{c.ModelTo})[0]
+	return d
+}
+
 // Review 4-5 #10 and §10 stage 2: durations come from Event.At, the runner's
 // stamp, not from when the server stored a record. The records here were
 // stored long after they happened (a server down for 5 minutes); the split

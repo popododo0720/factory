@@ -166,9 +166,37 @@ func ProjectTurn(turn TurnID, events []Event) []TurnItem {
 // ContextChange is the content of a context_change record.
 type ContextChange struct {
 	SystemPromptChanged bool
-	ToolsAdded          []string // sorted
-	ToolsRemoved        []string // sorted
-	ModelFrom, ModelTo  string   // both "" when the model is unchanged
+	ToolsAdded          []string // sorted; the names that fit (listed)
+	ToolsRemoved        []string // sorted; the names that fit (listed)
+	ModelFrom, ModelTo  string   // both "" when the model is unchanged, or ModelOmitted
+	// What the record leaves out. The two "context" records have all of it.
+	ToolsAddedOmitted   int  // added names not in ToolsAdded
+	ToolsRemovedOmitted int  // removed names not in ToolsRemoved
+	ModelOmitted        bool // the model changed and a name is over maxModelName
+}
+
+// A context_change is a line someone reads, made from two snapshots of up to
+// 16 MiB each, so it carries names up to a size and counts the rest. Bytes
+// of the names themselves, not of their JSON.
+const (
+	maxListedNames = 16 << 10 // per list, the sum of the names' lengths
+	maxModelName   = 256      // per name
+)
+
+// listed goes through sorted names once: a name is listed when it fits in
+// what is left of maxListedNames, else it is counted. Names are distinct, so
+// a list holds at most maxListedNames+1 of them.
+func listed(sorted []string) (list []string, omitted int) {
+	left := maxListedNames
+	for _, n := range sorted {
+		if len(n) > left {
+			omitted++
+			continue
+		}
+		left -= len(n)
+		list = append(list, n)
+	}
+	return list, omitted
 }
 
 // DiffContext compares two consecutive adapter "context" snapshots of a session
@@ -185,25 +213,34 @@ func DiffContext(prev, next json.RawMessage) *ContextChange {
 	if json.Unmarshal(prev, &a) != nil || json.Unmarshal(next, &b) != nil {
 		return nil
 	}
-	c := ContextChange{SystemPromptChanged: a.SystemPrompt != b.SystemPrompt}
-	if a.Model != b.Model {
-		c.ModelFrom, c.ModelTo = a.Model, b.Model
-	}
 	was, now := toolNames(a.Tools), toolNames(b.Tools)
+	var added, removed []string
 	for n := range now {
 		if !was[n] {
-			c.ToolsAdded = append(c.ToolsAdded, n)
+			added = append(added, n)
 		}
 	}
 	for n := range was {
 		if !now[n] {
-			c.ToolsRemoved = append(c.ToolsRemoved, n)
+			removed = append(removed, n)
 		}
 	}
-	sort.Strings(c.ToolsAdded)
-	sort.Strings(c.ToolsRemoved)
-	if !c.SystemPromptChanged && c.ModelTo == "" && c.ModelFrom == "" && c.ToolsAdded == nil && c.ToolsRemoved == nil {
+	// Whether anything changed is asked of the whole difference, before
+	// anything is left out.
+	if a.SystemPrompt == b.SystemPrompt && a.Model == b.Model && added == nil && removed == nil {
 		return nil
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	c := ContextChange{SystemPromptChanged: a.SystemPrompt != b.SystemPrompt}
+	c.ToolsAdded, c.ToolsAddedOmitted = listed(added)
+	c.ToolsRemoved, c.ToolsRemovedOmitted = listed(removed)
+	switch {
+	case a.Model == b.Model:
+	case len(a.Model) > maxModelName || len(b.Model) > maxModelName:
+		c.ModelOmitted = true
+	default:
+		c.ModelFrom, c.ModelTo = a.Model, b.Model
 	}
 	return &c
 }

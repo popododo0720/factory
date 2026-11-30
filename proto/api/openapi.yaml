@@ -712,7 +712,7 @@ components:
         id: { type: integer, minimum: 1 }
         agent: { type: string, description: Absent for a server-level record. }
         turn: { type: string, description: Absent for a record of no turn. }
-        source: { type: string, enum: [server, adapter, derived], description: 'derived: context_change, computed by the server from two adapter context records of one conversation (ContextChangePayload in api.go).' }
+        source: { type: string, enum: [server, adapter, derived], description: 'derived: context_change, computed by the server from two adapter context records of one conversation (ContextChangePayload in api.go: tool and model names up to a size the server chooses, the rest counted or marked omitted).' }
         pod_run: { type: string, description: With source adapter. }
         seq: { type: integer, minimum: 1, description: With source adapter. }
         at: { type: string, format: date-time }

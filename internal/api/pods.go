@@ -2,12 +2,12 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/store"
+	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -60,7 +60,7 @@ func (s *Service) newPodRun(ctx context.Context, agent domain.AgentID, image, re
 	}
 	token := podTokenPrefix + secret
 	run := domain.PodRunID("pr_" + id)
-	payload, err := json.Marshal(wire.PodStartedPayload{PodRun: string(run), Harness: string(a.Harness), Image: image})
+	payload, err := towire.JSON(wire.PodStartedPayload{PodRun: string(run), Harness: string(a.Harness), Image: image})
 	if err != nil {
 		return "", "", err
 	}
@@ -101,7 +101,7 @@ func (s *Service) PodOf(ctx context.Context, bearer string) (domain.AgentID, dom
 // loop's deadlines call it, and `factoryd pod-run` before it starts the
 // agent's next run.
 func (s *Service) EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error {
-	payload, err := json.Marshal(wire.PodStoppedPayload{PodRun: string(run), Reason: reason})
+	payload, err := towire.JSON(wire.PodStoppedPayload{PodRun: string(run), Reason: reason})
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -296,10 +295,10 @@ func afterFunc(ctx context.Context, f func()) (stop func()) {
 	}
 }
 
-// sseRecord is one record as an SSE event. json.Marshal writes no line
+// sseRecord is one record as an SSE event. towire.JSON writes no line
 // break (a RawMessage is compacted), so data is one line.
 func sseRecord(e domain.Event) string {
-	b, err := json.Marshal(towire.Record(e))
+	b, err := towire.JSON(towire.Record(e))
 	if err != nil { // a payload that is no JSON: the store refuses those
 		b = []byte(`{}`)
 	}
