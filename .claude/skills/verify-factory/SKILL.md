@@ -66,7 +66,7 @@ $fv doctor
 | 러너 죽이기 / 다시 | `$fv runner-kill $ag` / `$fv runner-again $ag [--spool DIR]` | `running` 또는 `exited N` |
 | 러너 멈춰 두기 / 풀기 | `$fv runner-pause $ag` / `$fv runner-resume $ag` | SIGSTOP / SIGCONT: 연결은 열린 채 아무것도 안 읽음 |
 | blob 확인 | `$fv blob $t` | 턴 기록이 가리키는 sha256 마다 서버가 가졌는지, 해시 맞는지 |
-| CLI 로 | `$fv code \| $fv cli laptop connect http://$FV_API`, `$fv cli laptop device ls` | `factory` 바이너리의 출력과 exit 코드. 연결 파일은 `$FV_DIR/cli/laptop.json`. 코드는 표준 입력으로만 |
+| CLI 로 | `$fv code \| $fv cli laptop connect http://$FV_API`, `$fv cli laptop device ls`, `$fv cli laptop agent ls` | `factory` 바이너리의 출력과 exit 코드. 연결 파일은 `$FV_DIR/cli/laptop.json`. 코드는 표준 입력으로만 |
 | 어댑터 규격 | `$fv adapter-test [-- FAKEADAPTER 플래그]` | `PASS …` 또는 `N violation(s)` |
 | 로그 | `$fv log` / `$fv log runner-$ag` | factoryd / 러너 로그 |
 

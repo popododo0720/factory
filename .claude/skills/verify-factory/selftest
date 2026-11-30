@@ -684,6 +684,38 @@ if on cli; then
 	check cli-plain-http-2 eq "$?" 2
 	"$fv" cli laptop device pair --code x >/dev/null 2>&1
 	check cli-code-on-command-line-refused eq "$?" 1
+	# agent create | ls | set (E3)
+	out=$(must "$fv" cli laptop agent create cli-lead --harness pi --model m1 --instructions 'be brief')
+	check cli-agent-create has "$(head -n 1 <<<"$out")" '^ag_[^ ]* cli-lead$'
+	must "$fv" cli laptop agent create cli-kid --parent cli-lead >/dev/null
+	must "$fv" cli laptop agent create cli-other --harness pi --model m1 >/dev/null
+	ls=$(must "$fv" cli laptop agent ls)
+	check cli-agent-ls-tree eq "$(awk 'NR == 1 { c = index($0, "NAME") } / cli-kid / { print substr($0, c, 9) }' <<<"$ls")" '  cli-kid'
+	check cli-agent-set has "$(must "$fv" cli laptop agent set cli-lead --model m2)" '^model m2$'
+	agentjs() { must "$fv" cli laptop agent ls --json | jq -r --arg n "$1" ".agents[] | select(.name == \$n) | $2"; }
+	check cli-agent-set-server eq "$(agentjs cli-lead .model)" m2
+	"$fv" cli laptop agent set cli-lead >/dev/null 2>&1
+	check cli-agent-set-no-flag-2 eq "$?" 2
+	printf 'be long\nand kind\n' >"$FV_DIR/tmp/instr.md"
+	must "$fv" cli laptop agent set cli-lead --instructions "@$FV_DIR/tmp/instr.md" >/dev/null
+	check cli-agent-set-file eq "$(agentjs cli-lead .instructions)" "$(cat "$FV_DIR/tmp/instr.md")"
+	must "$fv" cli laptop agent create cli-kid --parent cli-other >/dev/null
+	"$fv" cli laptop agent set cli-kid --model m3 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-agent-two-named-1 eq "$rc" 1
+	check cli-agent-two-named-ids eq "$(grep -o 'ag_[A-Za-z0-9_-]*' "$FV_DIR/tmp/cli.err" | sort | tr '\n' ' ')" "$(agentjs cli-kid .id | sort | tr '\n' ' ')"
+	"$fv" cli laptop agent set cli-nope --model m3 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-agent-unknown-1 eq "$rc" 1
+	check cli-agent-unknown-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	# An id the server does not know never reaches the agent that has it as
+	# its name (review #63 split r2).
+	must "$fv" cli laptop agent create ag_nope --harness pi --model m1 >/dev/null
+	"$fv" cli laptop agent set ag_nope --model m3 >/dev/null 2>"$FV_DIR/tmp/cli.err"
+	rc=$?
+	check cli-agent-id-only-1 eq "$rc" 1
+	check cli-agent-id-only-word has "$(cat "$FV_DIR/tmp/cli.err")" '^factory: not_found: '
+	check cli-agent-id-only-untouched eq "$(agentjs ag_nope .model)" m1
 	tok=$(jq -r .token "$FV_DIR/cli/laptop.json")
 	check cli-token-saved has "$tok" .
 	check cli-token-not-in-evidence eq "$(grep -rlF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs" | wc -l | tr -d ' ')" 0

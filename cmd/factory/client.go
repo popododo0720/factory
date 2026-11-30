@@ -38,6 +38,11 @@ const (
 // redirect (it is not followed: the token would go with it) and a success
 // that is not the API's (a proxy's page).
 func (cl *client) call(ctx context.Context, method, path string, in any, want int, out any, ok func() bool) error {
+	return cl.callUpTo(ctx, maxAnswer, method, path, in, want, out, ok)
+}
+
+// callUpTo is call with an answer of up to limit bytes.
+func (cl *client) callUpTo(ctx context.Context, limit int, method, path string, in any, want int, out any, ok func() bool) error {
 	if cl.load != nil {
 		c, err := cl.load()
 		if err != nil {
@@ -78,15 +83,15 @@ func (cl *client) call(ctx context.Context, method, path string, in any, want in
 		return fmt.Errorf("%w: %s %s: %v", errNoAnswer, method, path, err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return fmt.Errorf("%w: %s %s: %v", errNoAnswer, method, path, err)
 	}
-	if len(raw) > maxAnswer {
-		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errNoAnswer, method, path, maxAnswer)
+	if len(raw) > limit {
+		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errTooBig, method, path, limit)
 	}
 	if resp.StatusCode == want {
 		if want == http.StatusNoContent || (out != nil && readAnswer(raw, out) && (ok == nil || ok())) {
@@ -104,6 +109,9 @@ func (cl *client) call(ctx context.Context, method, path string, in any, want in
 // errUnreached: the request never got to a server (no connection was made),
 // so nothing happened there. It is errNoAnswer too.
 var errUnreached = fmt.Errorf("%w (the server was not reached)", errNoAnswer)
+
+// errTooBig: the answer was over the call's limit. It is errNoAnswer too.
+var errTooBig = fmt.Errorf("%w (too big)", errNoAnswer)
 
 // Checks of what a command needs from an answer, beyond its decoding.
 

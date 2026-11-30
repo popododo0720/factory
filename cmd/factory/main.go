@@ -39,7 +39,11 @@ const (
 	// writes, whether it happened is not known. Run again: device revoke
 	// ends the same; device pair makes another code (a lost one stays good
 	// until it expires); connect is not safe to repeat with the same code
-	// and says what to do (pairUnknown). Each new command that writes says
+	// and says what to do (pairUnknown); agent create never makes a second
+	// agent, but is refused (name_taken, children_limit, ...) if the first
+	// one happened: agent ls tells, and it says so; agent set ends the same.
+	// Each new command
+	// that writes says
 	// here what running it again does.
 	exitNoAnswer = 4
 	// exitInterrupted: the command's context ended. Today nothing ends it
@@ -85,6 +89,10 @@ func init() {
 		{name: "device pair", short: "a pairing code for the next device", needsConn: true, run: devicePair},
 		{name: "device ls", short: "the devices, revoked ones too", needsConn: true, run: deviceList},
 		{name: "device revoke", args: "<device id>", short: "revoke a device (this one too)", needsConn: true, run: deviceRevoke},
+		{name: "agent create", args: "<name> --harness H --model M [--parent A] [--pod always|on-demand] [--instructions T|@file] [--secret S]... [--login-group G] [--spawn-disposable P --spawn-standing P]",
+			short: "create an agent (a child names both --harness and --model or neither)", needsConn: true, run: agentCreate},
+		{name: "agent ls", short: "the live agents, as a tree", needsConn: true, run: agentList},
+		{name: "agent set", args: "<agent> [--model M] [--instructions T|@file]", short: "change an agent's model or instructions, from its next turn", needsConn: true, run: agentSet},
 		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)", run: adapterTest},
 	}
 }

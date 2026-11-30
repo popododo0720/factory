@@ -45,7 +45,7 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 	if err != nil {
 		return domain.Agent{}, err
 	}
-	id, now := domain.AgentID("ag_"+rnd), s.now()
+	id, now := domain.AgentID(wire.AgentIDPrefix+rnd), s.now()
 	var on domain.AgentID
 	if req.Parent != nil {
 		on = *req.Parent

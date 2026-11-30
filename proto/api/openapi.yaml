@@ -594,7 +594,7 @@ components:
       required: [id, name, harness, model, instructions, lifetime, grants, spawn, created_at]
       description: The agent's state (status, children, current turn) is added to this object later.
       properties:
-        id: { type: string, description: '"ag_…"' }
+        id: { type: string, description: 'Starts with "ag_" (proto/api AgentIDPrefix).' }
         parent: { type: string, description: Absent for a root. }
         name: { type: string }
         harness: { type: string }
