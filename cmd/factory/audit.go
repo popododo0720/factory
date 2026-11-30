@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -13,20 +14,30 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/popododo0720/factory/proto/adapter"
 	"github.com/popododo0720/factory/proto/api"
 )
 
 // auditPage is how many records one GET /records asks for: the API's most.
 const auditPage = 500
 
+// maxRecordsAnswer is the most of one GET /records that audit reads. A page
+// ends at 1 MiB of payloads, but a larger record is a page alone, and the
+// largest the store keeps is an adapter line (adapter.MaxLineBytes). The
+// server's JSON may write each byte of it as six ("<" is \u003c), plus the
+// record's other fields and the page's.
+const maxRecordsAnswer = 6*adapter.MaxLineBytes + 1<<20
+
 // audit [<agent>] [--subtree] [--types a,b] [--after N] [--json]
 //
 // Every record the caller may see (the agent's, with --subtree those below
 // it too), oldest first, from the first (or after N) to the end the server
-// gives (RecordPage.End): it ends on a live server. One line a record:
-// recordLine, or with --json the Record as the API sends it. It only
-// reads: when a page gets no answer (4), what was printed stands, and
-// stderr says where to go on (--after).
+// gives (RecordPage.End). Each page's end is the newest record when that
+// page was read: on a live server audit ends once it has caught up with
+// what is written, which it does unless records come faster than it reads
+// them. One line a record: recordLine, or with --json the Record as the API
+// sends it. It only reads: when a page gets no answer (4), what was printed
+// stands, and stderr gives the command that goes on, with the agent's id.
 func audit(ctx context.Context, e env, cl *client, args []string) error {
 	fs, asJSON := flags("audit")
 	subtree := fs.Bool("subtree", false, "the agent and every agent below it")
@@ -46,30 +57,40 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 		return fmt.Errorf("%w: --after: a record id, 0 or more", errUsage)
 	}
 	q := url.Values{"limit": {strconv.Itoa(auditPage)}}
+	again := []string{"factory", "audit"} // the command that goes on, for stderr
 	if len(pos) == 1 {
 		a, err := resolveAgent(ctx, cl, pos[0])
 		if err != nil {
 			return err
 		}
 		q.Set("agent", a.ID)
+		again = append(again, a.ID)
 		if *subtree {
 			q.Set("subtree", "true")
+			again = append(again, "--subtree")
 		}
 	}
 	// An empty --types is sent, and the server refuses it: not read as "all".
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "types" {
 			q.Set("types", *types)
+			again = append(again, "--types", *types)
 		}
 	})
+	if *asJSON {
+		again = append(again, "--json")
+	}
+	// Without a filter every record up to next is in the page, so next is
+	// known: the page's last record, or after for none.
+	all := !q.Has("agent") && !q.Has("types")
 	cur := *after
 	for {
 		q.Set("after", strconv.FormatInt(cur, 10))
-		var p api.RecordPage
-		if err := cl.call(ctx, "GET", "/api/v1/records?"+q.Encode(), nil, http.StatusOK, &p,
-			func() bool { return validPage(p, cur) }); err != nil {
+		var p recordPage
+		if err := cl.callUpTo(ctx, maxRecordsAnswer, "GET", "/api/v1/records?"+q.Encode(), nil, http.StatusOK, &p,
+			func() bool { return validPage(p, cur, all) }); err != nil {
 			if exitCode(err) == exitNoAnswer && cur > *after {
-				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with --after %d\n", cur, cur)
+				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with: %s --after %d\n", cur, strings.Join(again, " "), cur)
 			}
 			return err
 		}
@@ -84,27 +105,50 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 				return err
 			}
 		}
-		cur = p.Next
-		if p.End {
+		cur = *p.Next
+		if *p.End {
 			return nil
 		}
 	}
 }
 
-// validPage: records in id order, above after and up to next, and a page
-// that is not the end moves on, so reading on always ends.
-func validPage(p api.RecordPage, after int64) bool {
-	if p.Records == nil || p.Next < after || (!p.End && p.Next == after) {
+// recordPage is api.RecordPage as audit reads it: next and end may be 0 and
+// false, so a missing one is told apart from those.
+type recordPage struct {
+	Records []api.Record `json:"records"`
+	Next    *int64       `json:"next"`
+	End     *bool        `json:"end"`
+}
+
+// validPage: every field there; each record whole (validRecord), in id
+// order, above after and up to next; a page that is not the end moves on;
+// and, read without a filter (all), next is the last record's id, or after
+// for none. Anything else is not the API's answer: nothing of it is
+// printed and the cursor does not move.
+func validPage(p recordPage, after int64, all bool) bool {
+	if p.Records == nil || p.Next == nil || p.End == nil || *p.Next < after || (!*p.End && *p.Next == after) {
 		return false
 	}
 	last := after
 	for _, r := range p.Records {
-		if r.ID <= last || r.ID > p.Next || r.Type == "" {
+		if !validRecord(r) || r.ID <= last || r.ID > *p.Next {
 			return false
 		}
 		last = r.ID
 	}
-	return true
+	return !all || *p.Next == last
+}
+
+// validRecord: every field openapi.yaml requires of a Record, with a value
+// it allows (TestAuditTakesOnlyWholeRecords reads the list there).
+func validRecord(r api.Record) bool {
+	switch r.Source {
+	case "server", "adapter", "derived":
+	default:
+		return false
+	}
+	p := bytes.TrimLeft(r.Payload, " \t\r\n")
+	return r.ID >= 1 && !r.At.IsZero() && r.Type != "" && len(p) > 0 && p[0] == '{'
 }
 
 // recordLine is one record for audit, on one line:
