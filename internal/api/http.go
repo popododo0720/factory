@@ -49,6 +49,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/turns/{id}/stream", h.method(http.MethodGet, h.streamTurn))
 	mux.HandleFunc("/api/v1/turns/{id}/abort", h.method(http.MethodPost, h.abortTurn))
 	mux.HandleFunc("/api/v1/follow", h.method(http.MethodGet, h.follow))
+	mux.HandleFunc("/api/v1/records", h.method(http.MethodGet, h.records))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
 	})

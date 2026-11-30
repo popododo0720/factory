@@ -4,7 +4,7 @@
 # evidence stays. Exit 0 only if every check held.
 #
 #   .claude/skills/verify-factory/selftest            all features
-#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change adapter guards restarts)
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change records adapter guards restarts)
 #
 # guards checks fv itself (the run directory, process records, secrets in
 # the transcript, concurrent calls, failed streams); the others check the
@@ -59,7 +59,7 @@ eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="pairing ask follow abort change adapter guards restarts"
+all="pairing ask follow abort change records adapter guards restarts"
 want=${*:-$all}
 for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
@@ -305,6 +305,54 @@ if on change; then
 	check change-refuse-404 has "$("$fv" call PATCH /api/v1/agents/ag_nope '{"model":"m9"}' 2>&1)" 'HTTP 404'
 	check change-refused-unchanged eq "$(must "$fv" call GET "/api/v1/agents/$ag" | jq -r .model)" m4
 	"$fv" follow-stop ch
+fi
+
+if on records; then
+	echo "== records"
+	lead=$("$fv" spawn rlead)
+	other=$("$fv" spawn rother)
+	kid=$("$fv" call POST /api/v1/agents "{\"parent\":\"$lead\",\"name\":\"kid\",\"lifetime\":{\"type\":\"standing\",\"pod\":\"on_demand\"}}" 2>/dev/null | jq -r .id)
+	"$fv" runner "$lead" >/dev/null
+	"$fv" runner "$kid" >/dev/null
+	for a in "$lead" "$kid" "$lead"; do "$fv" wait "$("$fv" ask "$a" hi 2>/dev/null | jq -r .id)" >/dev/null; done
+	# pages QUERY: every id read with after=next until end, one per line
+	pages() {
+		local after=0 p
+		while :; do
+			p=$("$fv" call GET "/api/v1/records?$1&after=$after" 2>/dev/null) || return 1
+			jq -r '.records[].id' <<<"$p"
+			after=$(jq .next <<<"$p")
+			[ "$(jq .end <<<"$p")" = true ] && return 0
+		done
+	}
+	ids=$(must pages limit=10)
+	last=$(tail -n 1 <<<"$ids")
+	check records-all-every-id eq "$(wc -l <<<"$ids" | tr -d ' ')" "$last"
+	check records-all-once eq "$(sort -n <<<"$ids" | uniq | wc -l | tr -d ' ')" "$last"
+	check records-all-in-order eq "$ids" "$(sort -n <<<"$ids")"
+	mine=$(must "$fv" call GET "/api/v1/records?agent=$lead&limit=500")
+	check records-agent-only eq "$(jq -r '[.records[].agent] | unique | join(" ")' <<<"$mine")" "$lead"
+	tree=$(must "$fv" call GET "/api/v1/records?agent=$lead&subtree=true&limit=500")
+	check records-agent-subtree eq "$(jq -r '[.records[].agent] | unique | sort | join(" ")' <<<"$tree")" "$(printf '%s\n' "$lead" "$kid" | sort | paste -sd ' ')"
+	check records-agent-subtree-not-other lacks "$(jq -r '.records[].agent' <<<"$tree")" "$other"
+	typed=$(must "$fv" call GET "/api/v1/records?types=turn_end,device_paired&limit=500")
+	check records-types eq "$(jq -r '[.records[].type] | unique | join(" ")' <<<"$typed")" "device_paired turn_end"
+	check records-types-no-agent has "$(jq -c '[.records[] | select(.type == "device_paired") | .agent]' <<<"$typed")" '^\[null'
+	check records-refusals-pod has "$("$fv" --as "pod:$lead" call GET /api/v1/records 2>&1)" 'HTTP 403'
+	check records-refusals-no-agent has "$("$fv" call GET '/api/v1/records?agent=ag_nope' 2>&1)" 'HTTP 404'
+	check records-refusals-limit has "$("$fv" call GET '/api/v1/records?limit=501' 2>&1)" 'HTTP 400'
+	check records-refusals-subtree has "$("$fv" call GET '/api/v1/records?subtree=true' 2>&1)" 'HTTP 400'
+	# More than one span (4096 ids) of records nothing matches, from another
+	# connection, as another process would.
+	python3 -c '
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=10)
+with db:
+    db.executemany("INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, ?, ?, 1, ?, ?)", [("", "", "server", "noise", b"{}")] * 4500)
+' "$FV_DIR/data/factory.db"
+	empty=$(must "$fv" call GET "/api/v1/records?types=nope&after=$last")
+	check records-empty-page eq "$(jq -c '[.records, .next - '"$last"', .end]' <<<"$empty")" '[[],4096,false]'
+	check records-empty-page-then-end eq "$(must "$fv" call GET "/api/v1/records?types=nope&after=$(jq .next <<<"$empty")" | jq -c '[.records, .end]')" '[[],true]'
 fi
 
 if on guards; then

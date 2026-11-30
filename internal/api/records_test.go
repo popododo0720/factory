@@ -1,0 +1,306 @@
+package api
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/popododo0720/factory/internal/domain"
+	wire "github.com/popododo0720/factory/proto/api"
+)
+
+// readAll reads GET /api/v1/records?<query>&after=… page by page until End,
+// and returns every record and the number of pages.
+func readAll(t *testing.T, c *client, tok, query string, after int64) ([]wire.Record, int64, int) {
+	t.Helper()
+	var out []wire.Record
+	for pages := 1; ; pages++ {
+		var p wire.RecordPage
+		read(t, c.do("GET", fmt.Sprintf("/api/v1/records?%s&after=%d", query, after), "", bearer(tok)...), http.StatusOK, &p)
+		if p.Next < after {
+			t.Fatalf("%s after %d: next %d went back", query, after, p.Next)
+		}
+		out = append(out, p.Records...)
+		after = p.Next
+		if p.End {
+			return out, after, pages
+		}
+		if pages > 100 {
+			t.Fatalf("%s: no end after %d pages", query, pages)
+		}
+	}
+}
+
+func recordIDs(recs []wire.Record) []int64 {
+	var out []int64
+	for _, r := range recs {
+		out = append(out, r.ID)
+	}
+	return out
+}
+
+// eventIDs is the ids of the stored records that pass keep.
+func eventIDs(evs []domain.Event, keep func(domain.Event) bool) []int64 {
+	var out []int64
+	for _, e := range evs {
+		if keep(e) {
+			out = append(out, e.ID)
+		}
+	}
+	return out
+}
+
+// Read to the end, a page at a time, the records are the stored ones, each
+// once, in order; agent, subtree and types filter.
+func TestRecords(t *testing.T) {
+	f, c, tok, _, lead := streams(t)
+	var kid, other wire.Agent
+	read(t, c.do("POST", "/api/v1/agents", `{"parent":"`+lead.ID+`","name":"kid","lifetime":{"type":"standing","pod":"on_demand"}}`, bearer(tok)...), http.StatusCreated, &kid)
+	read(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "other", 1), bearer(tok)...), http.StatusCreated, &other)
+	for _, a := range []wire.Agent{lead, kid, other, lead} {
+		read(t, c.do("POST", "/api/v1/agents/"+a.ID+"/turns", `{"input":"hi"}`, bearer(tok)...), http.StatusCreated, nil)
+	}
+	all := f.records(t)
+	if len(all) < 12 {
+		t.Fatalf("only %d records", len(all))
+	}
+	for _, c2 := range []struct {
+		query string
+		keep  func(domain.Event) bool
+	}{
+		{"limit=3", func(domain.Event) bool { return true }},
+		{"", func(domain.Event) bool { return true }},
+		{"agent=" + lead.ID, func(e domain.Event) bool { return e.Agent == domain.AgentID(lead.ID) }},
+		{"agent=" + lead.ID + "&subtree=false&limit=1", func(e domain.Event) bool { return e.Agent == domain.AgentID(lead.ID) }},
+		{"agent=" + lead.ID + "&subtree=true&limit=2", func(e domain.Event) bool {
+			return e.Agent == domain.AgentID(lead.ID) || e.Agent == domain.AgentID(kid.ID)
+		}},
+		{"agent=" + kid.ID + "&subtree=true", func(e domain.Event) bool { return e.Agent == domain.AgentID(kid.ID) }},
+		{"types=turn_input,device_paired&limit=2", func(e domain.Event) bool { return e.Type == "turn_input" || e.Type == "device_paired" }},
+		{"agent=" + other.ID + "&types=turn_state", func(e domain.Event) bool { return e.Agent == domain.AgentID(other.ID) && e.Type == "turn_state" }},
+		{"agent=" + other.ID + "&types=nope", func(domain.Event) bool { return false }},
+		{"unknown=1", func(domain.Event) bool { return true }}, // ignored
+	} {
+		got, next, _ := readAll(t, c, tok, c2.query, 0)
+		if want := eventIDs(all, c2.keep); !slices.Equal(recordIDs(got), want) || next != all[len(all)-1].ID {
+			t.Errorf("%s: %v next %d, want %v next %d", c2.query, recordIDs(got), next, want, all[len(all)-1].ID)
+		}
+	}
+	// A record as the streams send it.
+	var p wire.RecordPage
+	read(t, c.do("GET", "/api/v1/records?types=device_paired", "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 1 || p.Records[0].Agent != "" || p.Records[0].Source != "server" || p.Records[0].ID != all[0].ID || !p.End {
+		t.Errorf("device_paired %+v", p)
+	}
+	// None: [] and not null; after the newest: end, next stays.
+	resp := c.do("GET", fmt.Sprintf("/api/v1/records?after=%d", all[len(all)-1].ID+5), "", bearer(tok)...)
+	b, _ := io.ReadAll(resp.Body)
+	if want := fmt.Sprintf(`{"records":[],"next":%d,"end":true}`+"\n", all[len(all)-1].ID+5); resp.StatusCode != 200 ||
+		string(b) != want || resp.Header.Get("Content-Type") != "application/json" {
+		t.Errorf("%d %s, want %s", resp.StatusCode, b, want)
+	}
+	// limit: 500 at most.
+	read(t, c.do("GET", "/api/v1/records?limit=1", "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 1 || p.Next != all[0].ID || p.End {
+		t.Errorf("limit=1 %+v", p)
+	}
+	read(t, c.do("GET", "/api/v1/records?limit=500", "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != len(all) || !p.End {
+		t.Errorf("limit=500: %d records, end %v", len(p.Records), p.End)
+	}
+}
+
+// Who may come before what; every parameter once, in its form.
+func TestRecordsRefusals(t *testing.T) {
+	f, c, tok, _, a := streams(t)
+	_, pod, err := f.svc.NewPodRun(ctx, domain.AgentID(a.ID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c2 := range []struct {
+		query, token string
+		status       int
+		code         wire.ErrorCode
+	}{
+		{"", "", 401, wire.ErrUnauthenticated},
+		{"", "nope", 401, wire.ErrUnauthenticated},
+		{"", pod, 403, wire.ErrForbidden},
+		{"agent=" + a.ID, pod, 403, wire.ErrForbidden},
+		{"agent=ag_nope", pod, 403, wire.ErrForbidden},
+		{"limit=0", pod, 403, wire.ErrForbidden},
+		{"agent=ag_nope", tok, 404, wire.ErrNotFound},
+		{"agent=ag_nope&subtree=true", tok, 404, wire.ErrNotFound},
+		{"agent=", tok, 400, wire.ErrInvalid},
+		{"agent=" + a.ID + "&agent=" + a.ID, tok, 400, wire.ErrInvalid},
+		{"subtree=true", tok, 400, wire.ErrInvalid},
+		{"agent=" + a.ID + "&subtree=yes", tok, 400, wire.ErrInvalid},
+		{"agent=" + a.ID + "&subtree=", tok, 400, wire.ErrInvalid},
+		{"after=-1", tok, 400, wire.ErrInvalid},
+		{"after=01", tok, 400, wire.ErrInvalid},
+		{"after=x", tok, 400, wire.ErrInvalid},
+		{"after=", tok, 400, wire.ErrInvalid},
+		{"after=1&after=2", tok, 400, wire.ErrInvalid},
+		{"after=9223372036854775808", tok, 400, wire.ErrInvalid},
+		{"limit=0", tok, 400, wire.ErrInvalid},
+		{"limit=501", tok, 400, wire.ErrInvalid},
+		{"limit=+5", tok, 400, wire.ErrInvalid},
+		{"types=", tok, 400, wire.ErrInvalid},
+		{"types=a,,b", tok, 400, wire.ErrInvalid},
+		{"types=a%zz", tok, 400, wire.ErrInvalid},
+		{"types=" + strings.Repeat("a,", maxTypes) + "a", tok, 400, wire.ErrInvalid},
+	} {
+		var h []string
+		if c2.token != "" {
+			h = bearer(c2.token)
+		}
+		failure(t, c.do("GET", "/api/v1/records?"+c2.query, "", h...), c2.status, c2.code)
+	}
+	resp := c.do("POST", "/api/v1/records", "", bearer(tok)...)
+	if resp.Header.Get("Allow") != "GET" {
+		t.Errorf("Allow %q", resp.Header.Get("Allow"))
+	}
+	failure(t, resp, http.StatusMethodNotAllowed, wire.ErrInvalid)
+	var p wire.RecordPage
+	read(t, c.do("GET", "/api/v1/records?after=9223372036854775807&limit=500", "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 0 || !p.End {
+		t.Errorf("after the largest id: %+v", p)
+	}
+}
+
+// A filter that lets nothing through, over more than one span of ids: an
+// empty page, next moved on, not the end; read on, the end. An agent's
+// records on both sides of a long run of others' come, and nothing else.
+func TestRecordsOverManyIDs(t *testing.T) {
+	f, c, tok, _, a := streams(t)
+	db := sql2(t, f)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const noise = 5000 // more than the store's span of 4096
+	for range noise {
+		if _, err := tx.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES ('', '', 'server', 1, 'noise', ?)`, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	read(t, c.do("GET", "/api/v1/records", "", bearer(tok)...), http.StatusOK, nil)
+	read(t, c.do("POST", "/api/v1/agents/"+a.ID+"/turns", `{"input":"hi"}`, bearer(tok)...), http.StatusCreated, nil)
+	all := f.records(t) // the first 100
+	last, _ := f.svc.LastRecord(ctx, mustHuman(t, f, tok))
+
+	var p wire.RecordPage
+	read(t, c.do("GET", "/api/v1/records?types=nope", "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 0 || p.End || p.Next != 4096 {
+		t.Errorf("first page %+v", p)
+	}
+	read(t, c.do("GET", fmt.Sprintf("/api/v1/records?types=nope&after=%d", p.Next), "", bearer(tok)...), http.StatusOK, &p)
+	if len(p.Records) != 0 || !p.End || p.Next != last {
+		t.Errorf("second page %+v, last %d", p, last)
+	}
+	got, _, pages := readAll(t, c, tok, "agent="+a.ID, 0)
+	var created []int64
+	for _, e := range all {
+		if e.Agent == domain.AgentID(a.ID) {
+			created = append(created, e.ID)
+		}
+	}
+	if types := typesOf(got); pages != 2 || types != "agent_created turn_input turn_state" || got[0].ID != created[0] || got[1].ID <= noise {
+		t.Errorf("%d pages: %s %v", pages, types, recordIDs(got))
+	}
+}
+
+// A record committed while a reader pages comes on a later page, or, when
+// it came after the end, on reading again from next: never skipped.
+func TestRecordsCommittedWhileReading(t *testing.T) {
+	_, c, tok, _, a := streams(t)
+	send := func(input string) {
+		read(t, c.do("POST", "/api/v1/agents/"+a.ID+"/turns", `{"input":"`+input+`"}`, bearer(tok)...), http.StatusCreated, nil)
+	}
+	page := func(after int64) wire.RecordPage {
+		var p wire.RecordPage
+		read(t, c.do("GET", fmt.Sprintf("/api/v1/records?agent=%s&limit=1&after=%d", a.ID, after), "", bearer(tok)...), http.StatusOK, &p)
+		return p
+	}
+	send("one")
+	p := page(0) // agent_created
+	if len(p.Records) != 1 || p.End {
+		t.Fatalf("first %+v", p)
+	}
+	send("two") // committed while reading
+	got := p.Records
+	for !p.End {
+		p = page(p.Next)
+		got = append(got, p.Records...)
+	}
+	if types := typesOf(got); types != "agent_created turn_input turn_state turn_input turn_state" {
+		t.Errorf("read while sending: %s", types)
+	}
+	send("three") // after the end
+	rest, _, _ := readAll(t, c, tok, "agent="+a.ID, p.Next)
+	if types := typesOf(rest); types != "turn_input turn_state" || rest[0].ID <= got[len(got)-1].ID {
+		t.Errorf("read again after the end: %s", types)
+	}
+}
+
+func typesOf(recs []wire.Record) string {
+	var l []string
+	for _, r := range recs {
+		l = append(l, r.Type)
+	}
+	return strings.Join(l, " ")
+}
+
+func mustHuman(t *testing.T, f *fixture, tok string) domain.Principal {
+	t.Helper()
+	by, err := f.svc.Authenticate(ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return by
+}
+
+// Subtree is the agent and every agent below it, and not another tree's.
+func TestSubtree(t *testing.T) {
+	f := newFixture(t)
+	rules := testRules
+	rules.Limits.MaxDepth = 3
+	f.svc = New(f.st, rules, f.clk.now, nil)
+	_, _, by := f.first(t, "laptop")
+	spawn := func(body string) domain.AgentID {
+		a, err := f.svc.Spawn(ctx, by, spawnReq(t, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.ID
+	}
+	child := func(parent domain.AgentID, name string) domain.AgentID {
+		return spawn(`{"parent":"` + string(parent) + `","name":"` + name + `","lifetime":{"type":"standing","pod":"on_demand"}}`)
+	}
+	lead := spawn(rootBody)
+	other := spawn(strings.Replace(rootBody, "lead", "other", 1))
+	kid := child(lead, "kid")
+	grandkid := child(kid, "grandkid")
+	kid2 := child(lead, "kid2")
+	child(other, "elsewhere")
+	got, err := f.svc.Subtree(ctx, by, lead)
+	want := []domain.AgentID{lead, kid, kid2, grandkid}
+	slices.Sort(want[1:3]) // siblings by id
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("subtree of lead %v, %v; want %v", got, err, want)
+	}
+	if got, err := f.svc.Subtree(ctx, by, grandkid); err != nil || !slices.Equal(got, []domain.AgentID{grandkid}) {
+		t.Errorf("subtree of a leaf %v, %v", got, err)
+	}
+	if _, err := f.svc.Subtree(ctx, by, "ag_nope"); code(t, err) != wire.ErrNotFound {
+		t.Errorf("no such agent: %v", err)
+	}
+	if _, err := f.svc.Subtree(ctx, domain.AgentPrincipal(lead), lead); code(t, err) != wire.ErrForbidden {
+		t.Errorf("an agent: %v", err)
+	}
+}

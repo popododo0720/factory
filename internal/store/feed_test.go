@@ -121,6 +121,47 @@ func TestEventsAfterBounds(t *testing.T) {
 	}
 }
 
+// A read by agent lets through those agents' records only, never a record
+// of no agent, and, like a read by type, looks at scanSpan ids at most.
+func TestEventsAfterAgents(t *testing.T) {
+	s := newStore(t)
+	sp := scanSpan
+	scanSpan = 10
+	t.Cleanup(func() { scanSpan = sp })
+	put := func(agent, typ string) {
+		if _, err := s.db.Exec(`INSERT INTO events (agent, turn, source, at, type, payload) VALUES (?, '', 'server', 1, ?, ?)`, agent, typ, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("ag_1", "a") // 1
+	put("ag_2", "a") // 2
+	put("", "a")     // 3: no agent
+	put("ag_1", "b") // 4
+	put("ag_3", "a") // 5
+	for range 10 {   // 6..15
+		put("ag_2", "a")
+	}
+	put("ag_1", "a") // 16
+	for _, c := range []struct {
+		after int64
+		f     EventFilter
+		want  []int64
+		next  int64
+	}{
+		{0, EventFilter{Agents: []domain.AgentID{"ag_1"}}, []int64{1, 4}, 10},
+		{10, EventFilter{Agents: []domain.AgentID{"ag_1"}}, []int64{16}, 16},
+		{0, EventFilter{Agents: []domain.AgentID{"ag_1", "ag_3"}}, []int64{1, 4, 5}, 10},
+		{0, EventFilter{Agents: []domain.AgentID{"ag_1"}, Types: []string{"a"}}, []int64{1}, 10},
+		{0, EventFilter{Agents: []domain.AgentID{"ag_nope"}}, nil, 10},
+		{0, EventFilter{}, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 16}, // no filter, no span
+	} {
+		evs, next, err := s.EventsAfter(ctx, c.after, c.f, 32)
+		if err != nil || !slices.Equal(ids(evs), c.want) || next != c.next {
+			t.Errorf("after %d %+v: %v next %d, %v; want %v next %d", c.after, c.f, ids(evs), next, err, c.want, c.next)
+		}
+	}
+}
+
 // The AfterCommit function runs once per commit of a write, after the data
 // is visible, and not for a step that wrote nothing.
 func TestAfterCommit(t *testing.T) {

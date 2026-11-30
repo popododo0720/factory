@@ -42,7 +42,7 @@ info:
 
     This part covers pairing, devices, creating agents, sending turns and
     changing an agent's model and instructions, and reading records as
-    they come; the rest of the API follows.
+    they come and back; the rest of the API follows.
 servers:
   - url: "{publicURL}"
     variables:
@@ -409,6 +409,55 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/records:
+    get:
+      operationId: records
+      summary: Records read back, oldest first, a page at a time, with an end. Human only.
+      description: |
+        Read pages with after = the last page's next until end is true; then
+        every record that existed when that read began has been looked at.
+        Read again from next later for what came since. A page may be empty
+        with end false: a read with agent or types looks at a bounded span
+        of record ids each time (no index serves it). A record committed
+        while you read comes on a later page or on reading again: none is
+        skipped. Unknown parameters are ignored.
+      parameters:
+        - name: agent
+          in: query
+          required: false
+          description: That agent's records only (none of a server-level record). Absent = every record the caller may see. 404 for an agent that never existed.
+          schema: { type: string, minLength: 1 }
+        - name: subtree
+          in: query
+          required: false
+          description: true = the agent's records and those of every agent below it. Only with agent.
+          schema: { type: string, enum: ["true", "false"] }
+        - name: types
+          in: query
+          required: false
+          description: As for /follow.
+          schema: { type: string, pattern: '^[^,]+(,[^,]+)*$' }
+        - name: after
+          in: query
+          required: false
+          description: Read the records with an id above it. Absent = from the first.
+          schema: { type: string, pattern: '^(0|[1-9][0-9]*)$' }
+        - name: limit
+          in: query
+          required: false
+          description: Records in a page, 1 to 500; absent = 100. A page also ends at 1 MiB of payloads.
+          schema: { type: string, pattern: '^[1-9][0-9]*$' }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecordPage" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
   parameters:
     LastEventID:
@@ -667,6 +716,16 @@ components:
         at: { type: string, format: date-time }
         type: { type: string, description: 'Record types are only ever added: skip one you do not know.' }
         payload: { type: object, description: As fixed for its type. }
+    RecordPage:
+      type: object
+      required: [records, next, end]
+      properties:
+        records:
+          type: array
+          description: In id order; [] for none.
+          items: { $ref: "#/components/schemas/Record" }
+        next: { type: integer, minimum: 0, description: 'The after of the next page. It may move on while records is empty.' }
+        end: { type: boolean, description: 'Every record that existed when this read began has been looked at.' }
     ErrorResponse:
       type: object
       required: [error]

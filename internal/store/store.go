@@ -419,15 +419,17 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 
 // EventFilter: the zero value lets every record through.
 type EventFilter struct {
-	Turn  domain.TurnID // "" = any
-	Types []string      // empty = all
+	Turn   domain.TurnID    // "" = any
+	Agents []domain.AgentID // empty = any; else these agents' records only, never a record of no agent
+	Types  []string         // empty = all
 }
 
 // One EventsAfter reads at most this much, so that it holds the store's
 // only connection, and memory, for a bounded time: a page ends before the
 // record that would bring its payloads over pageBytes (a larger record is a
-// page alone, the next time), and a read by type, which no index serves, looks at no more than
-// scanSpan ids. Variables so tests can shorten them.
+// page alone, the next time), and a read by type or by agent, which no index
+// serves, looks at no more than scanSpan ids. Variables so tests can shorten
+// them.
 var (
 	pageBytes       = 1 << 20
 	scanSpan  int64 = 4096
@@ -450,7 +452,7 @@ func (s *Store) EventsAfter(ctx context.Context, afterID int64, f EventFilter, l
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM events`).Scan(&hi); err != nil {
 		return nil, 0, err
 	}
-	if len(f.Types) > 0 && hi-afterID > scanSpan {
+	if (len(f.Types) > 0 || len(f.Agents) > 0) && hi-afterID > scanSpan {
 		hi = afterID + scanSpan
 	}
 	q, args := eventsAfter(afterID, hi, f, limit)
@@ -503,6 +505,13 @@ func eventsAfter(afterID, hi int64, f EventFilter, limit int) (string, []any) {
 	if f.Turn != "" {
 		q += ` AND turn = ? AND turn <> ''` // the partial index events_turn
 		args = append(args, string(f.Turn))
+	}
+	if len(f.Agents) > 0 {
+		// One bound value however many agents a subtree holds: SQLite caps
+		// the number of bound values in one statement.
+		ids, _ := json.Marshal(f.Agents)
+		q += ` AND agent IN (SELECT value FROM json_each(?))`
+		args = append(args, string(ids))
 	}
 	if len(f.Types) > 0 {
 		q += ` AND type IN (?` + strings.Repeat(`, ?`, len(f.Types)-1) + `)`
