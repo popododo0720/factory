@@ -29,3 +29,9 @@ go test -count=1 ./...
 ```
 
 사용자에게 보이는 동작(API, 스트림, 중단, 페어링, 재시작, 어댑터 규격)을 바꿨으면 [`.claude/skills/verify-factory/`](.claude/skills/verify-factory/SKILL.md) 로 진짜 프로세스를 띄워 증명한다. 어느 변경을 어느 e2e 시나리오와 여정으로 보는지는 그 `features/README.md` 의 표에 있다.
+
+## 되풀이된 실수와 막는 곳
+
+| 규칙 | 막는 것 |
+|---|---|
+| 다른 읽기로 얻은 집합(에이전트 목록 등)으로 기록을 거를 때, 그 집합을 읽은 순간의 최신 기록 id 를 넘어 읽지 않는다. 넘으면 커서가 걸러진 기록을 지나쳐 영영 못 본다 | `store.AgentSet`: 집합과 id 를 한 트랜잭션에서 읽고, 필드가 숨어 있어 store 밖에서는 id 없는 집합을 못 만든다. `EventsAfter` 가 그 id 를 상한으로 쓴다. `TestAgentSet`, `TestRecordsChildMadeWhileReading` |

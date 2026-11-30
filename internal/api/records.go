@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"strconv"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/store"
 	"github.com/popododo0720/factory/internal/towire"
 	wire "github.com/popododo0720/factory/proto/api"
 )
@@ -21,28 +23,21 @@ const (
 	maxRecordLimit     = 500
 )
 
-// Subtree is the agent and every agent below it, for RecordQuery.Agents.
-// Human only, for now. ErrNotFound for no such agent. Until agents can be
-// deleted, the live agents are all there are; the PR that adds DeleteAgent
-// makes this read the deleted ones too.
-func (s *Service) Subtree(ctx context.Context, by domain.Principal, root domain.AgentID) ([]domain.AgentID, error) {
-	if _, err := s.GetAgent(ctx, by, root); err != nil {
+// AgentSet is the agent and, when below, every agent below it, for
+// RecordQuery.Agents, with the newest record id when it was read (store
+// AgentSet). Human only, for now. ErrNotFound for no such agent.
+func (s *Service) AgentSet(ctx context.Context, by domain.Principal, root domain.AgentID, below bool) (*store.AgentSet, error) {
+	if err := humanOnly(by); err != nil {
 		return nil, err
 	}
-	as, err := s.st.Agents(ctx)
+	set, err := s.st.AgentSet(ctx, root, below)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, refuse(wire.ErrNotFound, "no such agent")
+	}
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[domain.AgentID]domain.Agent, len(as))
-	for _, a := range as {
-		m[a.ID] = a
-	}
-	tree := domain.NewTree(m)
-	out := []domain.AgentID{root}
-	for i := 0; i < len(out); i++ {
-		out = append(out, tree.Children(out[i])...)
-	}
-	return out, nil
+	return &set, nil
 }
 
 func (h *handler) records(w http.ResponseWriter, r *http.Request) {
@@ -61,20 +56,18 @@ func (h *handler) records(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, q := r.Context(), req.query
-	switch {
-	case req.subtree:
-		q.Agents, err = h.svc.Subtree(ctx, by, req.agent)
-	case req.agent != "":
-		_, err = h.svc.GetAgent(ctx, by, req.agent)
-		q.Agents = []domain.AgentID{req.agent}
+	// last: the newest id BEFORE the read, so End never says "all" of a
+	// record committed after the read began. With an agent, the set's own:
+	// the read looks no further.
+	var last int64
+	if req.agent != "" {
+		q.Agents, err = h.svc.AgentSet(ctx, by, req.agent, req.subtree)
+		if q.Agents != nil {
+			last = q.Agents.AsOf()
+		}
+	} else {
+		last, err = h.svc.LastRecord(ctx, by)
 	}
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	// The newest id BEFORE the read: End never says "all" of a record
-	// committed after the read began.
-	last, err := h.svc.LastRecord(ctx, by)
 	if err != nil {
 		writeError(w, r, err)
 		return

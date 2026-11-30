@@ -148,17 +148,59 @@ func TestEventsAfterAgents(t *testing.T) {
 		want  []int64
 		next  int64
 	}{
-		{0, EventFilter{Agents: []domain.AgentID{"ag_1"}}, []int64{1, 4}, 10},
-		{10, EventFilter{Agents: []domain.AgentID{"ag_1"}}, []int64{16}, 16},
-		{0, EventFilter{Agents: []domain.AgentID{"ag_1", "ag_3"}}, []int64{1, 4, 5}, 10},
-		{0, EventFilter{Agents: []domain.AgentID{"ag_1"}, Types: []string{"a"}}, []int64{1}, 10},
-		{0, EventFilter{Agents: []domain.AgentID{"ag_nope"}}, nil, 10},
+		{0, EventFilter{Agents: agentSet(1<<62, "ag_1")}, []int64{1, 4}, 10},
+		{10, EventFilter{Agents: agentSet(1<<62, "ag_1")}, []int64{16}, 16},
+		{0, EventFilter{Agents: agentSet(1<<62, "ag_1", "ag_3")}, []int64{1, 4, 5}, 10},
+		{0, EventFilter{Agents: agentSet(1<<62, "ag_1"), Types: []string{"a"}}, []int64{1}, 10},
+		{0, EventFilter{Agents: agentSet(1<<62, "ag_nope")}, nil, 10},
 		{0, EventFilter{}, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 16}, // no filter, no span
 	} {
 		evs, next, err := s.EventsAfter(ctx, c.after, c.f, 32)
 		if err != nil || !slices.Equal(ids(evs), c.want) || next != c.next {
 			t.Errorf("after %d %+v: %v next %d, %v; want %v next %d", c.after, c.f, ids(evs), next, err, c.want, c.next)
 		}
+	}
+}
+
+func agentSet(asOf int64, ids ...domain.AgentID) *AgentSet { return &AgentSet{ids: ids, asOf: asOf} }
+
+// A read filtered by an agent set looks at no record above the set's AsOf,
+// so an agent that joins after the set was read is not stepped over: its
+// records come on the next read, with a set read then.
+func TestAgentSet(t *testing.T) {
+	s := newStore(t)
+	sub := func(id, parent domain.AgentID, name string) {
+		a := agent(id)
+		a.Parent, a.Name = &parent, name
+		if err := createAgent(s, a, created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createAgent(s, agent("ag_1"), created) // 1
+	o := agent("ag_9")
+	o.Name = "other"
+	createAgent(s, o, created) // 2
+	sub("ag_2", "ag_1", "kid") // 3
+	sub("ag_8", "ag_9", "not") // 4
+	got, err := s.AgentSet(ctx, "ag_1", true)
+	if err != nil || !slices.Equal(got.IDs(), []domain.AgentID{"ag_1", "ag_2"}) || got.AsOf() != 4 {
+		t.Fatalf("set %v as of %d, %v", got.IDs(), got.AsOf(), err)
+	}
+	if one, err := s.AgentSet(ctx, "ag_2", false); err != nil || !slices.Equal(one.IDs(), []domain.AgentID{"ag_2"}) || one.AsOf() != 4 {
+		t.Errorf("one %v %d, %v", one.IDs(), one.AsOf(), err)
+	}
+	if _, err := s.AgentSet(ctx, "ag_nope", true); err != ErrNotFound {
+		t.Errorf("no such root: %v", err)
+	}
+	sub("ag_3", "ag_2", "grandkid") // 5: after the set was read
+	evs, next, err := s.EventsAfter(ctx, 0, EventFilter{Agents: &got}, 32)
+	if err != nil || !slices.Equal(ids(evs), []int64{1, 3}) || next != 4 {
+		t.Errorf("with the old set: %v next %d, %v", ids(evs), next, err)
+	}
+	now, _ := s.AgentSet(ctx, "ag_1", true)
+	evs, next, err = s.EventsAfter(ctx, next, EventFilter{Agents: &now}, 32)
+	if err != nil || !slices.Equal(ids(evs), []int64{5}) || next != 5 {
+		t.Errorf("read on with a new set: %v next %d, %v", ids(evs), next, err)
 	}
 }
 

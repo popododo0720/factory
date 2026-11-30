@@ -265,8 +265,8 @@ func mustHuman(t *testing.T, f *fixture, tok string) domain.Principal {
 	return by
 }
 
-// Subtree is the agent and every agent below it, and not another tree's.
-func TestSubtree(t *testing.T) {
+// AgentSet is the agent and every agent below it, and not another tree's.
+func TestAgentSet(t *testing.T) {
 	f := newFixture(t)
 	rules := testRules
 	rules.Limits.MaxDepth = 3
@@ -288,19 +288,49 @@ func TestSubtree(t *testing.T) {
 	grandkid := child(kid, "grandkid")
 	kid2 := child(lead, "kid2")
 	child(other, "elsewhere")
-	got, err := f.svc.Subtree(ctx, by, lead)
+	last, _ := f.svc.LastRecord(ctx, by)
+	got, err := f.svc.AgentSet(ctx, by, lead, true)
 	want := []domain.AgentID{lead, kid, kid2, grandkid}
 	slices.Sort(want[1:3]) // siblings by id
-	if err != nil || !slices.Equal(got, want) {
-		t.Errorf("subtree of lead %v, %v; want %v", got, err, want)
+	if err != nil || !slices.Equal(got.IDs(), want) || got.AsOf() != last {
+		t.Fatalf("set of lead %v as of %d, %v; want %v as of %d", got.IDs(), got.AsOf(), err, want, last)
 	}
-	if got, err := f.svc.Subtree(ctx, by, grandkid); err != nil || !slices.Equal(got, []domain.AgentID{grandkid}) {
-		t.Errorf("subtree of a leaf %v, %v", got, err)
+	if got, err := f.svc.AgentSet(ctx, by, lead, false); err != nil || !slices.Equal(got.IDs(), []domain.AgentID{lead}) {
+		t.Errorf("lead alone %v, %v", got.IDs(), err)
 	}
-	if _, err := f.svc.Subtree(ctx, by, "ag_nope"); code(t, err) != wire.ErrNotFound {
+	if got, err := f.svc.AgentSet(ctx, by, grandkid, true); err != nil || !slices.Equal(got.IDs(), []domain.AgentID{grandkid}) {
+		t.Errorf("set of a leaf %v, %v", got.IDs(), err)
+	}
+	if _, err := f.svc.AgentSet(ctx, by, "ag_nope", true); code(t, err) != wire.ErrNotFound {
 		t.Errorf("no such agent: %v", err)
 	}
-	if _, err := f.svc.Subtree(ctx, domain.AgentPrincipal(lead), lead); code(t, err) != wire.ErrForbidden {
+	if _, err := f.svc.AgentSet(ctx, domain.AgentPrincipal(lead), lead, true); code(t, err) != wire.ErrForbidden {
 		t.Errorf("an agent: %v", err)
+	}
+}
+
+// A child made after the page read its agent set, and before the page
+// itself is read, is not stepped over (Quench PR #60 r1): the page looks no
+// further than the set's id, and reading on from next gets the child's
+// agent_created.
+func TestRecordsChildMadeWhileReading(t *testing.T) {
+	f, c, tok, by, lead := streams(t)
+	var kid domain.Agent
+	hook := func() {
+		f.st.beforeEvents.Store(nil)
+		var err error
+		kid, err = f.svc.Spawn(ctx, by, spawnReq(t, `{"parent":"`+lead.ID+`","name":"kid","lifetime":{"type":"standing","pod":"on_demand"}}`))
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	f.st.beforeEvents.Store(&hook)
+	got, next, _ := readAll(t, c, tok, "agent="+lead.ID+"&subtree=true", 0)
+	if types := typesOf(got); kid.ID == "" || types != "agent_created" || got[0].Agent != lead.ID {
+		t.Fatalf("read while a child was made: %s %+v", types, got)
+	}
+	more, _, _ := readAll(t, c, tok, "agent="+lead.ID+"&subtree=true", next)
+	if types := typesOf(more); types != "agent_created" || more[0].Agent != string(kid.ID) {
+		t.Errorf("read again from next %d: %s %+v", next, types, more)
 	}
 }

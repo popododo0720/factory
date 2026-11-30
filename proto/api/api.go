@@ -342,13 +342,17 @@ type Record struct {
 //	agent     absent = every record the caller may see, the ones of no agent
 //	          too (devices); set = that agent's only. 404 for an agent that
 //	          never existed.
-//	subtree   true or false (absent); true only with agent: the agent and
-//	          every agent below it.
+//	subtree   true: the agent and every agent below it; only with agent.
+//	          false is the same as absent.
 //	types     as /follow: up to 32 record types, comma separated.
 //	after     read the records with an id above it; absent = from the first.
-//	limit     1 to 500; absent = 100. A page also ends at 1 MiB of payloads.
+//	limit     1 to 500; absent = 100. A page also ends before the record
+//	          that would bring its payloads over 1 MiB; a record larger than
+//	          that is a page alone.
 //
-// Records come oldest first.
+// Records come oldest first. With agent, a page looks at no record newer
+// than the agents it read: an agent made below during the read has its
+// records come on reading again from next.
 
 // RecordPage answers GET /api/v1/records.
 type RecordPage struct {

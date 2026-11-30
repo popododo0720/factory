@@ -32,4 +32,5 @@ Preconditions:
 
 - 빈 쪽은 끝이 아니다. `end` 만 본다.
 - `end` 는 그 읽기가 시작될 때 있던 기록까지다. 그 뒤에 온 것은 `next` 부터 다시 읽으면 나온다 (`TestRecordsCommittedWhileReading`, `go test ./internal/api`).
+- 읽는 중에 아래에 새로 생긴 에이전트의 기록은 그 읽기에 안 나오고, `next` 부터 다시 읽으면 나온다. 페이지는 에이전트 목록을 읽은 순간의 최신 id 까지만 본다 (`TestRecordsChildMadeWhileReading`, `TestAgentSet`). 사람 손으로 그 틈을 맞출 수 없다.
 - 지워진 에이전트의 하위 트리는 아직 길이 없다 (삭제 API 가 없음).

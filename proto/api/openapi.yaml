@@ -420,7 +420,9 @@ paths:
         with end false: a read with agent or types looks at a bounded span
         of record ids each time (no index serves it). A record committed
         while you read comes on a later page or on reading again: none is
-        skipped. Unknown parameters are ignored.
+        skipped; an agent made below the one asked for during the read has
+        its records come on reading again from next. Unknown parameters are
+        ignored.
       parameters:
         - name: agent
           in: query
@@ -430,7 +432,7 @@ paths:
         - name: subtree
           in: query
           required: false
-          description: true = the agent's records and those of every agent below it. Only with agent.
+          description: true = the agent's records and those of every agent below it; needs agent. false is the same as absent.
           schema: { type: string, enum: ["true", "false"] }
         - name: types
           in: query
@@ -445,7 +447,7 @@ paths:
         - name: limit
           in: query
           required: false
-          description: Records in a page, 1 to 500; absent = 100. A page also ends at 1 MiB of payloads.
+          description: Records in a page, 1 to 500; absent = 100. A page also ends before the record that would bring its payloads over 1 MiB; a record larger than that is a page alone.
           schema: { type: string, pattern: '^[1-9][0-9]*$' }
       responses:
         "200":

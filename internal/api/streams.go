@@ -84,9 +84,9 @@ func (s *Service) CloseStreams() { s.feed.close() }
 // RecordQuery asks for the records after After that the caller may see.
 type RecordQuery struct {
 	After  int64
-	Turn   domain.TurnID    // "" = of every agent (Follow); set = that turn's (Stream)
-	Agents []domain.AgentID // empty = any (Subtree gives the agents of a tree)
-	Types  []string         // empty = all
+	Turn   domain.TurnID   // "" = of every agent (Follow); set = that turn's (Stream)
+	Agents *store.AgentSet // nil = any; else its agents', up to its AsOf (Service.AgentSet)
+	Types  []string        // empty = all
 }
 
 // Records is one page: up to limit records after q.After that pass
