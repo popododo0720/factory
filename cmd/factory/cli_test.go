@@ -478,8 +478,11 @@ func TestSaveConnUnderASymlink(t *testing.T) {
 	if err := saveConn(p.env, want); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := loadConn(p.env); err != nil || got != want {
-		t.Errorf("load: %+v, %v", got, err)
+	got, err := loadConn(p.env)
+	from := got.from // the path as given, not cleaned (#74 r1)
+	got.from = ""
+	if err != nil || got != want || !strings.HasSuffix(from, "/link/../new/config.json") {
+		t.Errorf("load: %+v from %q, %v", got, from, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "a", "new", "config.json")); err != nil {
 		t.Error(err)
@@ -560,6 +563,7 @@ func TestSaveConnKeepsTheOldFileOnACrash(t *testing.T) {
 		t.Fatal("the save did not fail")
 	}
 	got, err := loadConn(p.env)
+	got.from = ""
 	if err != nil || got != old {
 		t.Errorf("after the crash: %+v, %v", got, err)
 	}

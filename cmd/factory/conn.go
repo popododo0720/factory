@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -19,6 +20,10 @@ type conn struct {
 	Token  string `json:"token"`
 	Device string `json:"device,omitempty"` // "dv_…"; empty for a pod token
 	Name   string `json:"name,omitempty"`   // the device name given at connect
+	// from is the file loadConn read it from, made absolute against the
+	// working directory (not cleaned: a symlink above stays as it was);
+	// "" for FACTORY_SERVER_URL and FACTORY_TOKEN. Not saved.
+	from string
 }
 
 // configPath: $FACTORY_CONFIG, else <user config dir>/factory/config.json
@@ -68,6 +73,14 @@ func loadConn(e env) (conn, error) {
 	var c conn
 	if json.Unmarshal(b, &c) != nil || c.Server == "" || c.Token == "" {
 		return conn{}, fmt.Errorf("%s is not a factory connection; run factory connect again", p)
+	}
+	c.from = p
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return conn{}, err
+		}
+		c.from = joinRaw(wd, p)
 	}
 	return c, nil
 }

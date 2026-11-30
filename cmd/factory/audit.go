@@ -91,7 +91,7 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 		if err := cl.callUpTo(ctx, maxRecordsAnswer, "GET", "/api/v1/records?"+q.Encode(), nil, http.StatusOK, &p,
 			func() bool { return validPage(p, cur, f) }); err != nil {
 			if exitCode(err) == exitNoAnswer && cur > *after {
-				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with: %s\n", cur, sameConn(e, fmt.Sprintf("%s --after %d", shellWords(again), cur)))
+				fmt.Fprint(e.stderr, goOn(cl.c, cur, fmt.Sprintf("%s --after %d", shellWords(again), cur)))
 			}
 			return err
 		}
@@ -179,19 +179,17 @@ func validRecord(r api.Record) bool {
 	return r.ID >= 1 && !r.At.IsZero() && r.Type != "" && len(p) > 0 && p[0] == '{'
 }
 
-// sameConn is cmd made to use the connection this process used, as
-// loadConn chose it: with FACTORY_SERVER_URL and FACTORY_TOKEN both set,
-// the same pair, said in words (the token is never printed, and the file
-// was not read, so FACTORY_CONFIG is not named); else FACTORY_CONFIG as
-// this process had it, if it had it.
-func sameConn(e env, cmd string) string {
-	switch {
-	case e.getenv("FACTORY_SERVER_URL") != "" && e.getenv("FACTORY_TOKEN") != "":
-		return cmd + "   (with the same FACTORY_SERVER_URL and FACTORY_TOKEN)"
-	case e.getenv("FACTORY_CONFIG") != "":
-		return "FACTORY_CONFIG=" + shellWords([]string{e.getenv("FACTORY_CONFIG")}) + " " + cmd
+// goOn is what stderr says when audit read up to record cur and lost the
+// next page: cmd, on a line of its own that a POSIX shell runs as it is, on
+// the connection this process used (c, as loadConn chose it). Read from a
+// file, the line names that file (c.from) and empties FACTORY_SERVER_URL
+// and FACTORY_TOKEN, which would come first. By the pair, the line above
+// says to keep the same pair set: the token is never printed.
+func goOn(c conn, cur int64, cmd string) string {
+	if c.from == "" {
+		return fmt.Sprintf("factory: read up to record %d; go on, with the same FACTORY_SERVER_URL and FACTORY_TOKEN set, with:\n  %s\n", cur, cmd)
 	}
-	return cmd
+	return fmt.Sprintf("factory: read up to record %d; go on with:\n  FACTORY_SERVER_URL= FACTORY_TOKEN= FACTORY_CONFIG=%s %s\n", cur, shellWords([]string{c.from}), cmd)
 }
 
 // shellWords joins args into one line a POSIX shell splits back into args:

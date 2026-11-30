@@ -13,9 +13,9 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -363,7 +363,7 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 		{"no filter, none and moved", []string{`{"records":[],"next":3,"end":true}`}, nil, exitNoAnswer, "", "not the API's answer", ""},
 		{"no filter, whole", []string{`{"records":[` + rec(1) + `,` + rec(2) + `],"next":2,"end":false}`, `{"records":[],"next":2,"end":true}`}, nil, exitOK, "1  ", "", ""},
 		{"lost midway", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":7,"end":false}`, ""}, []string{"solo", "--types", "x,it's done"}, exitNoAnswer, "1  ",
-			`go on with: factory audit ag_3 --types 'x,it'\''s done' --after 7` + "\n", ""},
+			" factory audit ag_3 --types 'x,it'\\''s done' --after 7\n", ""},
 		{"two pages", []string{`{"records":[` + recBy(1, "ag_3") + `],"next":7,"end":false}`, `{"records":[],"next":9,"end":false}`, `{"records":[` + recBy(10, "ag_3") + `],"next":10,"end":true}`},
 			[]string{"solo"}, exitOK, "1  ", "", ""},
 		{"another agent's record", []string{`{"records":[` + recBy(1, "ag_1") + `],"next":1,"end":true}`}, []string{"solo"}, exitNoAnswer, "", "not the API's answer", ""},
@@ -391,32 +391,6 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 				t.Errorf("asked %q, want %q", got, c.asked)
 			}
 		})
-	}
-}
-
-// Review #64 r3: the command that goes on uses the connection this one
-// used, FACTORY_CONFIG included, quoted for a shell.
-func TestAuditGoesOnWithTheSameConfig(t *testing.T) {
-	p := testEnv(t)
-	p.vars["FACTORY_CONFIG"] = filepath.Join(p.dir, "server a", "it's.json")
-	pages := []string{`{"records":[` + rec(1) + `],"next":1,"end":false}`, ""}
-	if err := saveConn(p.env, conn{Server: fakeAPI(t, fakeAgents, new([]string), pages...), Token: "tok", Device: "dv_1"}); err != nil {
-		t.Fatal(err)
-	}
-	code, _, errs := cli(t, p, "audit")
-	want := `go on with: FACTORY_CONFIG='` + filepath.Join(p.dir, "server a", `it'\''s.json`) + `' factory audit --after 1` + "\n"
-	if code != exitNoAnswer || !strings.Contains(errs, want) {
-		t.Errorf("exit %d, stderr %q, want %q in it", code, errs, want)
-	}
-	// Review #64 r4: connected by FACTORY_SERVER_URL and FACTORY_TOKEN (a
-	// server A) while FACTORY_CONFIG names server B: the command that goes
-	// on says to use the same pair, names no file, and prints no token.
-	p.vars["FACTORY_SERVER_URL"] = fakeAPI(t, fakeAgents, new([]string), pages...)
-	p.vars["FACTORY_TOKEN"] = "secret-a"
-	code, _, errs = cli(t, p, "audit")
-	want = "go on with: factory audit --after 1   (with the same FACTORY_SERVER_URL and FACTORY_TOKEN)\n"
-	if code != exitNoAnswer || !strings.Contains(errs, want) || strings.Contains(errs, "FACTORY_CONFIG") || strings.Contains(errs, "secret-a") {
-		t.Errorf("by the pair: exit %d, stderr %q, want %q in it", code, errs, want)
 	}
 }
 
@@ -569,40 +543,119 @@ func TestAuditPassesAPayloadAsStored(t *testing.T) {
 	}
 }
 
-// Review #64 r4, with two real servers: connected to A by FACTORY_SERVER_URL
-// and FACTORY_TOKEN while FACTORY_CONFIG names B, a page of A lost midway
-// gives a command that, run as it says (the same pair), reads the rest of
-// A: together, every record of A once and none of B. The token is not
-// printed.
+// asShell runs line as a POSIX shell does, with vars as its environment,
+// up to "factory": what the shell gives the command, its FACTORY_*
+// variables and its arguments. A line that does not parse fails the test.
+func asShell(t *testing.T, line string, vars map[string]string) (map[string]string, []string) {
+	t.Helper()
+	dir := t.TempDir()
+	show := dir + "/factory"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$FACTORY_SERVER_URL\" \"$FACTORY_TOKEN\" \"$FACTORY_CONFIG\"\nfor a; do printf '%s\\n' \"$a\"; done\n"
+	if err := os.WriteFile(show, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", line)
+	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin"}
+	for k, v := range vars {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("sh -c %q: %v", line, err)
+	}
+	ls := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	return map[string]string{"FACTORY_SERVER_URL": ls[0], "FACTORY_TOKEN": ls[1], "FACTORY_CONFIG": ls[2]}, ls[3:]
+}
+
+// Reviews #64 r4 and #74 r1, with two real servers A and B: a page of A is
+// lost midway (a 502, once), and the command stderr gives, run by a POSIX
+// shell as it is printed, in a shell whose environment would otherwise
+// reach B, reads the rest of A: with the first, every record of A once and
+// none of B. A was reached by the variable pair while FACTORY_CONFIG named
+// B; by a FACTORY_CONFIG file while the shell had B's pair; by the default
+// file while the default would later be B's. No token is printed.
 func TestAuditResumesOnTheServerItRead(t *testing.T) {
 	a, b := newAuditWorld(t), newAuditWorld(t)
 	a.insert(t, 600, "", "", "server", "of_a", `{}`)
 	b.insert(t, 2, "", "", "server", "of_b", `{}`)
-	var reads atomic.Int32
+	all, _ := a.audit(t, exitOK)
+	var lose atomic.Bool
 	target, _ := url.Parse(a.url)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/records" && reads.Add(1) == 2 {
-			w.WriteHeader(http.StatusBadGateway) // the second page is lost once
+		if r.URL.Path == "/api/v1/records" && r.URL.Query().Get("after") != "0" && lose.CompareAndSwap(true, false) {
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		proxy.ServeHTTP(w, r)
 	}))
 	t.Cleanup(hs.Close)
+	viaProxy := testEnv(t) // A's connection, through the proxy, in its default file
+	if err := saveConn(viaProxy.env, conn{Server: hs.URL, Token: a.tok, Device: "dv_1"}); err != nil {
+		t.Fatal(err)
+	}
+	bPair := map[string]string{"FACTORY_SERVER_URL": b.url, "FACTORY_TOKEN": b.tok}
+	for _, c := range []struct {
+		name        string
+		first       map[string]string // the environment of the first run
+		defaultDir  string            // its default config dir
+		shell       map[string]string // the shell the printed line runs in
+		laterDir    string            // the default config dir then
+		pairWording bool
+	}{
+		{"by the pair, FACTORY_CONFIG is B's", map[string]string{"FACTORY_SERVER_URL": hs.URL, "FACTORY_TOKEN": a.tok, "FACTORY_CONFIG": b.p.configFile()},
+			b.p.dir, map[string]string{"FACTORY_SERVER_URL": hs.URL, "FACTORY_TOKEN": a.tok, "FACTORY_CONFIG": b.p.configFile()}, b.p.dir, true},
+		{"by FACTORY_CONFIG, the shell has B's pair", map[string]string{"FACTORY_CONFIG": viaProxy.configFile()}, b.p.dir, bPair, b.p.dir, false},
+		{"by the default file, later B's", nil, viaProxy.dir, nil, b.p.dir, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := testEnv(t)
+			maps.Copy(p.vars, c.first)
+			p.env.configDir = func() (string, error) { return c.defaultDir, nil }
+			lose.Store(true)
+			code, first, errs := cli(t, p, "audit")
+			ls := strings.Split(errs, "\n")
+			i := slices.IndexFunc(ls, func(l string) bool { return strings.HasPrefix(l, "factory: read up to record 500; go on") })
+			if code != exitNoAnswer || len(lines(first)) != auditPage || i < 0 || i+1 >= len(ls) || !strings.HasPrefix(ls[i+1], "  ") ||
+				strings.Contains(errs, a.tok) || strings.Contains(ls[i], "FACTORY_SERVER_URL and FACTORY_TOKEN") != c.pairWording {
+				t.Fatalf("exit %d, %d lines, stderr %q", code, len(lines(first)), errs)
+			}
+			vars, args := asShell(t, ls[i+1], c.shell) // the whole line, as copied
+			again := testEnv(t)
+			maps.Copy(again.vars, vars)
+			again.env.configDir = func() (string, error) { return c.laterDir, nil }
+			code, rest, errs := cli(t, again, args...)
+			if code != exitOK {
+				t.Fatalf("going on: exit %d %s", code, errs)
+			}
+			if got := col(lines(first+rest), 0); !slices.Equal(got, col(lines(all), 0)) || strings.Contains(first+rest, "of_b") {
+				t.Errorf("read %d and %d records, want A's %d", len(lines(first)), len(lines(rest)), len(lines(all)))
+			}
+		})
+	}
+}
+
+// Review #74 r1: the file a connection came from is the one loadConn read,
+// made absolute against the directory the command ran in, a relative
+// FACTORY_CONFIG too, and not cleaned ("x/.." stays: a symlink above may
+// make it another place); the pair has none.
+func TestConnFromIsTheFileRead(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir+"/x", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/c.json", []byte(`{"server":"http://127.0.0.1:1","token":"t"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
 	p := testEnv(t)
-	p.vars["FACTORY_CONFIG"] = b.p.configFile()
-	p.vars["FACTORY_SERVER_URL"], p.vars["FACTORY_TOKEN"] = hs.URL, a.tok
-	code, first, errs := cli(t, p, "audit")
-	m := regexp.MustCompile(`go on with: factory (audit --after \d+)   \(with the same FACTORY_SERVER_URL and FACTORY_TOKEN\)\n`).FindStringSubmatch(errs)
-	if code != exitNoAnswer || len(lines(first)) != auditPage || m == nil || strings.Contains(errs, a.tok) || strings.Contains(errs, "FACTORY_CONFIG") {
-		t.Fatalf("exit %d, stderr %q", code, errs)
+	p.vars["FACTORY_CONFIG"] = "x/../c.json"
+	c, err := loadConn(p.env)
+	if wd, _ := os.Getwd(); err != nil || c.from != wd+"/x/../c.json" {
+		t.Errorf("from %q, %v", c.from, err)
 	}
-	code, rest, errs := cli(t, p, strings.Fields(m[1])...)
-	if code != exitOK {
-		t.Fatalf("going on: exit %d %s", code, errs)
-	}
-	all, _ := a.audit(t, exitOK)
-	if got := col(lines(first+rest), 0); !slices.Equal(got, col(lines(all), 0)) || strings.Contains(first+rest, "of_b") {
-		t.Errorf("read %d and %d records, want A's %d", len(lines(first)), len(lines(rest)), len(lines(all)))
+	p.vars["FACTORY_SERVER_URL"], p.vars["FACTORY_TOKEN"] = "http://127.0.0.1:1", "t"
+	if c, err := loadConn(p.env); err != nil || c.from != "" {
+		t.Errorf("the pair: from %q, %v", c.from, err)
 	}
 }
