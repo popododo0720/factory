@@ -744,7 +744,7 @@ components:
             server may send a code this client does not know, and the
             response must still decode (see "Reading failures").
         message: { type: string, description: English, for logs. }
-        reason: { type: string, description: 'With refused: why (for POST /agents, a creation rule such as name_taken; for a send, agent_deleted, one_task_target or key_reused).' }
+        reason: { type: string, minLength: 1, description: 'With refused, always: why (for POST /agents, a creation rule such as name_taken; for a send, agent_deleted, one_task_target or key_reused).' }
         retry_after_s:
           type: integer
           minimum: 1
