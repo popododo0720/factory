@@ -192,6 +192,11 @@ paths:
           required: false
           description: Agents in a page, 1 to 500; absent = 100. A page also ends before the agent that would bring the answer over 1 MiB.
           schema: { type: string, pattern: '^[1-9][0-9]*$' }
+        - name: name
+          in: query
+          required: false
+          description: Only the agents of exactly that name (several parents may each have one). A name an agent may have (SpawnRequest name, UTF-8); another is 400 invalid.
+          schema: { type: string, minLength: 1, maxLength: 64 }
       responses:
         "200":
           description: A page of agents.
@@ -608,13 +613,14 @@ components:
         pod: { type: string, enum: [always, on_demand] }
     AgentList:
       type: object
-      required: [agents, after, next, end]
+      required: [agents, after, name, next, end]
       properties:
         agents:
           type: array
           description: Oldest first; [] for none.
           items: { $ref: "#/components/schemas/Agent" }
         after: { type: string, description: 'The after this page was read from, as asked ("" for the first page).' }
+        name: { type: string, description: 'The name filter this page was read with, as asked ("" for none).' }
         next: { type: string, description: 'The after of the next page: the last agent''s id, or the after asked when agents is empty ("" for none).' }
         end: { type: boolean, description: 'No live agent came after this page when it was read.' }
     Agent:

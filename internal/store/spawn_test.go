@@ -206,11 +206,12 @@ func TestNameIndex(t *testing.T) {
 // The proof of Shared agent-update-cli 4-5 (proof/agent_page.py) on the
 // store: paging until end gives every live agent once, in the unpaged order,
 // whatever the limit and the byte budget, with five agents to each
-// created_at (ties across page edges), and with the cursor's agent deleted
-// between pages.
+// created_at (ties across page edges), with a name, and with the cursor's
+// agent deleted between pages.
 func TestAgentsPagesEveryLiveAgentOnce(t *testing.T) {
 	s := newStore(t)
 	var want []domain.AgentID
+	byName := map[string][]domain.AgentID{}
 	for i := range 60 {
 		a := agent(domain.AgentID(fmt.Sprintf("ag_%02d", (i*37)%60))) // ids not in made order
 		a.Name, a.CreatedAt = fmt.Sprint("root", i), t0.Add(time.Duration(i/5)*time.Second)
@@ -222,6 +223,7 @@ func TestAgentsPagesEveryLiveAgentOnce(t *testing.T) {
 		if err := createAgent(s, a, created); err != nil {
 			t.Fatal(i, err)
 		}
+		byName[a.Name] = append(byName[a.Name], a.ID)
 	}
 	s.db.Exec(`UPDATE agents SET deleted_at = 1 WHERE id = 'ag_37'`)
 	for _, a := range mustAll(t, s, AgentPage{Limit: 1000}) {
@@ -276,6 +278,24 @@ func TestAgentsPagesEveryLiveAgentOnce(t *testing.T) {
 			}
 		}
 	}
+	if len(byName["lead1"]) != 3 {
+		t.Fatalf("lead1: %v, want three over two pages", byName["lead1"])
+	}
+	for name, ids := range byName {
+		var live []domain.AgentID
+		for _, id := range want {
+			if slices.Contains(ids, id) {
+				live = append(live, id)
+			}
+		}
+		var got []domain.AgentID
+		for _, a := range mustAll(t, s, AgentPage{Name: name, Limit: 2}) {
+			got = append(got, a.ID)
+		}
+		if !slices.Equal(got, live) {
+			t.Errorf("name %q: %v, want %v", name, got, live)
+		}
+	}
 	// The cursor's agent deleted between pages: the next page goes on.
 	var got []domain.AgentID
 	after := domain.AgentID("")
@@ -305,12 +325,18 @@ func TestAgentsPagesEveryLiveAgentOnce(t *testing.T) {
 // at its limit; it does not scan and sort every live agent.
 func TestAgentPagesUseAnIndex(t *testing.T) {
 	s := newStore(t)
-	for _, after := range []bool{false, true} {
+	for _, c := range []struct {
+		byName, after bool
+		index         string
+	}{{false, false, "agents_live_order"}, {false, true, "agents_live_order"}, {true, false, "agents_live_name_order"}, {true, true, "agents_live_name_order"}} {
 		args := []any{}
-		if after {
+		if c.byName {
+			args = append(args, "n")
+		}
+		if c.after {
 			args = append(args, 1, "ag_1")
 		}
-		rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+agentPageQuery(after), append(args, 10)...)
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+agentPageQuery(c.byName, c.after), append(args, 10)...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -323,10 +349,10 @@ func TestAgentPagesUseAnIndex(t *testing.T) {
 		}
 		rows.Close()
 		p := strings.Join(plan, "; ")
-		if !strings.Contains(p, "USING INDEX agents_live_order") || strings.Contains(p, "TEMP B-TREE") {
-			t.Errorf("after %v: %s", after, p)
+		if !strings.Contains(p, "USING INDEX "+c.index) || strings.Contains(p, "TEMP B-TREE") || strings.Contains(p, "SCAN") && c.byName {
+			t.Errorf("name %v, after %v: %s", c.byName, c.after, p)
 		}
-		t.Logf("after %v: %s", after, p)
+		t.Logf("name %v, after %v: %s", c.byName, c.after, p)
 	}
 }
 

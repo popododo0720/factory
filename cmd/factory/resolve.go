@@ -19,10 +19,9 @@ import (
 // says the text was read as an id. An agent whose name looks like an id is
 // named by its id.
 //
-// Anything else is a name: the one live agent with it, from the list read
-// page by page (a name filter on the server is the next unit). No match, or
-// a name several agents have, is an error; several lists the ids to use
-// instead.
+// Anything else is a name: GET /agents?name=, the one live agent with it,
+// never the whole list. No match, or a name several agents have, is an
+// error; several lists the ids to use instead.
 func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error) {
 	if isID(ref) {
 		var a api.Agent
@@ -33,13 +32,7 @@ func resolveAgent(ctx context.Context, cl *client, ref string) (api.Agent, error
 		}
 		return a, err
 	}
-	var named []api.Agent
-	err := agentPages(ctx, cl, func(a api.Agent) error {
-		if a.Name == ref {
-			named = append(named, a)
-		}
-		return nil
-	})
+	named, err := listAgents(ctx, cl, ref)
 	switch {
 	case err != nil:
 		return api.Agent{}, err
@@ -59,41 +52,45 @@ func ids(as []api.Agent) string {
 	return strings.Join(s, ", ")
 }
 
-// listAgents reads every live agent, page by page.
-func listAgents(ctx context.Context, cl *client) ([]api.Agent, error) {
+// listAgents reads every live agent ("" = any name), page by page.
+func listAgents(ctx context.Context, cl *client, name string) ([]api.Agent, error) {
 	var all []api.Agent
-	err := agentPages(ctx, cl, func(a api.Agent) error {
+	err := agentPages(ctx, cl, name, func(a api.Agent) error {
 		all = append(all, a)
 		return nil
 	})
 	return all, err
 }
 
-// agentPages reads GET /agents until end and gives each agent to each as
-// its page comes. A page is the API's answer only when it matches what was
-// asked: the after sent, empty pages too (review #71 r1: a later page
-// passed off as the first would hide a second agent of a name), whole live
-// agents, next the last one's id (the after sent when empty), more to come
-// only after a page with agents, the agents in the list's order
-// ((created_at, id) only grows, across pages too), and no id twice in the
-// whole read (an id again with a later created_at).
-func agentPages(ctx context.Context, cl *client, each func(api.Agent) error) error {
+// agentPages reads GET /agents (name: only that name; "" = any) until end,
+// and gives each agent to each as its page comes. A page is the API's
+// answer only when it matches what was asked: the after and the name sent,
+// empty pages too (review #71 r1, r2: a later page passed off as the first,
+// or a page of another filter, would hide a second agent of a name), whole, live agents of that name, next the last one's id (the after
+// sent when empty), more to come only after a page with agents, the agents
+// in the list's order ((created_at, id) only grows, across pages too), and
+// no id twice in the whole read (an id again with a later created_at).
+func agentPages(ctx context.Context, cl *client, name string, each func(api.Agent) error) error {
 	var last *api.Agent
 	seen := map[string]bool{}
-	after := ""
+	q := url.Values{}
+	if name != "" {
+		q.Set("name", name)
+	}
 	for {
 		path := "/api/v1/agents"
-		if after != "" {
-			path += "?after=" + url.QueryEscape(after)
+		if len(q) > 0 {
+			path += "?" + q.Encode()
 		}
 		var l api.AgentList
+		after := q.Get("after")
 		err := cl.call(ctx, "GET", path, nil, http.StatusOK, &l, func() bool {
 			next := after
 			if len(l.Agents) > 0 {
 				next = l.Agents[len(l.Agents)-1].ID
 			}
-			return validAgentList(l) && l.After == after && l.Next == next && (l.End || len(l.Agents) > 0) &&
-				inOrder(last, l.Agents) && unseen(seen, l.Agents)
+			return validAgentList(l) && l.After == after && l.Name == name && l.Next == next && (l.End || len(l.Agents) > 0) &&
+				inOrder(last, l.Agents, name) && unseen(seen, l.Agents)
 		})
 		if err != nil {
 			return err
@@ -107,7 +104,7 @@ func agentPages(ctx context.Context, cl *client, each func(api.Agent) error) err
 			return nil
 		}
 		last = &l.Agents[len(l.Agents)-1]
-		after = l.Next
+		q.Set("after", l.Next)
 	}
 }
 
@@ -123,11 +120,12 @@ func unseen(seen map[string]bool, as []api.Agent) bool {
 }
 
 // inOrder: each agent after the one before it (last: the previous page's,
-// nil for none) by (created_at, id).
-func inOrder(last *api.Agent, as []api.Agent) bool {
+// nil for none) by (created_at, id), and of that name when name is not "".
+func inOrder(last *api.Agent, as []api.Agent, name string) bool {
 	for i := range as {
 		a := &as[i]
-		if last != nil && !(last.CreatedAt.Before(a.CreatedAt) || (last.CreatedAt.Equal(a.CreatedAt) && last.ID < a.ID)) {
+		if (name != "" && a.Name != name) || (last != nil && !(last.CreatedAt.Before(a.CreatedAt) ||
+			(last.CreatedAt.Equal(a.CreatedAt) && last.ID < a.ID))) {
 			return false
 		}
 		last = a
