@@ -342,7 +342,9 @@ func (s *Store) Agents(ctx context.Context) ([]domain.Agent, error) {
 // in the set, and every agent made up to it is. ErrNotFound for no such
 // root; a deleted root is found.
 func (s *Store) AgentSet(ctx context.Context, root domain.AgentID, below bool) (AgentSet, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Read only: a snapshot without the write lock (_txlock=immediate would
+	// take it, and wait behind another process's write).
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return AgentSet{}, err
 	}

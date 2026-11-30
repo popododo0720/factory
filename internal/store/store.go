@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -436,8 +437,8 @@ type AgentSet struct {
 	asOf int64
 }
 
-// IDs are the agents of the set.
-func (a *AgentSet) IDs() []domain.AgentID { return a.ids }
+// IDs are the agents of the set, a copy: the set itself does not change.
+func (a *AgentSet) IDs() []domain.AgentID { return slices.Clone(a.ids) }
 
 // AsOf is the newest record id when the set was read: a read filtered by
 // it has looked at everything there was once it gets here.

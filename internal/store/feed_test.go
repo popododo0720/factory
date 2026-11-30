@@ -1,6 +1,8 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
 )
@@ -201,6 +204,35 @@ func TestAgentSet(t *testing.T) {
 	evs, next, err = s.EventsAfter(ctx, next, EventFilter{Agents: &now}, 32)
 	if err != nil || !slices.Equal(ids(evs), []int64{5}) || next != 5 {
 		t.Errorf("read on with a new set: %v next %d, %v", ids(evs), next, err)
+	}
+}
+
+// An agent set is a read: it does not wait behind another process's write
+// (its own busy timeout is 5 s), and what IDs returns is the caller's to
+// change, not the set's.
+func TestAgentSetIsARead(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f.db")
+	s := open(t, p)
+	createAgent(s, agent("ag_1"), created)
+	other, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Close() })
+	other.SetMaxOpenConns(1)
+	if _, err := other.Exec(`BEGIN IMMEDIATE; UPDATE agents SET model = 'm9'`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Exec(`ROLLBACK`) })
+	c, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	set, err := s.AgentSet(c, "ag_1", true)
+	if err != nil || set.AsOf() != 1 {
+		t.Fatalf("while another writes: %+v, %v", set, err)
+	}
+	set.IDs()[0] = "ag_x"
+	if got := set.IDs(); !slices.Equal(got, []domain.AgentID{"ag_1"}) {
+		t.Errorf("IDs changed through a copy: %v", got)
 	}
 }
 
