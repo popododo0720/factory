@@ -91,7 +91,8 @@ func TestAbortAnswers(t *testing.T) {
 		{`{"type":"done","outcome":"fine","final_text":"","error":"","ended_at":"2026-11-30T00:00:02Z"}`, exitNoAnswer, ""},
 		{`{"type":"done","outcome":"completed","final_text":"","error":"","ended_at":"2026-11-30T00:00:02Z","started_at":"2026-11-30T00:00:01Z"}`, exitNoAnswer, ""},
 		{`{"type":"paused"}`, exitNoAnswer, ""},
-		{`{"type":"running","started_at":"2026-11-30T00:00:01Z","outcome":""}`, exitNoAnswer, ""}, // review #73 r1: a key of another type, empty
+		{`{"type":"running","started_at":"2026-11-30T00:00:01Z","progress":0.5}`, exitOK, "tu_1 asked to stop, still running\n"}, // review #73 r2: a key the CLI does not know
+		{`{"type":"running","started_at":"2026-11-30T00:00:01Z","outcome":""}`, exitNoAnswer, ""},                                // review #73 r1: a key of another type, empty
 		{`{"type":"running","started_at":"2026-11-30T00:00:01Z","reason":null}`, exitNoAnswer, ""},
 		{`{"type":"done","outcome":"completed","final_text":"","error":"","ended_at":"2026-11-30T00:00:02Z","reason":null}`, exitNoAnswer, ""},
 	} {

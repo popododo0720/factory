@@ -188,6 +188,22 @@ func blocked(t *testing.T, factory, server string, stderr bool, sig syscall.Sign
 	return interrupt(t, cmd, sig, func() { go reader(r) })
 }
 
+// Review #73 r2: a second signal in the grace (SIGTERM after Ctrl-C) does
+// not end the process as the OS would: still 130.
+func TestASecondSignalInTheGrace(t *testing.T) {
+	factory := build(t, ".")
+	cmd := exec.Command(factory, "device", "ls")
+	cmd.Env = []string{"FACTORY_SERVER_URL=" + devices(t), "FACTORY_TOKEN=t"}
+	if _, err := cmd.StdoutPipe(); err != nil { // never read
+		t.Fatal(err)
+	}
+	err := interrupt(t, cmd, syscall.SIGINT, func() {
+		time.Sleep(200 * time.Millisecond)
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	})
+	wantInterrupted(t, "SIGINT, then SIGTERM", err)
+}
+
 func TestCtrlCWithOutputBlocked(t *testing.T) {
 	factory := build(t, ".")
 	servers := map[bool]string{false: devices(t), true: unavailable(t)}

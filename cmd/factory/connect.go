@@ -196,8 +196,10 @@ func deviceRevoke(ctx context.Context, e env, cl *client, args []string) error {
 }
 
 // mayHaveHappened: err leaves a write's fate unknown: no answer from a
-// server that was reached, or an interrupt while the request was out
-// (review #73 r1). What a command says then is the same either way.
+// server that was reached, or an interrupt once the request had begun to
+// go out (review #73 r1, r2). What a command says then is the same either
+// way.
 func mayHaveHappened(err error) bool {
-	return (exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached)) || errors.Is(err, context.Canceled)
+	var u unsent
+	return (exitCode(err) == exitNoAnswer && !errors.Is(err, errUnreached)) || (errors.Is(err, context.Canceled) && !errors.As(err, &u))
 }

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // Review #62 r1: the exit code is decided after the error is printed. A
@@ -66,11 +65,14 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
 
-// Review #73 r1: interrupted while a write is out, connect and agent create
-// say what they say when the answer is lost: it may have happened.
+// Review #73 r1, r2: interrupted once the request has reached the server,
+// connect and agent create say what they say when the answer is lost: it
+// may have happened. Interrupted before anything went out, they do not.
 func TestInterruptedWhileAWriteIsOut(t *testing.T) {
+	got := make(chan struct{}, 1)
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body) // then the server sees the client go
+		got <- struct{}{}
 		<-r.Context().Done()
 	}))
 	defer hs.Close()
@@ -83,9 +85,19 @@ func TestInterruptedWhileAWriteIsOut(t *testing.T) {
 		{connected(t, hs.URL), []string{"agent", "create", "k", "--harness", "pi", "--model", "m"}, "the agent may have been made"},
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
-		time.AfterFunc(100*time.Millisecond, cancel)
+		go func() { <-got; cancel() }()
 		if code, _, errs := cliCtx(ctx, c.p, c.args...); code != exitInterrupted || !strings.Contains(errs, c.says) {
-			t.Errorf("%v: exit %d, stderr %q", c.args, code, errs)
+			t.Errorf("%v reached: exit %d, stderr %q", c.args, code, errs)
 		}
+		ctx, cancel = context.WithCancel(context.Background())
+		cancel()
+		if code, _, errs := cliCtx(ctx, c.p, c.args...); code != exitInterrupted || strings.Contains(errs, c.says) {
+			t.Errorf("%v not sent: exit %d, stderr %q", c.args, code, errs)
+		}
+	}
+	select {
+	case <-got:
+		t.Error("a request that was not to go out reached the server")
+	default:
 	}
 }

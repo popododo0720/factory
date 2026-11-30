@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"regexp"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/popododo0720/factory/proto/api"
@@ -63,6 +65,8 @@ func (cl *client) callFor(ctx context.Context, limit int, method, path string, i
 	}
 	cctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
+	var out1 atomic.Bool // a byte of the request may have gone out
+	cctx = httptrace.WithClientTrace(cctx, &httptrace.ClientTrace{WroteHeaderField: func(string, []string) { out1.Store(true) }})
 	req, err := http.NewRequestWithContext(cctx, method, cl.c.Server+path, body)
 	if err != nil {
 		return err
@@ -77,6 +81,9 @@ func (cl *client) callFor(ctx context.Context, limit int, method, path string, i
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := hc.Do(req)
 	if err != nil {
+		if ctx.Err() != nil && !out1.Load() {
+			return unsent{ctx.Err()}
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -126,6 +133,12 @@ func refused(resp *http.Response, raw []byte, method, path string) error {
 	}
 	return &apiError{Status: resp.StatusCode, Body: er.Error}
 }
+
+// unsent is the context's error when it ended before the request began to
+// go out: nothing happened on the server (review #73 r2).
+type unsent struct{ error }
+
+func (u unsent) Unwrap() error { return u.error }
 
 // errUnreached: the request never got to a server (no connection was made),
 // so nothing happened there. It is errNoAnswer too.
