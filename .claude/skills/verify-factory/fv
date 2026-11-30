@@ -732,6 +732,21 @@ cmd_adapter_test() { # [FLAGS] -- [FAKEADAPTER FLAGS]: factory adapter-test on t
 	return $rc
 }
 
+cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $FV_DIR/cli/NAME.json, no pod variables
+	need_run
+	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err
+	shift
+	case " $* " in *" --code "* | *" --code="*) die "cli: give the pairing code on stdin: a code on a command line is in ps" ;; esac
+	mkdir -p "$FV_DIR/tmp" # not cli/: the CLI makes it, 0700, as it would ~/.config/factory
+	err=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
+	out=$(env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" 2>"$err") || rc=$?
+	cat "$err" >&2
+	[ -z "$out" ] || printf '%s\n' "$out"
+	note "- $(stamp) cli $name: factory $* -> exit $rc$([ -s "$err" ] && echo ": $(tail -n 1 "$err")")"
+	rm -f "$err"
+	return $rc
+}
+
 cmd_blob() { # TURN: the blobs the turn's records name, and whether the server holds each, hash checked
 	need_run
 	local id=${1:?usage: $me blob TURN} out sha f got rc=0
@@ -794,7 +809,7 @@ cmd_down() { # stop what this run started; keep logs/ and evidence/
 	[ $failed = 0 ] || die "down: something still runs (see above); nothing deleted"
 	note "- $(stamp) down"
 	# need_run checked the .fv-run marker: this is a directory up made.
-	rm -rf "$FV_DIR/bin" "$FV_DIR/data" "$FV_DIR/pods" "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/tmp" "$FV_DIR/config.json"
+	rm -rf "$FV_DIR/bin" "$FV_DIR/data" "$FV_DIR/pods" "$FV_DIR/devices" "$FV_DIR/cli" "$FV_DIR/pids" "$FV_DIR/tmp" "$FV_DIR/config.json"
 	echo "$me: down; evidence kept in $FV_DIR/evidence, logs in $FV_DIR/logs" >&2
 }
 

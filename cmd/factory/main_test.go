@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,10 +32,9 @@ func TestAdapterTest(t *testing.T) {
 		{"refused env", append(fast, "-env", "FACTORY_TOKEN=x", "--", bin), 2, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			code := run(append([]string{"adapter-test"}, tc.args...), &stdout, &stderr)
-			if code != tc.code || !strings.Contains(stdout.String(), tc.out) {
-				t.Errorf("exit %d, want %d; stdout:\n%s\nstderr:\n%s", code, tc.code, stdout.String(), stderr.String())
+			code, stdout, stderr := cli(t, testEnv(t), append([]string{"adapter-test"}, tc.args...)...)
+			if code != tc.code || !strings.Contains(stdout, tc.out) {
+				t.Errorf("exit %d, want %d; stdout:\n%s\nstderr:\n%s", code, tc.code, stdout, stderr)
 			}
 		})
 	}
