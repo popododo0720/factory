@@ -27,7 +27,7 @@ Preconditions: `$fv doctor` exit 0. `api=http://$FV_API` (`. $FV_DIR/state.env`)
 ## Gotchas
 
 - 서버 답이 온전하지 않으면(빈 토큰, 시각 없는 기기, `[null]`, 16 MiB 넘는 본문, 리다이렉트) 4 이고 연결 파일은 그대로인 것은 `TestExitCodes`, `TestABadPairAnswerKeepsTheConnection` 이 원본이다.
-- Ctrl-C(SIGINT)와 SIGTERM 은 아직 가로채지 않는다: OS 가 프로세스를 끝낸다(종료 코드는 신호). 130 으로 바꾸는 것은 따로 들어온다.
-- 취소된 context 의 130 과 프록시의 HTML 답(4), 저장 중 죽어도 옛 파일이 온전함, 환경변수 쌍이 파일보다 먼저이고 하나만 있으면 오류인 것은 `go test ./cmd/factory` (`TestInterrupted`, `TestExitCodes`, `TestSaveConnKeepsTheOldFileOnACrash`, `TestConnectionFromTheEnvironment`) 가 원본이다.
+- Ctrl-C(SIGINT)·SIGTERM 이 명령 도중에 오면 130 이다: 코드 입력 대기, 읽히지 않는 출력(신호 뒤에 다시 읽혀도) 모두. 잘린 출력은 성공이 아니다. `adapter-test` 만 신호를 안 가로채서 OS 가 끝낸다. 그 어댑터는 자기 프로세스 그룹이라 터미널의 SIGINT 를 못 받고, stdin 이 닫혀서 끝난다(어댑터 규격). stdin 을 안 보는 어댑터는 남는다. 원본은 `TestCtrlCWhileConnectWaits`, `TestCtrlCWithStdoutBlocked`, `TestCtrlCDuringAdapterTest` (진짜 바이너리), `TestCancelWriterCopies`.
+- 프록시의 HTML 답(4), 저장 중 죽어도 옛 파일이 온전함, 환경변수 쌍이 파일보다 먼저이고 하나만 있으면 오류인 것은 `go test ./cmd/factory` (`TestInterrupted`, `TestExitCodes`, `TestSaveConnKeepsTheOldFileOnACrash`, `TestConnectionFromTheEnvironment`) 가 원본이다.
 - `connect` 는 표준 입력이 터미널일 때만 `pairing code: ` 를 묻는다.
 - `cmd/factory` 가 `internal/*` 를 import 하면 `go test ./internal/archtest` 가 실패한다.

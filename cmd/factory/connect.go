@@ -42,7 +42,7 @@ func connect(ctx context.Context, e env, _ *client, args []string) error {
 		return fmt.Errorf("%w: %v", errUsage, err)
 	}
 	if *code == "" {
-		if *code, err = readCode(e); err != nil {
+		if *code, err = readCode(ctx, e); err != nil {
 			return err
 		}
 	}
@@ -78,21 +78,35 @@ factory: connect again with a new code (factory device pair on a paired device, 
 factory: then factory device ls shows every device: revoke by its id one you do not use.`
 
 // readCode reads one line from stdin, asking for it when stdin is a
-// terminal.
-func readCode(e env) (string, error) {
+// terminal. An interrupt ends the wait (the read is left behind: the
+// process is about to exit).
+func readCode(ctx context.Context, e env) (string, error) {
 	if f, ok := e.stdin.(*os.File); ok {
 		if fi, err := f.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 			fmt.Fprint(e.stderr, "pairing code: ") // a terminal: someone types it
 		}
 	}
-	line, err := bufio.NewReader(e.stdin).ReadString('\n')
-	if code := strings.TrimSpace(line); code != "" {
-		return code, nil
+	type read struct {
+		line string
+		err  error
 	}
-	if err == nil || err == io.EOF {
-		return "", fmt.Errorf("%w: no pairing code", errUsage)
+	got := make(chan read, 1)
+	go func() {
+		line, err := bufio.NewReader(e.stdin).ReadString('\n')
+		got <- read{line, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-got:
+		if code := strings.TrimSpace(r.line); code != "" {
+			return code, nil
+		}
+		if r.err == nil || r.err == io.EOF {
+			return "", fmt.Errorf("%w: no pairing code", errUsage)
+		}
+		return "", fmt.Errorf("%w: no pairing code (%v)", errUsage, r.err)
 	}
-	return "", fmt.Errorf("%w: no pairing code (%v)", errUsage, err)
 }
 
 // defaultName: "<host name> cli", within the API's 64 characters.
