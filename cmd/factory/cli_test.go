@@ -370,6 +370,14 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 		"agent ls":      func() []string { return nil },
 		"agent set":     func() []string { n++; return []string{"a1", "--model", fmt.Sprint("m", n)} },
 		"abort":         func() []string { return []string{sendTurn(t, a, "a1")} },
+		"ask":           func() []string { return []string{"a1", "hi", "--no-wait"} },
+		"log": func() []string { // a turn that is done: its stream ends
+			id := sendTurn(t, a, "a1")
+			if code, _, errs := cli(t, a, "abort", id); code != exitOK {
+				t.Fatal(errs)
+			}
+			return []string{id}
+		},
 		"adapter-test": func() []string {
 			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}
 		},

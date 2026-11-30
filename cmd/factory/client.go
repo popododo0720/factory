@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/popododo0720/factory/proto/api"
@@ -43,12 +44,14 @@ func (cl *client) call(ctx context.Context, method, path string, in any, want in
 
 // callUpTo is call with an answer of up to limit bytes.
 func (cl *client) callUpTo(ctx context.Context, limit int, method, path string, in any, want int, out any, ok func() bool) error {
-	if cl.load != nil {
-		c, err := cl.load()
-		if err != nil {
-			return err
-		}
-		cl.c, cl.load = c, nil
+	return cl.callFor(ctx, limit, method, path, in, []int{want}, out, ok)
+}
+
+// callFor is callUpTo that takes any of wants as the success status (POST
+// /turns: 201 new, 200 a repeat of the key).
+func (cl *client) callFor(ctx context.Context, limit int, method, path string, in any, wants []int, out any, ok func() bool) error {
+	if err := cl.loaded(); err != nil {
+		return err
 	}
 	var body io.Reader
 	if in != nil {
@@ -93,12 +96,30 @@ func (cl *client) callUpTo(ctx context.Context, limit int, method, path string, 
 	if len(raw) > limit {
 		return fmt.Errorf("%w: %s %s: an answer over %d bytes", errTooBig, method, path, limit)
 	}
-	if resp.StatusCode == want {
-		if want == http.StatusNoContent || (out != nil && readAnswer(raw, out) && (ok == nil || ok())) {
+	if slices.Contains(wants, resp.StatusCode) {
+		if resp.StatusCode == http.StatusNoContent || (out != nil && readAnswer(raw, out) && (ok == nil || ok())) {
 			return nil
 		}
 		return fmt.Errorf("%w: %s %s: %s with a body that is not the API's answer", errNoAnswer, method, path, resp.Status)
 	}
+	return refused(resp, raw, method, path)
+}
+
+// loaded loads the saved connection at the first call.
+func (cl *client) loaded() error {
+	if cl.load != nil {
+		c, err := cl.load()
+		if err != nil {
+			return err
+		}
+		cl.c, cl.load = c, nil
+	}
+	return nil
+}
+
+// refused reads an answer that is not the success: an ErrorResponse is an
+// *apiError, anything else errNoAnswer (openapi.yaml, "Reading failures").
+func refused(resp *http.Response, raw []byte, method, path string) error {
 	var er api.ErrorResponse
 	if resp.StatusCode < 400 || !readAnswer(raw, &er) || !validError(er.Error) {
 		return fmt.Errorf("%w: %s %s: %s from something that is not factoryd", errNoAnswer, method, path, resp.Status)

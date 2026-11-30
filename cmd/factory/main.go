@@ -107,6 +107,8 @@ func init() {
 			short: "create an agent (a child names both --harness and --model or neither)", needsConn: true, run: agentCreate},
 		{name: "agent ls", short: "the live agents, as a tree", needsConn: true, run: agentList},
 		{name: "agent set", args: "<agent> [--model M] [--instructions T|@file]", short: "change an agent's model or instructions, from its next turn", needsConn: true, run: agentSet},
+		{name: "ask", args: "<agent> <message|-> [--new] [--key K] [--no-wait]", short: "send a message; wait for the answer (stdout), the turn's records on stderr", needsConn: true, run: ask},
+		{name: "log", args: "<turn id>", short: "a turn's records, a line each; follows a turn that is not done", needsConn: true, run: logTurn},
 		{name: "abort", args: "<turn id>", short: "ask a turn to stop", needsConn: true, run: abort},
 		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)",
 			keepSignals: true, run: adapterTest},
@@ -205,10 +207,11 @@ func runOne(ctx context.Context, c command, e env, cl *client, args []string) in
 // Errors a command returns. exitCode maps them; nothing else decides an
 // exit code.
 var (
-	errUsage        = errors.New("usage")         // wrapped with what is wrong; run prints the command's usage line
-	errNotConnected = errors.New("not connected") // no saved connection
-	errNoAnswer     = errors.New("no answer")     // wrapped with the transport error or the status
-	errViolations   = errors.New("violations")    // adapter-test
+	errUsage        = errors.New("usage")              // wrapped with what is wrong; run prints the command's usage line
+	errNotConnected = errors.New("not connected")      // no saved connection
+	errNoAnswer     = errors.New("no answer")          // wrapped with the transport error or the status
+	errViolations   = errors.New("violations")         // adapter-test
+	errTurnNotOK    = errors.New("turn not completed") // ask: the turn ended failed or aborted
 )
 
 // quiet is an error the command has printed itself: run adds nothing.
