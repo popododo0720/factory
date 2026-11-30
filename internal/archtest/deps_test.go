@@ -9,9 +9,10 @@
 //   - only internal/gateway and internal/runner import the WebSocket library;
 //   - internal/runner and cmd/factory-runner import none of the server's
 //     packages (runnerNot), so the runner binary links no store or SQLite;
-//   - cmd/factory (the CLI) imports, of this module, proto/api and
-//     proto/adapter only: it goes into every agent's pod, and a server
-//     package would bring the store and SQLite with it;
+//   - cmd/factory (the CLI) imports, of this module, proto/api,
+//     proto/adapter and internal/jsonin (a stdlib-only leaf) only: it goes
+//     into every agent's pod, and a server package would bring the store
+//     and SQLite with it;
 //   - internal/control imports neither internal/gateway nor internal/api: it
 //     reaches them through the interfaces cmd/factoryd hands it;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
@@ -90,10 +91,12 @@ var (
 	runnerNot = []string{"internal/store", "internal/gateway", "internal/api", "internal/control"}
 )
 
-// cliIn is the CLI; of this module it imports cliMay only (module-map.md).
+// cliIn is the CLI; of this module it imports cliMay only (module-map.md):
+// the public packages, and internal/jsonin, a standard-library-only leaf it
+// reads the server's answers with (Shared agent-update-cli rationale 4-7).
 var (
 	cliIn  = "cmd/factory"
-	cliMay = []string{"proto/api", "proto/adapter"}
+	cliMay = []string{"proto/api", "proto/adapter", "internal/jsonin"}
 )
 
 // controlIn decides when turns start and runs end; controlNot are the
@@ -578,7 +581,7 @@ func checkImport(dir, path string, standard bool) string {
 		}
 	}
 	if under(dir, cliIn) && under(path, module) && !slices.ContainsFunc(cliMay, func(m string) bool { return under(path, module+"/"+m) }) {
-		return fmt.Sprintf("%s imports %s, but the CLI imports only %s of this module (module-map.md): it goes into every pod, and a server package would bring the store and SQLite with it. Call the server over the API instead.", dir, path, strings.Join(cliMay, " and "))
+		return fmt.Sprintf("%s imports %s, but the CLI imports only %s of this module (module-map.md): it goes into every pod, and a server package would bring the store and SQLite with it. Call the server over the API instead.", dir, path, strings.Join(cliMay, ", "))
 	}
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
