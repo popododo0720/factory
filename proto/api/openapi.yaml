@@ -173,6 +173,14 @@ paths:
         Read pages with after = the last page's next until end is true; an
         agent live all through that read is in it once. No parameter is the
         first page, not every agent. Unknown parameters are ignored.
+
+        This answer had no pages before E3b, which changed it with no new
+        version: nothing was released and the only client is this
+        repository's CLI (Shared agent-update-cli rationale 4-5). Update the
+        server and the CLI together. A CLI from before reads the first page
+        only: it misses agents in ls, and an agent named twice with the
+        other one on a later page looks named once, so a command by that
+        name acts on the one on the first page.
       parameters:
         - name: after
           in: query
@@ -605,12 +613,13 @@ components:
         pod: { type: string, enum: [always, on_demand] }
     AgentList:
       type: object
-      required: [agents, next, end]
+      required: [agents, after, next, end]
       properties:
         agents:
           type: array
           description: Oldest first; [] for none.
           items: { $ref: "#/components/schemas/Agent" }
+        after: { type: string, description: 'The after this page was read from, as asked ("" for the first page).' }
         next: { type: string, description: 'The after of the next page: the last agent''s id, or the after asked when agents is empty ("" for none).' }
         end: { type: boolean, description: 'No live agent came after this page when it was read.' }
     Agent:

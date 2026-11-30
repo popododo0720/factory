@@ -225,6 +225,9 @@ type Agent struct {
 // first (created, then id).
 type AgentList struct {
 	Agents []Agent `json:"agents"` // [] for none
+	// After is the after this page was read from, as asked ("" for the
+	// first page): a reader takes a page only for the cursor it sent.
+	After string `json:"after"`
 	// Next is the after of the next page: the last agent's id, or the
 	// after asked when the page is empty ("" for none).
 	Next string `json:"next"`

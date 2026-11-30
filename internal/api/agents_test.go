@@ -605,8 +605,8 @@ func TestAgentListPagesOverHTTP(t *testing.T) {
 				q += "&after=" + after
 			}
 			l, size := page("?" + q)
-			if size > 1<<20 || pages > 200 || (!l.End && len(l.Agents) == 0) {
-				t.Fatalf("%s: page %d of %d bytes, %d agents, end %v", q, pages, size, len(l.Agents), l.End)
+			if size > 1<<20 || pages > 200 || (!l.End && len(l.Agents) == 0) || l.After != after {
+				t.Fatalf("%s: page %d of %d bytes, %d agents, after %q, end %v", q, pages, size, len(l.Agents), l.After, l.End)
 			}
 			for _, a := range l.Agents {
 				ids = append(ids, a.ID)

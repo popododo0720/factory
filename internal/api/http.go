@@ -222,7 +222,7 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	out := wire.AgentList{Agents: []wire.Agent{}, Next: string(p.After)}
+	out := wire.AgentList{Agents: []wire.Agent{}, After: string(p.After), Next: string(p.After)}
 	used := 0
 	p.Fits = func(a domain.Agent) bool {
 		b, err := towire.JSON(wireAgent(a))

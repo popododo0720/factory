@@ -65,7 +65,7 @@ func lastPage(agents ...string) string {
 		json.Unmarshal([]byte(agents[len(agents)-1]), &a)
 		next = a.ID
 	}
-	return fmt.Sprintf(`{"agents":[%s],"next":%q,"end":true}`, strings.Join(agents, ","), next)
+	return fmt.Sprintf(`{"agents":[%s],"after":"","next":%q,"end":true}`, strings.Join(agents, ","), next)
 }
 
 // E3 (rationale §9, cli.md §1): create, then ls shows the tree; set
@@ -594,17 +594,17 @@ func TestCreateChecksWhatTheServerFillsIn(t *testing.T) {
 // E3b (Shared agent-update-cli 4-5): the list is read page by page to the
 // end, ls --json is an Agent a line, and a page is the API's answer only
 // when it matches what was asked (#63 r2: a mismatch fails before any
-// write): next is its last id, more comes only after agents, no agent comes
-// twice or out of order, a name query gives that name only. A server that
-// repeats a page ends with 4, not a loop.
+// write): the after sent, next its last id, more only after agents, no agent
+// twice (also with a later created_at) or out of order, a name query that
+// name only. A server that repeats a page ends with 4, not a loop.
 func TestAgentPagesMustMatch(t *testing.T) {
 	a1, a2 := agentJSON("ag_1", "x", "m1", ""), agentJSON("ag_2", "y", "m1", "")
-	page := func(next string, end bool, as ...string) answer {
-		return answer{200, fmt.Sprintf(`{"agents":[%s],"next":%q,"end":%v}`, strings.Join(as, ","), next, end)}
+	page := func(after, next string, end bool, as ...string) answer {
+		return answer{200, fmt.Sprintf(`{"agents":[%s],"after":%q,"next":%q,"end":%v}`, strings.Join(as, ","), after, next, end)}
 	}
 	good, _ := script(t, map[string]answer{
-		"GET /api/v1/agents":            page("ag_1", false, a1),
-		"GET /api/v1/agents?after=ag_1": page("ag_2", true, a2),
+		"GET /api/v1/agents":            page("", "ag_1", false, a1),
+		"GET /api/v1/agents?after=ag_1": page("ag_1", "ag_2", true, a2),
 	})
 	if code, out, errs := cli(t, connected(t, good), "agent", "ls", "--json"); code != exitOK || out != compact(t, a1)+"\n"+compact(t, a2)+"\n" {
 		t.Errorf("ls --json of two pages: exit %d, %q %q", code, out, errs)
@@ -612,14 +612,19 @@ func TestAgentPagesMustMatch(t *testing.T) {
 	if code, out, _ := cli(t, connected(t, good), "agent", "ls"); code != exitOK || !strings.Contains(out, "ag_1") || !strings.Contains(out, "ag_2") {
 		t.Errorf("ls of two pages: exit %d, %q", code, out)
 	}
+	a1Later := strings.Replace(a1, "2026-11-30T00:00:00Z", "2026-11-30T00:00:01Z", 1)
 	for name, routes := range map[string]map[string]answer{
-		"next is not the last id": {"GET /api/v1/agents": page("ag_9", false, a1), "GET /api/v1/agents?after=ag_9": page("ag_9", true)},
-		"more after no agents":    {"GET /api/v1/agents": page("", false)},
-		"a page again": {"GET /api/v1/agents": page("ag_1", false, a1),
-			"GET /api/v1/agents?after=ag_1": page("ag_1", false, a1)},
-		"out of order":    {"GET /api/v1/agents": page("ag_2", false, a2), "GET /api/v1/agents?after=ag_2": page("ag_1", true, a1)},
-		"twice in a page": {"GET /api/v1/agents": page("ag_1", true, a1, a1)},
-		"no next and end": {"GET /api/v1/agents": {200, `{"agents":[]}`}},
+		"next is not the last id": {"GET /api/v1/agents": page("", "ag_9", false, a1), "GET /api/v1/agents?after=ag_9": page("ag_9", "ag_9", true)},
+		"more after no agents":    {"GET /api/v1/agents": page("", "", false)},
+		"a page again": {"GET /api/v1/agents": page("", "ag_1", false, a1),
+			"GET /api/v1/agents?after=ag_1": page("ag_1", "ag_1", false, a1)},
+		"an id again, made later": {"GET /api/v1/agents": page("", "ag_1", false, a1),
+			"GET /api/v1/agents?after=ag_1": page("ag_1", "ag_1", true, a1Later)},
+		"out of order":          {"GET /api/v1/agents": page("", "ag_2", false, a2), "GET /api/v1/agents?after=ag_2": page("ag_2", "ag_1", true, a1)},
+		"twice in a page":       {"GET /api/v1/agents": page("", "ag_1", true, a1, a1)},
+		"another cursor's":      {"GET /api/v1/agents": page("ag_0", "ag_1", true, a1)},
+		"no after, next, end":   {"GET /api/v1/agents": {200, `{"agents":[]}`}},
+		"the next page's after": {"GET /api/v1/agents": page("", "ag_1", false, a1), "GET /api/v1/agents?after=ag_1": page("", "ag_2", true, a2)},
 	} {
 		srv, _ := script(t, routes)
 		for _, args := range [][]string{{"agent", "ls"}, {"agent", "ls", "--json"}} {
@@ -628,12 +633,23 @@ func TestAgentPagesMustMatch(t *testing.T) {
 			}
 		}
 	}
-	other, writes := script(t, map[string]answer{
-		"GET /api/v1/agents?name=x": page("ag_2", true, a2), // y, asked for x
-		"PATCH /api/v1/agents/ag_2": {200, agentJSON("ag_2", "y", "m2", "")},
-	})
-	if code, _, errs := cli(t, connected(t, other), "agent", "set", "x", "--model", "m2"); code != exitNoAnswer || writes.Load() != 0 {
-		t.Errorf("a name page of another name: exit %d, %d writes, %q", code, writes.Load(), errs)
+	twin2 := agentJSON("ag_2", "twin", "m1", "")
+	for name, first := range map[string]answer{
+		"a page of another name":               page("", "ag_2", true, a2),        // y, asked for x
+		"a later page passed off as the first": page("ag_1", "ag_2", true, twin2), // review #71 r1
+	} {
+		q := "x"
+		if strings.Contains(first.body, "twin") {
+			q = "twin"
+		}
+		srv, writes := script(t, map[string]answer{
+			"GET /api/v1/agents?name=" + q:            first,
+			"GET /api/v1/agents?after=ag_1&name=twin": page("ag_1", "ag_2", true, twin2),
+			"PATCH /api/v1/agents/ag_2":               {200, agentJSON("ag_2", q, "m2", "")},
+		})
+		if code, _, errs := cli(t, connected(t, srv), "agent", "set", q, "--model", "m2"); code != exitNoAnswer || writes.Load() != 0 {
+			t.Errorf("%s: exit %d, %d writes, %q", name, code, writes.Load(), errs)
+		}
 	}
 }
 

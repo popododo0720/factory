@@ -321,6 +321,41 @@ func TestAgentsPagesEveryLiveAgentOnce(t *testing.T) {
 	}
 }
 
+// Review #71 r1: a page reads from the cursor in an index's order and stops
+// at its limit; it does not scan and sort every live agent.
+func TestAgentPagesUseAnIndex(t *testing.T) {
+	s := newStore(t)
+	for _, c := range []struct {
+		byName, after bool
+		index         string
+	}{{false, false, "agents_live_order"}, {false, true, "agents_live_order"}, {true, false, "agents_live_name_order"}, {true, true, "agents_live_name_order"}} {
+		args := []any{}
+		if c.byName {
+			args = append(args, "n")
+		}
+		if c.after {
+			args = append(args, 1, "ag_1")
+		}
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+agentPageQuery(c.byName, c.after), append(args, 10)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			rows.Scan(&id, &parent, &notused, &detail)
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		p := strings.Join(plan, "; ")
+		if !strings.Contains(p, "USING INDEX "+c.index) || strings.Contains(p, "TEMP B-TREE") || strings.Contains(p, "SCAN") && c.byName {
+			t.Errorf("name %v, after %v: %s", c.byName, c.after, p)
+		}
+		t.Logf("name %v, after %v: %s", c.byName, c.after, p)
+	}
+}
+
 // mustAll pages p until end.
 func mustAll(t *testing.T, s *Store, p AgentPage) []domain.Agent {
 	t.Helper()

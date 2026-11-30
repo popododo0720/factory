@@ -345,15 +345,30 @@ type AgentPage struct {
 	Fits func(domain.Agent) bool
 }
 
+// agentPageQuery is Agents' read: by name (?), after (?, ?), limit (?).
+// Migration 8's indexes serve each of its four shapes: a page reads its
+// rows in order from the cursor and stops, it does not sort all live agents
+// (TestAgentPagesUseAnIndex).
+func agentPageQuery(byName, after bool) string {
+	q := `SELECT ` + agentColumns + ` FROM agents WHERE deleted_at IS NULL`
+	if byName {
+		q += ` AND name = ?`
+	}
+	if after {
+		q += ` AND (created_at, id) > (?, ?)`
+	}
+	return q + ` ORDER BY created_at, id LIMIT ?`
+}
+
 // Agents returns a page of the live agents, and end: no live agent after
 // the page passed p when it was read. A page goes on from After by
 // (created_at, id), which a row never changes, so a reader that pages until
 // end sees every agent live all along once, also when After's agent was
 // deleted in between. ErrNotFound for an After that is no agent's id.
 func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, end bool, err error) {
-	q, args := `SELECT `+agentColumns+` FROM agents WHERE deleted_at IS NULL`, []any{}
+	args := []any{}
 	if p.Name != "" {
-		q, args = q+` AND name = ?`, append(args, p.Name)
+		args = append(args, p.Name)
 	}
 	if p.After != "" {
 		var at int64
@@ -364,9 +379,10 @@ func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, e
 		if err != nil {
 			return nil, false, err
 		}
-		q, args = q+` AND (created_at, id) > (?, ?)`, append(args, at, string(p.After))
+		args = append(args, at, string(p.After))
 	}
-	rows, err := s.db.QueryContext(ctx, q+` ORDER BY created_at, id LIMIT ?`, append(args, p.Limit+1)...)
+	q := agentPageQuery(p.Name != "", p.After != "")
+	rows, err := s.db.QueryContext(ctx, q, append(args, p.Limit+1)...)
 	if err != nil {
 		return nil, false, err
 	}
