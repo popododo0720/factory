@@ -120,7 +120,9 @@ var unmarshaler = reflect.TypeFor[json.Unmarshaler]()
 // whole says whether raw has every field of t, at every depth: a field
 // without omitempty is there (its exact key) and not null; one with
 // omitempty is whole when it is there and not null; no item of a list is
-// null. The Go decoder leaves a missing or null field at its zero value, so
+// null; no object has a key twice or a key that differs from a field's only
+// in case. Then the values json.Unmarshal put in out are the ones checked
+// here (review #63 r3). The Go decoder leaves a missing or null field at its zero value, so
 // "instructions": "" stored and no "instructions" at all would read the
 // same (review #61 r2, #63 r2). A type that decodes itself (time.Time,
 // json.RawMessage) is whole as decoded.
@@ -133,9 +135,17 @@ func whole(raw []byte, t reflect.Type) bool {
 	}
 	switch t.Kind() {
 	case reflect.Struct:
-		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil {
+		m, ok := object(raw)
+		if !ok {
 			return false
+		}
+		for k := range m { // the struct decoder would take a key of another case for a field
+			for i := range t.NumField() {
+				name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+				if k != name && strings.EqualFold(k, name) {
+					return false
+				}
+			}
 		}
 		for i := range t.NumField() {
 			f := t.Field(i)
@@ -169,6 +179,32 @@ func whole(raw []byte, t reflect.Type) bool {
 		}
 	}
 	return true
+}
+
+// object is a JSON object's members by their exact keys; not ok if it is
+// no object or has a key twice (the struct decoder takes the last, a reader
+// of the first would see another answer).
+func object(raw []byte) (map[string]json.RawMessage, bool) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	m := map[string]json.RawMessage{}
+	for d.More() {
+		k, err := d.Token()
+		if err != nil {
+			return nil, false
+		}
+		var v json.RawMessage
+		if d.Decode(&v) != nil {
+			return nil, false
+		}
+		if _, twice := m[k.(string)]; twice {
+			return nil, false
+		}
+		m[k.(string)] = v
+	}
+	return m, true
 }
 
 func isNull(v json.RawMessage) bool { return string(bytes.TrimSpace(v)) == "null" }

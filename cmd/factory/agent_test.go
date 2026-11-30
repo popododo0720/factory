@@ -430,6 +430,29 @@ func TestAnswersNeedEveryField(t *testing.T) {
 			}
 		}
 	}
+	// Review #63 r3: a key twice, or a key of another case after the right
+	// one, would put another value in the decoded answer than the one
+	// checked; the old instructions stay, so this answer is no success.
+	old := strings.TrimSuffix(agentJSON("ag_1", "lead", "m1", "old"), "}")
+	for _, tail := range []string{`,"Instructions":""}`, `,"instructions":""}`, `,"INSTRUCTIONS":""}`} {
+		srv, _ := script(t, map[string]answer{
+			"GET /api/v1/agents/ag_1":   {200, agentJSON("ag_1", "lead", "m1", "old")},
+			"PATCH /api/v1/agents/ag_1": {200, old + tail},
+		})
+		if code, _, errs := cli(t, connected(t, srv), "agent", "set", "ag_1", "--instructions", ""); code != exitNoAnswer {
+			t.Errorf("answer ending %s: exit %d, %q; want 4", tail, code, errs)
+		}
+	}
+	// The same for a device: a revoked one whose revoked_at a later key
+	// makes null is not a new connection.
+	const dev = `{"device":{"id":"dv_9","name":"x","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z","revoked_at":"2026-11-30T00:00:01Z",%s},"token":"t0k"}`
+	for _, tail := range []string{`"Revoked_At":null`, `"revoked_at":null`} {
+		srv, _ := script(t, map[string]answer{"POST /api/v1/pair": {201, fmt.Sprintf(dev, tail)}})
+		if code, _, errs := cli(t, testEnv(t), "connect", srv, "--code", "C"); code != exitNoAnswer {
+			t.Errorf("pair answer with %s: exit %d, %q; want 4", tail, code, errs)
+		}
+	}
+
 	srv, _ := script(t, map[string]answer{
 		"GET /api/v1/agents/ag_1":   {200, agentJSON("ag_1", "lead", "m1", "be brief")},
 		"PATCH /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m1", "")},
