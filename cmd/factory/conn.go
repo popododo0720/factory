@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/url"
@@ -67,10 +68,15 @@ func loadConn(e env) (conn, error) {
 	if err != nil {
 		return conn{}, err
 	}
-	b, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return conn{}, fmt.Errorf("%w: no connection saved at %s; run factory connect", errNotConnected, p)
 	}
+	if err != nil {
+		return conn{}, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return conn{}, err
 	}
@@ -82,10 +88,15 @@ func loadConn(e env) (conn, error) {
 	if !filepath.IsAbs(p) {
 		c.from = ""
 		if wd, err := os.Getwd(); err == nil {
-			if phys, err := filepath.EvalSymlinks(wd); err == nil {
+			if phys, err := filepath.EvalSymlinks(testHookWd(wd)); err == nil {
 				c.from = joinRaw(phys, p)
 			}
 		}
+	}
+	// from is given only when it names the very file read: a link changed
+	// while it was worked out (review #74 r3) gives none.
+	if read, err := f.Stat(); c.from != "" && (err != nil || !sameFile(read, c.from)) {
+		c.from = ""
 	}
 	return c, nil
 }
@@ -185,4 +196,25 @@ func loopback(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// testHookWd, changed only by tests, stands for the working directory
+// changing (a link in $PWD switched) while from is worked out.
+var testHookWd = func(wd string) string { return wd }
+
+// sameFile: path is, now, the file whose info is read.
+func sameFile(read fs.FileInfo, path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && os.SameFile(read, st)
+}
+
+// serverShown is a server URL to print: without its user info (a password
+// in a URL given by hand), and nothing of one that does not parse.
+func serverShown(server string) string {
+	u, err := url.Parse(server)
+	if err != nil {
+		return "the server of that connection"
+	}
+	u.User = nil
+	return oneLine(u.String())
 }

@@ -195,12 +195,12 @@ func goOn(c conn, cur int64, cmd string) string {
 		line = "FACTORY_SERVER_URL= FACTORY_TOKEN= FACTORY_CONFIG=" + shellWords([]string{c.from}) + " " + cmd
 	}
 	if (!c.byPair && c.from == "") || strings.ContainsFunc(line, unicode.IsControl) {
-		return fmt.Sprintf("factory: read up to record %d; no line to copy is given here: go on with --after %d, on the same connection (%s)\n", cur, cur, oneLine(c.Server))
+		return fmt.Sprintf("factory: read up to record %d; no line to copy is given here: go on with --after %d, on the same connection (%s)\n", cur, cur, serverShown(c.Server))
 	}
 	if c.byPair {
 		return fmt.Sprintf("factory: read up to record %d; go on, with the same FACTORY_SERVER_URL and FACTORY_TOKEN set, with:\n  %s\n", cur, line)
 	}
-	return fmt.Sprintf("factory: read up to record %d; go on with (the file must still connect to %s):\n  %s\n", cur, oneLine(c.Server), line)
+	return fmt.Sprintf("factory: read up to record %d; go on with (the file must still connect to %s):\n  %s\n", cur, serverShown(c.Server), line)
 }
 
 // shellWords joins args into one line a POSIX shell splits back into args:

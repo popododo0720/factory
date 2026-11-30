@@ -715,3 +715,34 @@ func TestGoOn(t *testing.T) {
 		}
 	}
 }
+
+// Review #74 r3: a from that is not the file read (the logical working
+// directory's link switched while it was worked out) is not given; a
+// password in a server URL given by hand is never printed, nor a URL that
+// does not parse.
+func TestFromIsTheFileReadOrNone(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"a/work", "b/work"} {
+		if err := os.MkdirAll(root+"/"+d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(root+"/"+d+"/../profile.json", []byte(`{"server":"http://`+d[:1]+`","token":"t"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(root + "/a/work")
+	testHookWd = func(string) string { return root + "/b/work" }
+	t.Cleanup(func() { testHookWd = func(wd string) string { return wd } })
+	p := testEnv(t)
+	p.vars["FACTORY_CONFIG"] = "../profile.json"
+	if c, err := loadConn(p.env); err != nil || c.Server != "http://a" || c.from != "" {
+		t.Errorf("a switched link: %+v, %v", c, err)
+	}
+	for server, shown := range map[string]string{"http://user:pw@a:8080/x": "http://a:8080/x", "http://u:pw@[::1": "the server of that connection"} {
+		for _, c := range []conn{{Server: server, from: "/x/c.json"}, {Server: server}} {
+			if got := goOn(c, 5, "factory audit --after 5"); strings.Contains(got, "pw") || !strings.Contains(got, shown) {
+				t.Errorf("%q: %q", server, got)
+			}
+		}
+	}
+}
