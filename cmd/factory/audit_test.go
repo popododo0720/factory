@@ -386,6 +386,22 @@ func TestAuditAgainstBadAnswers(t *testing.T) {
 	}
 }
 
+// Review #64 r3: the command that goes on uses the connection this one
+// used, FACTORY_CONFIG included, quoted for a shell.
+func TestAuditGoesOnWithTheSameConfig(t *testing.T) {
+	p := testEnv(t)
+	p.vars["FACTORY_CONFIG"] = filepath.Join(p.dir, "server a", "it's.json")
+	pages := []string{`{"records":[` + rec(1) + `],"next":1,"end":false}`, ""}
+	if err := saveConn(p.env, conn{Server: fakeAPI(t, fakeAgents, new([]string), pages...), Token: "tok", Device: "dv_1"}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := cli(t, p, "audit")
+	want := `go on with: FACTORY_CONFIG='` + filepath.Join(p.dir, "server a", `it'\''s.json`) + `' factory audit --after 1` + "\n"
+	if code != exitNoAnswer || !strings.Contains(errs, want) {
+		t.Errorf("exit %d, stderr %q, want %q in it", code, errs, want)
+	}
+}
+
 // required is the list `required: [...]` of a schema in openapi.yaml.
 func required(t *testing.T, schema string) []string {
 	t.Helper()

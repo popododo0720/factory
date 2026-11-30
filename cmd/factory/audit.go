@@ -92,7 +92,7 @@ func audit(ctx context.Context, e env, cl *client, args []string) error {
 		if err := cl.callUpTo(ctx, maxRecordsAnswer, "GET", "/api/v1/records?"+q.Encode(), nil, http.StatusOK, &p,
 			func() bool { return validPage(p, cur, f) }); err != nil {
 			if exitCode(err) == exitNoAnswer && cur > *after {
-				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with: %s --after %d\n", cur, shellWords(again), cur)
+				fmt.Fprintf(e.stderr, "factory: read up to record %d; go on with: %s%s --after %d\n", cur, sameConfig(e), shellWords(again), cur)
 			}
 			return err
 		}
@@ -130,8 +130,9 @@ type recordFilter struct {
 	types   map[string]bool // nil: any
 }
 
-// has says whether r may be in the answer to f. Below an agent is not
-// known here, but a record there has an agent.
+// has says whether r may be in the answer to f. Which agents are below an
+// agent is the server's to say (GET /records reads the tree when the page
+// is read): audit checks only that a record of a subtree has an agent.
 func (f recordFilter) has(r api.Record) bool {
 	switch {
 	case f.types != nil && !f.types[r.Type]:
@@ -177,6 +178,15 @@ func validRecord(r api.Record) bool {
 	}
 	p := bytes.TrimLeft(r.Payload, " \t\r\n")
 	return r.ID >= 1 && !r.At.IsZero() && r.Type != "" && len(p) > 0 && p[0] == '{'
+}
+
+// sameConfig is what makes the command that goes on use the same
+// connection: FACTORY_CONFIG as this process had it, if it had it.
+func sameConfig(e env) string {
+	if p := e.getenv("FACTORY_CONFIG"); p != "" {
+		return "FACTORY_CONFIG=" + shellWords([]string{p}) + " "
+	}
+	return ""
 }
 
 // shellWords joins args into one line a POSIX shell splits back into args:
