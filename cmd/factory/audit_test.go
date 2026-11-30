@@ -10,12 +10,16 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -562,5 +566,43 @@ func TestAuditPassesAPayloadAsStored(t *testing.T) {
 		if code != exitOK || strings.Count(out, "\n") != 3 {
 			t.Errorf("%v: exit %d\n%s%s", mode, code, out, errs)
 		}
+	}
+}
+
+// Review #64 r4, with two real servers: connected to A by FACTORY_SERVER_URL
+// and FACTORY_TOKEN while FACTORY_CONFIG names B, a page of A lost midway
+// gives a command that, run as it says (the same pair), reads the rest of
+// A: together, every record of A once and none of B. The token is not
+// printed.
+func TestAuditResumesOnTheServerItRead(t *testing.T) {
+	a, b := newAuditWorld(t), newAuditWorld(t)
+	a.insert(t, 600, "", "", "server", "of_a", `{}`)
+	b.insert(t, 2, "", "", "server", "of_b", `{}`)
+	var reads atomic.Int32
+	target, _ := url.Parse(a.url)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/records" && reads.Add(1) == 2 {
+			w.WriteHeader(http.StatusBadGateway) // the second page is lost once
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hs.Close)
+	p := testEnv(t)
+	p.vars["FACTORY_CONFIG"] = b.p.configFile()
+	p.vars["FACTORY_SERVER_URL"], p.vars["FACTORY_TOKEN"] = hs.URL, a.tok
+	code, first, errs := cli(t, p, "audit")
+	m := regexp.MustCompile(`go on with: factory (audit --after \d+)   \(with the same FACTORY_SERVER_URL and FACTORY_TOKEN\)\n`).FindStringSubmatch(errs)
+	if code != exitNoAnswer || len(lines(first)) != auditPage || m == nil || strings.Contains(errs, a.tok) || strings.Contains(errs, "FACTORY_CONFIG") {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	code, rest, errs := cli(t, p, strings.Fields(m[1])...)
+	if code != exitOK {
+		t.Fatalf("going on: exit %d %s", code, errs)
+	}
+	all, _ := a.audit(t, exitOK)
+	if got := col(lines(first+rest), 0); !slices.Equal(got, col(lines(all), 0)) || strings.Contains(first+rest, "of_b") {
+		t.Errorf("read %d and %d records, want A's %d", len(lines(first)), len(lines(rest)), len(lines(all)))
 	}
 }
