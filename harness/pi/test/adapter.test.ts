@@ -1,7 +1,7 @@
 // The real adapter and real pi against test/fake-llm.mjs, for cases adapter-test does not script.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -21,7 +21,10 @@ before(async () => {
 	});
 	port = await new Promise((ok) => llm.stdout!.once("data", (d) => ok(String(d).trim())));
 });
-after(() => llm.kill());
+after(() => {
+	llm.kill();
+	rmSync(tmp, { recursive: true, force: true });
+});
 
 // Run one turn in a fresh adapter; return every stdout line as raw text.
 type Opts = { instructions?: string; credential?: string; model?: string; settings?: object; turnId?: string; sessionId?: string };

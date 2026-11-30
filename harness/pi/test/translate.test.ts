@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -54,8 +54,9 @@ test("classifyError trusts the leading status and the provider error type only",
 	assert.equal(classifyError("You have reached your usage limit").outcome, "failed");
 });
 
-test("toWire moves images to blobs and wraps look-alike references", () => {
+test("toWire moves images to blobs and wraps look-alike references", (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "blob-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const png = Buffer.from("not really a png");
 	const w = toWire({ content: [{ type: "image", data: png.toString("base64"), mimeType: "image/png" }], x: undefined }, dir);
 	const ref = w.content[0].data;
