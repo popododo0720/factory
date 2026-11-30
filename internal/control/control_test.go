@@ -559,7 +559,7 @@ func TestWaitsForAPod(t *testing.T) {
 // that Tell: the first "turn" carries the old values, and the next pass
 // tells the same turn again with the new ones. The boundary is the read, as
 // proto/api says: a runner that has received the first ignores the repeat
-// (R1); an unwritten first is replaced by the gateway. What the turn ran
+// (R1); a first still in the gateway's slot may be replaced by it. What the turn ran
 // with is its context record.
 func TestChangeBetweenReadAndTell(t *testing.T) {
 	f := newFixture(t)

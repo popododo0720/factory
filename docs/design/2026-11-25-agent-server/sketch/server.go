@@ -168,8 +168,8 @@ type Service interface {
 	// running turns): a pass that reads after the commit sends the new
 	// values. A pass that read before may send the old ones after the
 	// commit; the next pass repeats the turn with the new ones, which a
-	// runner that already received the turn ignores (an unwritten message
-	// is replaced instead). What a turn ran with is in its adapter
+	// runner that already received the turn ignores (a message still in the
+	// gateway's slot may be replaced instead; one the writer took arrives). What a turn ran with is in its adapter
 	// "context" record. No pod restart is needed.
 	UpdateAgent(ctx context.Context, by domain.Principal, id domain.AgentID, patch AgentPatch) (domain.Agent, error)
 	// RestartPod replaces the agent's pod. Needed for an always-on agent to

@@ -118,8 +118,10 @@ type DeviceList struct {
 //     the old values after the commit. The next pass sends that turn again
 //     with the new values. A runner that has already received the turn
 //     ignores the repeat, and the turn runs to its end with the old values.
-//     A message not yet written to the runner is replaced by the newer one,
-//     and then the turn starts with the new values.
+//     A message still waiting in the gateway's slot, not yet taken by the
+//     connection's writer, may be replaced by the newer one, and then the
+//     turn starts with the new values; one the writer has taken arrives
+//     with the old values.
 //
 // What a turn really ran with is in its adapter "context" record.
 //
