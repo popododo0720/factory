@@ -4,7 +4,7 @@
 # evidence stays. Exit 0 only if every check held.
 #
 #   .claude/skills/verify-factory/selftest            all features
-#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change records cli adapter guards restarts)
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change records cli stage2 adapter guards restarts)
 #
 # guards checks fv itself (the run directory, process records, secrets in
 # the transcript, concurrent calls, failed streams); the others check the
@@ -59,7 +59,7 @@ eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="pairing ask follow abort change records cli adapter guards restarts"
+all="pairing ask follow abort change records cli stage2 adapter guards restarts"
 want=${*:-$all}
 for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
@@ -832,6 +832,88 @@ if on cli; then
 	tok=$(jq -r .token "$FV_DIR/cli/laptop.json")
 	check cli-token-saved has "$tok" .
 	check cli-token-not-in-evidence eq "$(grep -rlF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs" | wc -l | tr -d ' ')" 0
+fi
+
+if on stage2; then
+	# §10 단계 2, line by line with the factory binary (rationale §9 E6).
+	echo "== stage2"
+	api="http://$(. "$FV_DIR/state.env" && echo "$FV_API")"
+	out=$("$fv" code | "$fv" cli desk connect "$api" --name desk 2>/dev/null)
+	check stage2-connect has "$out" "^connected to $api as dv_.* (desk)$"
+	code=$(must "$fv" cli desk device pair | sed -n 's/^code: *//p')
+	out=$(printf '%s\n' "$code" | "$fv" cli pad connect "$api" --name pad 2>/dev/null)
+	check stage2-second-device has "$out" "^connected to $api as dv_.* (pad)$"
+	pad=$(awk '{print $5}' <<<"$out")
+	ag=$(must "$fv" cli desk agent create s2 --harness pi --model m1 | awk 'NR == 1 {print $1}')
+	check stage2-agent has "$ag" '^ag_'
+	"$fv" runner "$ag" -step-wait 2s >/dev/null
+	# s2bg NAME OUT ARGS...: factory as NAME in the background, stdout and
+	# stderr to OUT.out and OUT.err; its pid in $!.
+	s2bg() {
+		local name=$1 o=$2
+		shift 2
+		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" >"$FV_DIR/tmp/$o.out" 2>"$FV_DIR/tmp/$o.err" &
+	}
+	at_step1() { for _ in $(seq 50); do grep -q '^+.*step 1$' "$FV_DIR/tmp/$1.err" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+	# Revoke the device whose ask follows a turn: its ask ends 3, no answer.
+	s2bg pad pad ask s2 "pad asks"
+	pid=$!
+	check stage2-pad-step1 at_step1 pad
+	check stage2-revoke eq "$(must "$fv" cli desk device revoke "$pad")" "revoked $pad"
+	wait "$pid"
+	check stage2-revoked-ask-3 eq "$?" 3
+	check stage2-revoked-ask-no-answer eq "$(cat "$FV_DIR/tmp/pad.out")" ""
+	check stage2-revoked-ask-word has "$(cat "$FV_DIR/tmp/pad.err")" 'unauthenticated'
+	t=$(head -n 1 "$FV_DIR/tmp/pad.err" | awk '{print $1}')
+	check stage2-revoked-turn has "$t" '^tu_'
+	"$fv" cli pad log "$t" >/dev/null 2>&1
+	check stage2-revoked-log-3 eq "$?" 3
+	"$fv" cli pad ask s2 hi >/dev/null 2>&1
+	check stage2-revoked-ask-again-3 eq "$?" 3
+	log=$(must "$fv" cli desk log "$t")
+	check stage2-other-device-log has "$(tail -n 1 <<<"$log")" '^Seen in this session: .*pad asks'
+	# Ask twice: the conversation goes on; --new starts another.
+	must "$fv" cli desk ask s2 first >/dev/null
+	out=$(must "$fv" cli desk ask s2 second)
+	check stage2-conversation-goes-on eq "$(has "$out" first && has "$out" second && echo yes)" yes
+	out=$(must "$fv" cli desk ask s2 third --new)
+	check stage2-new-sees-third has "$out" third
+	check stage2-new-forgets lacks "$out" first
+	# The server killed and started again mid-turn: ask waits and answers;
+	# log has a line a record, and the runner's times.
+	s2bg desk restart ask s2 restarted
+	pid=$!
+	check stage2-restart-step1 at_step1 restart
+	"$fv" server-restart KILL 3 2>/dev/null
+	wait "$pid"
+	check stage2-restart-ask-0 eq "$?" 0
+	check stage2-restart-answer has "$(cat "$FV_DIR/tmp/restart.out")" 'restarted'
+	check stage2-restart-waited has "$(cat "$FV_DIR/tmp/restart.err")" 'again in'
+	t=$(head -n 1 "$FV_DIR/tmp/restart.err" | awk '{print $1}')
+	log=$(must "$fv" cli desk log "$t")
+	check stage2-restart-log-whole eq "$(grep -c '^+' <<<"$log")" "$(must "$fv" stream "$t" | grep -c .)"
+	# step 1 end to step 2: the fake adapter's 2s wait, as the runner
+	# stamped it while the server was down (restarts: 1.5-3).
+	gap=$(awk '/^\+[0-9.]*  step 1 end / { a = substr($1, 2) } /^\+[0-9.]*  step 2$/ { b = substr($1, 2) } END { if (a != "" && b != "") print b - a }' <<<"$log")
+	check "stage2-restart-log-times (${gap}s)" eq "$(awk -v g="$gap" 'BEGIN { print (g != "" && g >= 1.5 && g <= 3) ? "ok" : "no" }')" ok
+	check stage2-model-before has "$(cat "$FV_DIR/tmp/restart.err")" 'context  *m1'
+	# The model changed with the runner up: the next turn runs on it.
+	check stage2-set-model has "$(must "$fv" cli desk agent set s2 --model m2)" '^model m2$'
+	"$fv" cli desk ask s2 "new model" >/dev/null 2>"$FV_DIR/tmp/s2.err"
+	check stage2-model-ask-0 eq "$?" 0
+	check stage2-model-after has "$(cat "$FV_DIR/tmp/s2.err")" 'context  *m2'
+	# The instructions changed, asked again: audit has both.
+	must "$fv" cli desk agent set s2 --instructions "be brief" >/dev/null
+	"$fv" cli desk ask s2 "new rules" >/dev/null 2>&1
+	check stage2-instructions-ask-0 eq "$?" 0
+	out=$(must "$fv" cli desk audit s2)
+	check stage2-audit-model has "$out" "  $ag  -  agent_changed  model m1 → m2$"
+	check stage2-audit-instructions has "$out" "  $ag  -  agent_changed  instructions changed (0 → 8 chars)$"
+	check stage2-audit-context-change has "$out" "  $ag  tu_[^ ]*  context_change  system prompt changed$"
+	for d in desk pad; do
+		tok=$(jq -r .token "$FV_DIR/cli/$d.json")
+		check "stage2-$d-token-not-in-evidence" eq "$(grep -rlF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs" | wc -l | tr -d ' ')" 0
+	done
 fi
 
 if on adapter; then

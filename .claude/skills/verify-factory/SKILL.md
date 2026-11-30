@@ -117,7 +117,7 @@ $fv down
 
 ```
 .claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2, 시간 제한도 python3 로 해서 `timeout` 은 안 씀)
-.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort change adapter guards restarts
+.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort change records cli stage2 adapter guards restarts
 ```
 
 지도나 `fv` 를 고쳤으면 `selftest` 를 돌려 지도가 아직 참인지 본다. 코드를 고쳤으면 그 기능의 이름으로 돌린다. `selftest` 의 확인은 지도 문장과 하나씩 맞는다: 지도를 고치면 같은 PR 에서 `selftest` 도 고친다.
