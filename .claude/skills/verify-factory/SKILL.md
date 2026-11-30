@@ -20,7 +20,7 @@ out=$($fv up) && eval "$out"   # 또는 $fv up /tmp/my-run (없는 경로나 빈
 
 `eval "$($fv up)"` 로 쓰지 마라: `up` 이 실패해도 `eval` 은 성공하고, 셸에 남은 옛 `FV_DIR` 로 다음 명령이 이어진다. `up` 이 성공했을 때만 `eval` 한다.
 
-- run 디렉터리: 인자가 없으면 `mktemp -d` 로 새로 만든다. 경로를 주면 없거나 비어 있어야 한다: 파일이 있으면 거절한다(`down` 이 그 안을 지우니까). `up` 은 `.fv-run` 표식을 없을 때만 만들어(`set -C`, O_EXCL) 디렉터리를 차지한다: 같은 빈 디렉터리에 `up` 둘이 붙으면 하나만 차지하고, 다른 하나는 아무것도 안 건드리고 실패한다. 다른 명령과 `down` 은 표식이 있는 디렉터리에만 붙는다.
+- run 디렉터리: 인자가 없으면 `mktemp -d` 로 새로 만든다. 경로를 주면 없거나 비어 있어야 한다: 파일이 있으면 거절한다(`down` 이 그 안을 지우니까). 상대 경로는 부른 곳 기준이고, `up` 이 바로 절대 경로로 바꿔 내놓는다. `up` 은 `.fv-run` 표식을 없을 때만 만들어(`set -C`, O_EXCL) 디렉터리를 차지한다: 같은 빈 디렉터리에 `up` 둘이 붙으면 하나만 차지하고, 다른 하나는 아무것도 안 건드리고 실패한다. 다른 명령과 `down` 은 표식이 있는 디렉터리에만 붙는다.
 - `up` 이 중간에 실패하면(빌드, 포트, 페어링) 스스로 띄운 것을 멈추고 `down` 이 지우는 것을 지운 뒤 exit 1, stdout 은 비어 있다. `logs/`·`evidence/` 는 남는다. 그래도 남은 게 있으면 `FV_DIR=그경로 $fv down`: `down` 은 표식만 있으면(끝나지 않은 run 도) 정리한다. 다른 명령은 끝난 run 에만 붙는다: `state.env` 는 기기 `verify` 의 페어링과 `GET /api/v1/devices` 가 된 뒤에야 쓴다.
 
 - 이 checkout 에서 `factoryd`·`factory-runner`·`fakeadapter`·`factory` 를 `$FV_DIR/bin` 에 빌드한다.
@@ -110,10 +110,10 @@ $fv down
 ## Helpers
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
-- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, python3 세션 길(`FV_NO_SETSID=1`)의 `down`. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로, 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패). 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
-.claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2)
+.claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2, 시간 제한도 python3 로 해서 `timeout` 은 안 씀)
 .claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort adapter guards restarts
 ```
 
