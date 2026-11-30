@@ -110,18 +110,19 @@ $fv down
 ## Helpers
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
-- `selftest` (실행 파일): 한 run 에서 `fv` 자체를 본다(`guards`): 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, python3 세션 길(`FV_NO_SETSID=1`)의 `down`. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, python3 세션 길(`FV_NO_SETSID=1`)의 `down`. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
-.claude/skills/verify-factory/selftest                # 로컬에서 약 1분, python3 필요(없으면 exit 2)
+.claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2)
+.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort adapter guards restarts
 ```
 
-`fv` 를 고쳤으면 `selftest` 를 돌린다.
+지도나 `fv` 를 고쳤으면 `selftest` 를 돌려 지도가 아직 참인지 본다. 코드를 고쳤으면 그 기능의 이름으로 돌린다. `selftest` 의 확인은 지도 문장과 하나씩 맞는다: 지도를 고치면 같은 PR 에서 `selftest` 도 고친다.
 
 ## Gotchas
 
 - 토큰과 페어링 코드는 이 run 의 factoryd 에만 간다: 요청마다 그 factoryd 가 살아 있고(`pids/factoryd` 와 시작 시각) 그 포트를 듣는 프로세스가 그것인지(`ss`, 없으면 `lsof`) 본 뒤에 보낸다. 아니면 아무것도 안 보내고 실패한다. `ss`·`lsof` 둘 다 없으면 살아 있는지만 본다. 확인부터 연결까지 요청은 `.serve.lock` 을 함께(shared) 잡고, factoryd 를 멈추는 명령(`server-stop`, `server-restart`, `down`)은 그걸 혼자 잡는다: 확인한 뒤 서버가 바뀌는 틈이 없다. `server-restart` 중의 호출은 실패하지 않고 새 서버를 기다린다. 호출은 응답을 읽고 임시 파일을 지운 뒤에 잠금을 놓는다: 그 사이 `down` 이 `tmp/` 를 못 지운다. 스트림은 서버가 답하면(헤더) 잠금을 놓아서 멈춤을 붙잡지 않는다. curl 은 `-q`(`.curlrc` 안 읽음)와 `--noproxy '*'` 로 확인한 루프백 주소에 바로 붙는다: 환경의 프록시로 토큰이 안 샌다.
-- 필요한 것: `go` (go.mod 의 버전), `curl`, `jq` (1.6 이상, `walk`), bash, 그리고 `setsid` 나 `python3` 중 하나(잠금에는 `flock` 이나 `python3`). 없으면 `up` 이 거절한다. `setsid` 가 없으면(macOS) python3 로 세션을 만든다: Linux 에서 `FV_NO_SETSID=1` 로 그 길을 돌릴 수 있다(`selftest guards`). macOS 의 `ps` 는 세션 id 를 못 보여서 자손만 따라간다: 러너를 SIGKILL 하면 그 어댑터는 누구의 자손도 아니게 되고, 표준 입력이 닫혀 스스로 끝난다(규격). macOS 에서는 돌려 보지 않았다.
+- 필요한 것: `go` (go.mod 의 버전), `curl`, `jq` (1.6 이상, `walk`), bash, 그리고 `setsid` 나 `python3` 중 하나(잠금에는 `flock` 이나 `python3`). 없으면 `up` 이 거절한다. `selftest` 는 `python3` 이 꼭 있어야 한다(포트 붙잡기, 재시작 시각 계산): 없으면 확인을 건너뛰지 않고 exit 2. `setsid` 가 없으면(macOS) python3 로 세션을 만든다: Linux 에서 `FV_NO_SETSID=1` 로 그 길을 돌릴 수 있다(`selftest guards`). macOS 의 `ps` 는 세션 id 를 못 보여서 자손만 따라간다: 러너를 SIGKILL 하면 그 어댑터는 누구의 자손도 아니게 되고, 표준 입력이 닫혀 스스로 끝난다(규격). macOS 에서는 돌려 보지 않았다.
 - 특정 CI 환경을 가정하지 않는다. self-hosted runner(VM)에서도 로컬에서도 같다. 데이터와 포트는 모두 `$FV_DIR` 와 `127.0.0.1:0` 이라 상주하는 작업 폴더나 캐시와 안 섞인다. Go 빌드 캐시만 공유한다.
 - `fv runner` 는 부를 때마다 새 pod run 을 만들고(`factoryd pod-run` 은 옛 run 을 "replaced" 로 끝냄) 그 에이전트의 옛 러너를 죽인다. 같은 run 으로 다시 띄우는 건 `runner-again`.
 - `server-restart` 는 같은 포트로 다시 띄운다. 그 사이 다른 프로세스가 포트를 가져가면 `bind` 실패로 멈춘다. e2e(E6)는 소켓을 쥐고 넘겨서 이 경쟁이 없다. 손으로 하는 재현에서만 생기는 일이다.
