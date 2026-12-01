@@ -1,0 +1,97 @@
+name: image
+# The factoryd server image (build/factoryd.Dockerfile).
+#   build (every pull request and main): build it twice from nothing on a
+#     pinned BuildKit; the two digests must match. Run it
+#     (build/image-test.sh), copy it to a registry inside the job the way
+#     the push job does. Keep the checked OCI archive as an artifact.
+#   push (main only): copy that same archive to
+#     ghcr.io/popododo0720/factoryd:<commit>, digests preserved. Nothing is
+#     built again, so the tag can only name the image the build job checked.
+# The only credential is the job's GITHUB_TOKEN, with packages: write in the
+# push job alone. A pull request (a fork's too) never reaches the push job.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/popododo0720/factoryd
+  # Same file tree, same image, whatever the commit's date.
+  SOURCE_DATE_EPOCH: "0"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: builder (BuildKit pinned)
+        run: |
+          docker buildx create --name repro --driver docker-container --use \
+            --driver-opt image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          docker buildx inspect --bootstrap | grep -E 'Driver|BuildKit'
+      - name: build twice from nothing (the two digests must match)
+        id: build
+        run: |
+          for n in 1 2; do
+            docker buildx build --no-cache --platform linux/amd64 --provenance=false --sbom=false \
+              -f build/factoryd.Dockerfile \
+              --output "type=oci,dest=$RUNNER_TEMP/image-$n.tar,rewrite-timestamp=true" .
+            tar -xOf "$RUNNER_TEMP/image-$n.tar" index.json | jq -r '.manifests[0].digest' >"$RUNNER_TEMP/digest-$n"
+          done
+          d1=$(cat "$RUNNER_TEMP/digest-1"); d2=$(cat "$RUNNER_TEMP/digest-2")
+          echo "build 1: $d1"; echo "build 2: $d2"
+          [ "$d1" = "$d2" ] || { echo "two builds of the same source differ"; exit 1; }
+          mkdir "$RUNNER_TEMP/out" && mv "$RUNNER_TEMP/image-1.tar" "$RUNNER_TEMP/out/factoryd.oci.tar"
+          echo "digest=$d1" >>"$GITHUB_OUTPUT"
+      - name: the push job's copy, to a registry in this job (digests must not change)
+        run: |
+          command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          docker run -d --name registry -p 127.0.0.1:5000:5000 registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          for _ in $(seq 50); do curl -fs http://127.0.0.1:5000/v2/ >/dev/null && break; sleep 0.2; done
+          skopeo copy --dest-tls-verify=false --preserve-digests "oci-archive:$RUNNER_TEMP/out/factoryd.oci.tar" docker://127.0.0.1:5000/factoryd:test
+          got=$(skopeo inspect --tls-verify=false --raw docker://127.0.0.1:5000/factoryd:test | sha256sum | cut -d' ' -f1)
+          echo "pushed: sha256:$got"
+          [ "sha256:$got" = "${{ steps.build.outputs.digest }}" ] || { echo "the copied image is not the built one"; exit 1; }
+      - name: run it (build/image-test.sh)
+        run: |
+          docker load -i "$RUNNER_TEMP/out/factoryd.oci.tar" | tee "$RUNNER_TEMP/load"
+          img=$(sed -n 's/^Loaded image ID: //p; s/^Loaded image: //p' "$RUNNER_TEMP/load" | head -1)
+          docker tag "$img" factoryd:test
+          docker image ls factoryd:test --format 'size {{.Size}}'
+          build/image-test.sh factoryd:test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: factoryd-oci
+          path: ${{ runner.temp }}/out/factoryd.oci.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  push:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'popododo0720/factory'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: factoryd-oci
+          path: ${{ runner.temp }}/in
+      - name: the archive is the one the build job checked
+        run: |
+          got=$(tar -xOf "$RUNNER_TEMP/in/factoryd.oci.tar" index.json | jq -r '.manifests[0].digest')
+          echo "archive: $got"
+          [ "$got" = "${{ needs.build.outputs.digest }}" ] || { echo "the archive is not the checked image"; exit 1; }
+      - name: push it to ghcr.io/popododo0720/factoryd:<commit>, digests preserved
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          printf '%s' "$TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          skopeo copy --preserve-digests "oci-archive:$RUNNER_TEMP/in/factoryd.oci.tar" "docker://$IMAGE:$GITHUB_SHA"
+          got=$(skopeo inspect --raw "docker://$IMAGE:$GITHUB_SHA" | sha256sum | cut -d' ' -f1)
+          echo "pushed $IMAGE:$GITHUB_SHA sha256:$got"
+          [ "sha256:$got" = "${{ needs.build.outputs.digest }}" ] || { echo "GHCR has a different image than the build job made"; exit 1; }

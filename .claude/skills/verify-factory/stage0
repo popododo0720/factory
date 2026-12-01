@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# stage0: the four checks of stage 0 (Shared 2026-12-01-stage0-omni
+# verify.md), each with its contrast. features/stage0.md is the map.
+#
+#   stage0 render [--values FILE] [--expose PATH]... [CHART]
+#       checks 3 and 4(가), no cluster: helm and go. CHART is this
+#       checkout's charts/factory by default; FILE is the environment's
+#       values file and PATH a manifest (or a directory of them) it applies
+#       beside the chart. helm is FACTORY_HELM or helm on PATH. The chart
+#       is rendered in STAGE0_NAMESPACE (default factory), as installed.
+#   stage0 cluster [1] [2] [4]
+#       checks 1, 2 (the cluster's part), 4(나) and 4(다) on the cluster
+#       the server was installed on. Default: all.
+#
+# The environment's values never live in this repository: cluster reads
+# them from the environment (set -a; . <file outside the repository>):
+#   KUBECONFIG        that cluster's kubeconfig file (required)
+#   STAGE0_NODE_IP    its one node's InternalIP (required): any other
+#                     cluster is refused before anything is written
+#   STAGE0_API        the API's address from this machine, http://IP:PORT
+#                     (required)
+#   STAGE0_NAMESPACE  the release's namespace (default factory)
+#   STAGE0_PV, STAGE0_PV_SIZE      the server's volume and its size
+#   STAGE0_TALOS_VOLUME            its Talos volume (with TALOSCONFIG)
+#   STAGE0_FACTORY    a factory CLI binary (default: built from this checkout)
+# Without the optional ones their checks print 못함.
+#
+# A line per check: "ok   NAME", "FAIL NAME: …", "못함 NAME: …" (could not
+# run here, which is no pass). Exit 0 only if every check ran and held;
+# 1 a check failed; 3 none failed but some could not run; 2 nothing ran
+# (no cluster, another cluster, a value or a tool missing, usage).
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+
+fails=0 skips=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+cannot() { echo "못함 $1: $2"; skips=$((skips + 1)); }
+expect() { # NAME GOT WANT [DETAIL]
+	if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', want '$3'${4:+ ($4)}"; fi
+}
+stop() { echo "stage0: $*" >&2; exit 2; }
+finish() {
+	echo "stage0: ok 아닌 것 $((fails + skips)) (FAIL $fails, 못함 $skips)"
+	[ "$fails" = 0 ] || exit 1
+	[ "$skips" = 0 ] || exit 3
+	exit 0
+}
+# obs CMD...: what CMD printed (both streams); if it failed, "ERROR exit
+# N: …", which no check wants: an observation that did not happen is never
+# read as a value.
+obs() {
+	local o rc=0
+	o=$("$@" 2>&1) || rc=$?
+	if [ "$rc" = 0 ]; then printf '%s' "$o"; else printf 'ERROR exit %s: %s' "$rc" "$o"; fi
+}
+
+render() {
+	local chart= values= expose=() helm out rc=0 p
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--values) [ $# -ge 2 ] && [ -f "$2" ] || stop "--values 파일 없음: ${2:-}"; values=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+		--expose) [ $# -ge 2 ] && [ -e "$2" ] || stop "--expose 경로 없음: ${2:-}"; p=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); expose+=("$p"); shift 2 ;;
+		-*) stop "usage: stage0 render [--values FILE] [--expose PATH]... [CHART]" ;;
+		*) [ -z "$chart" ] || stop "usage: stage0 render [--values FILE] [--expose PATH]... [CHART]"; chart=$1; shift ;;
+		esac
+	done
+	chart=${chart:-$root/charts/factory}
+	[ -d "$chart" ] || stop "차트 없음: $chart (R2 전이면 Shared 설계의 sketch/repo/charts/factory 를 줘라)"
+	helm=$(command -v "${FACTORY_HELM:-helm}") || stop "helm 없음 (FACTORY_HELM 이나 PATH)"
+	command -v go >/dev/null || stop "go 없음"
+	chart=$(cd "$chart" && pwd)
+	for p in "${expose[@]}"; do [[ $p != *:* ]] || stop "--expose 경로에 ':' 가 있음: $p"; done
+	out=$(cd "$root" && FACTORY_CHART=$chart FACTORY_VALUES=$values FACTORY_EXPOSE=$(IFS=:; echo "${expose[*]}") \
+		FACTORY_NAMESPACE=${STAGE0_NAMESPACE:-factory} FACTORY_HELM=$helm CI=1 go test -count=1 -v -run '^TestChart$' ./internal/deploycheck 2>&1) || rc=$?
+	printf '%s\n' "$out" | sed 's/^/  | /'
+	# A skip is no pass, and neither is a PASS line from a run that failed.
+	if [ "$rc" = 0 ] && grep -q -- '^--- PASS: TestChart ' <<<"$out"; then
+		ok 3-and-4ga-render
+	else
+		bad 3-and-4ga-render "go test ./internal/deploycheck exit $rc (위)"
+	fi
+	[ -n "$values" ] || cannot 4ga-values "--values 없음: 환경의 값으로 렌더한 결과는 안 봄"
+	[ ${#expose[@]} -gt 0 ] || cannot 4ga-expose "--expose 없음: 환경이 차트 옆에 넣는 매니페스트는 안 봄"
+	finish
+}
+
+# ---- the cluster ----
+
+work= node= api= api_host= api_port= ns= agents=factory-agents run=
+k() { kubectl "$@"; }
+
+# guard: nothing is written before this holds. KUBECONFIG is a file (never
+# the current context of ~/.kube/config, which may be another cluster), the
+# environment's values are given, and the cluster has one node with the
+# given IP. The file is copied first, so the cluster the guard saw is the
+# one every later call goes to.
+guard() {
+	[ -n "${KUBECONFIG:-}" ] && [ -f "$KUBECONFIG" ] ||
+		stop "클러스터 없음: KUBECONFIG 가 그 클러스터의 kubeconfig 파일이어야 한다 (지금: '${KUBECONFIG:-}'). 현재 컨텍스트에는 기대지 않는다"
+	node=${STAGE0_NODE_IP:-} api=${STAGE0_API:-} ns=${STAGE0_NAMESPACE:-factory}
+	[[ $node =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || stop "환경 값 없음: STAGE0_NODE_IP (노드의 InternalIP) 가 없거나 IPv4 가 아님"
+	[[ $api =~ ^(https?)://([^/:]+)(:([0-9]+))?/?$ ]] || stop "환경 값 없음: STAGE0_API (http://IP:PORT) 가 없거나 모양이 다름"
+	api=${api%/} api_host=${BASH_REMATCH[2]} api_port=${BASH_REMATCH[4]}
+	[ -n "$api_port" ] || { [ "${BASH_REMATCH[1]}" = https ] && api_port=443 || api_port=80; }
+	command -v kubectl >/dev/null || stop "kubectl 없음"
+	work=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/stage0.XXXXXX") || stop "임시 디렉터리를 못 만듦"
+	trap 'cleanup; rm -rf "$work"' EXIT
+	(umask 077 && cp "$KUBECONFIG" "$work/kubeconfig") || stop "KUBECONFIG 를 못 읽음"
+	export KUBECONFIG=$work/kubeconfig
+	local ips
+	ips=$(k get nodes --request-timeout=20s -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}' 2>&1) ||
+		stop "클러스터 없음: 노드를 못 읽음 ($ips)"
+	[ "$ips" = "$node" ] || stop "다른 클러스터: 노드 InternalIP '$ips' (STAGE0_NODE_IP 는 $node 하나). 아무것도 안 씀"
+}
+
+# made: what this run created, "NAMESPACE KIND NAME" a line, newest last.
+# cleanup deletes only these, newest first: never a name this run did not
+# make, and every name carries the run's id.
+made=() route=
+cleanup() {
+	local i m
+	[ -z "$route" ] || ip route del "$route" via "$node" || echo "stage0: 경로 $route 를 못 지움: ip route del $route via $node" >&2
+	route=
+	for ((i = ${#made[@]} - 1; i >= 0; i--)); do
+		read -r -a m <<<"${made[i]}"
+		if [ "${m[1]}" = namespace ]; then
+			k delete namespace "${m[2]}" --ignore-not-found --wait=true --timeout=180s >/dev/null 2>&1
+		else
+			k -n "${m[0]}" delete "${m[1]}" "${m[2]}" --ignore-not-found --wait=true --timeout=120s >/dev/null 2>&1
+		fi || echo "stage0: ${m[*]} 를 못 지움" >&2
+	done
+	made=()
+}
+
+# pod NS NAME [kata]: a busybox pod that sleeps, Ready, labelled with the
+# run's id.
+pod() {
+	local over=()
+	[ "${3:-}" = kata ] && over=(--overrides='{"apiVersion":"v1","spec":{"runtimeClassName":"kata"}}')
+	k -n "$1" run "$2" --image=busybox:1.37 --restart=Never --labels="stage0-run=$run" "${over[@]}" -- sleep 3600 >/dev/null || return 1
+	made+=("$1 pod $2")
+	k -n "$1" wait --for=condition=Ready "pod/$2" --timeout=180s >/dev/null
+}
+
+# probe NS POD KIND TARGET: REACHED or BLOCKED, from inside the pod. A
+# failed exec, or any other answer, is "ERROR …": never read as blocked.
+# http: any HTTP answer within 5 s (401 too).
+probe() {
+	local script o rc=0
+	case $3 in
+	http) script='wget -T 5 -S --spider "$1" 2>&1 | grep -q "HTTP/"' ;;
+	dns) script='timeout 10 nslookup "$1" >/dev/null 2>&1' ;;
+	ping) script='ping -c 2 -W 3 "$1" >/dev/null 2>&1' ;;
+	esac
+	o=$(k -n "$1" exec "$2" -- sh -c "if $script; then echo REACHED; else echo BLOCKED; fi" sh "$4" 2>&1) || rc=$?
+	o=$(tail -n 1 <<<"$o")
+	if [ "$rc" = 0 ] && { [ "$o" = REACHED ] || [ "$o" = BLOCKED ]; }; then echo "$o"; else echo "ERROR exit $rc: $o"; fi
+}
+
+# until_probe WANT NS POD KIND TARGET: probe until WANT, 10 tries a second
+# apart (a policy takes a moment to apply); the last answer.
+until_probe() {
+	local got
+	for _ in $(seq 10); do
+		got=$(probe "$2" "$3" "$4" "$5")
+		[ "$got" = "$1" ] && break
+		sleep 1
+	done
+	echo "$got"
+}
+
+ip_of() { k -n "$1" get pod "$2" -o jsonpath='{.status.podIP}'; }
+real() { [ -n "$1" ] && [[ $1 != ERROR* ]]; }
+
+check1() {
+	echo "== 1. Kata 파드와 기본 차단"
+	local nk ka kp kn t ip1 ip2
+	nk=$(obs k get nodes -o jsonpath='{.items[0].status.nodeInfo.kernelVersion}')
+	ka=$(obs k -n "$agents" exec "kata-probe-$run" -- uname -r)
+	kp=$(obs k -n "$probe_ns" exec kata-probe -- uname -r)
+	kn=$(obs k -n "$probe_ns" exec plain-probe -- uname -r)
+	if real "$nk" && real "$ka" && [ "$ka" != "$nk" ] && [ "$kp" = "$ka" ]; then ok 1-kata-vm; else bad 1-kata-vm "노드 '$nk', Kata 파드 '$ka'·'$kp' (노드와 달라야 함)"; fi
+	if real "$nk" && [ "$kn" = "$nk" ]; then ok 1-contrast-plain-pod; else bad 1-contrast-plain-pod "보통 파드 '$kn', 노드 '$nk' (같아야 함)"; fi
+	for t in "http http://1.1.1.1/" "dns kubernetes.default.svc.cluster.local" "http http://$node:6443/" \
+		"http http://factory-api.$ns.svc:8080/api/v1/agents" "http http://$srv:8080/api/v1/agents"; do
+		set -- $t
+		expect "1-egress-blocked $2" "$(probe "$agents" "kata-probe-$run" "$1" "$2")" BLOCKED
+		expect "1-contrast-egress $2" "$(probe "$probe_ns" kata-probe "$1" "$2")" REACHED "정책 없는 곳에서는 닿아야 함"
+	done
+	ip1=$(obs ip_of "$agents" "kata-probe-$run")
+	ip2=$(obs ip_of "$probe_ns" kata-probe-2)
+	if ! real "$ip1" || ! real "$ip2"; then
+		bad 1-ingress-blocked "시험 파드의 IP 를 못 읽음 ('$ip1', '$ip2')"
+		return
+	fi
+	expect 1-ingress-blocked "$(probe "$probe_ns" kata-probe ping "$ip1")" BLOCKED
+	expect 1-contrast-ingress "$(probe "$probe_ns" kata-probe ping "$ip2")" REACHED
+}
+
+# ids JSONLINES: the sorted agent ids of `factory agent ls --json` (an agent
+# a line); fails on anything else.
+ids() { jq -sce 'map(.id | strings) | sort' <<<"$1"; }
+
+check2() {
+	echo "== 2. 서버 (클러스터)"
+	local st code dev aid before after uid ready
+	expect 2-server-ready "$(obs k -n "$ns" get statefulset factory-server -o jsonpath='{.status.readyReplicas}')" 1
+	expect 2-contrast-api-401 "$(curl -q -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$api/api/v1/agents")" 401 "토큰 없는 호출"
+	# Every step below must succeed, and what it printed is read only then:
+	# a failed command never counts by what it printed (review #84 r2).
+	if [ -n "${STAGE0_FACTORY:-}" ]; then
+		cp "$STAGE0_FACTORY" "$work/factory" || { bad 2-connect "STAGE0_FACTORY 를 못 읽음"; return; }
+	else
+		command -v go >/dev/null || { cannot 2-connect "go 없음 (factory CLI 를 이 checkout 에서 빌드, 또는 STAGE0_FACTORY)"; return; }
+		(cd "$root" && go build -o "$work/factory" ./cmd/factory) || { bad 2-connect "factory CLI 빌드 실패"; return; }
+	fi
+	cli() { env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$work/cli.json" "$work/factory" "$@"; }
+	# The code goes from the pod to the CLI's stdin: never on a command line
+	# or in the output.
+	code=$(k -n "$ns" exec factory-server-0 -- factoryd pair --db /data/factory.db 2>/dev/null) || { bad 2-connect "factoryd pair 실패"; return; }
+	code=$(sed -n 's/^code: *//p' <<<"$code")
+	[ -n "$code" ] || { bad 2-connect "factoryd pair 가 코드를 안 냄"; return; }
+	st=$(printf '%s\n' "$code" | cli connect "$api" --allow-http --name "stage0-$run" --json 2>/dev/null) || { code=; bad 2-connect "connect 실패"; return; }
+	code=
+	dev=$(jq -er '.id | select(type == "string" and startswith("dv_"))' <<<"$st") || { bad 2-connect "connect 의 답에 기기 id 없음"; return; }
+	ok 2-connect
+	st=$(cli agent create "stage0-$run" --harness pi --model stage0 --json 2>/dev/null) &&
+		aid=$(jq -er '.id | select(type == "string" and startswith("ag_"))' <<<"$st") &&
+		st=$(cli agent ls --json 2>/dev/null) && before=$(ids "$st") &&
+		jq -e --arg id "$aid" 'index($id) != null' <<<"$before" >/dev/null ||
+		{ bad 2-agent-create "agent create 나 agent ls 실패, 또는 목록에 만든 에이전트 없음"; revoke "$dev"; return; }
+	ok 2-agent-create
+	uid=$(obs k -n "$ns" get pod factory-server-0 -o jsonpath='{.metadata.uid}')
+	real "$uid" || { bad 2-data-on-volume "서버 파드를 못 읽음: $uid"; revoke "$dev"; return; }
+	k -n "$ns" delete pod factory-server-0 --wait=true --timeout=120s >/dev/null 2>&1 || { bad 2-data-on-volume "서버 파드를 못 지움"; revoke "$dev"; return; }
+	ready=
+	for _ in $(seq 90); do
+		st=$(k -n "$ns" get pod factory-server-0 -o jsonpath='{.metadata.uid} {.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) &&
+			[ -n "${st% *}" ] && [ "${st% *}" != "$uid" ] && [ "${st#* }" = True ] && { ready=1; break; }
+		sleep 2
+	done
+	[ -n "$ready" ] || { bad 2-data-on-volume "지운 뒤 새 파드가 180초 안에 Ready 가 안 됨"; revoke "$dev"; return; }
+	# The same agents, read without connecting again.
+	if st=$(cli agent ls --json 2>/dev/null) && after=$(ids "$st") && [ "$after" = "$before" ]; then
+		ok 2-data-on-volume
+	else
+		bad 2-data-on-volume "다시 연결 없이 agent ls 가 실패했거나 목록이 다름 (전 $before, 뒤 ${after:-없음})"
+	fi
+	if [ -n "${STAGE0_PV:-}" ]; then
+		expect 2-pv-bound "$(obs k get pv "$STAGE0_PV" -o jsonpath='{.status.phase} {.spec.capacity.storage}')" "Bound ${STAGE0_PV_SIZE:-}" "STAGE0_PV_SIZE 가 없으면 크기는 빈칸이어야 맞음: 주라"
+	else
+		cannot 2-pv-bound "STAGE0_PV 없음"
+	fi
+	if [ -n "${STAGE0_TALOS_VOLUME:-}" ] && [ -n "${TALOSCONFIG:-}" ] && command -v talosctl >/dev/null; then
+		st=$(talosctl -n "$node" get volumestatus "$STAGE0_TALOS_VOLUME" -o json 2>/dev/null) && st=$(jq -er '.spec.phase' <<<"$st") || st="ERROR: talosctl get volumestatus 실패"
+		expect 2-volume-ready "$st" ready "talosctl get volumestatus $STAGE0_TALOS_VOLUME"
+	else
+		cannot 2-volume-ready "STAGE0_TALOS_VOLUME, TALOSCONFIG, talosctl 중 없는 것이 있음"
+	fi
+	revoke "$dev"
+}
+
+# revoke DEVICE: the device this run paired, revoked; said if it is not.
+revoke() {
+	cli device revoke "$1" >/dev/null 2>&1 || echo "stage0: 기기 $1 (stage0-$run) 를 못 지움: 다른 기기에서 factory device revoke $1" >&2
+}
+
+# tcp HOST PORT...: the ports that take a connection within 2 s, ascending.
+tcp() {
+	python3 -c 'import asyncio, sys
+async def one(h, p, sem):
+    async with sem:
+        try:
+            _, w = await asyncio.wait_for(asyncio.open_connection(h, p), 2)
+            w.close(); return p
+        except Exception: return None
+async def main():
+    sem = asyncio.Semaphore(256)
+    got = await asyncio.gather(*(one(sys.argv[1], int(p), sem) for p in sys.argv[2:]))
+    print(" ".join(str(p) for p in sorted(p for p in got if p)))
+asyncio.run(main())' "$@"
+}
+
+check4() {
+	echo "== 4(나). 집 안 다른 기기 (여기)에서"
+	local st want=
+	expect 4na-contrast-api-401 "$(curl -q -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$api/api/v1/agents")" 401
+	if ! command -v python3 >/dev/null; then
+		cannot 4na-scan "python3 없음"
+	else
+		# nc to the runner port alone proves nothing (nothing listens there on
+		# the node); the scan is over the whole NodePort range and both server
+		# ports. Only the API's own port, if it is on the node, may be open.
+		if [ "$api_host" = "$node" ] && { [ "$api_port" -ge 30000 ] && [ "$api_port" -le 32767 ] || [ "$api_port" = 8080 ] || [ "$api_port" = 8081 ]; }; then want=$api_port; fi
+		expect 4na-scan "$(obs tcp "$node" 8080 8081 $(seq 30000 32767))" "$want" "노드에서 열린 포트"
+		if ip -o addr show 2>/dev/null | grep -q " $node/"; then
+			cannot 4na-pod-ip "여기가 노드다: 집 안의 다른 기기에서 돌려라"
+		elif [ "$(id -u)" != 0 ] || ! command -v ip >/dev/null; then
+			cannot 4na-pod-ip "관리자 권한(ip route)이 없음. (다)로 대신하지 않는다"
+		elif ! ip route add "$srv/32" via "$node" 2>/dev/null; then
+			cannot 4na-pod-ip "ip route add $srv/32 via $node 실패"
+		else
+			route=$srv/32
+			st=$(obs tcp "$srv" 8080 8081)
+			ip route del "$route" via "$node" && route=
+			# 8080 must answer: if it does not, the route did not take and the
+			# check showed nothing.
+			expect 4na-pod-ip "$st" 8080 "파드 IP 로 직접: 8080 만 닿아야 함"
+		fi
+	fi
+
+	echo "== 4(다). 클러스터 안에서"
+	expect 4da-runner-svc-blocked "$(probe "$probe_ns" kata-probe http "http://factory-runner.$ns.svc:8081/")" BLOCKED
+	expect 4da-runner-pod-blocked "$(probe "$probe_ns" kata-probe http "http://$srv:8081/")" BLOCKED
+	expect 4da-contrast-api "$(probe "$probe_ns" kata-probe http "http://factory-api.$ns.svc:8080/api/v1/agents")" REACHED
+	# The contrast that splits "open to no one" from "open to agents only":
+	# a policy that lets this run's probe in the agent namespace out to the
+	# runner port.
+	if k apply -f - >/dev/null <<EOF; then
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: stage0-runner-$run, namespace: $agents}
+spec:
+  podSelector: {matchLabels: {stage0-run: "$run"}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $ns}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: factory, app.kubernetes.io/component: server}}
+      ports: [{port: 8081, protocol: TCP}]
+EOF
+		made+=("$agents networkpolicy stage0-runner-$run")
+		expect 4da-contrast-agents "$(until_probe REACHED "$agents" "kata-probe-$run" http "http://$srv:8081/")" REACHED "임시 정책 아래 에이전트 네임스페이스에서"
+		if k -n "$agents" delete networkpolicy "stage0-runner-$run" --wait=true >/dev/null 2>&1; then
+			unset 'made[${#made[@]}-1]'
+			expect 4da-closed-again "$(until_probe BLOCKED "$agents" "kata-probe-$run" http "http://$srv:8081/")" BLOCKED "정책을 지운 뒤"
+		else
+			bad 4da-closed-again "임시 정책을 못 지움"
+		fi
+	else
+		bad 4da-contrast-agents "임시 정책을 못 넣음"
+	fi
+}
+
+cluster() {
+	local want=${*:-1 2 4} w
+	for w in $want; do [[ " 1 2 4 " == *" $w "* ]] || stop "usage: stage0 cluster [1] [2] [4] (확인 3 은 render)"; done
+	guard
+	command -v curl >/dev/null && command -v jq >/dev/null || stop "curl 과 jq 가 있어야 함"
+	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+	probe_ns=stage0-probe-$run
+	echo "stage0: 이번 실행의 이름: $run"
+	# Every check reaches for the server pod: without its IP a "blocked"
+	# would prove nothing.
+	srv=$(obs ip_of "$ns" factory-server-0)
+	real "$srv" || { bad server-pod "$ns/factory-server-0 의 파드 IP 없음 ($srv)"; finish; }
+	if [[ " $want " == *" 1 "* || " $want " == *" 4 "* ]]; then
+		if ! { k create namespace "$probe_ns" >/dev/null && made+=("- namespace $probe_ns") &&
+			pod "$agents" "kata-probe-$run" kata && pod "$probe_ns" kata-probe kata &&
+			pod "$probe_ns" kata-probe-2 kata && pod "$probe_ns" plain-probe; }; then
+			bad probes "시험 파드를 못 띄움 (Kata, $agents 네임스페이스?)"
+			finish
+		fi
+	fi
+	[[ " $want " == *" 1 "* ]] && check1
+	[[ " $want " == *" 2 "* ]] && check2
+	[[ " $want " == *" 4 "* ]] && check4
+	echo "== 정리"
+	cleanup
+	expect cleanup-gone "$(obs k get namespace "$probe_ns" -o name --ignore-not-found)$(obs k -n "$agents" get pod,networkpolicy -l "stage0-run=$run" -o name)$(obs k -n "$agents" get networkpolicy "stage0-runner-$run" -o name --ignore-not-found)" ""
+	expect cleanup-default-deny-kept "$(obs k -n "$agents" get networkpolicy default-deny -o name)" networkpolicy.networking.k8s.io/default-deny
+	finish
+}
+
+case ${1:-} in
+render) shift && render "$@" ;;
+cluster) shift && cluster "$@" ;;
+*) stop "usage: stage0 render [--values FILE] [--expose PATH]... [CHART] | stage0 cluster [1] [2] [4]" ;;
+esac
