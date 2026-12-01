@@ -144,7 +144,8 @@ for v in "create pods" "list pods" "delete pods" "create secrets" "list secrets"
 	# shellcheck disable=SC2086 # verb and resource, two words
 	can $v -n "$agents" || fail "the server may not $v in $agents"
 done
-for v in "get pods -n $agents" "watch pods -n $agents" "patch pods -n $agents" "create pods/exec -n $agents" \
+# kubectl reads pods/exec as the pod called exec: --subresource asks for exec.
+for v in "get pods -n $agents" "watch pods -n $agents" "patch pods -n $agents" "create pods --subresource=exec -n $agents" \
 	"delete persistentvolumeclaims -n $agents" "get secrets -n $agents" "create pods -n $ns" "list secrets -n $ns" \
 	"create pods -n default" "list nodes"; do
 	# shellcheck disable=SC2086
