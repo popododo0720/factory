@@ -5,19 +5,18 @@ on:
   pull_request:
 jobs:
   test:
-    runs-on: [self-hosted, factory-ci]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false # self-hosted: the runner keeps ~/.cache/go-build; restoring the 400MB+ Actions cache into it each job is slow and races with the other runner
       - run: go vet ./...
       - run: scripts/check-fmt-test.sh
       - run: scripts/check-fmt.sh
       - run: go test -count=1 ./...
   harness-pi:
-    runs-on: [self-hosted, factory-ci]
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: harness/pi
@@ -26,7 +25,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false # self-hosted: the runner keeps ~/.cache/go-build; restoring the 400MB+ Actions cache into it each job is slow and races with the other runner
       - uses: actions/setup-node@v4
         with:
           node-version: 22
