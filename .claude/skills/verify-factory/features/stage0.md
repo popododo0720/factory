@@ -19,14 +19,14 @@
 
 ## How to get to it (user POV)
 
-- 클러스터 없이: `.claude/skills/verify-factory/stage0 render --values <값 파일> --expose <매니페스트> [차트]` (R2 전에는 차트로 Shared 의 `sketch/charts/factory`).
+- 클러스터 없이: `.claude/skills/verify-factory/stage0 render --values <환경 폴더>/values.yaml --expose <환경 폴더>/manifests [차트]`. `--expose` 에는 환경 폴더 통째가 아니라 쿠버네티스 매니페스트만 든 `manifests/` 를 준다(폴더에는 Omni 템플릿, Cilium 값처럼 매니페스트가 아닌 파일도 있다). R2 전에는 차트로 Shared 의 `sketch/repo/charts/factory`.
 - 클러스터에서 (C3): 레포 밖의 환경 파일을 읽은 셸에서 `.claude/skills/verify-factory/stage0 cluster`. 집 안 기기에서 돈다.
 
 ## Driving it
 
 Preconditions: `render` 는 `go`, `helm` (`FACTORY_HELM` 이나 PATH). `cluster` 는 `kubectl`, `curl`, `jq`, `go` (factory CLI 를 이 checkout 에서 빌드), `python3` (포트 훑기), 그리고 환경 변수 `KUBECONFIG` (파일), `STAGE0_NODE_IP` (예: `192.0.2.10`), `STAGE0_API` (예: `http://192.0.2.10:30999`). 고를 수 있는 것: `STAGE0_NAMESPACE` (기본 `factory`), `STAGE0_PV`·`STAGE0_PV_SIZE`, `STAGE0_TALOS_VOLUME` (+ `TALOSCONFIG`). 4(나)의 파드 IP 줄은 root.
 
-- **렌더.** `s=.claude/skills/verify-factory/stage0`, `FACTORY_HELM=… $s render --values V --expose E CHART` 가 `ok   3-and-4ga-render` 와 exit 0. 값 파일이나 매니페스트가 없으면 `못함 4ga-values`·`못함 4ga-expose` 와 exit 3. 차트가 없으면 `차트 없음`, helm 이 없으면 `helm 없음`, 둘 다 exit 2. `go test` 가 실패하면 PASS 줄이 있어도 FAIL. 규칙 자체(나쁜 매니페스트를 잡는지)는 `go test ./internal/deploycheck` 의 `TestRenderOpens`·`TestIngressBackends`·`TestExposeOpens` 가 CI 에서 돈다.
+- **렌더.** `s=.claude/skills/verify-factory/stage0`, `FACTORY_HELM=… $s render --values <환경 폴더>/values.yaml --expose <환경 폴더>/manifests CHART` 가 `ok   3-and-4ga-render` 와 exit 0. 값 파일이나 매니페스트가 없으면 `못함 4ga-values`·`못함 4ga-expose` 와 exit 3. 차트가 없으면 `차트 없음`, helm 이 없으면 `helm 없음`, 둘 다 exit 2. `go test` 가 실패하면 PASS 줄이 있어도 FAIL. 규칙 자체(나쁜 매니페스트를 잡는지)는 `go test ./internal/deploycheck` 의 `TestRenderOpens`·`TestIngressBackends`·`TestExposeOpens` 가 CI 에서 돈다.
 - **클러스터 없음.** `KUBECONFIG` 없이 `$s cluster` 가 `클러스터 없음` 과 exit 2.
 - **클러스터.** 환경 파일을 읽은 셸에서 `$s cluster` 가 위 Sub-features 의 이름마다 `ok` 한 줄과 exit 0.
 - **증거.** 출력 전체. `render` 는 `go test -v` 출력을 `  | ` 를 붙여 그대로 보인다.

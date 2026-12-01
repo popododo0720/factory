@@ -66,7 +66,7 @@ render() {
 		esac
 	done
 	chart=${chart:-$root/charts/factory}
-	[ -d "$chart" ] || stop "차트 없음: $chart (R2 전이면 Shared 설계의 sketch/charts/factory 를 줘라)"
+	[ -d "$chart" ] || stop "차트 없음: $chart (R2 전이면 Shared 설계의 sketch/repo/charts/factory 를 줘라)"
 	helm=$(command -v "${FACTORY_HELM:-helm}") || stop "helm 없음 (FACTORY_HELM 이나 PATH)"
 	command -v go >/dev/null || stop "go 없음"
 	chart=$(cd "$chart" && pwd)
