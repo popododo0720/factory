@@ -1,0 +1,53 @@
+# Workspace sizes and whether they are a size above zero. The server's
+# compute.size (resource.ParseQuantity) and the chart's values-check read
+# each the same way: TestWorkspaceSizes (internal/compute) and
+# TestWorkspaceSizesInTheChart (internal/deploycheck). A value, a tab, yes or no.
+# Not here: exponents the parser takes a long time on (1e2147483648).
+20Gi	yes
+2e10	yes
++20Gi	yes
+0.5Gi	yes
+.5Gi	yes
+5.	yes
+1m	yes
+1n	yes
+1E	yes
+1Ei	yes
+1e	no
+0	no
+0Gi	no
+0e5	no
+-1Gi	no
+20Gx	no
+1.5Ti	yes
+00	no
+0.0	no
+1e+3	yes
+1E-3	yes
+1.2.3	no
+ 1Gi	no
+1 Gi	no
+Gi	no
++	no
+1k	yes
+1K	no
+1Ki	yes
+500M	yes
+1e9223372036854775807	yes
+1e9223372036854775808	no
+1e-9223372036854775808	yes
+1e-9223372036854775809	no
+1e+9223372036854775807	yes
+1e+9223372036854775808	no
+1e00009223372036854775807	yes
+1e00009223372036854775808	no
+1e-00009223372036854775808	yes
+1e19999999999999999999	no
+1e1000000	yes
+1e-1000000	yes
+1e18	yes
+1e+0018	yes
+0.0000000001	yes
+20Gi 	no
+1e18Gi	no
+Ki	no

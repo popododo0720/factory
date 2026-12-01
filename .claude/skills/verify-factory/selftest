@@ -166,39 +166,50 @@ if on stage0; then
 	cat >"$s0/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "${KUBECONFIG:-}|$*" >>"$FAKE_LOG"
-case " $* " in *" get nodes "*) echo "$FAKE_NODES"; exit "${FAKE_RC:-0}" ;; esac
+case " $* " in
+*" get nodes "*kernelVersion*) [ -n "${FAKE_STATE:-}" ] && { echo 6.12.0-node; exit 0; } ;;&
+*" get nodes "*) echo "$FAKE_NODES"; exit "${FAKE_RC:-0}" ;;
+esac
 [ -n "${FAKE_FULL:-}" ] || exit 1
 if [ -n "${FAKE_STATE:-}" ]; then
 	n=1
 	[ ! -e "$FAKE_STATE/anew" ] || n=2
+	a=${FAKE_AGENTS_NS-factory-agents}
 	case " $* " in
 	*" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit 0 ;;
+	*" exec plain-probe "*" uname "*) echo 6.12.0-node; exit 0 ;;
+	*" exec "*" uname "*) echo 6.12.0-kata; exit 0 ;;
+	*" exec "*" nslookup "*) echo "${FAKE_DNS:-REACHED}"; exit 0 ;;
+	*" exec "*" ping "*) [ "${!#}" = 198.51.100.21 ] && echo REACHED || echo BLOCKED; exit 0 ;;
 	*" exec "*)
 		t=${!#}
 		case $t in
-		*:8080/*) echo REACHED ;;
+		*:8080/* | http://1.1.1.1/ | http://*:6443/) [ "$2" = "$a" ] && echo BLOCKED || echo REACHED ;;
 		*:8081/*)
 			ip=${t#http://} ip=${ip%%:*}
-			if { [ "$ip" = "198.51.100.$((6 + n))" ] || [ "$ip" = factory-runner.factory.svc ]; } && [[ " $* " == *" factory-agents "* ]]; then echo REACHED; else echo BLOCKED; fi ;;
+			if { [ "$ip" = "198.51.100.$((6 + n))" ] || [ "$ip" = factory-runner.factory.svc ]; } && [ "$2" = "$a" ]; then echo REACHED; else echo BLOCKED; fi ;;
 		*) echo BLOCKED ;;
 		esac
 		exit 0 ;;
 	*" get pod factory-server-0 "*podIP*) echo "198.51.100.$((6 + n))" ;;
+	*" get pod kata-probe-2 "*podIP*) echo 198.51.100.21 ;;
+	*" get pod kata-probe-"*podIP*) echo 198.51.100.20 ;;
 	*" get pod factory-server-0 "*Ready*) echo "uid-$n True" ;;
 	*" get pod factory-server-0 "*metadata.uid*) echo "uid-$n" ;;
 	*" get statefulset factory-server "*readyReplicas*) echo 1 ;;
 	*" get networkpolicy default-deny "*) echo networkpolicy.networking.k8s.io/default-deny ;;
-	*" get configmap factory-config "*) echo '{"harnesses":{"fake":{}}}' ;;
+	*" get configmap factory-config "*) echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS-factory-agents}"'"}}' ;;
 	*" delete pod factory-server-0 "*) : >"$FAKE_STATE/anew" ;;
 	esac
 	exit 0
 fi
 case " $* " in
 *" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit "${FAKE_PAIR_RC:-0}" ;;
+*" exec "*" nslookup "*) echo "${FAKE_DNS:-BLOCKED}"; exit "${FAKE_EXEC_RC:-0}" ;;
 *" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
 *" get pod "*podIP*) echo 198.51.100.7 ;;
 *" get pod "*metadata.uid*) echo uid-1 ;;
-*" get configmap factory-config "*) echo '{"harnesses":{"fake":{}}}' ;;
+*" get configmap factory-config "*) if [ -n "${FAKE_CONFIG:-}" ]; then printf '%s' "$FAKE_CONFIG"; exit 0; fi; [ -n "${FAKE_NO_CLUSTER:-}" ] && echo '{"harnesses":{"fake":{}}}' || echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS-factory-agents}"'"}}' ;;
 *" delete pod factory-server-0 "*) exit "${FAKE_DELETE_RC:-0}" ;;
 esac
 exit 0
@@ -350,6 +361,17 @@ route del 198.51.100.8/32 via 192.0.2.10"
 	# (the PV and the Talos volume).
 	check stage0-pod-anew-only-skips has "$out" '(FAIL 0, 못함 2)'
 	check stage0-pod-anew-exit has "$out" 'exit 3$'
+	# DNS from an agent pod (check 1) on a cluster where every other check
+	# of 1 holds: the chart lets agent pods out to the cluster DNS, so DNS
+	# answering is the whole run passing (exit 0), and DNS blocked is its
+	# one failure (exit 1). With other failures around it, both runs ended
+	# 1 whatever the DNS line did (review #101 r2, #103 r1).
+	rm -rf "$s0/state" && mkdir "$s0/state"
+	out=$(st0 "${c2[@]}" FAKE_STATE="$s0/state" FAKE_DNS=REACHED -- cluster 1)
+	check stage0-dns-answers has "$out" '^ok   1-egress-dns'
+	check stage0-dns-answers-all-hold eq "$(grep -c '^FAIL' <<<"$out") $(tail -n 1 <<<"$out")" "0 exit 0"
+	out=$(st0 "${c2[@]}" FAKE_STATE="$s0/state" FAKE_DNS=BLOCKED -- cluster 1)
+	check stage0-dns-blocked-fails eq "$(sed -n 's/^FAIL \([^:]*\):.*/\1/p' <<<"$out") $(tail -n 1 <<<"$out")" "1-egress-dns exit 1"
 	rm -rf "$s0/state" "$s0/py"
 	# An observation stays in the check that made it: every variable set
 	# from obs is local to its function, so no check reads another's (a

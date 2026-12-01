@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -471,5 +473,39 @@ func tryReadVariableName(input string) (string, bool, int) {
 		return "$(", false, 1
 	default:
 		return "$" + string(r), false, size
+	}
+}
+
+// sizeCases reads ../deploycheck/testdata/workspace-sizes.txt: the sizes
+// the chart's values-check and size here must judge the same way.
+func sizeCases(t *testing.T) map[string]bool {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "deploycheck", "testdata", "workspace-sizes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		v, want, ok := strings.Cut(line, "\t")
+		if !ok || (want != "yes" && want != "no") {
+			t.Fatalf("workspace-sizes.txt: %q is not VALUE<tab>yes|no", line)
+		}
+		out[v] = want == "yes"
+	}
+	return out
+}
+
+// TestWorkspaceSizes: the server reads each size of the shared list as the
+// list says; TestWorkspaceSizesInTheChart holds the chart to the same list
+// (review #101 r2, #103 r1: the chart refused 2e10, then took exponents
+// past 64 bits).
+func TestWorkspaceSizes(t *testing.T) {
+	for v, want := range sizeCases(t) {
+		if _, err := size(v); (err == nil) != want {
+			t.Errorf("size(%q): %v, want a size above zero: %v", v, err, want)
+		}
 	}
 }
