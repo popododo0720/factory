@@ -612,15 +612,15 @@ cmd_stream() { # TURN [LAST_ID]: the turn's records until the server ends the st
 	[ $rc = 0 ] || die "stream not closed by the server (curl exit $rc)"
 }
 
-cmd_record() { # TURN TYPE: the turn's records of TYPE in full, one JSON line each (a stream the server ends)
+cmd_record() { # TURN [TYPE]: the turn's records (of TYPE) in full, one JSON line each (a stream the server ends)
 	need_run
-	local id=${1:?usage: $me record TURN TYPE} typ=${2:?TYPE} out rc=0
+	local id=${1:?usage: $me record TURN [TYPE]} typ=${2:-} out rc=0
 	out=$(next_capture "$id")
 	sse "/api/v1/turns/$id/stream" "$out" "${FV_STREAM_MAX:-60}" || rc=$?
 	[ $rc = 22 ] && { note "- $(stamp) record $id: no event stream ($out.head)"; die "no event stream for $id"; }
-	note "- $(stamp) record $id $typ -> $(records "$out" | awk -v t="$typ" '$2==t' | wc -l | tr -d ' ') records, $([ $rc = 0 ] && echo 'closed by the server' || echo "curl exit $rc") ($out)"
+	note "- $(stamp) record $id ${typ:-all} -> $(records "$out" | awk -v t="$typ" 't == "" || $2 == t' | wc -l | tr -d ' ') records, $([ $rc = 0 ] && echo 'closed by the server' || echo "curl exit $rc") ($out)"
 	[ $rc = 0 ] || die "stream not closed by the server (curl exit $rc)"
-	sed -n 's/^data: //p' "$out" | jq -c --arg t "$typ" 'select(.type == $t)'
+	sed -n 's/^data: //p' "$out" | jq -c --arg t "$typ" 'select($t == "" or .type == $t)'
 }
 
 cmd_stream_until() { # TURN TYPE [SECONDS]: until the turn has a record of TYPE
@@ -734,16 +734,75 @@ cmd_adapter_test() { # [FLAGS] -- [FAKEADAPTER FLAGS]: factory adapter-test on t
 
 cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $FV_DIR/cli/NAME.json, no pod variables
 	need_run
-	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err
+	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err pid limit=${FV_CLI_MAX:-60} rec="fg.$$"
 	shift
 	case " $* " in *" --code "* | *" --code="*) die "cli: give the pairing code on stdin: a code on a command line is in ps" ;; esac
 	mkdir -p "$FV_DIR/tmp" # not cli/: the CLI makes it, 0700, as it would ~/.config/factory
 	err=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
-	out=$(env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" 2>"$err") || rc=$?
+	out=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
+	# With a limit (FV_CLI_MAX seconds): a CLI that waits for a server that
+	# does not come back (a failed restart) waits for ever. In a session of
+	# its own with a process record (pids/fg.PID), as launch does: stop
+	# then ends what it started too (adapter-test's adapter has a group of
+	# its own), and down ends it if this fv is killed.
+	# The record comes first: the process waits at a gate (a pipe only this
+	# fv writes) and runs factory only once it reads "go", which this fv
+	# writes after the pid and the start time are recorded. If this fv
+	# cannot record them, or ends before (killed too), the gate closes
+	# without "go" and the process ends, 125, having run nothing.
+	local -a sess=()
+	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then
+		sess=(setsid)
+	elif have python3; then
+		sess=(python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])')
+	fi
+	mkdir -p "$FV_DIR/pids"
+	local gate="$err.gate" st go=""
+	mkfifo "$gate" && exec 6<>"$gate" || die "cli: cannot make its gate $gate"
+	# Stopped: what may have passed the gate is what has a start record
+	# ("go" comes only after it), so that record, not whether "go" was
+	# written yet, decides. With it, stop ends the process first (or keeps
+	# the record for down); without, the process ends at the closed gate
+	# (wait for it) and its record goes.
+	# (|| true: set -e, and wait has the child's status.)
+	trap 'exec 6>&-; [ -s "$FV_DIR/pids/$rec.start" ] || [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; stop "$rec" TERM; [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; rm -f "$err" "$out" "$gate"; exit 130' INT TERM HUP
+	# 3< before 6>&-: the gate has a writer (this fv) when it opens, so it does not block.
+	${sess[@]+"${sess[@]}"} sh -c 'IFS= read -r g <&3; exec 3<&-; [ "$g" = go ] || exit 125; exec "$@"' sh \
+		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" \
+		3<"$gate" 6>&- <&0 >"$out" 2>"$err" 8>&- 9>&- &
+	pid=$!
+	echo "$pid" >"$FV_DIR/pids/$rec"
+	st=$(exec 6>&-; started_at "$pid") || true # set -e: no start time is handled below
+	[ -n "$st" ] && printf '%s\n' "$st" >"$FV_DIR/pids/$rec.start" && echo go >&6 && {
+		[ -z "${FV_CLI_TERM_AT_GO:-}" ] || kill -TERM $$ # selftest: stopped right after "go" (#80 r2)
+		go=1
+	}
+	exec 6>&-
+	if [ -z "$go" ]; then
+		wait "$pid" 2>/dev/null || true
+		forget "$rec"
+		trap - INT TERM HUP
+		cat "$err" >&2
+		rm -f "$err" "$out" "$gate"
+		note "- $(stamp) cli $name: factory $* -> not started (no start time recorded)"
+		echo "$me: cli $name: could not record factory's start; it ran nothing" >&2
+		return 125
+	fi
+	for _ in $(seq $((limit * 20))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+	if kill -0 "$pid" 2>/dev/null; then
+		stop "$rec" TERM
+		wait "$pid" 2>/dev/null || true
+		rc=124
+		echo "$me: cli $name: factory $1 still ran after ${limit}s; stopped it" >>"$err"
+	else
+		wait "$pid" || rc=$?
+		stop "$rec" TERM # what it left in its session
+	fi
+	trap - INT TERM HUP
 	cat "$err" >&2
-	[ -z "$out" ] || printf '%s\n' "$out"
+	cat "$out"
 	note "- $(stamp) cli $name: factory $* -> exit $rc$([ -s "$err" ] && echo ": $(tail -n 1 "$err")")"
-	rm -f "$err"
+	rm -f "$err" "$out" "$gate"
 	return $rc
 }
 
