@@ -164,10 +164,12 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if verb == "list" {
-		// Only the label, and no resourceVersion: the most recent state, a
-		// consistent read (as Sync's comment says).
-		if q := r.URL.Query(); !reflect.DeepEqual(map[string][]string(q), map[string][]string{"labelSelector": {LabelManagedBy + "=" + ManagedBy}}) {
-			t.Errorf("list %s with %v: want only the label %s=%s", res, q, LabelManagedBy, ManagedBy)
+		// The label and the request's bound (client-go sends its Timeout as
+		// the server's ?timeout=), and no resourceVersion: the most recent
+		// state, a consistent read (as Sync's comment says).
+		want := map[string][]string{"labelSelector": {LabelManagedBy + "=" + ManagedBy}, "timeout": {callWithin.String()}}
+		if q := r.URL.Query(); !reflect.DeepEqual(map[string][]string(q), want) {
+			t.Errorf("list %s with %v: want only %v", res, q, want)
 		}
 	}
 	a.seen = append(a.seen, strings.TrimSpace(verb+" "+res+" "+name))
