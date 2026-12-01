@@ -3,9 +3,10 @@
 # `kubectl exec <pod> -- factoryd pair --db /data/factory.db`.
 #
 # Same source, same image: the bases are pinned by digest, the build is
-# -trimpath with no build id or VCS stamp, and CI exports with
-# SOURCE_DATE_EPOCH and rewrite-timestamp. .github/workflows/image.yml builds
-# it twice and compares the digests; build/image-test.sh runs it.
+# -trimpath with no build id or VCS stamp, and CI builds on a pinned BuildKit
+# with SOURCE_DATE_EPOCH=0 and rewrite-timestamp, so the date is not the
+# commit's. .github/workflows/image.yml builds it twice and compares the
+# digests, then pushes that archive; build/image-test.sh runs it.
 #
 # Build from the repository root:
 #   docker buildx build -f build/factoryd.Dockerfile .

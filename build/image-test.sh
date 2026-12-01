@@ -14,7 +14,8 @@
 set -euo pipefail
 
 image=${1:?usage: image-test.sh IMAGE}
-public=http://192.168.200.230:30080
+# A made-up address (RFC 2606): this repository holds no deployment's values.
+public=http://factory.example:30080
 name=factoryd-image-test-$$
 tmp=$(mktemp -d)
 trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
@@ -60,13 +61,16 @@ ok "api $api: GET /api/v1/agents without a token is 401"
 (exec 3<>"/dev/tcp/${runner%:*}/${runner##*:}") || fail "runner port $runner does not accept"
 ok "runner port $runner accepts"
 
-docker exec "$name" factoryd pair --db=/data/factory.db --public-url="$public" >"$tmp/pair" 2>&1 ||
-	fail "factoryd pair through docker exec: $(sed -e 's/^code:.*/code: <hidden>/' -e 's/#pair=.*/#pair=<hidden>/' "$tmp/pair")"
-grep -Eq '^code: *[0-9A-Z]{4}-[0-9A-Z]{4}$' "$tmp/pair" || fail "pair printed no code"
-grep -q "$public/#pair=" "$tmp/pair" || fail "pair printed no link on $public"
-ok "factoryd pair through docker exec printed a code and a $public/#pair= link"
+# Fixed failure messages: the output holds a pairing code.
+docker exec "$name" factoryd pair --db=/data/factory.db --public-url="$public" >"$tmp/pair" 2>/dev/null ||
+	fail "factoryd pair through docker exec failed (output not shown: it may hold a code)"
+pcode=$(sed -n 's/^code: *//p' "$tmp/pair")
+[[ $pcode =~ ^[0-9A-Z]{4}-[0-9A-Z]{4}$ ]] || fail "pair printed no code"
+plink=$(sed -n 's/^link: *//p' "$tmp/pair")
+[ "$plink" = "$public/#pair=$pcode" ] || fail "pair's link is not $public/#pair=<the printed code>"
+ok "factoryd pair through docker exec printed a code and the link $public/#pair=<that code>"
 
-sed -n 's/^code: *//p' "$tmp/pair" | jq -Rc '{code: ., name: "image-test"}' >"$tmp/body"
+printf '%s' "$pcode" | jq -Rc '{code: ., name: "image-test"}' >"$tmp/body"
 status=$(curl -s -o "$tmp/paired" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @"$tmp/body" "http://$api/api/v1/pair")
 [ "$status" = 201 ] || fail "POST /api/v1/pair: $status, want 201"
 jq -r '"Authorization: Bearer " + .token' "$tmp/paired" >"$tmp/auth"
