@@ -28,7 +28,7 @@ func snap() Snapshot {
 }
 
 func emptyPlan() Plan {
-	return Plan{Deliver: map[AgentID]LoginID{}, Requeue: map[TurnID]WaitReason{}, FailTurns: map[TurnID]string{}}
+	return Plan{StopPods: map[AgentID]StopReason{}, Deliver: map[AgentID]LoginID{}, Requeue: map[TurnID]WaitReason{}, FailTurns: map[TurnID]string{}}
 }
 
 func TestScheduleQuietTick(t *testing.T) {
@@ -73,7 +73,7 @@ func TestScheduleCapacity(t *testing.T) {
 	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-5 * time.Minute)}
 	s.Turns = []Turn{queued("tu_1", "bot", human, 1, "")}
 	got := schedule(t, s)
-	if !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"bot"}) || got.Requeue["tu_1"] != WaitPod {
+	if !reflect.DeepEqual(got.StopPods, map[AgentID]StopReason{"oc": StopEvicted}) || !reflect.DeepEqual(got.StartPods, []AgentID{"bot"}) || got.Requeue["tu_1"] != WaitPod {
 		t.Fatalf("evict: %+v", got)
 	}
 
@@ -99,12 +99,12 @@ func TestScheduleSleepsIdlePods(t *testing.T) {
 	s.Pods["other"] = PodInfo{Run: "pr_o", Connected: true, LastBusy: s.Now.Add(-time.Minute)}
 	s.Pods["busy"] = PodInfo{Run: "pr_x", Connected: true} // agent unknown to the snapshot: left alone
 	got := schedule(t, s)
-	if !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) {
+	if !reflect.DeepEqual(got.StopPods, map[AgentID]StopReason{"oc": StopIdle}) {
 		t.Fatalf("%+v", got)
 	}
 	// Always-on pods never sleep.
 	s.Pods["lead"] = PodInfo{Run: "pr_lead", Connected: true, LastBusy: s.Now.Add(-24 * time.Hour)}
-	if got := schedule(t, s); !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) {
+	if got := schedule(t, s); !reflect.DeepEqual(got.StopPods, map[AgentID]StopReason{"oc": StopIdle}) {
 		t.Fatalf("always-on stopped: %+v", got)
 	}
 }
@@ -226,7 +226,7 @@ func TestScheduleAlwaysOnRespectsCapacity(t *testing.T) {
 	s.Turns = s.Turns[:1]
 	s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-time.Minute)}
 	got := schedule(t, s)
-	if !reflect.DeepEqual(got.StopPods, []AgentID{"oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
+	if !reflect.DeepEqual(got.StopPods, map[AgentID]StopReason{"oc": StopEvicted}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
 		t.Fatalf("evict for always-on: %+v", got)
 	}
 }
@@ -346,7 +346,7 @@ func TestScheduleOverLimit(t *testing.T) {
 	s.Turns = s.Turns[:1]
 	s.Pods["other"] = PodInfo{Run: "pr_o", Connected: true, LastBusy: s.Now.Add(-2 * time.Minute)}
 	got = schedule(t, s)
-	if !reflect.DeepEqual(got.StopPods, []AgentID{"other", "oc"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
+	if !reflect.DeepEqual(got.StopPods, map[AgentID]StopReason{"other": StopEvicted, "oc": StopEvicted}) || !reflect.DeepEqual(got.StartPods, []AgentID{"lead"}) {
 		t.Fatalf("evict down to the limit: %+v", got)
 	}
 }
@@ -365,7 +365,7 @@ func TestScheduleLoginWaitingPodGivesWay(t *testing.T) {
 		queued("tu_oc", "oc", AgentPrincipal("other"), 2, WaitPod),
 	}
 	got := schedule(t, s)
-	if !reflect.DeepEqual(got.StopPods, []AgentID{"bot"}) || !reflect.DeepEqual(got.StartPods, []AgentID{"oc"}) || len(got.FailTurns) != 0 {
+	if !reflect.DeepEqual(got.StopPods, map[AgentID]StopReason{"bot": StopEvicted}) || !reflect.DeepEqual(got.StartPods, []AgentID{"oc"}) || len(got.FailTurns) != 0 {
 		t.Fatalf("%+v", got)
 	}
 	// Next tick: bot has no pod, its login is still not ready: no pod for it.
@@ -403,5 +403,53 @@ func TestScheduleLoginBeforePod(t *testing.T) {
 	s.Turns[0].From = human
 	if got := schedule(t, s); got.Requeue["tu_child"] != WaitLogin || len(got.FailTurns) != 0 {
 		t.Fatalf("human turn: %+v", got)
+	}
+}
+
+// Each pod StopPods takes away says why, and when two rules would take the
+// same pod, the one that runs first names it: rule 6 before rule 5 before
+// an eviction.
+func TestScheduleStopReasons(t *testing.T) {
+	idle := func(s Snapshot, id AgentID, ago time.Duration) {
+		s.Pods[id] = PodInfo{Run: "pr_" + PodRunID(id), Connected: true, LastBusy: s.Now.Add(-ago)}
+	}
+	done := func(s *Snapshot) { // tmp_done: a OneTask agent under oc, its turn done, with a pod; kid below it, OnDemand
+		s.Agents = append(s.Agents,
+			Agent{ID: "tmp_done", Parent: idp("oc"), Lifetime: OneTask{"t"}},
+			Agent{ID: "kid", Parent: idp("tmp_done"), Lifetime: Standing{OnDemand}})
+		s.Pods["tmp_done"] = PodInfo{Run: "pr_tmp", Connected: true}
+	}
+	for _, c := range []struct {
+		name string
+		set  func(s *Snapshot)
+		want map[AgentID]StopReason
+	}{
+		{"idle", func(s *Snapshot) { idle(*s, "oc", s.Limits.SleepAfterIdle) }, map[AgentID]StopReason{"oc": StopIdle}},
+		{"evicted", func(s *Snapshot) {
+			s.Limits.MaxRunningPods = 2
+			idle(*s, "oc", time.Minute)
+			s.Turns = []Turn{queued("tu_1", "bot", human, 1, "")}
+		}, map[AgentID]StopReason{"oc": StopEvicted}},
+		{"agent_done, and the agent below", func(s *Snapshot) {
+			done(s)
+			idle(*s, "kid", time.Minute)
+		}, map[AgentID]StopReason{"tmp_done": StopAgentDone, "kid": StopAgentDone}},
+		{"idle, not evicted, when room is needed", func(s *Snapshot) {
+			s.Limits.MaxRunningPods = 2
+			idle(*s, "oc", s.Limits.SleepAfterIdle)
+			s.Turns = []Turn{queued("tu_1", "bot", human, 1, "")}
+		}, map[AgentID]StopReason{"oc": StopIdle}},
+		{"agent_done, not idle", func(s *Snapshot) {
+			done(s)
+			idle(*s, "kid", s.Limits.SleepAfterIdle)
+		}, map[AgentID]StopReason{"tmp_done": StopAgentDone, "kid": StopAgentDone}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := snap()
+			c.set(&s)
+			if got := schedule(t, s); !reflect.DeepEqual(got.StopPods, c.want) {
+				t.Errorf("StopPods %v, want %v (plan %+v)", got.StopPods, c.want, got)
+			}
+		})
 	}
 }

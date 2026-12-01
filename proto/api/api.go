@@ -596,8 +596,14 @@ type PodStartedPayload struct {
 // "turn_mismatch" (its runner sent a record of a turn that is not running),
 // "replaced" (`factoryd pod-run` started the agent's next run),
 // "bad_message" (its runner sent a message that can never be stored),
-// "not_delivered" (`factoryd pod-run` could not hand out its token), or one
-// that later parts add.
+// "not_delivered" (`factoryd pod-run` could not hand out its token). A
+// server that starts and stops the agents' pods itself also writes "idle"
+// (an on_demand pod had no turn for sleepAfterIdle), "evicted" (an on_demand
+// pod, idle or waiting for a login, made room for another), "agent_done"
+// (the pod of a finished one-task agent, or of an agent below it),
+// "start_failed" (the run was made but its pod could not be), "pod_gone"
+// (its pod is gone or being deleted) and "pod_exited" (its pod's container
+// ended). Reasons are only ever added.
 type PodStoppedPayload struct {
 	PodRun string `json:"pod_run"`
 	Reason string `json:"reason"`
