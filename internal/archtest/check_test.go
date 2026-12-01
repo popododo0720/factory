@@ -291,6 +291,13 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/api/sub/s.go":      "package sub\n",
 			"internal/api/sub/s_test.go": "package sub\n\nimport _ \"database/sql\"\n"},
 			"internal/api/sub imports database/sql, but only internal/store may import database/sql, tests too"},
+		{"a package below the store imports database/sql (review #123 r1)", map[string]string{
+			"internal/store/helper/h.go": "package helper\n\nimport _ \"database/sql\"\n"},
+			"internal/store/helper imports database/sql, but only internal/store may import database/sql"},
+		{"a test of a package below the store imports database/sql (review #123 r1)", map[string]string{
+			"internal/store/helper/h.go":      "package helper\n",
+			"internal/store/helper/h_test.go": "package helper\n\nimport _ \"database/sql\"\n"},
+			"internal/store/helper imports database/sql, but only internal/store may import database/sql, tests too"},
 		{"the store and the tests of the API, the gateway and the CLI import database/sql", map[string]string{
 			"internal/store/s.go":        "package store\n\nimport _ \"database/sql\"\n",
 			"internal/store/s_test.go":   "package store\n\nimport _ \"database/sql/driver\"\n",

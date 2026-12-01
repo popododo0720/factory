@@ -43,8 +43,12 @@ var writers = map[string][]any{
 // kept: what the action writes, as a key of writers; "" for what anyone may
 // do. What anyone may do is named here; an action that is not named is "the
 // schema or the connection", so a kind of statement this list does not know
-// is refused outside the migrations, not let through.
+// is refused outside the migrations, not let through. The engine gives the
+// table and the column as they were declared, and SQLite's names differ
+// only in ASCII letters' case: a table made as "POD_RUNS" is pod_runs
+// (review #123 r1).
 func kept(action sqlite.AuthorizerActionCode, table, column string) string {
+	table, column = asciiLower(table), asciiLower(column)
 	switch action {
 	case sqlite.AuthSelect, sqlite.AuthRead, sqlite.AuthFunction, sqlite.AuthRecursive, sqlite.AuthTransaction:
 		return ""
@@ -70,6 +74,16 @@ func kept(action sqlite.AuthorizerActionCode, table, column string) string {
 		}
 	}
 	return "the schema or the connection (not rows of a table)"
+}
+
+// asciiLower: SQLite's case folding of names (sqlite3StrICmp), A-Z only.
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
 }
 
 func nameOf(f any) string { return runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name() }
@@ -219,8 +233,8 @@ func writersKept(m *testing.M) int {
 
 // stray stands for a function that is none of the writers. authorize
 // refuses it like any other and does not count it against the run.
-func stray(s *Store, q string) error {
-	_, err := s.db.Exec(q)
+func stray(db *sql.DB, q string) error {
+	_, err := db.Exec(q)
 	return err
 }
 
@@ -251,12 +265,52 @@ func TestOnlyTwoFunctionsWriteStartHistory(t *testing.T) {
 		`PRAGMA writable_schema = 1`,
 	} {
 		var refused *sqlite.Error
-		if err := stray(s, q); !errors.As(err, &refused) || refused.Code() != sqlite3.SQLITE_AUTH {
+		if err := stray(s.db, q); !errors.As(err, &refused) || refused.Code() != sqlite3.SQLITE_AUTH {
 			t.Errorf("%s from a function that is not a writer: %v, want it refused", q, err)
 		}
 	}
-	if err := stray(s, `UPDATE agents SET name = name`); err != nil {
+	if err := stray(s.db, `UPDATE agents SET name = name`); err != nil {
 		t.Errorf("a write of another table: %v", err)
+	}
+	// The engine names a table and a column as they were declared, not as
+	// the statement spells them (review #123 r1): the same tables declared
+	// in capitals, written in small letters and in their own spelling.
+	other, err := sql.Open("sqlite", "file:"+t.TempDir()+"/declared.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	for _, q := range []string{
+		`CREATE TABLE "POD_RUNS" (ID TEXT, ENDED_AT INTEGER, Connected_At INTEGER, TOKEN_HASH BLOB)`,
+		`CREATE TABLE UnStarted (AGENT TEXT, N INTEGER)`,
+	} {
+		if _, err := execByHand(other, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{
+		`UPDATE pod_runs SET connected_at = 1`,
+		`UPDATE POD_RUNS SET ENDED_AT = 1`,
+		`UPDATE pod_runs SET token_hash = x'00'`,
+		`INSERT INTO pod_runs (id) VALUES ('r')`,
+		`DELETE FROM "unstarted"`,
+		`INSERT INTO UNSTARTED VALUES ('a', 1)`,
+	} {
+		var refused *sqlite.Error
+		if err := stray(other, q); !errors.As(err, &refused) || refused.Code() != sqlite3.SQLITE_AUTH {
+			t.Errorf("%s, the tables declared in capitals, from a function that is not a writer: %v, want it refused", q, err)
+		}
+	}
+	for _, c := range []struct{ table, column, want string }{
+		{"POD_RUNS", "Connected_At", "pod_runs.connected_at"},
+		{"Pod_Runs", "ENDED_AT", "pod_runs.ended_at"},
+		{"UNSTARTED", "N", "unstarted: a row is made or changed"},
+		{"SQLITE_MASTER", "", "the schema or the connection (not rows of a table)"},
+		{"pod_run\u017f", "", ""}, // only A-Z fold, as in SQLite: another table
+	} {
+		if got := kept(sqlite.AuthUpdate, c.table, c.column); got != c.want {
+			t.Errorf("kept(UPDATE, %q, %q) = %q, want %q", c.table, c.column, got, c.want)
+		}
 	}
 	// Each writer, its own thing, through a call that runs it; nothing else.
 	exec, connected := nameOf((*sql.Tx).ExecContext), "pod_runs.connected_at"
