@@ -258,11 +258,14 @@ EOF
 	# env's: options, then assignments); the output (both streams) and
 	# "exit N" last.
 	st0() {
-		local e=() rc=0
+		local e=() rc=0 u=() v
 		while [ "$1" != -- ]; do e+=("$1"); shift; done
 		shift
 		: >"$s0/log"
-		out=$(env "${e[@]}" PATH="${FAKE_PATH:-}$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
+		# The calling shell may be set up for a real cluster: none of
+		# stage0's settings reach it unless the case gives them (#90 r2).
+		for v in $(compgen -e | grep -E '^(STAGE0_.*|TALOSCONFIG|KUBECONFIG)$'); do u+=(-u "$v"); done
+		out=$(env "${u[@]}" "${e[@]}" PATH="${FAKE_PATH:-}$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
 	out=$(st0 -u KUBECONFIG HOME="$s0/home" "${envs[@]}" -- cluster)
@@ -322,13 +325,18 @@ EOF
 	# host-facing tool is a stand-in here: curl (the API's 401), id (root,
 	# so 4(나)'s route branch runs), ip (logs the route, touches no host
 	# network), python3 (the port scan: only the pod IP's 8080, once routed).
+	# The calling shell is set up for a real cluster, with a talosctl on its
+	# PATH: the case gets none of it (#90 r2).
 	mkdir "$s0/state" "$s0/py"
+	printf '#!/bin/sh\necho "$*" >>"%s/talos.log"\nexit 0\n' "$s0/state" >"$s0/py/talosctl"
 	printf '#!/bin/sh\necho 401\n' >"$s0/py/curl"
 	printf '#!/bin/sh\necho 0\n' >"$s0/py/id"
 	printf '#!/bin/sh\necho "$*" >>"%s/ip.log"\nexit 0\n' "$s0/state" >"$s0/py/ip"
 	printf '#!/bin/sh\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" "%s/ip.log" 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state" >"$s0/py/python3"
 	chmod +x "$s0/py/"*
-	out=$(FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
+	out=$(export STAGE0_PV=caller-pv STAGE0_PV_SIZE=1Gi STAGE0_TALOS_VOLUME=caller-volume TALOSCONFIG="$s0/talosconfig" STAGE0_NAMESPACE=caller-ns; FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
+	check stage0-pod-anew-no-caller-talos eq "$(cat "$s0/state/talos.log" 2>/dev/null)" ""
+	check stage0-pod-anew-no-caller-settings lacks "$(cat "$s0/log")" caller-
 	check stage0-pod-anew-data has "$out" '^ok   2-data-on-volume'
 	check stage0-pod-anew-pod-ip has "$out" '^ok   4na-pod-ip'
 	check stage0-pod-anew-route eq "$(cat "$s0/state/ip.log" 2>/dev/null | grep route)" "route add 198.51.100.8/32 via 192.0.2.10
