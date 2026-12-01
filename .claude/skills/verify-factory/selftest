@@ -134,12 +134,12 @@ same_lines() {
 }
 # same_total SERVER LOG: log's total is the time of the turn's done, within
 # 1ms: on the totals line, the one right after the record lines (before the
-# answer), ending in "total S.mmms".
+# answer), with one total, at its end: "total S.mmms".
 same_total() {
 	local want got
 	want=$(awk '$2 == "done" { print $1 }' <<<"$1" | tail -n 1)
 	got=$(awk '/^\+/ { r = 1; next }
-		r { if ($0 ~ /^steps [0-9]/ && match($0, / total [0-9]+\.[0-9][0-9][0-9]s$/)) print substr($0, RSTART + 7, RLENGTH - 8); exit }' <<<"$2")
+		r { l = $0; if ($0 ~ /^steps [0-9]/ && gsub(/ total /, "", l) == 1 && match($0, / total [0-9]+\.[0-9][0-9][0-9]s$/)) print substr($0, RSTART + 7, RLENGTH - 8); exit }' <<<"$2")
 	[ -n "$want" ] && [ -n "$got" ] && awk -v w="$want" -v g="$got" 'BEGIN { d = int(g * 1000 + 0.5) - w; exit !(d >= -1 && d <= 1) }'
 }
 
@@ -483,6 +483,7 @@ exit 0"
 	check guard-lines-other-time not same_lines "$srv" "$(sed 's/^+2.700/+2.702/' <<<"$log" | cli_lines)"
 	check guard-lines-none not same_lines "" ""
 	check guard-lines-total-zero not same_total "$srv" "${log/total 2.700s/total 0.000s}"
+	check guard-lines-total-twice not same_total "$srv" "${log/total 2.700s/total 0.500s  total 2.700s}"
 	check guard-lines-total-whole not same_total "$srv" "${log/total 2.700s/total 2.700.999s}"
 	check guard-lines-total-in-the-answer not same_total "$srv" "$(printf '%s\n\n%s\n' "$(grep -v '^steps' <<<"$log")" 'steps 1  tool calls 1  in 0  out 0  waited 0.600s  total 2.700s')"
 	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
@@ -535,6 +536,26 @@ exit 0"
 	check guard-cli-unread-not-killed lt 0 "$(running 3080)"
 	# ended here, by its session (down would, with ps back)
 	[ -z "$kept" ] || { pkill -KILL -s "$(cat "$kept")"; rm -f "$kept" "$kept.start"; }
+	rm -rf "$shim"
+	# One lookup that fails, wherever it falls in stop (the 2nd, 3rd, 4th
+	# start-time read): never the record gone with the CLI still running,
+	# and fv cli back at once (#82 r2: one failed procs was taken for an
+	# end).
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) n=$(($(cat "%s/n" 2>/dev/null || echo 0) + 1)); echo $n >"%s/n"; [ $n != "$FAIL_AT" ] || exit 1 ;; esac\nexec %s "$@"\n' "$shim" "$shim" "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	for k in 2 3 4; do
+		rm -f "$shim/n"
+		ls "$FV_DIR"/pids/fg.* >"$shim/before" 2>/dev/null
+		t0=$(date +%s)
+		within 30 env PATH="$shim:$PATH" FAIL_AT=$k FV_CLI_MAX=1 "$fv" cli g adapter-test -- sleep 308$k >/dev/null 2>&1
+		check "guard-cli-one-unread-$k-124" eq "$?" 124
+		check "guard-cli-one-unread-$k-at-once" lt "$(($(date +%s) - t0))" 5
+		sleep 0.3
+		kept=$(ls "$FV_DIR"/pids/fg.* 2>/dev/null | grep -vxFf "$shim/before" | grep -v '\.start$' | head -n 1)
+		check "guard-cli-one-unread-$k-not-lost" test -n "$kept" -o "$(running 308$k)" = 0
+		[ -z "$kept" ] || { pkill -KILL -s "$(cat "$kept")"; rm -f "$kept" "$kept.start"; }
+	done
 	rm -rf "$shim"
 	# Stopped (TERM) right after "go", before it noted that: the gate may
 	# be open, so it stops the CLI first rather than wait for it (#80 r2).
