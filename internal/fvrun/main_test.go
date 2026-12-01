@@ -1073,7 +1073,11 @@ func TestNotRun(t *testing.T) { // rows 19b, 26; 3절 the exit codes
 		{"no command", nil, exitUsage, "no command"},
 		{"-run to a directory that is not there", fvrunArgs([]string{"-run", "/nonexistent/run"}, fixtureArgv("pid")...), exitNotRun, "the run's lock /nonexistent/run/.fg.gate: no such file or directory: ran nothing"},
 		{"-run with no DIR is not -run left out (review #117 r1)", fvrunArgs([]string{"-run", ""}, fixtureArgv("pid")...), exitUsage, "invalid value \"\" for flag -run: no DIR"},
-		{"-note is U1c's", fvrunArgs([]string{"-note", "x"}, "/bin/true"), exitUsage, "flag provided but not defined: -note"},
+		{"-note without -run", fvrunArgs([]string{"-note", "x"}, "/bin/true"), exitUsage, "-note needs -run"},
+		{"-note with no TEXT", fvrunArgs([]string{"-run", "/nonexistent/run", "-note", ""}, "/bin/true"), exitUsage, "invalid value \"\" for flag -note: no TEXT"},
+		{"-tail without -note", fvrunArgs([]string{"-run", "/nonexistent/run", "-tail", "stderr"}, "/bin/true"), exitUsage, "-tail needs -note"},
+		{"-tail of no stream fvrun keeps", fvrunArgs([]string{"-run", "/nonexistent/run", "-note", "x", "-tail", "both"}, "/bin/true"), exitUsage, "invalid value \"both\" for flag -tail: stderr or stdout"},
+		{"-tail with no stream", fvrunArgs([]string{"-run", "/nonexistent/run", "-note", "x", "-tail", ""}, "/bin/true"), exitUsage, "invalid value \"\" for flag -tail: stderr or stdout"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := runFv(t, setup{}, c.args)
@@ -1114,6 +1118,10 @@ func TestParse(t *testing.T) {
 	o, err = parse([]string{"-run", "d", "a"}, began)
 	if err != nil || o.runDir != "d" {
 		t.Errorf("-run: %+v, %v", o, err)
+	}
+	o, err = parse([]string{"-run", "d", "-note", "cli g: x", "-tail", "stdout", "a"}, began)
+	if err != nil || o.note != "cli g: x" || o.tail != "stdout" {
+		t.Errorf("-note, -tail: %+v, %v", o, err)
 	}
 	if o, err := parse([]string{"-run", "", "a"}, began); err == nil {
 		t.Errorf("-run \"\" was taken: %+v", o)
