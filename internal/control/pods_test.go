@@ -787,3 +787,99 @@ func TestNothingIsKeptOfEndedRuns(t *testing.T) {
 		t.Errorf("after %d failed starts: agentOf %v, lastSeen %v", f.pods.minted, f.loop.agentOf, f.loop.lastSeen)
 	}
 }
+
+// review #102 r2: a pass whose snapshot cannot be read proves no run alive.
+// The run that just ended as crashed is still listed by the gateway at the
+// lost check of such a pass; the agent's retry stays.
+func TestAnUnreadPassForgetsNoRetry(t *testing.T) {
+	f := newPodFixture(t, podLimits, agent("ag_lead", domain.AlwaysOn))
+	f.cl.failStart = func(domain.PodRunID) error {
+		if f.pods.minted == 1 {
+			return errors.New("no room")
+		}
+		return nil
+	}
+	f.loop.Tick(ctx) // pr_s1: start_failed, no wait
+	f.tick()         // pr_s2 runs; its runner never comes
+	crashed := f.live()["ag_lead"]
+	f.now = f.now.Add(DefaultLostAfter)
+	f.tick() // pr_s2: crashed, a wait of backoff(2)
+	if r := f.loop.retry["ag_lead"]; r.n != 2 || !r.at.After(f.now) {
+		t.Fatalf("retry %+v after %s crashed, want n 2 and a wait", r, crashed)
+	}
+	f.loop.st = failing{f.st}
+	f.rn.then = map[domain.PodRunID]domain.AgentID{crashed: "ag_lead"} // listed at the lost check
+	f.loop.Tick(ctx)
+	f.loop.st = f.st
+	f.tick() // no time passes
+	if f.pods.minted != 2 {
+		t.Errorf("%d runs minted, want 2: the wait was forgotten (retry %+v)", f.pods.minted, f.loop.retry["ag_lead"])
+	}
+}
+
+// review #102 r2: the wait counts from the failed run's end, not from the
+// start of the pass: a Start that took 13s leaves a wait of 10s after it,
+// and the only room goes to another agent's turn.
+func TestTheWaitCountsFromTheEnd(t *testing.T) {
+	lim := podLimits
+	lim.MaxRunningPods, lim.MaxAlwaysOnPods = 1, 1
+	f := newPodFixture(t, lim, agent("ag_lead", domain.AlwaysOn), agent("ag_oc", domain.OnDemand))
+	f.cl.failStart = func(domain.PodRunID) error {
+		switch f.pods.minted {
+		case 1:
+			return errors.New("no image")
+		case 2:
+			f.now = f.now.Add(13 * time.Second)
+			return errors.New("no image, slowly")
+		}
+		return nil
+	}
+	f.loop.Tick(ctx) // fails at once: no wait
+	f.loop.Tick(ctx) // fails 13s later: a wait of backoff(2) from then
+	f.turn("tu_1", "ag_oc")
+	f.tick() // no time passes
+	if live := f.live(); live["ag_oc"] == "" || live["ag_lead"] != "" {
+		t.Fatalf("live %v: ag_oc's turn should have the room while ag_lead waits (retry %+v, now %v)", live, f.loop.retry["ag_lead"], f.now)
+	}
+}
+
+// review #102 r2: without a cluster (pod runs made by hand) nothing holds an
+// agent back: a turn from the agent busy in the only room to one whose runs
+// were lost fails at once for capacity, as it did before S3.
+func TestNoClusterHoldsNothing(t *testing.T) {
+	lim := podLimits
+	lim.MaxRunningPods = 1
+	f := newPodFixture(t, lim, agent("ag_x", domain.OnDemand), agent("ag_y", domain.OnDemand))
+	f.loop.cfg.Cluster = nil
+	byHand := func(a domain.AgentID, run domain.PodRunID) {
+		t.Helper()
+		hash := make([]byte, store.HashLen)
+		copy(hash, run)
+		if err := f.st.StartPodRun(ctx, a, run, hash, f.now, json.RawMessage(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, run := range []domain.PodRunID{"pr_m1", "pr_m2"} {
+		byHand("ag_x", run)
+		f.tick()
+		f.now = f.now.Add(DefaultLostAfter)
+		f.tick() // crashed: its runner never came
+	}
+	byHand("ag_y", "pr_y")
+	f.rn.conn["pr_y"] = "ag_y"
+	f.turn("tu_y", "ag_y")
+	f.tick() // tu_y runs: ag_y is busy in the only room
+	if _, _, err := f.st.CreateTurn(ctx, f.now, store.NewTurn{ID: "tu_1", NewSession: "se_1", Agent: "ag_x",
+		From: domain.AgentPrincipal("ag_y"), Session: domain.NewSession{}, Input: "input"},
+		func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+		t.Fatal(err)
+	}
+	f.tick()
+	tu, err := f.st.Turn(ctx, "tu_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := tu.State.(domain.Done); !ok || st.Outcome != domain.Failed || !strings.Contains(st.Error, string(domain.WaitCapacity)) {
+		t.Errorf("tu_1 %+v, want failed for capacity at once", tu.State)
+	}
+}

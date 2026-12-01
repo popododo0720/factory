@@ -324,8 +324,11 @@ func (l *Loop) Tick(ctx context.Context) error {
 		s.Limits = l.cfg.Limits
 		s.Held = map[domain.AgentID]bool{}
 		for a, r := range l.retry {
-			if now.Before(r.at) {
-				s.Held[a] = true // the schedule makes no room for it (review #102 r1)
+			// The schedule makes no room for it (review #102 r1). Only when
+			// the loop starts the pods: without a cluster nothing starts one
+			// and a turn that cannot have room fails as it did (r2).
+			if l.cfg.Cluster != nil && now.Before(r.at) {
+				s.Held[a] = true
 			}
 		}
 		return domain.Schedule(s)
@@ -339,7 +342,7 @@ func (l *Loop) Tick(ctx context.Context) error {
 			l.agentOf[run] = a
 		}
 		for run, a := range conn {
-			l.seenConnected(run, a, runOf[a])
+			l.seenConnected(run, a, runOf)
 		}
 	}
 	if l.cfg.Cluster != nil && read && schedErr == nil {
@@ -388,7 +391,7 @@ func (l *Loop) Tick(ctx context.Context) error {
 			// this check finds its token dead (401) and stops.
 			if a, ok := l.rn.Connected()[run]; ok {
 				l.lastSeen[run] = now
-				l.seenConnected(run, a, run)
+				l.seenConnected(run, a, runOf) // empty when the snapshot was not read (review #102 r2)
 				continue
 			}
 		case ReasonAbortGrace:
@@ -399,7 +402,7 @@ func (l *Loop) Tick(ctx context.Context) error {
 			continue
 		}
 		if why == ReasonLost {
-			l.failed(run, now)
+			l.failed(run)
 		}
 		delete(running, run)
 	}
@@ -460,7 +463,7 @@ func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, ag
 		if err := cl.Start(ctx, ag, run, token); err != nil {
 			errs = append(errs, fmt.Errorf("control: start the pod of run %s: %w", run, err))
 			if end(run, ReasonStartFailed) { // else it is kept, has no pod, and step 5 ends it
-				l.failed(run, now)
+				l.failed(run)
 			}
 		}
 	}
@@ -486,7 +489,7 @@ func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, ag
 	// 5. End what is gone.
 	for _, run := range slices.Sorted(maps.Keys(gone)) {
 		if _, kept := keep[run]; kept && end(run, gone[run]) {
-			l.failed(run, now)
+			l.failed(run)
 		}
 	}
 	return ended, minted, errors.Join(errs...)
@@ -494,25 +497,31 @@ func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, ag
 
 // seenConnected: the runner of run is connected as agent a. It counts (its
 // run was connected, its agent's retry is forgotten) only when run is a's
-// live run: the gateway may still list a run that has ended (review #102 r1).
-func (l *Loop) seenConnected(run domain.PodRunID, a domain.AgentID, liveRun domain.PodRunID) {
-	if run != liveRun || l.agentOf[run] != a {
+// live run in this pass's snapshot, runOf: the gateway may still list a run
+// that has ended (review #102 r1), and what the loop kept from before (its
+// lastSeen, when the snapshot could not be read) is no proof that a run
+// lives (r2). It takes the snapshot's map, not a run, so that nothing else
+// can stand in for it.
+func (l *Loop) seenConnected(run domain.PodRunID, a domain.AgentID, runOf map[domain.AgentID]domain.PodRunID) {
+	if runOf[a] != run {
 		return
 	}
 	l.connected[run] = true
 	delete(l.retry, a)
 }
 
-// failed: run ended without a pod to work in. If its runner was never seen
-// connected, its agent's next start waits (retry).
-func (l *Loop) failed(run domain.PodRunID, now time.Time) {
+// failed: run has just ended without a pod to work in. If its runner was
+// never seen connected, its agent's next start waits (retry), counted from
+// now, when the end has committed: not from the pass's start, which a slow
+// Start or end may have left far behind (review #102 r2).
+func (l *Loop) failed(run domain.PodRunID) {
 	a, ok := l.agentOf[run]
 	if !ok || l.connected[run] {
 		return
 	}
 	r := l.retry[a]
 	r.n++
-	r.at = now.Add(backoff(r.n))
+	r.at = l.cfg.Now().Add(backoff(r.n))
 	l.retry[a] = r
 }
 
