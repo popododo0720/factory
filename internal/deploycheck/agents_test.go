@@ -567,3 +567,46 @@ func TestChartAgents(t *testing.T) {
 		t.Errorf("the defaults with only an image rendered (exit %v, %q): a required value has a default", err, stderr)
 	}
 }
+
+// TestWorkspaceSizesInTheChart: the chart takes a workspace size exactly
+// when the server does, over testdata/workspace-sizes.txt, which
+// TestWorkspaceSizes (internal/compute) holds the server to (review #101
+// r2, #103 r1).
+func TestWorkspaceSizesInTheChart(t *testing.T) {
+	chart := filepath.Join("..", "..", "charts", "factory")
+	bin := os.Getenv("FACTORY_HELM")
+	if bin == "" {
+		bin = "helm"
+	}
+	if _, err := exec.LookPath(bin); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("no helm (%v): the size rule needs it in CI", err)
+		}
+		t.Skipf("no helm (%v)", err)
+	}
+	b, err := os.ReadFile(filepath.Join("testdata", "workspace-sizes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, line := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		v, want, ok := strings.Cut(line, "\t")
+		if !ok || (want != "yes" && want != "no") {
+			t.Fatalf("workspace-sizes.txt: %q is not VALUE<tab>yes|no", line)
+		}
+		n++
+		_, stderr, err := helm(t, bin, chart, "factory", "-f", filepath.Join(chart, "ci", "example-values.yaml"), "--set-string", "agents.workspace.size="+v)
+		switch {
+		case want == "yes" && err != nil:
+			t.Errorf("size %q: the server takes it, the chart refused it: %s", v, stderr)
+		case want == "no" && (err == nil || !strings.Contains(stderr, "agents.workspace.size")):
+			t.Errorf("size %q: the server refuses it, the chart: exit %v, %q", v, err, stderr)
+		}
+	}
+	if n < 40 {
+		t.Errorf("workspace-sizes.txt has %d sizes: the list is what holds the chart to the server", n)
+	}
+}
