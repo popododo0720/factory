@@ -128,12 +128,16 @@ procs() {
 			st=- # ended meanwhile: as below
 		fi
 	fi
-	# A record whose start time is not written yet is being made (fv cli
-	# writes the pid, then the start): that is not "started at another
-	# time", it cannot be told (#86 split r1: down took it for not ours,
-	# forgot it, and the CLI ran on).
-	[ -z "${st:-}" ] || [ "$st" = - ] || [ -s "$f.start" ] || return 2
-	if [ -n "${st:-}" ] && [ "$st" = "$(cat "$f.start" 2>/dev/null)" ]; then
+	# The recorded start, read once, for a leader that runs. A record whose
+	# start cannot be read, or is not written yet (fv cli writes the pid,
+	# then the start), cannot be told: that is not "started at another
+	# time" (#86 split r1: down took it for not ours, forgot it, and the
+	# CLI ran on; split r2: so did a failed read of it).
+	local rec=""
+	if [ -n "${st:-}" ] && [ "$st" != - ]; then
+		rec=$(cat "$f.start" 2>/dev/null) && [ -n "$rec" ] || return 2
+	fi
+	if [ -n "$rec" ] && [ "$st" = "$rec" ]; then
 		awk -v root="$pid" '
 			{ parent[$1] = $2; sess[$1] = $3 }
 			END {
@@ -801,6 +805,13 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	elif have python3; then
 		sess=(python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])')
 	fi
+	# Recording and opening the gate are one step for down, under the
+	# run's lock: down takes it (ex) to list the records and take the run
+	# apart, so it sees this record whole, or has taken the run apart
+	# first and then nothing starts (#86 split r2: a record made after
+	# down listed them was lost with the CLI running).
+	serve_lock sh
+	[ -x "$FV_DIR/bin/factory" ] || { rm -f "$err" "$out"; die "cli: $FV_DIR is down"; }
 	mkdir -p "$FV_DIR/pids"
 	local gate="$err.gate" st go=""
 	mkfifo "$gate" && exec 6<>"$gate" || die "cli: cannot make its gate $gate"
@@ -823,6 +834,7 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 		go=1
 	}
 	exec 6>&-
+	serve_unlock
 	if [ -z "$go" ]; then
 		wait "$pid" 2>/dev/null || true
 		forget "$rec"

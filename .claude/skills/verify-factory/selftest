@@ -1000,35 +1000,98 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-space-path-up-to-down eq "$?" 0
 	check guard-space-path-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
 	rm -rf "$(dirname "$d")"
-	# down while fv cli records its process (the pid written, its start
-	# time not yet): that record is not "not ours", so down neither forgets
-	# it nor says it is done; once the CLI has ended, down is (#86 split
-	# r1: down returned 0, the record went and the CLI ran on).
+	# fv cli and down on one run at once. Each case's adapter writes its
+	# pid to a file of the case; nothing is found by name. The ps shim
+	# says when it is in a slow read (a signal file), so each overlap is
+	# made, not waited for by time. One fresh run per case (down ends it).
 	shim=$(mktemp -d)
-	printf '#!/bin/sh\ncase "$*" in *lstart*) sleep "${PS_SLEEP:-0}" ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$shim/ps"
+	printf '#!/bin/sh\ncase "$*" in\n*lstart*) [ -z "${PS_SLOW_START:-}" ] || { : >"$PS_SIGNAL"; sleep "$PS_SLOW_START"; } ;;\n*-e*) if [ -n "${PS_SLOW_LIST:-}" ] && [ ! -e "$PS_SIGNAL" ]; then : >"$PS_SIGNAL"; sleep "$PS_SLOW_LIST"; fi ;;\nesac\nexec %s "$@"\n' "$(command -v ps)" >"$shim/ps"
 	chmod +x "$shim/ps"
-	out=$("$fv" up 2>/dev/null) && (
-		eval "$out"
-		"$fv" code | "$fv" cli d connect "http://$(. "$FV_DIR/state.env" && echo "$FV_API")" --name d >/dev/null 2>&1
-		env PATH="$shim:$PATH" PS_SLEEP=2 FV_CLI_MAX=3 "$fv" cli d adapter-test -- sleep 3077 >/dev/null 2>&1 &
-		cs=$!
-		sleep 0.7
-		r=0
-		"$fv" down >/dev/null 2>&1 || r=$?
-		echo "down $r"
-		[ ! -s "$FV_DIR/pids/fg.$cs" ] || echo "record kept"
-		r=0
-		wait "$cs" || r=$?
-		echo "cli $r"
-		r=0
-		"$fv" down >/dev/null 2>&1 || r=$?
-		echo "down after $r"
-	) >"$shim/out" 2>&1
-	o=$(cat "$shim/out")
-	check guard-cli-down-while-recording-not-done lacks "$o" 'down 0'
-	check guard-cli-down-while-recording-kept has "$o" 'record kept'
-	check guard-cli-down-while-recording-cli-limit has "$o" 'cli 124'
-	check guard-cli-down-while-recording-then-down has "$o" 'down after 0'
+	signalled() { for _ in $(seq 100); do [ -e "$1" ] && return 0; sleep 0.05; done; return 1; }
+	ended() { local p; p=$(cat "$1" 2>/dev/null) || return 0; for _ in $(seq 40); do kill -0 "$p" 2>/dev/null || return 0; sleep 0.05; done; kill -KILL "$p" 2>/dev/null; return 1; }
+	adapter=(sh -c 'echo $$ >"$0"; exec sleep 3077')
+	for case in down-first cli-first start-unread; do
+		rm -f "$shim/signal" "$shim/own"
+		out=$("$fv" up 2>/dev/null) && (
+			eval "$out"
+			"$fv" code | "$fv" cli d connect "http://$(. "$FV_DIR/state.env" && echo "$FV_API")" --name d >/dev/null 2>&1
+			case $case in
+			down-first)
+				# down has listed the records (its first process table
+				# read, slowed) when fv cli starts: the CLI must not run
+				# in a run down takes apart (#86 split r2).
+				env PATH="$shim:$PATH" PS_SLOW_LIST=2 PS_SIGNAL="$shim/signal" "$fv" down >/dev/null 2>&1 &
+				ds=$!
+				signalled "$shim/signal" || echo "no signal"
+				r=0
+				FV_CLI_MAX=5 "$fv" cli d adapter-test -- "${adapter[@]}" "$shim/own" >/dev/null 2>&1 || r=$?
+				echo "cli $r"
+				r=0
+				wait "$ds" || r=$?
+				echo "down $r"
+				;;
+			cli-first)
+				# fv cli has written its pid, not its start (that read is
+				# slowed), when down starts: down sees the record whole and
+				# ends the CLI (#86 split r1).
+				env PATH="$shim:$PATH" PS_SLOW_START=2 PS_SIGNAL="$shim/signal" FV_CLI_MAX=20 "$fv" cli d adapter-test -- "${adapter[@]}" "$shim/own" >/dev/null 2>&1 &
+				cs=$!
+				signalled "$shim/signal" || echo "no signal"
+				r=0
+				"$fv" down >/dev/null 2>&1 || r=$?
+				echo "down $r"
+				t0=$(date +%s)
+				r=0
+				wait "$cs" || r=$?
+				echo "cli back in $(($(date +%s) - t0))s"
+				;;
+			start-unread)
+				# The CLI runs, its start recorded, and down cannot read
+				# that record: not "another process", so down keeps it and
+				# fails; with it readable again, down ends the CLI (#86
+				# split r2).
+				FV_CLI_MAX=20 "$fv" cli d adapter-test -- "${adapter[@]}" "$shim/own" >/dev/null 2>&1 &
+				cs=$!
+				signalled "$shim/own" || echo "no signal"
+				f=$(ls "$FV_DIR"/pids/fg.*.start | head -n 1)
+				chmod 000 "$f"
+				r=0
+				"$fv" down >/dev/null 2>&1 || r=$?
+				echo "down unread $r"
+				[ ! -e "${f%.start}" ] || echo "record kept"
+				kill -0 "$(cat "$shim/own")" 2>/dev/null && echo "not ended by it"
+				chmod 644 "$f"
+				r=0
+				"$fv" down >/dev/null 2>&1 || r=$?
+				echo "down $r"
+				wait "$cs" || true
+				;;
+			esac
+			ended "$shim/own" && echo "nothing left" || echo "left running"
+			"$fv" down >/dev/null 2>&1 || true # whatever a failed case left
+		) >"$shim/out.$case" 2>&1
+		o=$(cat "$shim/out.$case")
+		case $case in
+		down-first)
+			check guard-cli-down-first-cli-fails lacks "$o" 'cli 0'
+			check guard-cli-down-first-ran-nothing test ! -e "$shim/own"
+			check guard-cli-down-first-down-0 has "$o" 'down 0'
+			;;
+		cli-first)
+			check guard-cli-cli-first-down-0 has "$o" 'down 0'
+			check guard-cli-cli-first-cli-back has "$o" 'cli back in [0-5]s'
+			check guard-cli-cli-first-nothing-left has "$o" 'nothing left'
+			;;
+		start-unread)
+			check guard-cli-start-unread-down-fails lacks "$o" 'down unread 0'
+			check guard-cli-start-unread-kept has "$o" 'record kept'
+			check guard-cli-start-unread-not-ended has "$o" 'not ended by it'
+			check guard-cli-start-unread-then-down-0 has "$o" '^down 0'
+			check guard-cli-start-unread-nothing-left has "$o" 'nothing left'
+			;;
+		esac
+		check "guard-cli-$case-signalled" lacks "$o" 'no signal'
+	done
 	rm -rf "$shim"
 	# Two streams of one turn at once, from different cursors: a capture each,
 	# and each prints what it prints alone.
