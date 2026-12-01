@@ -39,15 +39,19 @@ type kubeAPI struct {
 	srv   *httptest.Server
 
 	mu      sync.Mutex
+	calls   int                                  // every request, answered or not
 	objs    map[string]map[string]map[string]any // resource, name: the object
 	creates []string                             // "resource name", in order
 	uids    int
+	hold    func(r *http.Request) bool // a request it never answers (till the test ends)
+	held    chan struct{}              // closed at the end: lets the held go
 }
 
 func newKubeAPI(t *testing.T, ns, token string) *kubeAPI {
-	k := &kubeAPI{t: t, ns: ns, token: token, objs: map[string]map[string]map[string]any{}}
+	k := &kubeAPI{t: t, ns: ns, token: token, objs: map[string]map[string]map[string]any{}, held: make(chan struct{})}
 	k.srv = httptest.NewTLSServer(http.HandlerFunc(k.serve))
 	t.Cleanup(k.srv.Close)
+	t.Cleanup(func() { close(k.held) }) // before Close, which waits for the handlers
 	return k
 }
 
@@ -73,6 +77,12 @@ func useAccount(t *testing.T, dir string) {
 
 func (k *kubeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	k.mu.Lock()
+	k.calls++
+	if k.hold != nil && k.hold(r) {
+		k.mu.Unlock()
+		<-k.held
+		return
+	}
 	defer k.mu.Unlock()
 	status := func(code int, reason string) {
 		w.Header().Set("Content-Type", "application/json")
@@ -152,6 +162,13 @@ func (k *kubeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// requests is how many requests reached k.
+func (k *kubeAPI) requests() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.calls
+}
+
 // made is every object k was asked to create, as "resource name", in order.
 func (k *kubeAPI) made() []string {
 	k.mu.Lock()
@@ -183,6 +200,77 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 	}
 }
 
+// clusterConfig is a config with "cluster", for kubeAPI's namespace.
+const clusterConfig = `{"namespace":"agents-x","runtimeClass":"rc-x","runnerImage":"registry.example/runner:1","runnerURL":"ws://h:1","workspace":` + goodWorkspace + `}`
+
+// serveCluster runs factoryd serve on db with clusterConfig until end, which
+// wants exit 0 and, when the test failed, logs what serve printed.
+func serveCluster(t *testing.T, db string) (logs func() string, end func()) {
+	sctx, stop := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	done := make(chan int, 1)
+	cfg := config(t, withCluster(goodHarnesses, clusterConfig))
+	go func() {
+		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", cfg}, io.Discard, pw)
+		pw.Close()
+	}()
+	var b bytes.Buffer
+	var mu sync.Mutex
+	go func() {
+		s := bufio.NewScanner(pr)
+		for s.Scan() {
+			mu.Lock()
+			b.WriteString(s.Text() + "\n")
+			mu.Unlock()
+		}
+	}()
+	logs = func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return b.String()
+	}
+	var once sync.Once
+	end = func() {
+		once.Do(func() {
+			stop()
+			if code := <-done; code != 0 {
+				t.Errorf("serve: exit %d", code)
+			}
+			if t.Failed() {
+				t.Logf("factoryd:\n%s", logs())
+			}
+		})
+	}
+	return logs, end
+}
+
+// spawnAlways makes an always agent "lead" in db.
+func spawnAlways(t *testing.T, db string) domain.AgentID {
+	ctx := context.Background()
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}}, nil, nil)
+	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m", Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lead.ID
+}
+
+// pods is the name of every pod k was asked to create, in order.
+func (k *kubeAPI) pods() []string {
+	var out []string
+	for _, m := range k.made() {
+		if name, ok := strings.CutPrefix(m, "pods "); ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // Without "cluster" there is no Cluster: an interface that is nil, not a nil
 // *Kube in it, which the loop would take for a cluster.
 func TestNoClusterIsNil(t *testing.T) {
@@ -212,7 +300,7 @@ func TestServeNeedsTheServiceAccount(t *testing.T) {
 			db := filepath.Join(t.TempDir(), "factory.db")
 			var errb bytes.Buffer
 			code := run(context.Background(), []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(),
-				"--config", config(t, withCluster(goodHarnesses, `{"namespace":"agents-x","runtimeClass":"rc-x","runnerImage":"registry.example/runner:1","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`}`))}, io.Discard, &errb)
+				"--config", config(t, withCluster(goodHarnesses, clusterConfig))}, io.Discard, &errb)
 			if code != 1 || !strings.HasPrefix(errb.String(), "factoryd: cluster: compute: ") || !strings.Contains(errb.String(), c.want) || strings.Contains(errb.String(), "sa-token") {
 				t.Errorf("exit %d, %q; want 1 and an error naming %q", code, errb.String(), c.want)
 			}
@@ -221,8 +309,8 @@ func TestServeNeedsTheServiceAccount(t *testing.T) {
 			}
 		})
 	}
-	if len(k.made()) != 0 {
-		t.Errorf("calls were made: %q", k.made())
+	if n := k.requests(); n != 0 {
+		t.Errorf("%d requests reached the API", n)
 	}
 }
 
@@ -235,69 +323,19 @@ func TestServeStartsPodsInTheCluster(t *testing.T) {
 	k.account(t)
 	ctx := context.Background()
 	db := filepath.Join(t.TempDir(), "factory.db")
-	st, err := store.Open(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 2, MaxAlwaysOnPods: 1}}, nil, nil)
-	lead, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m", Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
-	st.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sctx, stop := context.WithCancel(ctx)
-	pr, pw := io.Pipe()
-	done := make(chan int, 1)
-	cfg := config(t, withCluster(goodHarnesses, `{"namespace":"agents-x","runtimeClass":"rc-x","runnerImage":"registry.example/runner:1","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`}`))
-	go func() {
-		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", cfg}, io.Discard, pw)
-		pw.Close()
-	}()
-	var logs bytes.Buffer
-	var logMu sync.Mutex
-	go func() {
-		s := bufio.NewScanner(pr)
-		for s.Scan() {
-			logMu.Lock()
-			logs.WriteString(s.Text() + "\n")
-			logMu.Unlock()
-		}
-	}()
-	var once sync.Once
-	end := func() {
-		once.Do(func() {
-			stop()
-			if code := <-done; code != 0 {
-				t.Errorf("serve: exit %d", code)
-			}
-			if t.Failed() {
-				logMu.Lock()
-				t.Logf("factoryd:\n%s", logs.String())
-				logMu.Unlock()
-			}
-		})
-	}
+	lead := spawnAlways(t, db)
+	_, end := serveCluster(t, db)
 	defer end()
 
-	pods := func() []string {
-		var out []string
-		for _, m := range k.made() {
-			if name, ok := strings.CutPrefix(m, "pods "); ok {
-				out = append(out, name)
-			}
-		}
-		return out
-	}
-	waitFor(t, "the first pod", func() bool { return len(pods()) == 1 })
-	first := pods()[0]
-	claim := compute.ClaimName(lead.ID)
+	waitFor(t, "the first pod", func() bool { return len(k.pods()) == 1 })
+	first := k.pods()[0]
+	claim := compute.ClaimName(lead)
 	if got, want := k.made(), []string{"persistentvolumeclaims " + claim, "secrets " + first, "pods " + first}; !slices.Equal(got, want) {
 		t.Errorf("made %q, want the claim, the token secret and the pod, in that order", got)
 	}
 	k.deletePod(first)
-	waitFor(t, "a new pod after the first was deleted", func() bool { return len(pods()) == 2 })
-	if second := pods()[1]; second == first {
+	waitFor(t, "a new pod after the first was deleted", func() bool { return len(k.pods()) == 2 })
+	if second := k.pods()[1]; second == first {
 		t.Errorf("the new pod has the deleted one's name %s: want a new run", second)
 	}
 	waitFor(t, "the old run's secret deleted", func() bool { return !k.has("secrets", first) })
@@ -307,7 +345,7 @@ func TestServeStartsPodsInTheCluster(t *testing.T) {
 
 	// What the store holds: two runs of the agent, the first ended pod_gone.
 	end()
-	st, err = store.Open(ctx, db)
+	st, err := store.Open(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,5 +362,35 @@ func TestServeStartsPodsInTheCluster(t *testing.T) {
 	}
 	if len(got) < 3 || !slices.Equal(got[:3], []string{"pod_started", "pod_stopped " + compute.GonePod, "pod_started"}) {
 		t.Errorf("records %q, want pod_started, pod_stopped %s, pod_started", got, compute.GonePod)
+	}
+}
+
+// A request the API server never answers ends at compute's bound, and the
+// loop goes on (review #120 r1). The first pod listing (the first pass's
+// Sync) is held and never answered; an always agent made meanwhile still
+// gets its pod, and the pass that waited says why it failed.
+func TestAHungClusterCallEnds(t *testing.T) {
+	k := newKubeAPI(t, "agents-x", "sa-token")
+	heldOne := false
+	k.hold = func(r *http.Request) bool { // under k.mu
+		if !heldOne && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods") {
+			heldOne = true
+			return true
+		}
+		return false
+	}
+	k.account(t)
+	db := filepath.Join(t.TempDir(), "factory.db")
+	logs, end := serveCluster(t, db)
+	defer end()
+	waitFor(t, "the first pod listing", func() bool {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		return heldOne
+	})
+	spawnAlways(t, db) // another connection: the server's timed pass reads it
+	waitFor(t, "the agent's pod, the first listing still unanswered", func() bool { return len(k.pods()) == 1 })
+	if !strings.Contains(logs(), "compute: listing the pods: ") {
+		t.Errorf("the failed pass is not in the log:\n%s", logs())
 	}
 }

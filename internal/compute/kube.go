@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,6 +44,14 @@ type Kube struct {
 	cfg  Config
 }
 
+// callWithin bounds each request to the API server, its answer read in
+// full. The control loop is one goroutine and calls Start and Sync in its
+// pass: a request that never ends would stop every pass after it, the
+// turns' dispatch and deadlines too (review #120 r1). One that runs out is
+// an error like any other: Start's run ends, Sync's pass deletes nothing,
+// and the next pass tries again.
+const callWithin = 10 * time.Second
+
 // ServiceAccountDir is where Kubernetes mounts a pod's service account: its
 // token and the API server's CA (the chart mounts the server's).
 const ServiceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -51,9 +60,10 @@ const ServiceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 // (ServiceAccountDir; a test's elsewhere) and the API server at
 // KUBERNETES_SERVICE_HOST:KUBERNETES_SERVICE_PORT, what rest.InClusterConfig
 // reads. cfg is checked first, as factoryd's config reading did. Unlike
-// InClusterConfig, a CA that is missing or holds no certificate is an error
-// (InClusterConfig logs it and goes on, and every call fails later), and so
-// is an empty token. The token is read again as it rotates (BearerTokenFile).
+// InClusterConfig, a CA that is missing or holds no certificate is an error,
+// and so is an empty token: InClusterConfig logs a CA it cannot read and
+// goes on with the system's trust store, which may or may not trust the API
+// server. The token is read again as it rotates (BearerTokenFile).
 // No call is made here.
 func New(cfg Config, dir string) (*Kube, error) {
 	if err := cfg.Validate(); err != nil {
@@ -92,6 +102,7 @@ func newKube(rc *rest.Config, cfg Config) (*Kube, error) {
 	c.GroupVersion = &corev1.SchemeGroupVersion
 	c.APIPath = "/api"
 	c.NegotiatedSerializer = scheme.Codecs.WithoutConversion()
+	c.Timeout = callWithin
 	if c.UserAgent == "" {
 		c.UserAgent = "factoryd"
 	}
