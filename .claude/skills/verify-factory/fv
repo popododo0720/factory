@@ -42,6 +42,16 @@ lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
 # checks the old server and then connects to whatever took its port.
 serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.lock"; }
 serve_unlock() { exec 8>&-; }
+# try_lock FD FILE: FILE's lock on FD now, or fail (another holds it).
+try_lock() {
+	if have flock; then
+		flock -n "$1"
+	elif have python3; then
+		python3 -c "import fcntl; fcntl.flock($1, fcntl.LOCK_EX | fcntl.LOCK_NB)" 2>/dev/null
+	else
+		die "need flock or python3 to lock $2"
+	fi
+}
 
 flock_fd() { # FD sh|ex FILE
 	local how=-x py=LOCK_EX
@@ -449,7 +459,7 @@ cmd_doctor() {
 	rm -f "$st"
 	for f in "$FV_DIR"/pids/runner-*; do
 		[ -e "$f" ] || continue
-		case $f in *.exit | *.start | *.run | *.tmp) continue ;; esac
+		case $f in *.exit | *.start | *.wait) continue ;; esac
 		local n=${f##*/}
 		if alive "$n"; then echo "$n: running"; else echo "$n: exited $(cat "$f.exit" 2>/dev/null || echo '?')"; fi
 	done
@@ -790,36 +800,15 @@ cmd_cli_start() { # NAME JOB ARGS...: cli NAME ARGS... in the background; stdout
 	case " $* " in *" --code "* | *" --code="*) die "cli-start: give the pairing code on stdin: a code on a command line is in ps" ;; esac
 	# A name is used again only once cli-wait has its end: else a cli-wait
 	# still waiting would take the new run's.
-	[ ! -e "$FV_DIR/pids/cli-$job" ] && [ ! -e "$FV_DIR/pids/cli-$job.exit" ] && [ ! -e "$FV_DIR/pids/cli-$job.run" ] ||
+	[ ! -e "$FV_DIR/pids/cli-$job" ] && [ ! -e "$FV_DIR/pids/cli-$job.exit" ] ||
 		die "cli-start: $job runs, or its end is not taken yet (cli-wait $job)"
-	mkdir -p "$FV_DIR/tmp" "$FV_DIR/pids"
+	mkdir -p "$FV_DIR/tmp"
 	rm -f "$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err"
-	# The run's id (pids/cli-JOB.run): a cli-wait acts only on the run it
-	# began waiting for (another cli-wait may take its end, and the name
-	# start again). The started process writes it itself, after its pid
-	# record and before the command: so whatever started can be waited for,
-	# also when this cli-start is stopped half way, and a start that did
-	# not happen leaves no claim on the name. If it cannot write it, the
-	# command does not run (125).
-	local f="$FV_DIR/pids/cli-$job"
-	launch "cli-$job" "$FV_DIR/logs/cli-$job.log" \
-		sh -c 'r=$1 f=$2 o=$3 e=$4; shift 4; { printf "%s\n" "$r" >"$f.tmp" && mv "$f.tmp" "$f"; } || exit 125; exec "$@" >"$o" 2>"$e"' sh \
-		"$$.$(date +%s).$RANDOM$RANDOM" "$f.run" "$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" \
+	launch "cli-$job" "$FV_DIR/logs/cli-$job.log" sh -c 'o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e"' sh \
+		"$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" \
 		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@"
 	[ -z "${FV_CLI_START_PAUSE:-}" ] || sleep "$FV_CLI_START_PAUSE" # selftest: a cli-start stopped here
-	for _ in $(seq 50); do { [ -e "$f.run" ] || [ -e "$f.exit" ]; } && break; sleep 0.1; done
-	# No id: it did not start (nothing ran); it is no run to wait for.
-	[ -e "$f.run" ] || { unclaim "$job"; die "cli-start: $job did not start (it could not write its run id)"; }
 	note "- $(stamp) cli $name: factory $* (in the background as $job)"
-}
-
-# unclaim JOB: a start of JOB that has no run id is no run: stop what of
-# it may be left and remove its records, so the name is free.
-unclaim() {
-	local f="$FV_DIR/pids/cli-$1"
-	stop "cli-$1" TERM
-	rm -f "$f.exit"
-	rm -f "$f.run.tmp" 2>/dev/null || true # a file it may have half written
 }
 
 cmd_cli_signal() { # JOB SIGNAL: send SIGNAL to the factory of cli-start JOB
@@ -835,40 +824,32 @@ cmd_cli_signal() { # JOB SIGNAL: send SIGNAL to the factory of cli-start JOB
 	note "- $(stamp) cli $job: SIG$sig"
 }
 
-cmd_cli_wait() { # JOB [SECONDS]: until cli-start JOB ends (60s); its exit code. Still running then: stopped, 124
+cmd_cli_wait() { # JOB [SECONDS]: until JOB's run ends (60s); its exit code. Still running then: stopped, 124
 	need_run
-	local job=${1:?usage: $me cli-wait JOB [SECONDS]} secs=${2:-60} f rc run
+	local job=${1:?usage: $me cli-wait JOB [SECONDS]} secs=${2:-60} f rc
 	job "$job"
 	f="$FV_DIR/pids/cli-$job"
-	[ -e "$f" ] || [ -e "$f.exit" ] || [ -e "$f.run" ] || die "cli-wait: no $job (cli-start it)"
-	# A run that started has its id; one that ended without (125) never
-	# ran its command, and its end is nobody's: no wait takes it.
-	for _ in $(seq 50); do { [ -e "$f.run" ] || [ -e "$f.exit" ]; } && break; sleep 0.1; done
-	if ! run=$(cat "$f.run" 2>/dev/null) || [ -z "$run" ]; then
-		lock
-		[ -e "$f.run" ] || unclaim "$job"
-		die "cli-wait: $job did not start (no run id)"
-	fi
-	for _ in $(seq $((secs * 10))); do
-		[ -s "$f.exit" ] && break
-		[ "$(cat "$f.run" 2>/dev/null || true)" = "$run" ] || break
-		sleep 0.1
-	done
+	mkdir -p "$FV_DIR/pids"
+	# One cli-wait per job at a time (pids/cli-JOB.wait, held until this
+	# fv exits): only it takes the end, and the name does not start again
+	# until it has, so the run it waits for is the run whose end it takes.
+	# It waits for the run JOB has once it holds that; another cli-wait
+	# meanwhile fails at once.
+	exec 7>>"$f.wait"
+	try_lock 7 "$f.wait" || die "cli-wait: another cli-wait waits for $job"
+	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: no $job (cli-start it)"
+	for _ in $(seq $((secs * 10))); do [ -s "$f.exit" ] && break; sleep 0.1; done
 	lock # stop starts or stops processes, one at a time
-	# Under the lock, before taking an end or stopping anything: still the
-	# run this wait began with.
-	[ "$(cat "$f.run" 2>/dev/null || true)" = "$run" ] ||
-		die "cli-wait: another cli-wait took the end of $job"
 	if [ ! -s "$f.exit" ]; then
 		stop "cli-$job" TERM
-		rm -f "$f.exit" "$f.run"
+		rm -f "$f.exit"
 		note "- $(stamp) cli $job: still running after ${secs}s; stopped"
 		echo "$me: cli $job still ran after ${secs}s; stopped it" >&2
 		return 124
 	fi
 	rc=$(cat "$f.exit")
 	stop "cli-$job" TERM
-	rm -f "$f.exit" "$f.run"
+	rm -f "$f.exit"
 	note "- $(stamp) cli $job -> exit $rc$([ -s "$FV_DIR/tmp/$job.err" ] && echo ": $(tail -n 1 "$FV_DIR/tmp/$job.err")")"
 	return "$rc"
 }
@@ -927,7 +908,7 @@ cmd_down() { # stop what this run started; keep logs/ and evidence/
 	local -a waits=()
 	for f in "$FV_DIR"/pids/*; do
 		[ -e "$f" ] || continue
-		case $f in *.exit | *.start | *.run | *.tmp) continue ;; esac
+		case $f in *.exit | *.start | *.wait) continue ;; esac
 		(stop "${f##*/}" TERM) &
 		waits+=($!)
 	done
