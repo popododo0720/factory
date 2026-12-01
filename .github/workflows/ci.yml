@@ -18,6 +18,8 @@ jobs:
       - run: go vet ./...
       - run: scripts/check-fmt-test.sh
       - run: scripts/check-fmt.sh
+      - run: scripts/check-no-env-test.sh
+      - run: scripts/check-no-env.sh
       - run: go test -count=1 ./...
   chart:
     # charts/factory installed on a kind cluster, as a person does with helm
