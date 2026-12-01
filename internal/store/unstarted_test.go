@@ -5,10 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"maps"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -172,38 +177,142 @@ func TestAnEndCountsOnce(t *testing.T) {
 	}
 }
 
-// Only endRun and RunConnected write what counts failed starts: no other
-// function of this package has SQL that names the table or sets the column
-// (stage 3 module-map rule 11).
-func TestOnlyTwoFunctionsWriteStartHistory(t *testing.T) {
-	files, err := os.ReadDir(".")
+// historySQL: where the package's (non-test) source names the start
+// history (the table unstarted, the column connected_at) in a string, by
+// owner: a function's name, or "var migrations" and the like outside
+// functions. Each literal is read as SQL tokens (case, spaces, line breaks,
+// quotes and brackets around names do not matter), so the name is found
+// wherever it stands: after UPDATE on another line, as the second item of a
+// SET, in a piece of a concatenation or a Sprintf argument (review #107 r1).
+// writes: the owner's literals that name it also have a verb that writes.
+func historySQL(fset *token.FileSet, files []*ast.File) (named, writes map[string]bool) {
+	word := regexp.MustCompile(`[a-z_][a-z0-9_]*`)
+	named, writes = map[string]bool{}, map[string]bool{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			owner := ""
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				owner = d.Name.Name
+			case *ast.GenDecl:
+				for _, sp := range d.Specs {
+					if v, ok := sp.(*ast.ValueSpec); ok && len(v.Names) > 0 {
+						owner = d.Tok.String() + " " + v.Names[0].Name
+					}
+				}
+			}
+			ast.Inspect(d, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				text, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					text = lit.Value
+				}
+				toks := word.FindAllString(strings.ToLower(text), -1)
+				if !slices.Contains(toks, "unstarted") && !slices.Contains(toks, "connected_at") {
+					return true
+				}
+				named[owner] = true
+				if slices.ContainsFunc(toks, func(w string) bool { return slices.Contains([]string{"insert", "update", "delete", "replace"}, w) }) {
+					writes[owner] = true
+				}
+				return true
+			})
+		}
+	}
+	return named, writes
+}
+
+// historyRule: what in named and writes breaks module-map rule 11: only
+// endRun and RunConnected write the start history; snapshot reads it; the
+// migrations make it.
+func historyRule(named, writes map[string]bool) []string {
+	var out []string
+	for _, o := range slices.Sorted(maps.Keys(named)) {
+		switch {
+		case o == "endRun" || o == "RunConnected" || o == "var migrations":
+		case o == "snapshot" && !writes[o]:
+		default:
+			out = append(out, fmt.Sprintf("%s names unstarted or connected_at in its SQL (writes: %v): only endRun and RunConnected write the start history, snapshot reads it (stage 3 module-map rule 11)", o, writes[o]))
+		}
+	}
+	if !writes["endRun"] || !writes["RunConnected"] {
+		out = append(out, fmt.Sprintf("endRun writes the history: %v, RunConnected: %v; want both", writes["endRun"], writes["RunConnected"]))
+	}
+	return out
+}
+
+func parseGo(t *testing.T, fset *token.FileSet, name string, src any) *ast.File {
+	t.Helper()
+	f, err := parser.ParseFile(fset, name, src, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fn := regexp.MustCompile(`(?m)^func (?:\([^)]*\) )?(\w+)`)
-	writes := regexp.MustCompile(`(?i)(INSERT INTO unstarted|DELETE FROM unstarted|UPDATE unstarted|SET connected_at)`)
-	got := map[string]bool{}
-	for _, f := range files {
-		if !strings.HasSuffix(f.Name(), ".go") || strings.HasSuffix(f.Name(), "_test.go") {
-			continue
-		}
-		src, err := os.ReadFile(f.Name())
-		if err != nil {
-			t.Fatal(err)
-		}
-		heads := fn.FindAllSubmatchIndex(src, -1)
-		for i, h := range heads {
-			end := len(src)
-			if i+1 < len(heads) {
-				end = heads[i+1][0]
-			}
-			if writes.Match(src[h[0]:end]) {
-				got[string(src[h[2]:h[3]])] = true
-			}
+	return f
+}
+
+// Only endRun and RunConnected write what counts failed starts (stage 3
+// module-map rule 11): the package's source.
+func TestOnlyTwoFunctionsWriteStartHistory(t *testing.T) {
+	names, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, n := range names {
+		if !strings.HasSuffix(n, "_test.go") {
+			files = append(files, parseGo(t, fset, n, nil))
 		}
 	}
-	if len(got) != 2 || !got["endRun"] || !got["RunConnected"] {
-		t.Errorf("functions that write the start history: %v, want endRun and RunConnected only", got)
+	for _, p := range historyRule(historySQL(fset, files)) {
+		t.Error(p)
+	}
+}
+
+// The rule catches a writer however its SQL is spelled (review #107 r1: a
+// line break after UPDATE, connected_at as the second SET item).
+func TestTheStartHistoryRuleCatches(t *testing.T) {
+	const good = "package store\n\n" +
+		"func endRun() { exec(`UPDATE pod_runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL RETURNING connected_at`); exec(`INSERT INTO unstarted (agent) VALUES (?)`) }\n\n" +
+		"func RunConnected() { exec(`UPDATE pod_runs SET connected_at = ?`); exec(`DELETE FROM unstarted WHERE agent = ?`) }\n\n" +
+		"func snapshot() { exec(`SELECT agent, n, last_end FROM unstarted`) }\n\n" +
+		"var migrations = []string{`CREATE TABLE unstarted (agent TEXT)`}\n\n" +
+		"func exec(string, ...any) {}\n"
+	for _, c := range []struct{ name, add, want string }{
+		{"as it is", "", ""},
+		{"UPDATE on a line of its own", "func f() { exec(`UPDATE\n\t\tunstarted SET n = n + 1`) }", "f names"},
+		{"connected_at as the second SET item", "func g() { exec(`UPDATE pod_runs SET ended_at = ?, connected_at = 42 WHERE id = ?`) }", "g names"},
+		{"quoted and in another case", "func h() { exec(`delete from \"Unstarted\"`) }", "h names"},
+		{"in a piece of a concatenation", "func k() { exec(\"UPDATE pod_runs SET ended_at = ?, \" + \"connected_at = ?\") }", "k names"},
+		{"as a Sprintf argument", "func m() { exec(fmt.Sprintf(\"DELETE FROM %s\", \"unstarted\")) }", "m names"},
+		{"a constant outside functions", "const forget = `DELETE FROM unstarted`", "const forget names"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			files := []*ast.File{parseGo(t, fset, "a.go", good)}
+			if c.add != "" {
+				files = append(files, parseGo(t, fset, "b.go", "package store\n\n"+c.add+"\n"))
+			}
+			got := historyRule(historySQL(fset, files))
+			if c.want == "" {
+				if len(got) != 0 {
+					t.Errorf("the good source breaks the rule: %q", got)
+				}
+				return
+			}
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, c.want) }) {
+				t.Errorf("got %q, want one with %q", got, c.want)
+			}
+		})
+	}
+	// The snapshot reads; a write there is caught too.
+	fset := token.NewFileSet()
+	f := parseGo(t, fset, "a.go", strings.Replace(good, "SELECT agent, n, last_end FROM unstarted", "DELETE FROM unstarted", 1))
+	if got := historyRule(historySQL(fset, []*ast.File{f})); len(got) == 0 {
+		t.Error("a write in snapshot passed")
 	}
 }
 
@@ -287,6 +396,13 @@ func TestStartHistoryMigration(t *testing.T) {
 	defer s.Close()
 	if v := userVersion(t, path); v != 9 || len(migrations) != 9 {
 		t.Fatalf("version %d of %d migrations, want 9", v, len(migrations))
+	}
+	var (
+		agent          string
+		started, ended int64
+	)
+	if err := s.db.QueryRow(`SELECT agent, started_at, ended_at FROM pod_runs WHERE id = 'pr_1'`).Scan(&agent, &started, &ended); err != nil || agent != "ag_1" || started != 1 || ended != 2 {
+		t.Errorf("the ended pr_1 after the migration: %s %d %d (%v), want ag_1 1 2", agent, started, ended, err)
 	}
 	var connected int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pod_runs WHERE connected_at IS NOT NULL`).Scan(&connected); err != nil || connected != 0 {
