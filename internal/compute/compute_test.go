@@ -9,8 +9,10 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
@@ -504,8 +506,91 @@ func sizeCases(t *testing.T) map[string]bool {
 // past 64 bits).
 func TestWorkspaceSizes(t *testing.T) {
 	for v, want := range sizeCases(t) {
-		if _, err := size(v); (err == nil) != want {
+		if err := sizeSoon(t, v); (err == nil) != want {
 			t.Errorf("size(%q): %v, want a size above zero: %v", v, err, want)
+		}
+	}
+}
+
+// sizeSoon is size(v)'s error, or the test's end if it has none within a
+// bound: size must answer at once on any input.
+func sizeSoon(t *testing.T, v string) error {
+	t.Helper()
+	return soon(t, v, func() error { _, err := size(v); return err })
+}
+
+// soon is f's error, or the test's end if it has none within a bound. The
+// bound only judges a failure; nothing waits for it.
+func soon(t *testing.T, v string, f func() error) error {
+	t.Helper()
+	const bound = 2 * time.Second
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(bound):
+		t.Fatalf("size %.20q… (%d bytes): no answer in %v", v, len(v), bound)
+		return nil
+	}
+}
+
+// TestTheLargestSizesAreWrittenSoon: a size at the bounds (64 characters,
+// exponent 1000) is read and its claim written, what Start sends, at once.
+// Writing grows with the exponent times the digits: at exponent 1000000,
+// 12345678901234567890e1000000 took more than 3 s (review #109 r1).
+func TestTheLargestSizesAreWrittenSoon(t *testing.T) {
+	// fill: prefix, then digit to the longest size, then suffix.
+	fill := func(prefix, digit, suffix string) string {
+		return prefix + strings.Repeat(digit, maxSizeLen-len(prefix)-len(suffix)) + suffix
+	}
+	e := strconv.Itoa(maxSizeExponent)
+	for _, v := range []string{
+		fill("", "9", "e"+e),
+		fill("", "9", "e-"+e),
+		fill("1.", "9", "e"+e),
+		fill("1.", "9", "e-"+e),
+		fill("", "1", "0000e"+e),
+		fill("0.", "0", "1e-"+e),
+		fill("0.", "7", "e+"+e),
+	} {
+		if len(v) != maxSizeLen {
+			t.Fatalf("%q: %d bytes, want the longest, %d", v, len(v), maxSizeLen)
+		}
+		cfg := goodConfig()
+		cfg.Workspace.Size = v
+		err := soon(t, v, func() error {
+			c, err := BuildClaim(agent.ID, cfg)
+			if err != nil {
+				return err
+			}
+			_, err = json.Marshal(c)
+			return err
+		})
+		if err != nil {
+			t.Errorf("size %q: %v", v, err)
+		}
+	}
+}
+
+// TestWorkspaceSizesEndSoon: size answers at once on what the parser reads
+// for long or never ends on. Without the checks before it, 1e2147483648 does
+// not end, 1e-2147483647 neither, and a number of a million digits takes
+// seconds.
+func TestWorkspaceSizesEndSoon(t *testing.T) {
+	for _, v := range []string{
+		"1e2147483648",
+		"1e-2147483647",
+		"1e-2147483648",
+		"1e-10000000",
+		"12345678901234567890e1000000",
+		"1e-" + strings.Repeat("9", 60),
+		"1" + strings.Repeat("0", 1000000),
+		"0." + strings.Repeat("0", 4000000) + "1",
+		strings.Repeat("9", 1000000) + "e-1000000",
+	} {
+		if sizeSoon(t, v) == nil {
+			t.Errorf("size(%.20q…, %d bytes) took it", v, len(v))
 		}
 	}
 }
