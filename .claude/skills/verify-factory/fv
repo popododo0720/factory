@@ -303,7 +303,7 @@ http() {
 	server_ours "$host"
 	resp=$(tmpfile http)
 	# -q first (no .curlrc) and no proxy: straight to the address checked
-	local args=(-q -sS --noproxy '*' -o "$resp" -w '%{http_code}' -X "$method" --max-time 15)
+	local args=(-q -sS --noproxy '*' -o "$resp" -w '%{http_code}' -X "$method" --max-time "${FV_CALL_MAX:-15}")
 	if [ "${FV_AS:-verify}" != none ]; then
 		tok=$(auth_header "${FV_AS:-verify}")
 		args+=(-H "@$tok")
@@ -745,6 +745,11 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	# its own with a process record (pids/fg.PID), as launch does: stop
 	# then ends what it started too (adapter-test's adapter has a group of
 	# its own), and down ends it if this fv is killed.
+	# The record comes first: the process waits at a gate (a pipe only this
+	# fv writes) and runs factory only once it reads "go", which this fv
+	# writes after the pid and the start time are recorded. If this fv
+	# cannot record them, or ends before (killed too), the gate closes
+	# without "go" and the process ends, 125, having run nothing.
 	local -a sess=()
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then
 		sess=(setsid)
@@ -752,11 +757,31 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 		sess=(python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])')
 	fi
 	mkdir -p "$FV_DIR/pids"
-	${sess[@]+"${sess[@]}"} env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" <&0 >"$out" 2>"$err" 8>&- 9>&- &
+	local gate="$err.gate" st go=""
+	mkfifo "$gate" && exec 6<>"$gate" || die "cli: cannot make its gate $gate"
+	# Stopped before "go": the process ends at the closed gate (wait for
+	# it), then its record goes. After: stop ends it (or keeps the record
+	# for down).
+	trap 'exec 6>&-; [ -n "$go" ] || [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null; stop "$rec" TERM; [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null; rm -f "$err" "$out" "$gate"; exit 130' INT TERM HUP
+	# 3< before 6>&-: the gate has a writer (this fv) when it opens, so it does not block.
+	${sess[@]+"${sess[@]}"} sh -c 'IFS= read -r g <&3; exec 3<&-; [ "$g" = go ] || exit 125; exec "$@"' sh \
+		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" \
+		3<"$gate" 6>&- <&0 >"$out" 2>"$err" 8>&- 9>&- &
 	pid=$!
 	echo "$pid" >"$FV_DIR/pids/$rec"
-	started_at "$pid" >"$FV_DIR/pids/$rec.start" || true
-	trap 'stop "$rec" TERM; rm -f "$err" "$out"; exit 130' INT TERM HUP
+	st=$(exec 6>&-; started_at "$pid") || true # set -e: no start time is handled below
+	[ -n "$st" ] && printf '%s\n' "$st" >"$FV_DIR/pids/$rec.start" && echo go >&6 && go=1
+	exec 6>&-
+	if [ -z "$go" ]; then
+		wait "$pid" 2>/dev/null || true
+		forget "$rec"
+		trap - INT TERM HUP
+		cat "$err" >&2
+		rm -f "$err" "$out" "$gate"
+		note "- $(stamp) cli $name: factory $* -> not started (no start time recorded)"
+		echo "$me: cli $name: could not record factory's start; it ran nothing" >&2
+		return 125
+	fi
 	for _ in $(seq $((limit * 20))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
 	if kill -0 "$pid" 2>/dev/null; then
 		stop "$rec" TERM
@@ -771,7 +796,7 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	cat "$err" >&2
 	cat "$out"
 	note "- $(stamp) cli $name: factory $* -> exit $rc$([ -s "$err" ] && echo ": $(tail -n 1 "$err")")"
-	rm -f "$err" "$out"
+	rm -f "$err" "$out" "$gate"
 	return $rc
 }
 

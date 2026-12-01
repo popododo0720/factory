@@ -17,7 +17,7 @@
 
 ## Driving it with fv
 
-Preconditions: `$fv doctor` exit 0. `api=http://$FV_API` (`. $FV_DIR/state.env`). 운영자 조작을 턴 중간에 할 때는 CLI 를 앞에서 `$fv cli` 로 돌리고, 조작은 fv 명령만으로 된 트리거를 뒤에서 돌린다: 먼저 가장 최신 기록 id `c` (`$fv call GET "/api/v1/records?before=0&limit=1"` 의 `.records[0].id`), 트리거는 `?agent=<id>&types=step_start&after=$c` 를 (`end` 가 false 인 빈 쪽은 `next` 로 이어) 읽어 `step_start` 가 보이면 조작하고 그 exit 코드로 끝난다 (30초 안에 없으면 1). 바이너리를 셸이나 fv 가 백그라운드로 돌리지 않는다 (AGENTS.md).
+Preconditions: `$fv doctor` exit 0. `api=http://$FV_API` (`. $FV_DIR/state.env`). 운영자 조작을 턴 중간에 할 때는 CLI 를 앞에서 `$fv cli` 로 돌리고, 조작은 fv 명령만으로 된 트리거를 뒤에서 돌린다: 먼저 가장 최신 기록 id `c` (`$fv call GET "/api/v1/records?before=0&limit=1"` 의 `.records[0].id`), 트리거는 `?agent=<id>&types=step_start&after=$c` 를 (`end` 가 false 인 빈 쪽은 `next` 로 이어) 읽어 `step_start` 가 보이면 조작하고 그 exit 코드로 끝난다. 기한은 모두 합쳐 30초(`ON_STEP_MAX`)이고 읽기 하나하나도 남은 시간 안에서 끊는다: 그 안에 없으면 조작 없이 1. 바이너리를 셸이나 fv 가 백그라운드로 돌리지 않는다 (AGENTS.md).
 
 - **연결.** `$fv code | $fv cli desk connect $api --name desk` 가 0 과 `connected to $api as dv_… (desk)`. `code=$($fv cli desk device pair | sed -n 's/^code: *//p')`, `printf '%s\n' "$code" | $fv cli pad connect $api --name pad` 가 0 과 `connected … (pad)`.
 - **에이전트와 파드.** `$fv cli desk agent create s2 --harness pi --model m1` 첫 줄이 `ag_… s2`. `$fv runner <그 id> -step-wait 2s` (여정 끝까지 이 러너 하나).

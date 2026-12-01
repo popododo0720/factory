@@ -83,12 +83,16 @@ for _ in range(int(float(sys.argv[2]) * 5)):
     except socket.timeout: pass
 print("accepted", n, flush=True)' "$1" "$2"
 }
-# within SECONDS CMD...: CMD, killed after SECONDS (exit 1 then); python3,
-# which selftest needs anyway, instead of timeout (not on every system).
+# within SECONDS CMD...: CMD, killed after SECONDS with all it started (its
+# own session: a helper of it that holds our pipe ends too), exit 1 then;
+# python3, which selftest needs anyway, instead of timeout (not on every
+# system).
 within() {
-	python3 -c 'import subprocess, sys
-try: sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
-except subprocess.TimeoutExpired: sys.exit(1)' "$@"
+	python3 -c 'import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try: sys.exit(p.wait(timeout=float(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL); p.wait(); sys.exit(1)' "$@"
 }
 waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 # A CLI runs in the foreground (fv cli: limit, a session of its own). What
@@ -97,14 +101,21 @@ waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sl
 # last_id: the newest record's id, taken before the CLI starts.
 last_id() { "$fv" call GET '/api/v1/records?before=0&limit=1' 2>/dev/null | jq -er '.records[0].id'; }
 # on_step AGENT AFTER CMD...: once AGENT has a step_start past record AFTER,
-# CMD (its exit code); 1 if there is none in 30s.
+# CMD (its exit code); 1, CMD not run, if there is none within ON_STEP_MAX
+# seconds (30) in all: each read gets what is left of them, the call and
+# its wait for fv's locks too.
 on_step() {
-	local ag=$1 after=$2 page n
+	local ag=$1 after=$2 page n left end
 	shift 2
-	for _ in $(seq 150); do
-		page=$("$fv" call GET "/api/v1/records?agent=$ag&types=step_start&after=$after" 2>/dev/null) || { sleep 0.2; continue; }
+	end=$(($(date +%s) + ${ON_STEP_MAX:-30}))
+	while left=$((end - $(date +%s))); [ "$left" -gt 0 ]; do
+		page=$(FV_CALL_MAX=$left within "$left" "$fv" call GET "/api/v1/records?agent=$ag&types=step_start&after=$after" 2>/dev/null) || { sleep 0.2; continue; }
 		n=$(jq -r '.records | length' <<<"$page" 2>/dev/null)
-		[ "${n:-0}" -gt 0 ] && { "$@"; return; }
+		if [ "${n:-0}" -gt 0 ]; then
+			[ "$(date +%s)" -lt "$end" ] || return 1
+			"$@"
+			return
+		fi
 		# an empty page that is not the end: read on from next
 		if [ "$(jq -r .end <<<"$page" 2>/dev/null)" = false ]; then after=$(jq -r .next <<<"$page"); else sleep 0.2; fi
 	done
@@ -512,7 +523,47 @@ exit 0"
 	# (#76–#79) and was taken out: AGENTS.md.
 	check guard-cli-only-through-fv eq "$(grep -c 'bin/fact''ory"' "$0")" 0
 	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
+	# The trigger's limit is for all of it: reads that hang, or empty
+	# pages read again and again, end it at ON_STEP_MAX with 1, CMD not
+	# run; a step in time runs CMD, its exit code.
+	fake=$(mktemp -d)
+	printf '#!/usr/bin/env bash\ncase $FAKE in hang) sleep 5; exit 1 ;; empty) echo "{\\"records\\":[],\\"next\\":1,\\"end\\":true}" ;; step) echo "{\\"records\\":[{\\"id\\":2}],\\"next\\":2,\\"end\\":true}" ;; esac\n' >"$fake/fv"
+	chmod +x "$fake/fv"
+	trig() { # FAKE: on_step's exit code, seconds, and whether CMD ran
+		local t0 r=0
+		rm -f "$fake/ran"
+		t0=$(date +%s)
+		(export FAKE=$1 ON_STEP_MAX=2; fv=$fake/fv; on_step ag_x 0 touch "$fake/ran") || r=$?
+		echo "$r $(($(date +%s) - t0 <= 3)) $([ -e "$fake/ran" ] && echo ran || echo not-run)"
+	}
+	check guard-trigger-hanging-reads eq "$(trig hang)" "1 1 not-run"
+	check guard-trigger-empty-pages eq "$(trig empty)" "1 1 not-run"
+	check guard-trigger-step eq "$(trig step)" "0 1 ran"
+	rm -rf "$fake"
 	"$fv" code | "$fv" cli g connect "http://$(. "$FV_DIR/state.env" && echo "$FV_API")" --name g >/dev/null 2>&1
+	# fv cli records its process before factory runs (a gate): with no
+	# start time (ps fails) it runs nothing and returns 125 at once; an fv
+	# cli stopped (TERM, KILL) while it records leaves nothing running.
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) [ -n "${PS_SLEEP:-}" ] || exit 1; sleep "$PS_SLEEP" ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	running() { ps -eo args | awk -v n="$1" 'index($0, "sleep " n) && !/awk/' | wc -l | tr -d ' '; }
+	t0=$(date +%s)
+	within 20 env PATH="$shim:$PATH" FV_CLI_MAX=1 "$fv" cli g adapter-test -- sleep 3073 >/dev/null 2>&1
+	check guard-cli-no-start-time-125 eq "$?" 125
+	check guard-cli-no-start-time-at-once lt "$(($(date +%s) - t0))" 3
+	sleep 0.5
+	check guard-cli-no-start-time-ran-nothing eq "$(running 3073)" 0
+	for sig in TERM KILL; do
+		env PATH="$shim:$PATH" PS_SLEEP=2 "$fv" cli g adapter-test -- sleep 3074 >/dev/null 2>&1 &
+		cs=$!
+		sleep 0.7
+		kill -"$sig" "$cs"
+		wait "$cs" 2>/dev/null
+		sleep 3 # past the late start time
+		check "guard-cli-$sig-while-recording-ran-nothing" eq "$(running 3074)" 0
+	done
+	rm -rf "$shim"
 	# fv cli's own limit: an adapter-test whose adapter never answers is
 	# stopped with everything it started (the adapter's group too), 124.
 	FV_CLI_MAX=2 "$fv" cli g adapter-test -- sleep 3071 >/dev/null 2>&1
