@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -59,22 +61,29 @@ func TestClosedAddrStaysRefused(t *testing.T) {
 	}
 }
 
-// A child started meanwhile does not inherit the socket: once the test
-// that made the address ends, its port is free (#85 r1: a child held it).
+// A child started while the address is held does not inherit its socket
+// (#85 r1: a child held the port after the test). The child is this test
+// binary: it looks at every descriptor it got for a socket on that port,
+// while the parent still holds it, so no other listener can confuse it.
 func TestClosedAddrIsNotInherited(t *testing.T) {
-	var addr string
-	var child *exec.Cmd
-	t.Run("hold", func(t *testing.T) {
-		addr = strings.TrimPrefix(closedAddr(t), "http://")
-		child = exec.Command("sleep", "5")
-		if err := child.Start(); err != nil {
-			t.Fatal(err)
+	if port := os.Getenv("FACTORY_TEST_HELD_PORT"); port != "" {
+		for fd := 3; fd < 1024; fd++ {
+			if sa, err := syscall.Getsockname(fd); err == nil {
+				if in, ok := sa.(*syscall.SockaddrInet4); ok && strconv.Itoa(in.Port) == port {
+					fmt.Printf("descriptor %d is the socket on port %s\n", fd, port)
+					os.Exit(3)
+				}
+			}
 		}
-	})
-	defer func() { child.Process.Kill(); child.Wait() }()
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("listen %s after the test that held it: %v (the child holds the socket)", addr, err)
+		os.Exit(0)
 	}
-	ln.Close()
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(closedAddr(t), "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(os.Args[0], "-test.run=^TestClosedAddrIsNotInherited$")
+	child.Env = append(os.Environ(), "FACTORY_TEST_HELD_PORT="+port)
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("the child: %v: %s", err, out)
+	}
 }

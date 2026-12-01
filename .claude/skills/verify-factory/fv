@@ -87,17 +87,16 @@ leader_is_ours() { # NAME: the recorded leader is alive and is the process we st
 	kill -0 "$pid" 2>/dev/null && [ "$(started_at "$pid")" = "$(cat "$f.start" 2>/dev/null)" ]
 }
 
-# ps_table: "pid ppid sid" for every process. Which column is the session
-# is decided by what ps supports (asked on this process), never by a read
-# that failed: a failed read is a failure (exit non-zero), not a reason to
-# read less. Where ps has no sid, the process group stands in for it: a
-# session leader's group has the leader's id; what moved to a group of its
-# own in that session is not seen there.
-ps_table() {
-	local col=sid
-	ps -o sid= -p $$ >/dev/null 2>&1 || col=pgid
-	ps -eo pid=,ppid=,"$col"= 2>/dev/null
-}
+# ps_table: "pid ppid sid" for every process. The session column is known
+# from the system, not asked at run time: an answer that fails cannot be
+# told from "not supported", and one failure must not make it read less
+# (#86 r1, #82 r3). macOS ps has no sid: the process group stands in for
+# it there (a session leader's group has the leader's id; what moved to a
+# group of its own in that session is not seen). A failed read is a
+# failure (exit non-zero).
+ps_table() { ps -eo pid=,ppid=,"$ps_sid"= 2>/dev/null; }
+ps_sid=sid
+[ "$(uname -s 2>/dev/null)" != Darwin ] || ps_sid=pgid
 
 # procs NAME: the pids of what we started as NAME that still run. Exit 2,
 # printing nothing, when ps could not tell (no process table, or no start

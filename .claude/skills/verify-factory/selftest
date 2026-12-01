@@ -565,11 +565,12 @@ exit 0"
 	done
 	rm -rf "$shim"
 	# A process the CLI left in its session, in a group of its own, once
-	# the CLI ended: one failed read of the session table is not "none
-	# left" (#82 r3: it fell back to a table without sessions, the record
-	# went and the process ran on).
+	# the CLI ended: the first ps that asks for sessions fails once, and
+	# that is not "none left" (#82 r3: a failed table read fell back to a
+	# table without sessions; #86 r1: so did a failed "is sid supported"
+	# probe; each time the record went and the process ran on).
 	shim=$(mktemp -d)
-	printf '#!/bin/sh\ncase "$*" in *-eo*sid=*) n=$(($(cat "%s/n" 2>/dev/null || echo 0) + 1)); echo $n >"%s/n"; [ $n != 1 ] || exit 1 ;; esac\nexec %s "$@"\n' "$shim" "$shim" "$(command -v ps)" >"$shim/ps"
+	printf '#!/bin/sh\ncase "$*" in *sid=*) n=$(($(cat "%s/n" 2>/dev/null || echo 0) + 1)); echo $n >"%s/n"; [ $n != 1 ] || exit 1 ;; esac\nexec %s "$@"\n' "$shim" "$shim" "$(command -v ps)" >"$shim/ps"
 	chmod +x "$shim/ps"
 	ls "$FV_DIR"/pids/fg.* >"$shim/before" 2>/dev/null
 	# The adapter conforms (adapter-test exits 0), so only fv can fail it.
