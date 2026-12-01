@@ -116,12 +116,15 @@ func runnerURL(s string) bool {
 // The bounds size checks before the parser, which does not read past them as
 // written or does not end soon: it keeps only the low 32 bits of an exponent
 // (1e4294967297 is read as 10, 1e2147483648 as 1e-2147483648, which never
-// ends rounding), takes seconds to round 1e-10000000 and to read a number of
-// a million digits. The chart's values-check holds the same bounds; both
-// judge internal/deploycheck/testdata/workspace-sizes.txt.
+// ends rounding) and takes seconds to read a number of a million digits.
+// Writing the quantity back (the claim Start sends) grows with the exponent
+// times the digits: 1.99…9e100000 (50 digits) takes seconds, at 1000 under a
+// millisecond (TestTheLargestSizesAreWrittenSoon). The chart's values-check
+// holds the same bounds; both judge
+// internal/deploycheck/testdata/workspace-sizes.txt.
 const (
-	maxSizeLen      = 64      // bytes of the whole size
-	maxSizeExponent = 1000000 // of an exponent suffix, either sign (1e1000000, 1e-1000000)
+	maxSizeLen      = 64   // bytes of the whole size
+	maxSizeExponent = 1000 // of an exponent suffix, either sign (1e1000, 1e-1000)
 )
 
 // size is the workspace size, a quantity above zero: Validate and BuildClaim

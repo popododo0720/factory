@@ -55,9 +55,10 @@ A Kubernetes quantity above zero, the grammar the server reads it with
 (Ki…Ei), a decimal one (n u m k M G T P E) or an exponent (e10, E+3). Above
 zero: the number has a digit other than 0 (2e10, +20Gi, 0.5Gi pass; 0,
 0Gi, 0e5, -1Gi do not). At most 64 characters, and an exponent between
--1000000 and 1000000 (leading zeros and a + are fine): the server checks
-both before its parser, which reads past them wrongly or for seconds
-(compute.size, maxSizeLen and maxSizeExponent).
+-1000 and 1000 (leading zeros and a + are fine): the server checks both
+before its parser, which reads past them wrongly or for seconds, and the
+claim it writes takes seconds too past them (compute.size, maxSizeLen and
+maxSizeExponent).
 */ -}}
 {{- $size := .Values.agents.workspace.size }}
 {{- if gt (len $size) 64 }}
@@ -69,8 +70,8 @@ both before its parser, which reads past them wrongly or for seconds
 {{- end }}
 {{- with regexFind "[eE][+-]?[0-9]+$" $size }}
 {{- $digits := regexReplaceAll "^[eE][+-]?0*" . "" }}
-{{- if or (gt (len $digits) 7) (and (eq (len $digits) 7) (gt $digits "1000000")) }}
-{{- fail (printf "agents.workspace.size: the exponent of %s is past 1000000 either way, which the server does not take" $size) }}
+{{- if or (gt (len $digits) 4) (and (eq (len $digits) 4) (gt $digits "1000")) }}
+{{- fail (printf "agents.workspace.size: the exponent of %s is past 1000 either way, which the server does not take" $size) }}
 {{- end }}
 {{- end }}
 {{- range $k, $_ := .Values.agents }}
