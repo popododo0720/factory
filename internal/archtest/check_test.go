@@ -162,6 +162,35 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/compute/c.go":      "package compute\n",
 			"internal/compute/c_test.go": "package compute\n\n// kata-qemu\n"},
 			"internal/compute/c_test.go: names \"kata\""},
+		// stage 3 module-map rule 4: claims are only created.
+		{"compute creates a claim", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nfunc F(c R) error { return c.Post().Namespace(\"ns\").Resource(\"persistentvolumeclaims\").Body(1).Do().Error() }\n"}, ""},
+		{"compute creates a claim inside a call", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nfunc F(c R) error { return g(c.Post().Namespace(\"ns\").Resource(\"persistentvolumeclaims\").Body(1).Do().Error()) }\n\nfunc g(err error) error { return err }\n"}, ""},
+		{"compute deletes a claim", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nfunc F(c R) error { return c.Delete().Namespace(\"ns\").Resource(\"persistentvolumeclaims\").Name(\"x\").Do().Error() }\n"},
+			"internal/compute/c.go: names the resource persistentvolumeclaims outside a create"},
+		{"compute reads a claim", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nfunc F(c R) error { return c.Get().Namespace(\"ns\").Resource(\"persistentvolumeclaims\").Name(\"x\").Do().Error() }\n"},
+			"internal/compute/c.go: names the resource persistentvolumeclaims outside a create"},
+		{"compute posts to a named claim", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nfunc F(c R) error { return c.Post().Namespace(\"ns\").Resource(\"persistentvolumeclaims\").Name(\"x\").Do().Error() }\n"},
+			"internal/compute/c.go: names the resource persistentvolumeclaims outside a create"},
+		{"compute keeps a claim request", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nfunc F(c R) error {\n\tr := c.Post().Namespace(\"ns\").Resource(\"persistentvolumeclaims\")\n\treturn r.Name(\"x\").Do().Error()\n}\n"},
+			"internal/compute/c.go: names the resource persistentvolumeclaims outside a create"},
+		{"compute passes a claim request on", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nfunc F(c R) error { return g(c.Post().Namespace(\"ns\").Resource(\"persistentvolumeclaims\")) }\n\nfunc g(r R) error { return r.Delete().Do().Error() }\n"},
+			"internal/compute/c.go: names the resource persistentvolumeclaims outside a create"},
+		{"compute names the claims resource", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error }\n\nconst r = \"persistentvolumeclaims\"\n\nfunc F(c R) error { return c.Post().Namespace(\"ns\").Resource(r).Body(1).Do().Error() }\n"},
+			"internal/compute/c.go: names the resource persistentvolumeclaims outside a create"},
+		{"compute uses a typed claim client", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype C interface{ PersistentVolumeClaims(string) P }\ntype P interface{ Create() error }\n\nfunc F(c C) error { return c.PersistentVolumeClaims(\"ns\").Create() }\n"},
+			"internal/compute/c.go: uses a typed claim client"},
+		{"compute's test reads a claim", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "package compute\n\ntype C interface{ PersistentVolumeClaims(string) P }\ntype P interface{ Get() error }\n\nfunc f(c C) error { return c.PersistentVolumeClaims(\"ns\").Get() }\n"}, ""},
 		{"control imports compute", map[string]string{
 			"internal/compute/c.go": "package compute\n",
 			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/compute\"\n"},

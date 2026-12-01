@@ -82,6 +82,14 @@ var computeMay = []string{"internal/domain"}
 
 const noRuntimeWord = "kata"
 
+// claimCreate is the one request kubernetesOnlyIn's code may make on claims:
+// a create, written as one expression from the verb to the answer, with the
+// resource named in it. The chart's Role gives the server no other verb on
+// claims, and a claim (an agent's folder) is deleted only for an agent the
+// database knows is deleted, a later stage's work: never because a listing
+// lacks it (stage 3 module-map rule 4).
+var claimCreate = map[string]bool{"Post": true, "Namespace": true, "Resource": true, "Body": true, "Do": true, "Error": true}
+
 // kubernetesClients are the import paths (and everything below them) that
 // only kubernetesOnlyIn may import: all of k8s.io/ (stage 3 module-map rule
 // 1; review #94 r1: k8s.io/klog and k8s.io/utils passed a list of four), and
@@ -202,9 +210,12 @@ func check(root string) ([]string, error) {
 			if err != nil {
 				return err
 			}
+			rel, _ := filepath.Rel(root, p)
 			if strings.Contains(strings.ToLower(string(src)), noRuntimeWord) {
-				rel, _ := filepath.Rel(root, p)
 				out = append(out, fmt.Sprintf("%s: names %q. The server makes every pod with the RuntimeClass of its config and knows no runtime by name (stage 3 module-map rule 6); read it from compute.Config.", filepath.ToSlash(rel), noRuntimeWord))
+			}
+			if !strings.HasSuffix(p, "_test.go") {
+				out = append(out, claimUses(filepath.ToSlash(rel), src)...)
 			}
 			return nil
 		})
@@ -1018,4 +1029,99 @@ func repoRoot(t *testing.T) string {
 		}
 		dir = parent
 	}
+}
+
+// claimUses: every request on claims in src that is not a create. The
+// server reaches the API through client-go's REST client (compute.Kube), so
+// a request on claims names the resource "persistentvolumeclaims". That
+// name may stand only as the argument of Resource in one chain
+// Post()….Resource("persistentvolumeclaims")….Do(ctx).Error() whose calls
+// are all in claimCreate: a Delete, a Get, a Name, a Verb, a request kept in
+// a variable (what is then called on it is not seen here) or the name put
+// anywhere else (a constant, a path) is reported. A typed claim client
+// (PersistentVolumeClaims) is reported too: the generated clients link the
+// YAML parser, and its calls would not be seen by this rule.
+func claimUses(file string, src []byte) []string {
+	f, err := parser.ParseFile(token.NewFileSet(), file, src, 0)
+	if err != nil {
+		return nil // the build reports it
+	}
+	const fix = "a claim is only created here (stage 3 module-map rule 4: the Role gives the server create on claims, nothing else). Make it as compute.Kube.createClaim does, in one expression: Post().Namespace(ns).Resource(\"persistentvolumeclaims\").Body(claim).Do(ctx).Error(); a folder is deleted only for an agent the database knows is deleted, a later stage's work."
+	var out []string
+	var stack []ast.Node
+	ast.Inspect(f, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		switch n := n.(type) {
+		case *ast.SelectorExpr:
+			if n.Sel.Name == "PersistentVolumeClaims" {
+				out = append(out, fmt.Sprintf("%s: uses a typed claim client: %s", file, fix))
+			}
+		case *ast.BasicLit:
+			if n.Kind == token.STRING && strings.Contains(strings.ToLower(n.Value), "persistentvolumeclaims") && !claimCreated(n, stack) {
+				out = append(out, fmt.Sprintf("%s: names the resource persistentvolumeclaims outside a create: %s", file, fix))
+			}
+		}
+		stack = append(stack, n)
+		return true
+	})
+	return out
+}
+
+// claimCreated: lit (under the nodes of stack, outermost first) is the
+// argument of a Resource call in a chain of calls, all in claimCreate, that
+// starts with Post and ends with Error.
+func claimCreated(lit *ast.BasicLit, stack []ast.Node) bool {
+	i := len(stack) - 1
+	call, ok := stack[i].(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || call.Args[0] != lit {
+		return false
+	}
+	if s, ok := call.Fun.(*ast.SelectorExpr); !ok || s.Sel.Name != "Resource" {
+		return false
+	}
+	// Climb to the end of the chain: each parent selects on or calls it.
+	var top ast.Expr = call
+climb:
+	for i--; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.SelectorExpr:
+			if p.X != top {
+				break climb
+			}
+			top = p
+		case *ast.CallExpr:
+			if p.Fun != top {
+				break climb
+			}
+			top = p
+		default:
+			break climb
+		}
+	}
+	// Walk down the chain's calls, last first.
+	var calls []string
+	for e := top; ; {
+		c, ok := e.(*ast.CallExpr)
+		if !ok {
+			break
+		}
+		s, ok := c.Fun.(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		calls = append(calls, s.Sel.Name)
+		e = s.X
+	}
+	if len(calls) == 0 || calls[0] != "Error" || calls[len(calls)-1] != "Post" {
+		return false
+	}
+	for _, c := range calls {
+		if !claimCreate[c] {
+			return false
+		}
+	}
+	return true
 }
