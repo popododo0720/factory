@@ -91,7 +91,7 @@ func TestAccess(t *testing.T) {
 				t.Errorf("access said %q, want one line starting %q", got, c.want)
 			}
 			asked, _ := os.ReadFile(log)
-			if want := "create --as=system:serviceaccount:factory:factory-server -o json -f -\n"; string(asked) != want {
+			if want := "create --as=system:serviceaccount:factory:factory-server --validate=false -o json -f -\n"; string(asked) != want {
 				t.Errorf("kubectl was called %q, want %q: one review, as the server's account", asked, want)
 			}
 		})
