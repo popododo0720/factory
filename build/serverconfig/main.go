@@ -11,9 +11,9 @@
 // The value goes to stdout as it is, with no newline after it: a harness
 // name may end in one (stage0 appends a mark and takes it off, so the
 // shell's command substitution keeps it). A name no command-line argument
-// can hold (a NUL) is refused. Errors go to stderr only. Anything else
-// exits 2 and names what is wrong, never a value. stage0 reads
-// the deployed config only through this: jq and the shell reading the same
+// can hold (a NUL, or more than maxName bytes) is refused. Errors go to
+// stderr only. Anything else exits 2 and names what is wrong, never a
+// value. stage0 reads the deployed config only through this: jq and the shell reading the same
 // file took the last of two "namespace" keys, the second of two objects,
 // and a "\n" the shell then dropped, and stage0 wrote to another namespace
 // (reviews #103 r1, r2).
@@ -33,6 +33,12 @@ import (
 
 	"github.com/popododo0720/factory/internal/jsonin"
 )
+
+// maxName: the longest harness name printed, in bytes. Linux holds one
+// argument of up to 128 KiB (MAX_ARG_STRLEN) and all of them together
+// within ARG_MAX; stage0 passes the name to agent create as one, so a
+// longer one would fail only after a device is made (review #105 r1).
+const maxName = 4096
 
 // label is a DNS-1123 label, what a namespace name is.
 var label = regexp.MustCompile(`\A[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\z`)
@@ -90,6 +96,9 @@ func harness(b []byte) (string, error) {
 	}
 	if strings.ContainsRune(names[0], 0) {
 		return "", errors.New("harnesses: a harness name with a NUL, which no command line holds")
+	}
+	if len(names[0]) > maxName {
+		return "", fmt.Errorf("harnesses: a harness name longer than %d bytes, more than stage0 passes as one argument", maxName)
 	}
 	return names[0], nil
 }

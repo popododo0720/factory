@@ -198,7 +198,7 @@ if [ -n "${FAKE_STATE:-}" ]; then
 	*" get pod factory-server-0 "*metadata.uid*) echo "uid-$n" ;;
 	*" get statefulset factory-server "*readyReplicas*) echo 1 ;;
 	*" get networkpolicy default-deny "*) echo networkpolicy.networking.k8s.io/default-deny ;;
-	*" get configmap factory-config "*) echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS-factory-agents}"'"}}' ;;
+	*" get configmap factory-config "*) [ -n "${FAKE_CONFIG:-}" ] && printf '%s' "$FAKE_CONFIG" || echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS-factory-agents}"'"}}' ;;
 	*" delete pod factory-server-0 "*) : >"$FAKE_STATE/anew" ;;
 	esac
 	exit 0
@@ -351,17 +351,6 @@ EOF
 		check "stage0-agents-namespace-refused-exit (${c%%|*})" has "$out" 'exit 2$'
 		check "stage0-agents-namespace-refused-only-reads (${c%%|*})" eq "$(cut -d'|' -f2- "$s0/log" | grep -cvE '^(-n [^ ]+ )?get ')" 0
 	done
-	# Check 2's harness is read before a device is made and passed whole: a
-	# name ending in a newline reaches agent create as it is (the command
-	# substitution dropped it, and the server had no such harness), and a
-	# name no argument can hold is refused before pairing (review #103 r3).
-	c2h=(KUBECONFIG="$s0/kubeconfig" STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://127.0.0.1:9 FAKE_NODES=192.0.2.10 FAKE_FULL=1 STAGE0_FACTORY="$s0/bin/factory")
-	out=$(st0 "${c2h[@]}" FAKE_CONFIG='{"harnesses":{"fake\n":{}},"cluster":{"namespace":"factory-agents"}}' FAKE_HARNESS="fake
-" -- cluster 2)
-	check stage0-harness-whole has "$out" '^ok   2-agent-create'
-	out=$(st0 "${c2h[@]}" FAKE_CONFIG='{"harnesses":{"fake\u0000":{}},"cluster":{"namespace":"factory-agents"}}' -- cluster 2)
-	check stage0-harness-nul-refused has "$out" '^FAIL 2-agent-create: .*NUL'
-	check stage0-harness-nul-before-pairing lacks "$(cut -d'|' -f2- "$s0/log")" 'factoryd pair'
 	# Check 2 reads what a step printed only once the step succeeded
 	# (review #84 r2): each failure stops the chain with its FAIL.
 	c2=(KUBECONFIG="$s0/kubeconfig" STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://127.0.0.1:9 FAKE_NODES=192.0.2.10 FAKE_FULL=1 STAGE0_FACTORY="$s0/bin/factory")
@@ -412,6 +401,26 @@ route del 198.51.100.8/32 via 192.0.2.10"
 	check stage0-dns-answers-all-hold eq "$(grep -c '^FAIL' <<<"$out") $(tail -n 1 <<<"$out")" "0 exit 0"
 	out=$(st0 "${c2[@]}" FAKE_STATE="$s0/state" FAKE_DNS=BLOCKED -- cluster 1)
 	check stage0-dns-blocked-fails eq "$(sed -n 's/^FAIL \([^:]*\):.*/\1/p' <<<"$out") $(tail -n 1 <<<"$out")" "1-egress-dns exit 1"
+	# Check 2's harness is read before a device is made and passed whole, on
+	# the cluster that makes the server pod anew (check 2 runs to its end):
+	# a name ending in a newline reaches agent create as it is (the command
+	# substitution dropped it, and the server had no such harness), and a
+	# name no argument holds (a NUL, or longer than stage0 passes) is
+	# refused before pairing (review #103 r3, #105 r1).
+	for h in 'fake\n|fake
+' 'fake|fake'; do
+		rm -rf "$s0/state" && mkdir "$s0/state"
+		out=$(FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" FAKE_CONFIG='{"harnesses":{"'"${h%%|*}"'":{}},"cluster":{"namespace":"factory-agents"}}' FAKE_HARNESS="${h#*|}" -- cluster 2)
+		check "stage0-harness-whole (${h%%|*})" eq "$(grep -c '^ok   2-agent-create\|^ok   2-data-on-volume' <<<"$out") $(grep -c '^FAIL' <<<"$out") $(tail -n 1 <<<"$out")" "2 0 exit 3"
+	done
+	long=$(printf 'h%.0s' $(seq 4097))
+	for h in 'fake\u0000|NUL' "$long|longer than"; do
+		rm -rf "$s0/state" && mkdir "$s0/state"
+		out=$(FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" FAKE_CONFIG='{"harnesses":{"'"${h%%|*}"'":{}},"cluster":{"namespace":"factory-agents"}}' -- cluster 2)
+		check "stage0-harness-refused (${h#*|})" eq "$(sed -n 's/^FAIL \([^:]*\):.*/\1/p' <<<"$out") $(tail -n 1 <<<"$out")" "2-agent-create exit 1"
+		check "stage0-harness-refused-reason (${h#*|})" has "$out" "^FAIL 2-agent-create: .*${h#*|}"
+		check "stage0-harness-refused-before-pairing (${h#*|})" lacks "$(cut -d'|' -f2- "$s0/log")" 'factoryd pair'
+	done
 	rm -rf "$s0/state" "$s0/py"
 	# An observation stays in the check that made it: every variable set
 	# from obs is local to its function, so no check reads another's (a
@@ -432,16 +441,18 @@ route del 198.51.100.8/32 via 192.0.2.10"
 	# second of two objects and the last of two keys (review #103 r2), and
 	# a shell variable dropped a NUL (r3). Every line that reads
 	# factory-config ends in a pipe into "$work/serverconfig" on the next
-	# line, and no jq filter reads .cluster or .harnesses.
+	# line, and no jq filter reads .cluster or .harnesses. The read is found
+	# as kubectl takes it: configmap, configmaps or cm, then spaces or a
+	# slash (#105 r1).
 	config_reads() {
 		awk '/^[[:space:]]*#/ { next }
 		/jq[^|]*[.](cluster|harnesses)/ { print NR ": jq: " $0 }
 		want { if ($0 !~ /^[[:space:]]*"\$work\/serverconfig" /) print NR ": not piped into serverconfig"; want = 0 }
-		/configmap factory-config/ { if ($0 ~ /\|[[:space:]]*$/) want = 1; else print NR ": not piped: " $0 }' "$1"
+		/(configmaps?|cm)([[:space:]]+|\/)factory-config/ { if ($0 ~ /\|[[:space:]]*$/) want = 1; else print NR ": not piped: " $0 }' "$1"
 	}
 	check stage0-config-read-only-by-serverconfig eq "$(config_reads "$here/stage0")" ""
-	printf '%s\n' 'a=$(k get configmap factory-config -o x)' 'b=$(k get configmap factory-config -o x |' '	jq .cluster.namespace)' 'jq -r .harnesses <<<"$c"' 'd=$(k get configmap factory-config -o x |' '	"$work/serverconfig" harness)' >"$s0/config-sample"
-	check stage0-config-read-lint-forms eq "$(config_reads "$s0/config-sample" | cut -d: -f1,2 | tr '\n' ' ')" "1: not piped 3: jq 3: not piped into serverconfig 4: jq "
+	printf '%s\n' 'a=$(k get configmap factory-config -o x)' 'b=$(k get configmap factory-config -o x |' '	jq .cluster.namespace)' 'jq -r .harnesses <<<"$c"' 'd=$(k get configmap factory-config -o x |' '	"$work/serverconfig" harness)' 'e=$(k get  configmap  factory-config)' 'f=$(k get cm factory-config)' 'g=$(k get configmaps/factory-config)' >"$s0/config-sample"
+	check stage0-config-read-lint-forms eq "$(config_reads "$s0/config-sample" | cut -d: -f1,2 | tr '\n' ' ')" "1: not piped 3: jq 3: not piped into serverconfig 4: jq 7: not piped 8: not piped 9: not piped "
 	printf '%s\n' 'a() {' '	x=$(obs k get a)' '	y="$(obs k get b)"' "	z=\$(obs${tab:-	}k get c)" '	local w' '	w=$(obs k get d)' '	local v=$(obs k get e)' '}' 'u=$(obs k get f)' >"$s0/obs-sample"
 	check stage0-observations-lint-forms eq "$(obs_outside "$s0/obs-sample" | tr '\n' ' ')" "a: x a: y a: z top: u "
 	out=$(st0 -- cluster 3)

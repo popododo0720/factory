@@ -59,6 +59,8 @@ func TestHarness(t *testing.T) {
 		{"a newline at the end", `{"harnesses":{"a\n":{}}}`, "a\n"},
 		{"a NUL", `{"harnesses":{"a\u0000":{}}}`, "with a NUL"},
 		{"a raw NUL", "{\"harnesses\":{\"a\x00\":{}}}", "malformed"},
+		{"4096 bytes", `{"harnesses":{"` + strings.Repeat("h", 4096) + `":{}}}`, strings.Repeat("h", 4096)},
+		{"4097 bytes", `{"harnesses":{"` + strings.Repeat("h", 4097) + `":{}}}`, "longer than 4096 bytes"},
 	} {
 		got, err := harness([]byte(c.in))
 		ok := !strings.Contains(c.want, " ") && c.want != "malformed"
