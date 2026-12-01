@@ -168,10 +168,25 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		}
 	}
 	// wait pauses like a model would and reports whether the turn was aborted.
-	// over is when the pause is over: -step-wait, or the -hold file.
-	wait := func(over <-chan struct{}) bool {
-		if *breakMode == "abort-only-before-step" {
+	// A held pause lasts until the -hold file exists, the others -step-wait.
+	stop := make(chan struct{}) // the turn has returned: nothing of it looks for the file
+	defer close(stop)
+	wait := func(held bool) bool {
+		ignoreAbort := *breakMode == "abort-only-before-step"
+		var over <-chan struct{}
+		switch {
+		case held:
+			over = released(*hold, stop)
+		case ignoreAbort:
 			time.Sleep(50 * time.Millisecond)
+			return false
+		default:
+			paused := make(chan struct{})
+			time.AfterFunc(*stepWait, func() { close(paused) })
+			over = paused
+		}
+		if ignoreAbort {
+			<-over
 			return false
 		}
 		select {
@@ -181,11 +196,6 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		case <-over:
 			return false
 		}
-	}
-	paused := func() <-chan struct{} {
-		over := make(chan struct{})
-		time.AfterFunc(*stepWait, func() { close(over) })
-		return over
 	}
 	if *breakMode == "close-stdout" {
 		os.Stdout.Close()
@@ -240,7 +250,7 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		a.emit(adapter.Event{Type: adapter.EvStepStart, TurnID: id, Step: 1})
 	}
 	a.emit(adapter.Event{Type: adapter.EvDelta, TurnID: id, Step: 1, Channel: adapter.ChannelReasoning, Text: "Echo the input first."})
-	if wait(paused()) {
+	if wait(false) {
 		return
 	}
 	blob := "echo-" + id + ".txt"
@@ -286,13 +296,7 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	} else {
 		a.emit(stepEnd)
 	}
-	var after1 <-chan struct{}
-	if *hold != "" {
-		after1 = released(*hold, cancel)
-	} else {
-		after1 = paused()
-	}
-	if wait(after1) {
+	if wait(*hold != "") {
 		return
 	}
 
@@ -304,8 +308,8 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	end(adapter.Event{Outcome: adapter.OutcomeCompleted, FinalText: answer})
 }
 
-// released is closed once file exists; it stops looking at an abort.
-func released(file string, cancel <-chan struct{}) <-chan struct{} {
+// released is closed once file exists; it stops looking when stop closes.
+func released(file string, stop <-chan struct{}) <-chan struct{} {
 	over := make(chan struct{})
 	go func() {
 		for {
@@ -314,7 +318,7 @@ func released(file string, cancel <-chan struct{}) <-chan struct{} {
 				return
 			}
 			select {
-			case <-cancel:
+			case <-stop:
 				return
 			case <-time.After(5 * time.Millisecond):
 			}
