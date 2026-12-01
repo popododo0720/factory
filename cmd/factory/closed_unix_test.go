@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -24,6 +23,14 @@ import (
 // ForkLock as package net does: a child the test starts (the factory
 // binary) must not inherit the socket and hold the port past the test.
 func closedAddr(t *testing.T) string {
+	t.Helper()
+	_, port := heldSocket(t)
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
+}
+
+// heldSocket is closedAddr's socket: its descriptor and its port on
+// 127.0.0.1, closed when the test ends.
+func heldSocket(t *testing.T) (fd, port int) {
 	t.Helper()
 	syscall.ForkLock.RLock()
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
@@ -42,7 +49,7 @@ func closedAddr(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d", sa.(*syscall.SockaddrInet4).Port)
+	return fd, sa.(*syscall.SockaddrInet4).Port
 }
 
 // The address refuses a connection, and no listener can take its port
@@ -63,26 +70,27 @@ func TestClosedAddrStaysRefused(t *testing.T) {
 
 // A child started while the address is held does not inherit its socket
 // (#85 r1: a child held the port after the test). The child is this test
-// binary: it looks at every descriptor it got for a socket on that port,
-// while the parent still holds it, so no other listener can confuse it.
+// binary, told the socket's descriptor number and address: if it has that
+// descriptor and it is a socket bound to that address, it inherited it
+// (#91 r1: looking over a range of descriptors for the port missed one
+// past the range and took another address's socket for it).
 func TestClosedAddrIsNotInherited(t *testing.T) {
-	if port := os.Getenv("FACTORY_TEST_HELD_PORT"); port != "" {
-		for fd := 3; fd < 1024; fd++ {
-			if sa, err := syscall.Getsockname(fd); err == nil {
-				if in, ok := sa.(*syscall.SockaddrInet4); ok && strconv.Itoa(in.Port) == port {
-					fmt.Printf("descriptor %d is the socket on port %s\n", fd, port)
-					os.Exit(3)
-				}
-			}
+	if held := os.Getenv("FACTORY_TEST_HELD"); held != "" {
+		var fd, port int
+		if _, err := fmt.Sscanf(held, "%d 127.0.0.1:%d", &fd, &port); err != nil {
+			fmt.Printf("FACTORY_TEST_HELD %q: %v\n", held, err)
+			os.Exit(2)
+		}
+		sa, err := syscall.Getsockname(fd)
+		if in, ok := sa.(*syscall.SockaddrInet4); err == nil && ok && in.Addr == [4]byte{127, 0, 0, 1} && in.Port == port {
+			fmt.Printf("descriptor %d is the socket on 127.0.0.1:%d\n", fd, port)
+			os.Exit(3)
 		}
 		os.Exit(0)
 	}
-	_, port, err := net.SplitHostPort(strings.TrimPrefix(closedAddr(t), "http://"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	fd, port := heldSocket(t)
 	child := exec.Command(os.Args[0], "-test.run=^TestClosedAddrIsNotInherited$")
-	child.Env = append(os.Environ(), "FACTORY_TEST_HELD_PORT="+port)
+	child.Env = append(os.Environ(), fmt.Sprintf("FACTORY_TEST_HELD=%d 127.0.0.1:%d", fd, port))
 	if out, err := child.CombinedOutput(); err != nil {
 		t.Fatalf("the child: %v: %s", err, out)
 	}
