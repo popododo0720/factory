@@ -1,19 +1,20 @@
 package compute
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/popododo0720/factory/internal/domain"
-	"github.com/popododo0720/factory/proto/adapter"
 )
 
 // goodConfig is example data: no value of a real environment.
@@ -117,9 +118,9 @@ func TestBuildPodIsolation(t *testing.T) {
 	for _, e := range s.Containers[0].Env {
 		env[e.Name] = e
 	}
-	tok := env[adapter.EnvToken].ValueFrom
-	if tok == nil || tok.SecretKeyRef == nil || tok.SecretKeyRef.Name != Name(run) || tok.SecretKeyRef.Key != TokenKey || env[adapter.EnvToken].Value != "" {
-		t.Errorf("FACTORY_TOKEN: %+v, want the secret Name(run)", env[adapter.EnvToken])
+	tok := env["FACTORY_TOKEN"].ValueFrom
+	if tok == nil || tok.SecretKeyRef == nil || tok.SecretKeyRef.Name != Name(run) || tok.SecretKeyRef.Key != TokenKey || env["FACTORY_TOKEN"].Value != "" {
+		t.Errorf("FACTORY_TOKEN: %+v, want the secret Name(run)", env["FACTORY_TOKEN"])
 	}
 }
 
@@ -150,12 +151,12 @@ func TestBuildPodRunsTheAdapter(t *testing.T) {
 		"FACTORY_RUNNER_URL":  cfg.RunnerURL,
 		"FACTORY_POD_RUN":     string(run),
 		"FACTORY_SPOOL_DIR":   spoolDir,
-		adapter.EnvBlobDir:    blobDir,
-		adapter.EnvAgentID:    string(agent.ID),
-		adapter.EnvAgentName:  agent.Name,
-		adapter.EnvWorkspace:  workspaceDir,
-		adapter.EnvSessionDir: sessionDir,
-		adapter.EnvToken:      "", // from the secret
+		"FACTORY_BLOB_DIR":    blobDir,
+		"FACTORY_AGENT_ID":    string(agent.ID),
+		"FACTORY_AGENT_NAME":  agent.Name,
+		"FACTORY_WORKSPACE":   workspaceDir,
+		"FACTORY_SESSION_DIR": sessionDir,
+		"FACTORY_TOKEN":       "", // from the secret
 	}
 	if !maps.Equal(env, want) {
 		t.Errorf("env %v, want %v", env, want)
@@ -199,6 +200,14 @@ func TestBuildClaim(t *testing.T) {
 		c.Spec.Resources.Requests.Storage().String() != "10Gi" || c.Spec.StorageClassName != nil {
 		t.Errorf("%+v", c)
 	}
+	// The sizes Validate refuses, BuildClaim refuses too (review #94 r1).
+	for _, bad := range []string{"0", "-1Gi", "", "10X"} {
+		cfg := goodConfig()
+		cfg.Workspace.Size = bad
+		if c, err := BuildClaim(agent.ID, cfg); err == nil || c != nil || cfg.Validate() == nil {
+			t.Errorf("size %q: claim %v, %v; Validate %v", bad, c, err, cfg.Validate())
+		}
+	}
 	cfg.Workspace.StorageClass = "sc-under-test"
 	if c, _ := BuildClaim(agent.ID, cfg); c.Spec.StorageClassName == nil || *c.Spec.StorageClassName != "sc-under-test" {
 		t.Error("storageClassName: want the config's")
@@ -223,6 +232,10 @@ func TestValidate(t *testing.T) {
 		{"runnerURL no host", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws:///X1" }},
 		{"runnerURL with a password", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://u:X1@h:8081" }},
 		{"runnerURL with a query", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:8081/?X1" }},
+		{"runnerURL with a port and no host", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://:8081/X1" }},
+		{"runnerURL port too big", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://127.0.0.1:65536/X1" }},
+		{"runnerURL port zero", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:0/X1" }},
+		{"runnerURL colon and no port", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:/X1" }},
 		{"size empty", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "" }},
 		{"size not a quantity", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "10X1" }},
 		{"size zero", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "0" }},
@@ -246,6 +259,9 @@ func TestValidate(t *testing.T) {
 	// Optional and edge forms that pass.
 	for _, ok := range []func(*Config){
 		func(c *Config) { c.RunnerURL = "wss://h/runner" },
+		func(c *Config) { c.RunnerURL = "ws://[fd00::1]:8081" },
+		func(c *Config) { c.RunnerURL = "wss://[::1]/runner" },
+		func(c *Config) { c.RunnerURL = "ws://127.0.0.1:65535" },
 		func(c *Config) { c.Workspace.StorageClass = "local-path" },
 		func(c *Config) { c.Workspace.Size = "512Mi" },
 		func(c *Config) { c.Harnesses["h1"] = Harness{Image: "i", Adapter: []string{"a", ""}} },
@@ -326,5 +342,83 @@ func TestJudge(t *testing.T) {
 		if !slices.Equal(delPods, tc.delPods) || !slices.Equal(delSecrets, tc.delSecrets) || !maps.Equal(gone, tc.gone) {
 			t.Errorf("%s: del pods %v secrets %v gone %v; want %v %v %v", tc.name, delPods, delSecrets, gone, tc.delPods, tc.delSecrets, tc.gone)
 		}
+	}
+}
+
+// What reaches the container is the text given, after Kubernetes expands
+// $(…) in env values and the command (review #94 r1): an agent's display
+// name and the adapter command are text, never a reference.
+func TestBuildPodValuesAreLiteral(t *testing.T) {
+	cfg := goodConfig()
+	adapterCmd := []string{"node", "literal $$ and $(FACTORY_AGENT_ID)", "$", "$(", "end$"}
+	cfg.Harnesses = map[domain.HarnessName]Harness{"h1": {Image: "i", Adapter: adapterCmd}}
+	cfg.RunnerURL = "ws://h:8081/$$x/$(FACTORY_POD_RUN)"
+	a := agent
+	a.Name = "display $(FACTORY_AGENT_ID) $$ $"
+	p, err := BuildPod(a, run, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.Spec.Containers[0]
+	vars := map[string]string{}
+	for _, e := range c.Env {
+		if e.ValueFrom == nil {
+			vars[e.Name] = expand(e.Value, vars) // in order, as the kubelet does
+		}
+	}
+	if vars["FACTORY_AGENT_NAME"] != a.Name || vars["FACTORY_RUNNER_URL"] != cfg.RunnerURL || vars["FACTORY_AGENT_ID"] != string(a.ID) {
+		t.Errorf("after expansion: name %q, runner URL %q, id %q", vars["FACTORY_AGENT_NAME"], vars["FACTORY_RUNNER_URL"], vars["FACTORY_AGENT_ID"])
+	}
+	var cmd []string
+	for _, s := range c.Command {
+		cmd = append(cmd, expand(s, vars))
+	}
+	if want := append([]string{runnerBin, "--"}, adapterCmd...); !slices.Equal(cmd, want) {
+		t.Errorf("command after expansion %q, want %q", cmd, want)
+	}
+}
+
+// expand is Kubernetes v1.36.7's third_party/forked/golang/expansion Expand
+// with MappingFuncFor(vars), copied (Apache License 2.0, The Kubernetes
+// Authors): the rule the kubelet applies to env values, command and args.
+func expand(input string, vars map[string]string) string {
+	mapping := func(name string) string {
+		if v, ok := vars[name]; ok {
+			return v
+		}
+		return "$(" + name + ")"
+	}
+	var buf bytes.Buffer
+	checkpoint := 0
+	for cursor := 0; cursor < len(input); cursor++ {
+		if input[cursor] == '$' && cursor+1 < len(input) {
+			buf.WriteString(input[checkpoint:cursor])
+			read, isVar, advance := tryReadVariableName(input[cursor+1:])
+			if isVar {
+				buf.WriteString(mapping(read))
+			} else {
+				buf.WriteString(read)
+			}
+			cursor += advance
+			checkpoint = cursor + 1
+		}
+	}
+	return buf.String() + input[checkpoint:]
+}
+
+func tryReadVariableName(input string) (string, bool, int) {
+	r, size := utf8.DecodeRuneInString(input)
+	switch r {
+	case '$':
+		return input[0:size], false, size
+	case '(':
+		for i := 1; i < len(input); i++ {
+			if input[i] == ')' {
+				return input[1:i], true, i + 1
+			}
+		}
+		return "$(", false, 1
+	default:
+		return "$" + string(r), false, size
 	}
 }

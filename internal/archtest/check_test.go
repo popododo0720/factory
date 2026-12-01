@@ -163,6 +163,31 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/compute/c.go": "package compute\n",
 			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/compute\"\n"},
 			"internal/control imports none of internal/gateway, internal/api, internal/compute"},
+		{"compute's test imports the adapter protocol", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "package compute\n\nimport _ \"" + module + "/proto/adapter\"\n"},
+			"internal/compute imports only internal/domain of this module"},
+		{"compute's outside test imports the store", map[string]string{
+			"internal/store/s.go":        "package store\n",
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/x_test.go": "package compute_test\n\nimport _ \"" + module + "/internal/store\"\n"},
+			"internal/compute imports only internal/domain of this module"},
+		{"control's test imports compute", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/control/c.go":      "package control\n",
+			"internal/control/c_test.go": "package control\n\nimport _ \"" + module + "/internal/compute\"\n"},
+			"internal/control imports none of internal/gateway, internal/api, internal/compute"},
+		{"klog outside compute", map[string]string{
+			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/klog/v2\"\n"},
+			"only internal/compute may import a Kubernetes client"},
+		{"k8s.io/utils in a test outside compute", map[string]string{
+			"internal/store/s.go":      "package store\n",
+			"internal/store/s_test.go": "package store\n\nimport _ \"k8s.io/utils/ptr\"\n"},
+			"only internal/compute may import a Kubernetes client"},
+		{"compute's test imports domain and compute", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "package compute\n\nimport _ \"" + module + "/internal/domain\"\n",
+			"internal/compute/x_test.go": "package compute_test\n\nimport _ \"" + module + "/internal/compute\"\n"}, ""},
 		{"compute imports domain and its own subtree", map[string]string{
 			"internal/compute/sub/s.go": "package sub\n",
 			"internal/compute/c.go":     "package compute\n\nimport (\n\t_ \"" + module + "/internal/compute/sub\"\n\t_ \"" + module + "/internal/domain\"\n)\n"}, ""},

@@ -77,11 +77,11 @@ var computeMay = []string{"internal/domain"}
 const noRuntimeWord = "kata"
 
 // kubernetesClients are the import paths (and everything below them) that
-// count as a Kubernetes client. Helpers such as sigs.k8s.io/yaml are not.
+// only kubernetesOnlyIn may import: all of k8s.io/ (stage 3 module-map rule
+// 1; review #94 r1: k8s.io/klog and k8s.io/utils passed a list of four), and
+// controller-runtime. Helpers such as sigs.k8s.io/yaml are not.
 var kubernetesClients = []string{
-	"k8s.io/client-go",
-	"k8s.io/api",
-	"k8s.io/apimachinery",
+	"k8s.io",
 	"sigs.k8s.io/controller-runtime",
 }
 
@@ -146,10 +146,14 @@ type listedPackage struct {
 	GoFiles    []string
 	CgoFiles   []string
 	Imports    []string
-	Deps       []string // every package it needs, indirect ones too
-	Export     string
-	Module     *struct{ Path string }
-	Error      *struct{ Err string }
+	// The imports of its _test.go files, in the package and outside it
+	// (package x_test): the stage 3 rules hold for them too.
+	TestImports  []string
+	XTestImports []string
+	Deps         []string // every package it needs, indirect ones too
+	Export       string
+	Module       *struct{ Path string }
+	Error        *struct{ Err string }
 }
 
 // check returns one message per broken rule in the module at root. Each
@@ -543,6 +547,11 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 				out = append(out, v)
 			}
 		}
+		for _, im := range append(append([]string(nil), p.TestImports...), p.XTestImports...) {
+			if v := stage3Import(dir, im); v != "" {
+				out = append(out, v+" (a test file)")
+			}
+		}
 		if p.Name == "main" {
 			if v := checkBinary(dir, p.Deps); v != "" {
 				out = append(out, v)
@@ -611,13 +620,8 @@ func checkImport(dir, path string, standard bool) string {
 		}
 		return fmt.Sprintf("%s imports %s, but %s may import only the standard library and %s (module-map.md). Pass the value in from the caller.", dir, path, leaf, strings.Join(may, ", "))
 	}
-	if under(dir, kubernetesOnlyIn) && under(path, module) && !under(path, module+"/"+kubernetesOnlyIn) && !slices.ContainsFunc(computeMay, func(m string) bool { return under(path, module+"/"+m) }) {
-		return fmt.Sprintf("%s imports %s, but %s imports only %s of this module (stage 3 module-map rule 2): it knows no database, turn or schedule. Pass what it needs in from cmd/factoryd.", dir, path, kubernetesOnlyIn, strings.Join(computeMay, ", "))
-	}
-	for _, k := range kubernetesClients {
-		if under(path, k) && !under(dir, kubernetesOnlyIn) {
-			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
-		}
+	if v := stage3Import(dir, path); v != "" {
+		return v
 	}
 	if under(path, websocketLib) && !slices.ContainsFunc(websocketOnlyIn, func(d string) bool { return under(dir, d) }) {
 		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, strings.Join(websocketOnlyIn, " and "))
@@ -640,10 +644,33 @@ func checkImport(dir, path string, standard bool) string {
 	}
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
-			return fmt.Sprintf("%s imports %s, but %s imports none of %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, ", "), controlIn)
+			return controlImports(dir, path)
 		}
 	}
 	return ""
+}
+
+// stage3Import: the import rules of stage 3 (module-map rules 1-3), for a
+// package's files and its test files alike. A test that imports what its
+// package may not makes the package's rule untrue in the test (review #94
+// r1: compute's test imported proto/adapter).
+func stage3Import(dir, path string) string {
+	if under(dir, kubernetesOnlyIn) && under(path, module) && !under(path, module+"/"+kubernetesOnlyIn) && !slices.ContainsFunc(computeMay, func(m string) bool { return under(path, module+"/"+m) }) {
+		return fmt.Sprintf("%s imports %s, but %s imports only %s of this module (stage 3 module-map rule 2): it knows no database, turn or schedule. Pass what it needs in from cmd/factoryd; check a contract with another package from outside %s.", dir, path, kubernetesOnlyIn, strings.Join(computeMay, ", "), kubernetesOnlyIn)
+	}
+	for _, k := range kubernetesClients {
+		if under(path, k) && !under(dir, kubernetesOnlyIn) {
+			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
+		}
+	}
+	if under(dir, controlIn) && under(path, module+"/"+kubernetesOnlyIn) {
+		return controlImports(dir, path)
+	}
+	return ""
+}
+
+func controlImports(dir, path string) string {
+	return fmt.Sprintf("%s imports %s, but %s imports none of %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, ", "), controlIn)
 }
 
 // checkBinary: a command (package main) links neither the YAML parser nor

@@ -4,9 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -55,6 +55,20 @@ func Name(run domain.PodRunID) string { return "run-" + hash32(string(run)) }
 // of SHA-256(agent id). It lives as long as the agent, across pod runs.
 func ClaimName(a domain.AgentID) string { return "agent-" + hash32(string(a)) }
 
+// literal escapes s for a container's env value, command or args, which
+// Kubernetes expands: "$(NAME)" becomes another variable's value and "$$"
+// becomes "$". Every "$" doubled comes out as the text it was (review #94 r1:
+// an agent named "display $(FACTORY_AGENT_ID)" got its id as its name).
+func literal(s string) string { return strings.ReplaceAll(s, "$", "$$") }
+
+func literals(l []string) []string {
+	out := make([]string, len(l))
+	for i, s := range l {
+		out[i] = literal(s)
+	}
+	return out
+}
+
 func hash32(s string) string {
 	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:16])
@@ -76,7 +90,9 @@ func hash32(s string) string {
 //     affinity: which node a volume is on is the volume's business, so
 //     another storage is a StorageClass value and nothing here;
 //   - FACTORY_TOKEN comes from the secret Name(run): the token is in no pod
-//     spec.
+//     spec. Every other value from outside (the agent's name, the adapter
+//     command, the runner URL) is escaped (literal): Kubernetes expands
+//     $(…) in them.
 //
 // No resources yet: how much a pod gets is stage 6-1's measurement. Until
 // then Limits.MaxRunningPods bounds the node.
@@ -98,12 +114,12 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 	runtimeClass := cfg.RuntimeClass
 	name := Name(run)
 	env := []corev1.EnvVar{
-		{Name: "FACTORY_RUNNER_URL", Value: cfg.RunnerURL},
-		{Name: "FACTORY_POD_RUN", Value: string(run)},
+		{Name: "FACTORY_RUNNER_URL", Value: literal(cfg.RunnerURL)},
+		{Name: "FACTORY_POD_RUN", Value: literal(string(run))},
 		{Name: "FACTORY_SPOOL_DIR", Value: spoolDir},
 		{Name: "FACTORY_BLOB_DIR", Value: blobDir},
-		{Name: "FACTORY_AGENT_ID", Value: string(a.ID)},
-		{Name: "FACTORY_AGENT_NAME", Value: a.Name},
+		{Name: "FACTORY_AGENT_ID", Value: literal(string(a.ID))},
+		{Name: "FACTORY_AGENT_NAME", Value: literal(a.Name)},
 		{Name: "FACTORY_WORKSPACE", Value: workspaceDir},
 		{Name: "FACTORY_SESSION_DIR", Value: sessionDir},
 		{Name: "FACTORY_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
@@ -135,7 +151,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 			Containers: []corev1.Container{{
 				Name:       "agent",
 				Image:      h.Image,
-				Command:    append([]string{runnerBin, "--"}, h.Adapter...),
+				Command:    append([]string{runnerBin, "--"}, literals(h.Adapter)...),
 				WorkingDir: workspaceDir,
 				Env:        env,
 				VolumeMounts: []corev1.VolumeMount{
@@ -177,11 +193,11 @@ func BuildToken(run domain.PodRunID, token string, cfg Config) *corev1.Secret {
 // BuildClaim is the agent's workspace claim: ClaimName, ReadWriteOncePod (one
 // pod at a time: an old pod of the agent that is still going away holds it,
 // and the new one waits), cfg.Workspace's size and class. An error only for
-// a size Validate refuses.
+// a size Validate refuses (the same check: size).
 func BuildClaim(a domain.AgentID, cfg Config) (*corev1.PersistentVolumeClaim, error) {
-	size, err := resource.ParseQuantity(cfg.Workspace.Size)
+	q, err := size(cfg.Workspace.Size)
 	if err != nil {
-		return nil, errors.New("cluster.workspace.size: want a size such as \"10Gi\"")
+		return nil, err
 	}
 	c := &corev1.PersistentVolumeClaim{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
@@ -193,7 +209,7 @@ func BuildClaim(a domain.AgentID, cfg Config) (*corev1.PersistentVolumeClaim, er
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
-			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: size}},
+			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: q}},
 		},
 	}
 	if sc := cfg.Workspace.StorageClass; sc != "" {

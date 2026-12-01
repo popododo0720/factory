@@ -12,6 +12,7 @@ package compute
 import (
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -58,13 +59,11 @@ func (c Config) Validate() error {
 	if !image(c.RunnerImage) {
 		return errors.New("cluster.runnerImage: want an image")
 	}
-	u, err := url.Parse(c.RunnerURL)
-	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if !runnerURL(c.RunnerURL) {
 		return errors.New("cluster.runnerURL: want ws://HOST[:PORT][/PATH] or wss://…")
 	}
-	q, err := resource.ParseQuantity(c.Workspace.Size)
-	if err != nil || q.Sign() <= 0 {
-		return errors.New(`cluster.workspace.size: want a size such as "10Gi"`)
+	if _, err := size(c.Workspace.Size); err != nil {
+		return err
 	}
 	if c.Workspace.StorageClass != "" {
 		if errs := validation.IsDNS1123Subdomain(c.Workspace.StorageClass); len(errs) > 0 {
@@ -86,6 +85,30 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// runnerURL: ws or wss, a host, a port from 1 to 65535 if one is given, no
+// user, query or fragment.
+func runnerURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		return err == nil && n >= 1 && n <= 65535
+	}
+	return !strings.HasSuffix(u.Host, ":") // "h:" names no port
+}
+
+// size is the workspace size, a quantity above zero: Validate and BuildClaim
+// read it the same way.
+func size(s string) (resource.Quantity, error) {
+	q, err := resource.ParseQuantity(s)
+	if err != nil || q.Sign() <= 0 {
+		return resource.Quantity{}, errors.New(`cluster.workspace.size: want a size above zero such as "20Gi"`)
+	}
+	return q, nil
 }
 
 // image: not empty, and nothing a reference never holds (space, control
