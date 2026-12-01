@@ -169,6 +169,63 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"compute imports domain and its own subtree", map[string]string{
 			"internal/compute/sub/s.go": "package sub\n",
 			"internal/compute/c.go":     "package compute\n\nimport (\n\t_ \"" + module + "/internal/compute/sub\"\n\t_ \"" + module + "/internal/domain\"\n)\n"}, ""},
+		// Test builds (review #94 r1-r3, #95 r1): each of these went past a
+		// check of the build alone.
+		{"a test of compute imports another package of the module", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "package compute\n\nimport _ \"" + module + "/proto/adapter\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"a test behind a tag only tests use", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "//go:build stage3reviewonly\n\npackage compute\n\nimport _ \"" + module + "/proto/adapter\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"a package only a test imports", map[string]string{
+			"internal/control/c.go":       "package control\n",
+			"internal/control/c_test.go":  "package control\n\nimport _ \"" + module + "/internal/_reviewhelper\"\n",
+			"internal/_reviewhelper/h.go": "package reviewhelper\n\nimport _ \"k8s.io/utils/ptr\"\n"},
+			"internal/_reviewhelper imports k8s.io/utils/ptr, but only internal/compute may import a Kubernetes client"},
+		{"a testdata package a test imports", map[string]string{
+			"internal/control/c.go":                 "package control\n",
+			"internal/control/c_test.go":            "package control\n\nimport _ \"" + module + "/internal/control/testdata/helper\"\n",
+			"internal/control/testdata/helper/h.go": "package helper\n\nimport _ \"k8s.io/utils/ptr\"\n"},
+			"internal/control/testdata/helper imports k8s.io/utils/ptr, but only internal/compute may import a Kubernetes client"},
+		{"a go:build line in a block comment is not the constraint", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "/*\n//go:build ignore\n*/\n//go:build stage3reviewonly\n\npackage compute\n\nimport _ \"" + module + "/proto/adapter\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"a file behind a block comment's go:build ignore is still a file", map[string]string{
+			"internal/store/s.go":       "package store\n",
+			"internal/store/s_plan9.go": "/*\n//go:build ignore\n*/\n//go:build plan9\n\npackage store\n"},
+			"internal/store/s_plan9.go: built under none of the settings"},
+		{"an escaped import path in a tagged test", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "//go:build stage3reviewonly\n\npackage compute\n\nimport _ \"\\x67" + module[1:] + "/proto/adapter\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"a test of control imports compute", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/control/c.go":      "package control\n",
+			"internal/control/c_test.go": "package control_test\n\nimport _ \"" + module + "/internal/compute\"\n"},
+			"internal/control imports none of internal/gateway, internal/api, internal/compute"},
+		{"fvrun imports a package below it", map[string]string{
+			"internal/fvrun/main.go":  "package main\n\nimport _ \"" + module + "/internal/fvrun/sub\"\n\nfunc main() {}\n",
+			"internal/fvrun/sub/s.go": "package sub\n"},
+			"internal/fvrun imports only the standard library, not even a package below it"},
+		{"fvrun's test imports the domain", map[string]string{
+			"internal/fvrun/main.go":      "package main\n\nfunc main() {}\n",
+			"internal/fvrun/main_test.go": "package main\n\nimport _ \"" + module + "/internal/domain\"\n"},
+			"internal/fvrun imports only the standard library, not even a package below it"},
+		{"a test of factoryd imports a package below fvrun", map[string]string{
+			"internal/fvrun/sub/s.go":   "package sub\n",
+			"cmd/factoryd/main_test.go": "package main\n\nimport _ \"" + module + "/internal/fvrun/sub\"\n"},
+			"but nothing imports internal/fvrun"},
+		{"a test may import what its package may, and the YAML reader", map[string]string{
+			"internal/compute/c.go":       "package compute\n",
+			"internal/compute/c_test.go":  "package compute\n\nimport (\n\t_ \"fmt\"\n\n\t_ \"" + module + "/internal/domain\"\n)\n",
+			"internal/openapidoc/o.go":    "package openapidoc\n",
+			"internal/control/c.go":       "package control\n",
+			"internal/control/c_test.go":  "package control\n\nimport _ \"" + module + "/internal/openapidoc\"\n",
+			"internal/fvrun/main.go":      "package main\n\nfunc main() {}\n",
+			"internal/fvrun/main_test.go": "package main\n\nimport _ \"os\"\n"}, ""},
 		{"klog outside compute", map[string]string{
 			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/klog/v2\"\n"},
 			"only internal/compute may import a Kubernetes client"},
@@ -228,12 +285,14 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"386 sizes, with the caller's GOARCH", map[string]string{
 			"internal/runner/r_386.go": "package runner\n\nimport \"unsafe\"\n\nvar pad [4 - unsafe.Sizeof(uintptr(0))]byte\n",
 			runner:                     "package runner\n"}, ""},
-		{"tags of test files do not count", map[string]string{
+		// Tags of test files count (S2b): a test behind one is checked too.
+		// "ignore" is no tag: nothing builds those files.
+		{"tags of test files count; ignore does not", map[string]string{
 			"internal/runner/a_test.go": "//go:build t1\n\npackage runner\n",
 			"internal/runner/b_test.go": "//go:build t2\n\npackage runner\n",
 			"internal/runner/c_test.go": "//go:build t3\n\npackage runner\n",
 			"internal/runner/d_test.go": "//go:build t4\n\npackage runner\n",
-			"internal/runner/e_test.go": "//go:build t5\n\npackage runner\n",
+			"internal/runner/e_test.go": "//go:build ignore\n\npackage runner\n",
 			"tools/gen.go":              "//go:build ignore\n\npackage main\n",
 			runner:                      "package runner\n"}, ""},
 		{"many tags in an underscore package nobody imports", map[string]string{
