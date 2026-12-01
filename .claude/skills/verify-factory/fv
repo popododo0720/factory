@@ -734,25 +734,40 @@ cmd_adapter_test() { # [FLAGS] -- [FAKEADAPTER FLAGS]: factory adapter-test on t
 
 cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $FV_DIR/cli/NAME.json, no pod variables
 	need_run
-	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err pid limit=${FV_CLI_MAX:-60}
+	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err pid limit=${FV_CLI_MAX:-60} rec="fg.$$"
 	shift
 	case " $* " in *" --code "* | *" --code="*) die "cli: give the pairing code on stdin: a code on a command line is in ps" ;; esac
 	mkdir -p "$FV_DIR/tmp" # not cli/: the CLI makes it, 0700, as it would ~/.config/factory
 	err=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
 	out=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
 	# With a limit (FV_CLI_MAX seconds): a CLI that waits for a server that
-	# does not come back (a failed restart) waits for ever.
-	env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" <&0 >"$out" 2>"$err" 8>&- 9>&- &
+	# does not come back (a failed restart) waits for ever. In a session of
+	# its own with a process record (pids/fg.PID), as launch does: stop
+	# then ends what it started too (adapter-test's adapter has a group of
+	# its own), and down ends it if this fv is killed.
+	local -a sess=()
+	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then
+		sess=(setsid)
+	elif have python3; then
+		sess=(python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])')
+	fi
+	mkdir -p "$FV_DIR/pids"
+	${sess[@]+"${sess[@]}"} env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" <&0 >"$out" 2>"$err" 8>&- 9>&- &
 	pid=$!
+	echo "$pid" >"$FV_DIR/pids/$rec"
+	started_at "$pid" >"$FV_DIR/pids/$rec.start" || true
+	trap 'stop "$rec" TERM; rm -f "$err" "$out"; exit 130' INT TERM HUP
 	for _ in $(seq $((limit * 20))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
 	if kill -0 "$pid" 2>/dev/null; then
-		kill -TERM "$pid" 2>/dev/null
-		wait "$pid" 2>/dev/null
+		stop "$rec" TERM
+		wait "$pid" 2>/dev/null || true
 		rc=124
 		echo "$me: cli $name: factory $1 still ran after ${limit}s; stopped it" >>"$err"
 	else
 		wait "$pid" || rc=$?
+		stop "$rec" TERM # what it left in its session
 	fi
+	trap - INT TERM HUP
 	cat "$err" >&2
 	cat "$out"
 	note "- $(stamp) cli $name: factory $* -> exit $rc$([ -s "$err" ] && echo ": $(tail -n 1 "$err")")"
@@ -763,14 +778,22 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 # A CLI in the background is a process of this run like a runner: launched
 # with a record, so down stops it whatever became of who started it, and
 # waited for with a limit.
+# job NAME: NAME is a job name (letters, digits, - and _): it names files
+# under tmp/ and pids/, so never a path.
+job() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die "a JOB is letters, digits, - and _ (not: $1)"; }
+
 cmd_cli_start() { # NAME JOB ARGS...: cli NAME ARGS... in the background; stdout in tmp/JOB.out, stderr in tmp/JOB.err
 	need_run
 	local name=${1:?usage: $me cli-start NAME JOB ARGS...} job=${2:?JOB}
+	job "$job"
 	shift 2
 	case " $* " in *" --code "* | *" --code="*) die "cli-start: give the pairing code on stdin: a code on a command line is in ps" ;; esac
+	# A name is used again only once cli-wait has its end: else a cli-wait
+	# still waiting would take the new run's.
+	[ ! -e "$FV_DIR/pids/cli-$job" ] && [ ! -e "$FV_DIR/pids/cli-$job.exit" ] ||
+		die "cli-start: $job runs, or its end is not taken yet (cli-wait $job)"
 	mkdir -p "$FV_DIR/tmp"
-	stop "cli-$job" TERM # the job's earlier run, if any
-	rm -f "$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" "$FV_DIR/pids/cli-$job.exit"
+	rm -f "$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err"
 	launch "cli-$job" "$FV_DIR/logs/cli-$job.log" sh -c 'o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e"' sh \
 		"$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" \
 		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@"
@@ -780,9 +803,10 @@ cmd_cli_start() { # NAME JOB ARGS...: cli NAME ARGS... in the background; stdout
 cmd_cli_signal() { # JOB SIGNAL: send SIGNAL to the factory of cli-start JOB
 	need_run
 	local job=${1:?usage: $me cli-signal JOB SIGNAL} sig=${2:?SIGNAL} leader pids
+	job "$job"
 	alive "cli-$job" || die "cli-signal: $job does not run"
 	leader=$(cat "$FV_DIR/pids/cli-$job")
-	pids=$(procs "cli-$job" | grep -vx "$leader")
+	pids=$(procs "cli-$job" | grep -vx "$leader" || true)
 	[ -n "$pids" ] || die "cli-signal: $job has no factory"
 	# shellcheck disable=SC2086
 	kill -"$sig" $pids
@@ -792,12 +816,15 @@ cmd_cli_signal() { # JOB SIGNAL: send SIGNAL to the factory of cli-start JOB
 cmd_cli_wait() { # JOB [SECONDS]: until cli-start JOB ends (60s); its exit code. Still running then: stopped, 124
 	need_run
 	local job=${1:?usage: $me cli-wait JOB [SECONDS]} secs=${2:-60} f rc
+	job "$job"
 	f="$FV_DIR/pids/cli-$job"
 	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: no $job (cli-start it)"
 	for _ in $(seq $((secs * 10))); do [ -s "$f.exit" ] && break; sleep 0.1; done
 	lock # stop starts or stops processes, one at a time
+	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: another cli-wait took the end of $job"
 	if [ ! -s "$f.exit" ]; then
 		stop "cli-$job" TERM
+		rm -f "$f.exit"
 		note "- $(stamp) cli $job: still running after ${secs}s; stopped"
 		echo "$me: cli $job still ran after ${secs}s; stopped it" >&2
 		return 124

@@ -110,8 +110,9 @@ srv_lines() {
 		{ split($1, d, "T"); split(d[2], c, ":"); sub(/(Z|[+-][0-9][0-9]:[0-9][0-9])$/, "", c[3]); s = c[1] * 3600 + c[2] * 60 + c[3]
 		  if (NR == 1) s0 = s; t = s - s0; if (t < 0) t += 86400; printf "%d %s\n", int(t * 1000 + 0.5), $2 }'
 }
-cli_lines() {
-	awk '/^\+[0-9]/ { k = $2
+cli_lines() { # a time that is not +S.mmm (another unit, no ms) is a line no record has
+	awk '/^\+/ && $1 !~ /^\+[0-9]+\.[0-9][0-9][0-9]$/ { print "bad " $0; next }
+	/^\+/ { k = $2
 		if (k == "done" || k == "turn_end" || k == "context") k = k " " $3
 		else if (k == "step" || k == "tool") k = k " " $3 ($4 == "end" ? " end" : "")
 		printf "%d %s\n", int(substr($1, 2) * 1000 + 0.5), k }'
@@ -474,6 +475,7 @@ exit 0"
 	check guard-lines-other-time not same_lines "$srv" "$(sed 's/^+2.700/+2.702/' <<<"$log" | cli_lines)"
 	check guard-lines-none not same_lines "" ""
 	check guard-lines-total-zero not same_total "$srv" "${log/total 2.700s/total 0.000s}"
+	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
 	# A CLI in the background is fv's (cli-start: down stops it, cli-wait
 	# has a limit), never this shell's own.
 	check guard-cli-only-through-fv eq "$(grep -c 'bin/fact''ory"' "$0")" 0
@@ -482,9 +484,31 @@ exit 0"
 	"$fv" code | "$fv" cli g connect "http://$(. "$FV_DIR/state.env" && echo "$FV_API")" --name g >/dev/null 2>&1
 	hang=$("$fv" spawn hang)
 	"$fv" cli-start g hang ask "$hang" "no runner"
+	# Its name is not used again until cli-wait has its end, so that wait
+	# gets this run's end, not a later one's.
+	check guard-cli-start-name-busy not "$fv" cli-start g hang device ls --json
 	"$fv" cli-wait hang 2 2>/dev/null
 	check guard-cli-wait-limit-124 eq "$?" 124
 	check guard-cli-wait-limit-stopped eq "$(ps -eo args | awk -v f="$FV_DIR/bin/" -v a="$hang" '$1 == f "factory" && $2 == "ask" && $3 == a' | wc -l | tr -d ' ')" 0
+	check guard-cli-start-name-free "$fv" cli-start g hang device ls --json
+	check guard-cli-start-name-free-0 "$fv" cli-wait hang 20
+	# A JOB is a name, never a path: nothing outside the run is touched.
+	d=$(mktemp -d)
+	echo keep >"$d/victim.out"
+	up=$(awk -F/ '{ for (i = 2; i <= NF; i++) printf "../" }' <<<"$FV_DIR/tmp") # from tmp/ to /
+	check guard-cli-job-path-refused not "$fv" cli-start g "$up${d#/}/victim" device ls
+	check guard-cli-job-path-kept eq "$(cat "$d/victim.out")" keep
+	rm -rf "$d"
+	# fv cli's own limit: an adapter-test whose adapter never answers is
+	# stopped with everything it started (the adapter's group too), 124.
+	FV_CLI_MAX=2 "$fv" cli g adapter-test -- sleep 3071 >/dev/null 2>&1
+	check guard-cli-limit-124 eq "$?" 124
+	sleep 0.3
+	check guard-cli-limit-nothing-left eq "$(ps -eo args | awk '$1 ~ /(^|\/)sleep$/ && $2 == "3071"' | wc -l | tr -d ' ')" 0
+	FV_NO_SETSID=1 FV_CLI_MAX=2 "$fv" cli g adapter-test -- sleep 3072 >/dev/null 2>&1 # the python3 session, as on macOS
+	check guard-cli-limit-124-python eq "$?" 124
+	sleep 0.3
+	check guard-cli-limit-nothing-left-python eq "$(ps -eo args | awk '$1 ~ /(^|\/)sleep$/ && $2 == "3072"' | wc -l | tr -d ' ')" 0
 	d=$(mktemp -d)
 	mkdir "$d/data" && echo keep >"$d/data/mine"
 	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
@@ -944,16 +968,15 @@ if on stage2; then
 	s2ask second second
 	check stage2-ask-second-0 eq "$?" 0
 	out=$(cat "$FV_DIR/tmp/second.out")
-	check stage2-conversation-goes-on eq "$(has "$out" first && has "$out" second && echo yes)" yes
+	# the session of the agent's turns so far: pad's, then these two
+	check stage2-conversation-goes-on eq "$out" "Seen in this session: pad asks | first | second"
 	se1=$(session_of "$fv" "$(turn_of first)")
 	se2=$(session_of "$fv" "$(turn_of second)")
 	check stage2-conversation-one-session eq "$([ -n "$se1" ] && [ "$se1" = "$se2" ] && echo yes)" yes
 	s2ask third third --new
 	check stage2-new-0 eq "$?" 0
 	out=$(cat "$FV_DIR/tmp/third.out")
-	check stage2-new-sees-third has "$out" third
-	check stage2-new-forgets-first lacks "$out" first
-	check stage2-new-forgets-second lacks "$out" second
+	check stage2-new-sees-only-third eq "$out" "Seen in this session: third"
 	check stage2-new-session two_sessions "$se2" "$(session_of "$fv" "$(turn_of third)")"
 	# The server killed and started again mid-turn: ask waits and answers;
 	# ask and log have a line a record, as the server has them, at the
