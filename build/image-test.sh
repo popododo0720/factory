@@ -6,15 +6,17 @@
 # pod made of them, as compute.BuildPod makes it (build/podspec), against
 # that server:
 #
-#   - each image runs as 65532, has no shell, and holds only its own
-#     executables (the runner and cp; the adapter)
+#   - each image runs as 65532, has no shell, and its programs (every ELF
+#     file, whatever its mode or links) are only its own Go mains (the
+#     runner and build/cp; the adapter)
 #   - `factory adapter-test` passes against the adapter inside its image
 #   - the init container's command, run in the runner image on an empty
 #     directory, leaves exactly the runner there, executable
 #   - the harness container's command, environment, mounts and working
 #     directory, run in the harness image with that directory, connect to
-#     the server and run a turn to completed (a blob in it): the stream is
-#     followed until the server closes it, no clock
+#     the server and run a turn to completed, whose blob the server holds
+#     with the adapter's bytes: the stream is followed until the server
+#     closes it, no clock
 #
 #   - runs as 65532, and has no shell (`sh` cannot start in it)
 #   - `serve` with the chart's flags opens the api and the runner port;
@@ -23,7 +25,7 @@
 #     prints a code and a link on --public-url, and that code pairs a device
 #     whose token reads GET /api/v1/devices
 #
-# Needs docker, curl and jq. The pairing code and the token never go on a
+# Needs docker, curl, jq and go. The pairing code and the token never go on a
 # command line or into the output.
 set -euo pipefail
 
@@ -120,20 +122,33 @@ fi
 
 # --- stage 3: the runner and harness images, as an agent pod --------------
 
-# executables IMAGE: the programs in the image, the regular files with an
-# execute bit that are ELF binaries. (The distroless base has three files
-# with the bit and no program among them: a motd script with no shell to
-# run it, and two text files.)
-executables() {
-	local c d f
+# programs IMAGE: every ELF file in the image's file system, whatever its
+# mode (a bit for the group alone runs it too) and under each of its names
+# (a hard link is listed by its own name), with the Go main it was built
+# from, or "not-go". A multi-call binary (busybox) is not-go, whatever it is
+# named. The archive is read as tar members, not as text.
+programs() {
+	local c d
 	c=$(docker create "$1") || fail "docker create $1"
 	d=$(mktemp -d "$tmp/x.XXXX")
-	mapfile -t files < <(docker export "$c" | tar -tvf - | awk '$1 ~ /^-..x/ {print $NF}')
-	[ ${#files[@]} = 0 ] || docker export "$c" | tar -xf - -C "$d" "${files[@]}"
+	docker export "$c" >"$d/fs.tar" || fail "docker export $1"
 	docker rm "$c" >/dev/null
-	for f in "${files[@]}"; do
-		if [ "$(head -c 4 "$d/$f" | od -An -c | tr -d ' ')" = 177ELF ]; then echo "/$f"; fi
+	python3 -I - "$d/fs.tar" "$d" <<-'PY' | while IFS=$'\t' read -r path file; do
+		import sys, tarfile
+		with tarfile.open(sys.argv[1]) as t:
+		    for n, m in enumerate(t.getmembers()):
+		        if not (m.isreg() or m.islnk()):
+		            continue
+		        data = t.extractfile(m).read()
+		        if data[:4] != b"\x7fELF":
+		            continue
+		        out = f"{sys.argv[2]}/elf{n}"
+		        open(out, "wb").write(data)
+		        print(f"/{m.name.removeprefix('./')}\t{out}")
+	PY
+		echo "$path $(go version -m "$file" 2>/dev/null | awk '$1 == "path" {print $2}' | grep . || echo not-go)"
 	done | sort
+	[ "${PIPESTATUS[0]}" = 0 ] || fail "reading $1's file system"
 	rm -rf "$d"
 }
 for img in "$runner_image" "$harness_image"; do
@@ -143,19 +158,24 @@ for img in "$runner_image" "$harness_image"; do
 		fail "$img: a shell runs in the image"
 	fi
 done
-got=$(executables "$runner_image" | tr '\n' ' ')
-[ "$got" = "/factory-runner /usr/bin/cp " ] || fail "$runner_image: executables are '$got', want the runner and cp only"
-ok "runner image: user 65532, no shell, executables: $got"
-got=$(executables "$harness_image" | tr '\n' ' ')
-[ "$got" = "/usr/local/bin/fakeadapter " ] || fail "$harness_image: executables are '$got', want the adapter only"
-ok "harness image: user 65532, no shell, executables: $got"
+mod=github.com/popododo0720/factory
+got=$(programs "$runner_image" | tr '\n' ';')
+[ "$got" = "/factory-runner $mod/cmd/factory-runner;/usr/bin/cp $mod/build/cp;" ] ||
+	fail "$runner_image: programs are '$got', want the runner and build/cp only"
+ok "runner image: user 65532, no shell, programs: $got"
+got=$(programs "$harness_image" | tr '\n' ';')
+[ "$got" = "/usr/local/bin/fakeadapter $mod/proto/adapter/fakeadapter;" ] ||
+	fail "$harness_image: programs are '$got', want the adapter only"
+ok "harness image: user 65532, no shell, programs: $got"
 
 # The adapter command is the harness image's entrypoint; the config names
 # the same command (compute.Harness.Adapter).
+# Arrays pass through NUL-separated, an argument each, as exec gets them.
 adapter=$(docker image inspect -f '{{json .Config.Entrypoint}}' "$harness_image")
+mapfile -t -d '' adaptercmd < <(jq -j '.[] | ., "\u0000"' <<<"$adapter")
 cp "$cli" "$tmp/factory" && chmod 755 "$tmp/factory"
 docker run --rm --network none -v "$tmp/factory:/opt/factory:ro" --entrypoint /opt/factory "$harness_image" \
-	adapter-test -- $(jq -r '.[]' <<<"$adapter") >"$tmp/conformance" 2>&1 ||
+	adapter-test -- "${adaptercmd[@]}" >"$tmp/conformance" 2>&1 ||
 	{ cat "$tmp/conformance" >&2; fail "factory adapter-test failed against the adapter in $harness_image"; }
 ok "$(tail -1 "$tmp/conformance")"
 
@@ -177,14 +197,20 @@ run=$(sed -n 's/^FACTORY_POD_RUN=//p' "$tmp/podrun")
 	-adapter "$adapter" -runner-url ws://factoryd:8081 -agent "$ag" -pod-run "$run") >"$tmp/pod.json" ||
 	fail "build/podspec failed"
 spec() { jq -r ".spec$1" "$tmp/pod.json"; }
+# argv PATH: a command or args array as the kubelet passes it to exec, an
+# argument each, NUL-separated: $$ is a literal $ (no $(VAR) is expanded:
+# the pod's commands name none).
+argv() { jq -j "$1"'[] | gsub("\\$\\$"; "$"), "\u0000"' "$tmp/pod.json"; }
 [ "$(spec '.initContainers | length')" = 1 ] && [ "$(spec '.containers | length')" = 1 ] ||
 	fail "the pod has $(spec '.initContainers | length') init containers and $(spec '.containers | length') containers, want 1 and 1"
 [ "$(spec '.initContainers[0].image')" = "$runner_image" ] && [ "$(spec '.containers[0].image')" = "$harness_image" ] ||
 	fail "the pod's images are not the runner and harness images"
 
-# Its volumes as directories, a directory per volume and subPath, open to
-# the container user as an emptyDir is (0777). A claim's subPaths are made
-# here, as the kubelet makes them.
+# Its volumes as directories, a directory per volume and subPath, 0777: an
+# emptyDir is, and so is a claim's volume root on local-path and kind (the
+# kubelet makes a subPath with the mode of the volume's root). A root-owned
+# 0755 root, as other storage has, is not what this checks: that needs the
+# pod's fsGroup (Shared stage3-pods rationale 4, S2c).
 mkdir "$tmp/pod"
 mounts() { # CONTAINER-PATH: docker -v options for that container's mounts
 	# Fields apart by US (0x1f): a tab is white space to read, and an empty
@@ -200,7 +226,7 @@ mapfile -t initv < <(mounts '.spec.initContainers[0]')
 mapfile -t agentv < <(mounts '.spec.containers[0]')
 
 # The init container, in the runner image, on the empty runner directory.
-mapfile -t initcmd < <(spec '.initContainers[0].command[]')
+mapfile -t -d '' initcmd < <(argv '.spec.initContainers[0].command')
 [ -z "$(ls -A "$tmp/pod/runner")" ] || fail "the runner directory is not empty before the init container"
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges "${initv[@]}" \
 	--entrypoint "${initcmd[0]}" "$runner_image" "${initcmd[@]:1}" ||
@@ -217,7 +243,7 @@ ok "init container (${initcmd[*]}) in the runner image put the runner, executabl
 	jq -r '.spec.containers[0].env[] | select(.value != null) | "\(.name)=\(.value | gsub("\\$\\$"; "$"))"' "$tmp/pod.json"
 	grep '^FACTORY_TOKEN=' "$tmp/podrun"
 } >"$tmp/env"
-mapfile -t cmd < <(spec '.containers[0].command[]')
+mapfile -t -d '' cmd < <(argv '.spec.containers[0].command')
 docker run -d --name "$agent" --network "$net" --cap-drop ALL --security-opt no-new-privileges \
 	"${agentv[@]}" --env-file "$tmp/env" -w "$(spec '.containers[0].workingDir')" \
 	--entrypoint "${cmd[0]}" "$harness_image" "${cmd[@]:1}" >/dev/null ||
@@ -225,8 +251,9 @@ docker run -d --name "$agent" --network "$net" --cap-drop ALL --security-opt no-
 
 # A turn: the server queues it until the runner is in, the stream closes
 # once the turn is done (curl's limit is a failure bound, not a wait).
+input='through the images'
 status=$(curl -s -o "$tmp/turn" -w '%{http_code}' -H @"$tmp/auth" -H 'Content-Type: application/json' \
-	--data-binary '{"input":"through the images"}' "http://$api/api/v1/agents/$ag/turns")
+	--data-binary "$(jq -nc --arg i "$input" '{input: $i}')" "http://$api/api/v1/agents/$ag/turns")
 [ "$status" = 201 ] || fail "POST /api/v1/agents/$ag/turns: $status, want 201"
 turn=$(jq -r .id "$tmp/turn")
 curl -sN --max-time 120 -H @"$tmp/auth" "http://$api/api/v1/turns/$turn/stream" >"$tmp/stream" ||
@@ -236,8 +263,13 @@ state=$(jq -c '.state | {type, outcome}' "$tmp/turn")
 [ "$state" = '{"type":"done","outcome":"completed"}' ] ||
 	{ docker logs "$agent" >&2 2>&1; fail "the turn ended $(jq -c .state "$tmp/turn"), want completed"; }
 # The adapter's file in the blob directory reached the server: a tool_end
-# result's saved.blob is its sha256 (fv turns-blob).
+# result's saved.blob is its sha256 (fv turns-blob), and the server's blob
+# directory holds that file with the bytes the fake adapter wrote (the
+# turn's input).
 blob=$(sed -n 's/^data: //p' "$tmp/stream" | jq -rn '[inputs | .. | objects | .saved?.blob? // empty | strings] | first // ""')
-[[ $blob =~ ^[0-9a-f]{64}$ ]] || fail "the turn's records carry no blob the server kept"
+[[ $blob =~ ^[0-9a-f]{64}$ ]] || fail "the turn's records name no blob"
+docker cp "$name:/data/blobs/${blob:0:2}/$blob" - 2>/dev/null | tar -xOf - >"$tmp/blob" ||
+	fail "the server holds no blob $blob"
+printf '%s' "$input" | cmp -s - "$tmp/blob" || fail "the server's blob $blob is not the adapter's bytes"
 ok "a turn through the pod (runner from the runner image, adapter from the harness image) completed: $state, blob $blob"
 echo "image-test: PASS $image $runner_image $harness_image"
