@@ -185,9 +185,11 @@ exit 0
 EOF
 	# helm: helm template as the chart's shape renders it; FAKE_BAD adds a
 	# hostPort; FAKE_OTHER_NS puts a factory-api to the API in another
-	# namespace first and points the release's own at the runner.
+	# namespace first and points the release's own at the runner. It fails
+	# if an image is set over the values file (review #88 r1).
 	cat >"$s0/bin/helm" <<'EOF'
 #!/usr/bin/env bash
+case " $* " in *" -f "*" server.image="*|*" server.image="*" -f "*) echo "Error: an image set over the values" >&2; exit 1 ;; esac
 case " $* " in
 *" server.ingress.enabled=true "*)
 	case " $* " in *" server.ingress.tlsSecretName=factory-tls "*) ;; *) echo "Error: server.ingress.enabled needs server.ingress.tlsSecretName" >&2; exit 1 ;; esac
@@ -220,6 +222,8 @@ metadata: {name: api-on-the-lan, namespace: factory}
 spec: {type: NodePort, selector: {app: f}, ports: [{name: api, port: 8080, targetPort: api, nodePort: 30999}]}
 EOF
 	sed 's/targetPort: api/targetPort: runner/' "$s0/lan.yaml" >"$s0/lan-runner.yaml"
+	mkdir "$s0/json"
+	echo '{"kind": "List", "items": [{"kind": "Service", "metadata": {"name": "lan", "namespace": "factory"}, "spec": {"type": "NodePort", "selector": {"app": "f"}, "ports": [{"name": "api", "port": 8080, "targetPort": "runner"}]}}]}' >"$s0/json/lan.json"
 	# st0 ENV... -- ARGS: stage0 with the fake tools first on PATH (ENV is
 	# env's: options, then assignments); the output (both streams) and
 	# "exit N" last.
@@ -297,6 +301,10 @@ EOF
 	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan-runner.yaml" "$s0/chart")
 	check stage0-render-expose-runner has "$out" 'leads to port 8081'
 	check stage0-render-expose-runner-exit has "$out" 'exit 1$'
+	# review #88 r1: a .json file and a List are read as kubectl apply does.
+	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/json" "$s0/chart")
+	check stage0-render-json-list has "$out" 'leads to port 8081'
+	check stage0-render-json-list-exit has "$out" 'exit 1$'
 	# review #84 r3: a Service of the same name in another namespace is not
 	# the Ingress's backend.
 	out=$(st0 FAKE_OTHER_NS=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")

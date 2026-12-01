@@ -30,8 +30,9 @@ import (
 const apiPort = 8080
 
 // objects reads a stream of YAML documents, as helm template writes and a
-// manifest file holds, and drops the empty ones (a document of comments
-// only).
+// manifest file holds (JSON is YAML too), and drops the empty ones (a
+// document of comments only). A list (kind List, ServiceList, …) is its
+// items, the way kubectl apply takes it (review #88 r1).
 func objects(b []byte) ([]map[string]any, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	var out []map[string]any
@@ -44,10 +45,34 @@ func objects(b []byte) ([]map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if o != nil {
-			out = append(out, o)
+		items, err := flatten(o)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, items...)
 	}
+}
+
+func flatten(o map[string]any) ([]map[string]any, error) {
+	if o == nil {
+		return nil, nil
+	}
+	if !strings.HasSuffix(str(o, "kind"), "List") {
+		return []map[string]any{o}, nil
+	}
+	var out []map[string]any
+	for i, it := range list(o, "items") {
+		m, ok := it.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s: item %d is no object", str(o, "kind"), i)
+		}
+		f, err := flatten(m)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f...)
+	}
+	return out, nil
 }
 
 func at(v any, keys ...string) any {
@@ -92,6 +117,14 @@ func place(objs []map[string]any, ns string) []map[string]any {
 		}
 	}
 	return objs
+}
+
+// clusterScoped are the kinds that live in no namespace.
+var clusterScoped = map[string]bool{
+	"Namespace": true, "Node": true, "PersistentVolume": true, "StorageClass": true,
+	"RuntimeClass": true, "PriorityClass": true, "IngressClass": true, "CSIDriver": true,
+	"ClusterRole": true, "ClusterRoleBinding": true, "CustomResourceDefinition": true,
+	"APIService": true, "ValidatingWebhookConfiguration": true, "MutatingWebhookConfiguration": true,
 }
 
 // opensKeys are the fields that open a port past the cluster's own network.
@@ -312,17 +345,20 @@ func ingressesLead(objs, render []map[string]any) []string {
 // the chart. A Service of type NodePort or LoadBalancer has one port and it
 // leads to the server's API port in the render (with the environment's
 // values); it may name its nodePort. An Ingress among them leads to the
-// API port (ingressesLead). Nothing else opens a port past the cluster. A
-// Service or an Ingress names its namespace: kubectl apply -f puts one that
+// API port (ingressesLead). Nothing else opens a port past the cluster.
+// What is installed together is looked at together: a Service and the pods
+// it selects may be in the render or among the manifests (review #88 r1).
+// A namespaced object names its namespace: kubectl apply -f puts one that
 // does not in the kubeconfig context's namespace, which this cannot see.
 func exposeOpens(expose, render []map[string]any) []string {
 	var out []string
 	for _, o := range expose {
-		if k := str(o, "kind"); (k == "Service" || k == "Ingress") && namespace(o) == "" {
+		if !clusterScoped[str(o, "kind")] && namespace(o) == "" {
 			out = append(out, name(o)+": no namespace (kubectl apply would put it in the context's)")
 		}
 	}
-	out = append(out, ingressesLead(expose, render)...)
+	all := append(slices.Clone(render), expose...)
+	out = append(out, ingressesLead(expose, all)...)
 	for _, o := range expose {
 		found := opens(o, "")
 		typ := str(o, "spec", "type")
@@ -343,7 +379,7 @@ func exposeOpens(expose, render []map[string]any) []string {
 			continue
 		}
 		port, _ := ports[0].(map[string]any)
-		if got, err := leadsTo(o, port, render); err != nil || got != apiPort {
+		if got, err := leadsTo(o, port, all); err != nil || got != apiPort {
 			out = append(out, fmt.Sprintf("%s: leads to port %d (%v), want %d", name(o), got, err, apiPort))
 		}
 	}
@@ -530,6 +566,10 @@ func TestExposeOpens(t *testing.T) {
 		{strings.Replace(fmt.Sprintf(lan, lanPort), ", namespace: factory}", "}", 1), "Service /api-on-the-lan: no namespace"},
 		// review #84 r3: the pods it selects are in another namespace.
 		{strings.Replace(fmt.Sprintf(lan, lanPort), "namespace: factory}", "namespace: other}", 1), "selects [] in the render"},
+		// review #88 r1: a pod beside the chart with the server's labels,
+		// its port api on 8081, is selected too.
+		{fmt.Sprintf(lan, lanPort) + "---\nkind: Pod\nmetadata: {name: p, namespace: factory, labels: {app.kubernetes.io/name: factory, app.kubernetes.io/component: server}}\nspec: {containers: [{name: c, ports: [{name: api, containerPort: 8081}]}]}\n", "Pod factory/p"},
+		{"kind: ConfigMap\nmetadata: {name: c}\n", "ConfigMap /c: no namespace"},
 		{"kind: Deployment\nmetadata: {name: d}\nspec: {template: {spec: {hostNetwork: true}}}\n", "Deployment /d: .spec.template.spec.hostNetwork"},
 	} {
 		got := strings.Join(exposeOpens(mustObjects(t, c.expose), r), "; ")
@@ -539,24 +579,64 @@ func TestExposeOpens(t *testing.T) {
 	}
 }
 
-// helm runs helm template on the chart in namespace ns with --set
-// server.image=x and args.
+// A list is its items, and a .json file is read like a .yaml one, the way
+// kubectl apply -f takes them (review #88 r1).
+func TestListsAndJSON(t *testing.T) {
+	r := rendered(t, render)
+	runnerLan := fmt.Sprintf(lan, "    - {name: api, port: 8080, targetPort: runner, nodePort: 30999}\n")
+	var items []any
+	for _, o := range mustObjects(t, runnerLan) {
+		items = append(items, o)
+	}
+	for kind, doc := range map[string]map[string]any{
+		"List":        {"apiVersion": "v1", "kind": "List", "items": items},
+		"ServiceList": {"apiVersion": "v1", "kind": "ServiceList", "items": items},
+		"nested":      {"apiVersion": "v1", "kind": "List", "items": []any{map[string]any{"kind": "List", "items": items}}},
+	} {
+		b, err := yaml.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(exposeOpens(mustObjects(t, string(b)), r), "; "); !strings.Contains(got, "port 8081") {
+			t.Errorf("%s: %q, want the item's port 8081", kind, got)
+		}
+	}
+	if _, err := objects([]byte("kind: List\nitems: [3]\n")); err == nil {
+		t.Error("a list item that is no object was read")
+	}
+	dir := t.TempDir()
+	j := `{"apiVersion": "v1", "kind": "Service", "metadata": {"name": "lan", "namespace": "factory"},
+	 "spec": {"type": "NodePort", "selector": {"app.kubernetes.io/name": "factory", "app.kubernetes.io/component": "server"},
+	          "ports": [{"name": "api", "port": 8080, "targetPort": "runner"}]}}`
+	if err := os.WriteFile(filepath.Join(dir, "lan.json"), []byte(j), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eo, err := readObjects([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(exposeOpens(eo, r), "; "); !strings.Contains(got, "port 8081") {
+		t.Errorf("a .json manifest: %q, want its port 8081", got)
+	}
+}
+
+// helm runs helm template on the chart in namespace ns with args.
 func helm(t *testing.T, bin, chart, ns string, args ...string) (stdout []byte, stderr string, err error) {
 	t.Helper()
 	var o, e bytes.Buffer
-	cmd := exec.Command(bin, append([]string{"template", "f", chart, "--namespace", ns, "--set", "server.image=x"}, args...)...)
+	cmd := exec.Command(bin, append([]string{"template", "f", chart, "--namespace", ns}, args...)...)
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err = cmd.Run()
 	return o.Bytes(), e.String(), err
 }
 
-// readObjects reads every .yaml and .yml file under each path (a file or a
-// directory).
+// readObjects reads every file under each path (a file or a directory)
+// that kubectl apply -f reads: .yaml, .yml and .json.
 func readObjects(paths []string) ([]map[string]any, error) {
 	var out []map[string]any
 	for _, root := range paths {
 		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || (!strings.HasSuffix(p, ".yaml") && !strings.HasSuffix(p, ".yml")) {
+			if err != nil || d.IsDir() || !slices.Contains([]string{".yaml", ".yml", ".json"}, filepath.Ext(p)) {
 				return err
 			}
 			b, err := os.ReadFile(p)
@@ -611,7 +691,10 @@ func TestChart(t *testing.T) {
 	}
 	t.Logf("chart %s, namespace %s", chart, ns)
 
-	renders := [][]string{nil}
+	// The chart's defaults need an image; the environment's values are
+	// rendered as they are installed, nothing set over them (review #88 r1).
+	image := []string{"--set", "server.image=x"}
+	renders := [][]string{image}
 	if v := os.Getenv("FACTORY_VALUES"); v != "" {
 		renders = append(renders, []string{"-f", v})
 	}
@@ -636,7 +719,7 @@ func TestChart(t *testing.T) {
 	}
 
 	// 3: an Ingress without TLS does not render; a blank name is none.
-	ing := []string{"--set", "server.ingress.enabled=true", "--set", "server.ingress.host=factory.example.com"}
+	ing := slices.Concat(image, []string{"--set", "server.ingress.enabled=true", "--set", "server.ingress.host=factory.example.com"})
 	for _, extra := range [][]string{nil, {"--set", "server.ingress.tlsSecretName= "}} {
 		_, stderr, err := helm(t, bin, chart, ns, append(ing, extra...)...)
 		if err == nil || !strings.Contains(stderr, "tlsSecretName") {
@@ -669,6 +752,10 @@ func TestChart(t *testing.T) {
 		}
 		if got := exposeOpens(eo, withValues); len(got) != 0 {
 			t.Errorf("4(가) the environment's manifests: %v", got)
+		}
+		// The chart's own Ingress, with the manifests' pods beside it.
+		if got := ingressesLead(withValues, append(slices.Clone(withValues), eo...)); len(got) != 0 {
+			t.Errorf("4(가) the render with the environment's manifests: %v", got)
 		}
 	}
 }
