@@ -25,7 +25,8 @@
 #     prints a code and a link on --public-url, and that code pairs a device
 #     whose token reads GET /api/v1/devices
 #
-# Needs docker, curl, jq and go. The pairing code and the token never go on a
+# Needs docker, curl and jq; with the stage 3 images also go and python3.
+# The pairing code and the token never go on a
 # command line or into the output.
 set -euo pipefail
 
@@ -43,8 +44,8 @@ agent=$name-agent
 net=$name-net
 tmp=$(mktemp -d)
 # The pod's directories hold files the container user (65532) made, which
-# this user cannot remove: a container of the same pinned busybox as the
-# runner image's cp removes them, as root.
+# this user cannot remove: a container of a pinned busybox removes them, as
+# root.
 busybox=busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
 cleanup() {
 	docker rm -f "$name" "$agent" >/dev/null 2>&1 || true
