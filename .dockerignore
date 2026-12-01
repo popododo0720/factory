@@ -1,0 +1,8 @@
+# The image is built from these only (build/factoryd.Dockerfile). Everything
+# else, .git and harness/pi/node_modules included, stays out of the context.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!proto

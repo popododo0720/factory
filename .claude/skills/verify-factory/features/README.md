@@ -24,6 +24,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `internal/runner/*` (spool, link, 어댑터 프로세스, blob 올리기) | E6, E11, E12, E13, E14 | `server-restart`, `runner-restart`, `runner-other-spool`, `adapter-bad-line`, `turns-blob` |
 | `internal/store/*` | e2e 전부 (저장 없이 되는 시나리오 없음) | 바뀐 테이블을 쓰는 feature |
 | `cmd/factoryd` serve (`fd:N`, 종료, `--config`, `--blob-dir`) | E6 (재시작·SIGTERM) + 전부 (띄우기) | `server-restart`, `server-sigterm` |
+| 서버 이미지 (`build/factoryd.Dockerfile`, `.dockerignore`, `.github/workflows/image.yml`) | 없음: 이미지를 띄우는 것은 `build/image-test.sh IMAGE` (docker 필요; CI `image` 워크플로가 두 번 빌드해 digest 를 비교한 뒤 돈다). 안의 바이너리는 위 `serve`·`pair` 줄과 같다 | 없음 (`fv` 는 checkout 에서 빌드한 바이너리를 띄운다) |
 | `cmd/factoryd` pod-run | E8, E12, E14 + 전부, 옛 run 의 `pod_stopped/replaced` 는 `TestPodRun` | `runner-replace` |
 | `cmd/factory-runner` (환경, exit 코드) | E12, E14 | `runner-restart`, `runner-other-spool` |
 | `proto/adapter` 규격·적합성 검사, `fakeadapter`, 러너의 줄 거르기 | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |

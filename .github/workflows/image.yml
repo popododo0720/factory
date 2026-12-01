@@ -1,0 +1,79 @@
+name: image
+# The factoryd server image (build/factoryd.Dockerfile).
+#   pull_request: build it twice from nothing (same digest), run it
+#     (build/image-test.sh), push it to a registry inside the job. No GHCR.
+#   push to main: the same, then push ghcr.io/popododo0720/factoryd:<commit>
+#     and check GHCR has the digest the build job made.
+# The only credential is the job's GITHUB_TOKEN, with packages: write in the
+# push job alone. A fork's pull request never reaches the push job.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/popododo0720/factoryd
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: builder
+        run: docker buildx create --name repro --driver docker-container --driver-opt network=host --use
+      - name: build twice from nothing (the two digests must match)
+        id: build
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          for n in 1 2; do
+            docker buildx build --no-cache --provenance=false --sbom=false \
+              -f build/factoryd.Dockerfile \
+              --output "type=oci,dest=$RUNNER_TEMP/image-$n.tar,rewrite-timestamp=true" .
+            tar -xOf "$RUNNER_TEMP/image-$n.tar" index.json | jq -r '.manifests[0].digest' >"$RUNNER_TEMP/digest-$n"
+          done
+          d1=$(cat "$RUNNER_TEMP/digest-1"); d2=$(cat "$RUNNER_TEMP/digest-2")
+          echo "build 1: $d1"; echo "build 2: $d2"
+          [ "$d1" = "$d2" ] || { echo "two builds of the same source differ"; exit 1; }
+          echo "digest=$d1" >>"$GITHUB_OUTPUT"
+      - name: the pushed image is the built one (a registry in this job)
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          docker run -d --name registry -p 127.0.0.1:5000:5000 registry:2
+          docker buildx build --provenance=false --sbom=false -f build/factoryd.Dockerfile \
+            --output "type=image,name=localhost:5000/factoryd:test,push=true,oci-mediatypes=true,rewrite-timestamp=true" .
+          got=$(docker buildx imagetools inspect localhost:5000/factoryd:test --format '{{json .Manifest}}' | jq -r .digest)
+          echo "pushed: $got"
+          [ "$got" = "${{ steps.build.outputs.digest }}" ] || { echo "the pushed image is not the built one"; exit 1; }
+      - name: run it (build/image-test.sh)
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          docker buildx build --provenance=false --sbom=false -f build/factoryd.Dockerfile \
+            --output "type=docker,name=factoryd:test,rewrite-timestamp=true" .
+          docker image ls factoryd:test --format 'size {{.Size}}'
+          build/image-test.sh factoryd:test
+
+  push:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'popododo0720/factory'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: builder
+        run: docker buildx create --name repro --driver docker-container --use
+      - name: log in to ghcr.io with this job's token
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: push ghcr.io/popododo0720/factoryd:<commit>
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          docker buildx build --no-cache --provenance=false --sbom=false -f build/factoryd.Dockerfile \
+            --output "type=image,name=$IMAGE:$GITHUB_SHA,push=true,oci-mediatypes=true,rewrite-timestamp=true" .
+          got=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "pushed $IMAGE:$GITHUB_SHA $got"
+          [ "$got" = "${{ needs.build.outputs.digest }}" ] || { echo "GHCR has a different image than the build job made"; exit 1; }
