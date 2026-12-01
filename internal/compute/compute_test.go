@@ -172,13 +172,14 @@ func TestBuildPodRunsTheAdapter(t *testing.T) {
 	// The directories the adapter is handed are there when it starts: each
 	// is a mount, and nobody in the pod makes them (review #97 r1: the blob
 	// directory was a path inside the runner's emptyDir, and the first blob
-	// turn failed). The blob directory is an emptyDir of its own.
+	// turn failed). The adapter writes in each. The blob directory is an
+	// emptyDir of its own, not the runner's (review #97 r2).
 	for _, k := range []string{"FACTORY_WORKSPACE", "FACTORY_SESSION_DIR", "FACTORY_BLOB_DIR"} {
-		if _, ok := mounts[env[k]]; !ok {
-			t.Errorf("%s %q is not a mount of the container", k, env[k])
+		if m, ok := mounts[env[k]]; !ok || m.ReadOnly {
+			t.Errorf("%s %q is not a writable mount of the container", k, env[k])
 		}
 	}
-	if i := slices.IndexFunc(p.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == mounts[blobDir].Name }); i < 0 || p.Spec.Volumes[i].EmptyDir == nil || mounts[blobDir].SubPath != "" {
+	if i := slices.IndexFunc(p.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == mounts[blobDir].Name }); i < 0 || p.Spec.Volumes[i].EmptyDir == nil || mounts[blobDir].SubPath != "" || mounts[blobDir].Name == mounts[runnerDir].Name {
 		t.Errorf("the blob directory is not an emptyDir of its own: %v", mounts[blobDir])
 	}
 	// The same agent gets the same claim on its next run: the same folder
