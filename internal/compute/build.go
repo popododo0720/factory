@@ -45,6 +45,13 @@ const (
 	volBlobs  = "blobs"
 )
 
+// folderGroup is every agent pod's fsGroup: the group the kubelet gives the
+// pod's volumes and the pod's processes, so the pod's user can write its
+// two folders on a storage whose root is root's (Shared stage3-pods
+// rationale 4, "폴더에 쓰기"). A constant, not a setting; 65532 is our
+// images' user and group.
+const folderGroup int64 = 65532
+
 // Name is the name of the pod AND of the token secret of a pod run: "run-"
 // and the first 32 hex digits of SHA-256(run). A run id is base64url, so it
 // is neither a name nor a label value. The name is the identity: a listing
@@ -95,7 +102,19 @@ func hash32(s string) string {
 //   - FACTORY_TOKEN comes from the secret Name(run): the token is in no pod
 //     spec. Every other value from outside (the agent's name, the adapter
 //     command, the runner URL) is escaped (literal): Kubernetes expands
-//     $(…) in them.
+//     $(…) in them;
+//   - pod securityContext: fsGroup folderGroup and fsGroupChangePolicy
+//     OnRootMismatch, meant for a storage whose root is root's, where the
+//     pod's user, whoever the image says it is, could not write the two
+//     folders otherwise: the kubelet makes a missing subPath directory with
+//     the mode of the volume's root and no chown, so the root decides. On a
+//     volume whose ownership the kubelet changes, OnRootMismatch skips the
+//     recursive change only when the root already has the group, group rwx
+//     and setgid; a CSI driver that takes the change over decides it
+//     itself, and hostPath gets none. Which applies is the volume type's
+//     business, never decided here. No runAsUser: which user an image runs
+//     as is the harness image contract's, decided with the pi image
+//     (stages 4, 6-1).
 //
 // No resources yet: how much a pod gets is stage 6-1's measurement. Until
 // then Limits.MaxRunningPods bounds the node.
@@ -115,6 +134,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 	runtimeClass := cfg.RuntimeClass
+	group, onRootMismatch := folderGroup, corev1.FSGroupChangeOnRootMismatch
 	name := Name(run)
 	env := []corev1.EnvVar{
 		{Name: "FACTORY_RUNNER_URL", Value: literal(cfg.RunnerURL)},
@@ -170,7 +190,11 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 				{Name: volAgent, VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ClaimName(a.ID)}}},
 				{Name: volBlobs, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 			},
-			SecurityContext: &corev1.PodSecurityContext{SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
+			SecurityContext: &corev1.PodSecurityContext{
+				FSGroup:             &group,
+				FSGroupChangePolicy: &onRootMismatch,
+				SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			},
 		},
 	}, nil
 }
