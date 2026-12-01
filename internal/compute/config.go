@@ -39,7 +39,7 @@ type Config struct {
 
 // Workspace is the claim each agent gets once and keeps across pod runs.
 type Workspace struct {
-	Size         string // a Kubernetes quantity, e.g. "20Gi"
+	Size         string // a Kubernetes quantity, e.g. "20Gi": 0 < size <= 4Ei (maxSize), at most maxSizeLen characters, exponent within ±maxSizeExponent
 	StorageClass string // "" = the cluster default. All the server knows of storage: another kind (Ceph, a NAS) is this value and nothing in the code
 }
 

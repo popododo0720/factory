@@ -678,6 +678,32 @@ func ceilNano(r *big.Rat) *big.Rat {
 	return new(big.Rat).SetFrac(q, big.NewInt(1e9))
 }
 
+// TestTheChartSaysTheSizeLimits: the chart's description of
+// agents.workspace.size (values.yaml) names the limits size holds, so a user
+// reads them before helm or factoryd refuses (review #111 r1: 5Ei, taken
+// before, was refused with no word of it there).
+func TestTheChartSaysTheSizeLimits(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "charts", "factory", "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line string
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "size:") && strings.Contains(l, "Kubernetes quantity") {
+			line = l
+		}
+	}
+	for _, want := range []string{
+		"0 < size <= " + maxSize.String(),
+		"at most " + strconv.Itoa(maxSizeLen) + " characters",
+		"exponent within -" + strconv.Itoa(maxSizeExponent) + ".." + strconv.Itoa(maxSizeExponent),
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("values.yaml agents.workspace.size %q: does not say %q", line, want)
+		}
+	}
+}
+
 // TestWorkspaceSizesEndSoon: size answers at once on what the parser reads
 // for long or never ends on. Without the checks before it, 1e2147483648 does
 // not end, 1e-2147483647 neither, and a number of a million digits takes
