@@ -32,6 +32,7 @@ var (
 	sleepChild = flag.Bool("sleep-child", false, "internal: be a long-running child process")
 	exitAfter  = flag.String("exit-after", "", "exit 0 right after this turn ends, with stdin still open (tests only)")
 	stepWait   = flag.Duration("step-wait", 50*time.Millisecond, "how long each of the turn's two pauses lasts, like a slow model (legal; end-to-end tests stop things mid-turn with it)")
+	hold       = flag.String("hold", "", "the pause after step 1 lasts until this file exists (tests only: a test sees the turn half done without a clock)")
 )
 
 func main() {
@@ -167,16 +168,32 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		}
 	}
 	// wait pauses like a model would and reports whether the turn was aborted.
-	wait := func() bool {
-		if *breakMode == "abort-only-before-step" {
+	// A held pause lasts until the -hold file exists, the others -step-wait.
+	stop := make(chan struct{}) // the turn has returned: nothing of it looks for the file
+	defer close(stop)
+	wait := func(held bool) bool {
+		ignoreAbort := *breakMode == "abort-only-before-step"
+		var over <-chan struct{}
+		switch {
+		case held:
+			over = released(*hold, stop)
+		case ignoreAbort:
 			time.Sleep(50 * time.Millisecond)
+			return false
+		default:
+			paused := make(chan struct{})
+			time.AfterFunc(*stepWait, func() { close(paused) })
+			over = paused
+		}
+		if ignoreAbort {
+			<-over
 			return false
 		}
 		select {
 		case <-cancel:
 			end(adapter.Event{Outcome: adapter.OutcomeAborted})
 			return true
-		case <-time.After(*stepWait):
+		case <-over:
 			return false
 		}
 	}
@@ -233,7 +250,7 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 		a.emit(adapter.Event{Type: adapter.EvStepStart, TurnID: id, Step: 1})
 	}
 	a.emit(adapter.Event{Type: adapter.EvDelta, TurnID: id, Step: 1, Channel: adapter.ChannelReasoning, Text: "Echo the input first."})
-	if wait() {
+	if wait(false) {
 		return
 	}
 	blob := "echo-" + id + ".txt"
@@ -279,7 +296,7 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	} else {
 		a.emit(stepEnd)
 	}
-	if wait() {
+	if wait(*hold != "") {
 		return
 	}
 
@@ -289,6 +306,25 @@ func (a *fake) turn(c adapter.Command, cancel chan struct{}) {
 	a.emit(adapter.Event{Type: adapter.EvStepEnd, TurnID: id, Step: 2, Model: model, Text: answer,
 		Usage: &adapter.Usage{Input: 20, Output: 8}})
 	end(adapter.Event{Outcome: adapter.OutcomeCompleted, FinalText: answer})
+}
+
+// released is closed once file exists; it stops looking when stop closes.
+func released(file string, stop <-chan struct{}) <-chan struct{} {
+	over := make(chan struct{})
+	go func() {
+		for {
+			if _, err := os.Stat(file); err == nil {
+				close(over)
+				return
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}()
+	return over
 }
 
 // remember adds input to the session's history and returns the history.
