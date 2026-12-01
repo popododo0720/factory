@@ -50,6 +50,10 @@ type PodAuth func(ctx context.Context, bearer string) (Pod, error)
 type Records interface {
 	AppendAdapterEvents(ctx context.Context, agent domain.AgentID, run domain.PodRunID, events []domain.Event) (ackedSeq int64, err error)
 	EndPodRun(ctx context.Context, run domain.PodRunID, now time.Time, payload json.RawMessage) error
+	// RunConnected: the run's runner is connected. Called once the hello is
+	// written and before the connection is listed, so a run that Connected
+	// lists is a run the store knows was connected.
+	RunConnected(ctx context.Context, run domain.PodRunID, now time.Time) error
 }
 
 // ReasonBadMessage is the pod_stopped reason when the gateway ends a pod run
@@ -340,6 +344,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !g.write(ctx, c, runnerwire.ToRunner{Type: runnerwire.TypeAck, AckSeq: stored, PodRun: string(pod.Run)}) {
 		return // failed, or already replaced; never listed
+	}
+	if err := g.st.RunConnected(ctx, pod.Run, g.now()); err != nil {
+		c.Close(websocket.StatusInternalError, "not recorded as connected; dial again")
+		return // never listed: the runner dials again, or finds its token dead
 	}
 	g.listed(pod.Run, me)
 	// Pings only now: their pongs are read by the loop below, and before the
