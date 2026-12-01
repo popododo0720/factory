@@ -214,17 +214,33 @@ func servicePort(render []map[string]any, svc string, ref any) (map[string]any, 
 	return nil, nil, fmt.Errorf("no Service %s in the render", svc)
 }
 
-// ingressBackends: checks 3 and 4(가). The render has one Ingress, and every
-// backend of it is the Service factory-api on a port that leads to the
-// server's API port: by the Service's port and on to the pod, not by names.
+// ingressBackends: checks 3 and 4(가). The render has one Ingress, and
+// ingressesLead holds for it.
 func ingressBackends(render []map[string]any) []string {
-	var out []string
 	n := 0
 	for _, o := range render {
+		if str(o, "kind") == "Ingress" {
+			n++
+		}
+	}
+	out := ingressesLead(render, render)
+	if n != 1 {
+		out = append(out, fmt.Sprintf("%d Ingress objects, want 1", n))
+	}
+	return out
+}
+
+// ingressesLead: every Ingress among objs has a backend, and every backend
+// is the Service factory-api of the render on a port that leads to the
+// server's API port: by the Service's port and on to the pod, not by names.
+// Any Ingress: the chart's, one the environment's values make the chart
+// render, one the environment applies beside it (review #84 r2).
+func ingressesLead(objs, render []map[string]any) []string {
+	var out []string
+	for _, o := range objs {
 		if str(o, "kind") != "Ingress" {
 			continue
 		}
-		n++
 		var backends []any
 		if b := at(o, "spec", "defaultBackend"); b != nil {
 			backends = append(backends, b)
@@ -260,19 +276,16 @@ func ingressBackends(render []map[string]any) []string {
 			}
 		}
 	}
-	if n != 1 {
-		out = append(out, fmt.Sprintf("%d Ingress objects, want 1", n))
-	}
 	return out
 }
 
 // exposeOpens: check 4(가), the manifests the environment applies beside
 // the chart. A Service of type NodePort or LoadBalancer has one port and it
 // leads to the server's API port in the render (with the environment's
-// values); it may name its nodePort. Nothing else opens a port past the
-// cluster.
+// values); it may name its nodePort. An Ingress among them leads to the
+// API port (ingressesLead). Nothing else opens a port past the cluster.
 func exposeOpens(expose, render []map[string]any) []string {
-	var out []string
+	out := ingressesLead(expose, render)
 	for _, o := range expose {
 		found := opens(o, "")
 		typ := str(o, "spec", "type")
@@ -421,6 +434,24 @@ func TestIngressBackends(t *testing.T) {
 	}
 }
 
+// An Ingress the environment's values make the chart render, or one it
+// applies beside the chart, is followed like the chart's (review #84 r2).
+func TestIngressesLead(t *testing.T) {
+	runnerRender := strings.Replace(render, "port: 8080, targetPort: api", "port: 8080, targetPort: runner", 1)
+	if got := ingressesLead(mustObjects(t, render), mustObjects(t, render)); len(got) != 0 {
+		t.Errorf("no Ingress: %v", got)
+	}
+	if got := strings.Join(ingressesLead(mustObjects(t, runnerRender+"---\n"+ingress), mustObjects(t, runnerRender)), "; "); !strings.Contains(got, "leads to port 8081") {
+		t.Errorf("the values' render: %q", got)
+	}
+	if got := strings.Join(exposeOpens(mustObjects(t, ingress), mustObjects(t, runnerRender)), "; "); !strings.Contains(got, "leads to port 8081") {
+		t.Errorf("an Ingress beside the chart: %q", got)
+	}
+	if got := exposeOpens(mustObjects(t, ingress), mustObjects(t, render)); len(got) != 0 {
+		t.Errorf("an Ingress beside the chart to the API: %v", got)
+	}
+}
+
 func TestExposeOpens(t *testing.T) {
 	r := mustObjects(t, render)
 	for _, good := range []string{
@@ -533,6 +564,9 @@ func TestChart(t *testing.T) {
 		}
 		if got := renderOpens(r); len(got) != 0 {
 			t.Errorf("4(가) the render %v opens a port past the cluster: %v", args, got)
+		}
+		if got := ingressesLead(r, r); len(got) != 0 {
+			t.Errorf("4(가) the render %v: %v", args, got)
 		}
 		withValues = r
 	}

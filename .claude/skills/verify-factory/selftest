@@ -165,8 +165,21 @@ echo "${KUBECONFIG:-}|$*" >>"$FAKE_LOG"
 case " $* " in *" get nodes "*) echo "$FAKE_NODES"; exit "${FAKE_RC:-0}" ;; esac
 [ -n "${FAKE_FULL:-}" ] || exit 1
 case " $* " in
+*" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit "${FAKE_PAIR_RC:-0}" ;;
 *" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
 *" get pod "*podIP*) echo 198.51.100.7 ;;
+*" get pod "*metadata.uid*) echo uid-1 ;;
+*" delete pod factory-server-0 "*) exit "${FAKE_DELETE_RC:-0}" ;;
+esac
+exit 0
+EOF
+	# factory: answers like the CLI, with FAKE_CONNECT_RC for connect and
+	# FAKE_AGENT_RC for agent create and ls (the answer printed either way).
+	cat >"$s0/bin/factory" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+"connect "*) cat >/dev/null; echo '{"id":"dv_1"}'; exit "${FAKE_CONNECT_RC:-0}" ;;
+"agent create"|"agent ls") echo '{"id":"ag_1","name":"x"}'; exit "${FAKE_AGENT_RC:-0}" ;;
 esac
 exit 0
 EOF
@@ -195,7 +208,7 @@ R
 EOF
 	# go: prints TestChart's PASS line and fails.
 	printf '#!/bin/sh\necho "--- PASS: TestChart (0.00s)"\nexit 1\n' >"$s0/gobin/go"
-	chmod +x "$s0/bin/kubectl" "$s0/bin/helm" "$s0/gobin/go"
+	chmod +x "$s0/bin/kubectl" "$s0/bin/helm" "$s0/gobin/go" "$s0/bin/factory"
 	echo "server: {image: x}" >"$s0/values.yaml"
 	cat >"$s0/lan.yaml" <<'EOF'
 kind: Service
@@ -255,6 +268,16 @@ EOF
 	gone=$(cut -d'|' -f2- "$s0/log" | awk '$1 == "delete" && $2 == "namespace" { print "-", $3 } $1 == "-n" && $3 == "delete" { print $2, $5 }' | sort)
 	check "stage0-deletes-what-it-made ($run)" eq "$(wc -l <<<"$made") $gone" "5 $made"
 	check stage0-names-carry-the-run bash -c '[ -n "$1" ] && [ "$(grep -c "$1" <<<"$2")" = 2 ]' _ "$run" "$(cut -d'|' -f2- "$s0/log" | grep -E ' delete (namespace|pod kata-probe-)')"
+	# Check 2 reads what a step printed only once the step succeeded
+	# (review #84 r2): each failure stops the chain with its FAIL.
+	c2=(KUBECONFIG="$s0/kubeconfig" STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://127.0.0.1:9 FAKE_NODES=192.0.2.10 FAKE_FULL=1 STAGE0_FACTORY="$s0/bin/factory")
+	for c in "FAKE_PAIR_RC=1 FAIL 2-connect" "FAKE_CONNECT_RC=1 FAIL 2-connect" "FAKE_AGENT_RC=1 FAIL 2-agent-create" "FAKE_DELETE_RC=1 FAIL 2-data-on-volume"; do
+		set -- $c
+		out=$(st0 "${c2[@]}" "$1" -- cluster 2)
+		check "stage0-check2-failed-step ($1)" has "$out" "$2 $3: "
+		check "stage0-check2-failed-step-exit ($1)" has "$out" 'exit 1$'
+		check "stage0-check2-no-ok-after ($1)" eq "$(grep -c "^ok   $3\|^ok   2-data-on-volume" <<<"$out")" 0
+	done
 	out=$(st0 -- cluster 3)
 	check stage0-cluster-usage has "$out" 'exit 2$'
 	out=$(st0 -- render "$s0/none")

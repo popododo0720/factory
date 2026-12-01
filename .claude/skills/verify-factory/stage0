@@ -21,6 +21,7 @@
 #   STAGE0_NAMESPACE  the release's namespace (default factory)
 #   STAGE0_PV, STAGE0_PV_SIZE      the server's volume and its size
 #   STAGE0_TALOS_VOLUME            its Talos volume (with TALOSCONFIG)
+#   STAGE0_FACTORY    a factory CLI binary (default: built from this checkout)
 # Without the optional ones their checks print 못함.
 #
 # A line per check: "ok   NAME", "FAIL NAME: …", "못함 NAME: …" (could not
@@ -198,50 +199,72 @@ check1() {
 	expect 1-contrast-ingress "$(probe "$probe_ns" kata-probe ping "$ip2")" REACHED
 }
 
+# ids JSONLINES: the sorted agent ids of `factory agent ls --json` (an agent
+# a line); fails on anything else.
+ids() { jq -sce 'map(.id | strings) | sort' <<<"$1"; }
+
 check2() {
 	echo "== 2. 서버 (클러스터)"
-	local st code dev name uid ready
+	local st code dev aid before after uid ready
 	expect 2-server-ready "$(obs k -n "$ns" get statefulset factory-server -o jsonpath='{.status.readyReplicas}')" 1
 	expect 2-contrast-api-401 "$(curl -q -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$api/api/v1/agents")" 401 "토큰 없는 호출"
-	command -v go >/dev/null || { cannot 2-connect "go 없음 (factory CLI 를 이 checkout 에서 빌드)"; return; }
-	(cd "$root" && go build -o "$work/factory" ./cmd/factory) || { bad 2-connect "factory CLI 빌드 실패"; return; }
+	# Every step below must succeed, and what it printed is read only then:
+	# a failed command never counts by what it printed (review #84 r2).
+	if [ -n "${STAGE0_FACTORY:-}" ]; then
+		cp "$STAGE0_FACTORY" "$work/factory" || { bad 2-connect "STAGE0_FACTORY 를 못 읽음"; return; }
+	else
+		command -v go >/dev/null || { cannot 2-connect "go 없음 (factory CLI 를 이 checkout 에서 빌드, 또는 STAGE0_FACTORY)"; return; }
+		(cd "$root" && go build -o "$work/factory" ./cmd/factory) || { bad 2-connect "factory CLI 빌드 실패"; return; }
+	fi
 	cli() { env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$work/cli.json" "$work/factory" "$@"; }
 	# The code goes from the pod to the CLI's stdin: never on a command line
 	# or in the output.
-	code=$(k -n "$ns" exec factory-server-0 -- factoryd pair --db /data/factory.db 2>/dev/null | sed -n 's/^code: *//p')
+	code=$(k -n "$ns" exec factory-server-0 -- factoryd pair --db /data/factory.db 2>/dev/null) || { bad 2-connect "factoryd pair 실패"; return; }
+	code=$(sed -n 's/^code: *//p' <<<"$code")
 	[ -n "$code" ] || { bad 2-connect "factoryd pair 가 코드를 안 냄"; return; }
-	dev=$(printf '%s\n' "$code" | cli connect "$api" --allow-http --name "stage0-$run" --json 2>/dev/null | jq -r '.id // empty' 2>/dev/null)
+	st=$(printf '%s\n' "$code" | cli connect "$api" --allow-http --name "stage0-$run" --json 2>/dev/null) || { code=; bad 2-connect "connect 실패"; return; }
 	code=
-	[ -n "$dev" ] || { bad 2-connect "connect 실패"; return; }
+	dev=$(jq -er '.id | select(type == "string" and startswith("dv_"))' <<<"$st") || { bad 2-connect "connect 의 답에 기기 id 없음"; return; }
 	ok 2-connect
-	name=stage0-$run
-	cli agent create "$name" --harness pi --model stage0 >/dev/null 2>&1
-	st=$(obs cli agent ls)
-	if grep -q -- "$name" <<<"$st"; then ok 2-agent-create; else bad 2-agent-create "agent ls 에 $name 없음"; fi
+	st=$(cli agent create "stage0-$run" --harness pi --model stage0 --json 2>/dev/null) &&
+		aid=$(jq -er '.id | select(type == "string" and startswith("ag_"))' <<<"$st") &&
+		st=$(cli agent ls --json 2>/dev/null) && before=$(ids "$st") &&
+		jq -e --arg id "$aid" 'index($id) != null' <<<"$before" >/dev/null ||
+		{ bad 2-agent-create "agent create 나 agent ls 실패, 또는 목록에 만든 에이전트 없음"; revoke "$dev"; return; }
+	ok 2-agent-create
 	uid=$(obs k -n "$ns" get pod factory-server-0 -o jsonpath='{.metadata.uid}')
-	real "$uid" || { bad 2-data-on-volume "서버 파드를 못 읽음: $uid"; return; }
-	k -n "$ns" delete pod factory-server-0 --wait=true --timeout=120s >/dev/null 2>&1
+	real "$uid" || { bad 2-data-on-volume "서버 파드를 못 읽음: $uid"; revoke "$dev"; return; }
+	k -n "$ns" delete pod factory-server-0 --wait=true --timeout=120s >/dev/null 2>&1 || { bad 2-data-on-volume "서버 파드를 못 지움"; revoke "$dev"; return; }
 	ready=
 	for _ in $(seq 90); do
-		st=$(k -n "$ns" get pod factory-server-0 -o jsonpath='{.metadata.uid} {.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
-		[ "${st% *}" != "$uid" ] && [ "${st#* }" = True ] && { ready=1; break; }
+		st=$(k -n "$ns" get pod factory-server-0 -o jsonpath='{.metadata.uid} {.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) &&
+			[ -n "${st% *}" ] && [ "${st% *}" != "$uid" ] && [ "${st#* }" = True ] && { ready=1; break; }
 		sleep 2
 	done
-	[ -n "$ready" ] || { bad 2-data-on-volume "지운 뒤 새 파드가 180초 안에 Ready 가 안 됨"; return; }
-	st=$(obs cli agent ls)
-	if grep -q -- "$name" <<<"$st"; then ok 2-data-on-volume; else bad 2-data-on-volume "다시 연결 없이 agent ls 에 $name 없음: $st"; fi
+	[ -n "$ready" ] || { bad 2-data-on-volume "지운 뒤 새 파드가 180초 안에 Ready 가 안 됨"; revoke "$dev"; return; }
+	# The same agents, read without connecting again.
+	if st=$(cli agent ls --json 2>/dev/null) && after=$(ids "$st") && [ "$after" = "$before" ]; then
+		ok 2-data-on-volume
+	else
+		bad 2-data-on-volume "다시 연결 없이 agent ls 가 실패했거나 목록이 다름 (전 $before, 뒤 ${after:-없음})"
+	fi
 	if [ -n "${STAGE0_PV:-}" ]; then
 		expect 2-pv-bound "$(obs k get pv "$STAGE0_PV" -o jsonpath='{.status.phase} {.spec.capacity.storage}')" "Bound ${STAGE0_PV_SIZE:-}" "STAGE0_PV_SIZE 가 없으면 크기는 빈칸이어야 맞음: 주라"
 	else
 		cannot 2-pv-bound "STAGE0_PV 없음"
 	fi
 	if [ -n "${STAGE0_TALOS_VOLUME:-}" ] && [ -n "${TALOSCONFIG:-}" ] && command -v talosctl >/dev/null; then
-		st=$(talosctl -n "$node" get volumestatus "$STAGE0_TALOS_VOLUME" -o json 2>&1 | jq -r '.spec.phase' 2>/dev/null)
+		st=$(talosctl -n "$node" get volumestatus "$STAGE0_TALOS_VOLUME" -o json 2>/dev/null) && st=$(jq -er '.spec.phase' <<<"$st") || st="ERROR: talosctl get volumestatus 실패"
 		expect 2-volume-ready "$st" ready "talosctl get volumestatus $STAGE0_TALOS_VOLUME"
 	else
 		cannot 2-volume-ready "STAGE0_TALOS_VOLUME, TALOSCONFIG, talosctl 중 없는 것이 있음"
 	fi
-	cli device revoke "$dev" >/dev/null 2>&1 || echo "stage0: 기기 $dev (stage0-$run) 를 못 지움: 다른 기기에서 factory device revoke $dev" >&2
+	revoke "$dev"
+}
+
+# revoke DEVICE: the device this run paired, revoked; said if it is not.
+revoke() {
+	cli device revoke "$1" >/dev/null 2>&1 || echo "stage0: 기기 $1 (stage0-$run) 를 못 지움: 다른 기기에서 factory device revoke $1" >&2
 }
 
 # tcp HOST PORT...: the ports that take a connection within 2 s, ascending.
