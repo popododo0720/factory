@@ -94,27 +94,25 @@ func find(recs []wire.Record, typ string, nth int) wire.Record {
 
 // E1: an answer streams. The records come in order, turn_end and the done
 // turn_state are one commit, the stream closes after done, and the records
-// arrive as they happen, not all at the end: the adapter holds the turn
-// after step 1 until the stream has brought that step_end.
+// arrive as they happen, not all at the end.
 func TestE1AskStreams(t *testing.T) {
 	w := start(t)
 	a := w.pair("laptop")
 	ag := a.spawn("lead")
-	hold := filepath.Join(t.TempDir(), "release")
-	w.runner(ag, "-hold", hold)
+	w.runner(ag, "-step-wait", "1s")
 	t1 := a.send(ag, "code word is plum", "k1")
 	if t1.State.Type != wire.TurnQueued {
 		t.Errorf("sent: %+v", t1.State)
 	}
 	s := a.stream(t1.ID)
 	var recs []wire.Record
-	for len(recs) == 0 || recs[len(recs)-1].Type != "step_end" {
-		recs = append(recs, s.next()) // "no record": not streamed
+	arrived := map[string]time.Time{}
+	for r := range s.recs {
+		recs = append(recs, r)
+		if _, ok := arrived[r.Type]; !ok {
+			arrived[r.Type] = time.Now()
+		}
 	}
-	if err := os.WriteFile(hold, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	recs = append(recs, s.all()...)
 	recs = settled(t, recs)
 	if got := types(recs); got != oneTurn {
 		t.Fatalf("records %s", got)
@@ -134,6 +132,9 @@ func TestE1AskStreams(t *testing.T) {
 	}{&end.Outcome, &end.FinalText})
 	if got.State.Outcome != "completed" || finalText(got) != end.FinalText || end.FinalText == "" {
 		t.Errorf("turn %+v, turn_end %+v", got.State, end)
+	}
+	if d := arrived["turn_end"].Sub(arrived["step_end"]); d < 700*time.Millisecond {
+		t.Errorf("the first step_end came %v before turn_end: not streamed", d)
 	}
 }
 
