@@ -13,11 +13,15 @@
 //     proto/adapter and internal/jsonin (a stdlib-only leaf) only: it goes
 //     into every agent's pod, and a server package would bring the store
 //     and SQLite with it;
-//   - internal/control imports neither internal/gateway nor internal/api: it
-//     reaches them through the interfaces cmd/factoryd hands it;
+//   - internal/control imports none of internal/gateway, internal/api and
+//     internal/compute: it reaches them through the interfaces cmd/factoryd
+//     hands it;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
-//   - no code branches on a harness name (`if harness == "pi"`).
+//   - no code branches on a harness name (`if harness == "pi"`);
+//   - a pod run is minted only by the control loop and `factoryd pod-run`,
+//     through internal/api, and recorded as connected only by the gateway
+//     (onlyBy; stage 3 module-map rules 5 and 12).
 //
 // What is checked: every package of this module that `go list -deps ./...`
 // reaches, with the files the go tool compiles for it (so "_x.go" files are
@@ -133,6 +137,32 @@ var (
 // package below it, and that nothing imports. The rule is here before the
 // code so it holds from the code's first commit, tests too.
 const fvrunIn = "internal/fvrun"
+
+// onlyBy: methods of the store's pod runs, the directories whose (non-test)
+// code may use them, and why.
+//
+// A run is minted by the control loop (Pods.NewPodRun) and by `factoryd
+// pod-run` (ReplacePodRun), both through internal/api, which alone writes it
+// to the store. Anything else that mints one makes a second writer of pod
+// runs, and the order between it and the loop is everything (Shared
+// 2026-12-01-stage3-pods rationale 3 C, module-map rule 5).
+//
+// A run is recorded as connected by the gateway alone, before it lists the
+// connection: the record clears the agent's failed starts, and anything
+// else that writes it would clear them on what it saw, a list of
+// connections that may be old (rationale 12-4, module-map rule 12; review
+// #102 r1-r3).
+var onlyBy = map[string]struct {
+	may []string
+	why string
+}{
+	"NewPodRun":     {[]string{"internal/control", "internal/api"}, mintWhy},
+	"ReplacePodRun": {[]string{"cmd/factoryd", "internal/api"}, mintWhy},
+	"StartPodRun":   {[]string{"internal/api"}, mintWhy},
+	"RunConnected":  {[]string{"internal/gateway"}, "stage 3 module-map rule 12: the gateway records a run as connected, before it lists the connection. Leave it to the gateway"},
+}
+
+const mintWhy = "stage 3 module-map rule 5: the control loop mints the agents' pod runs. Leave it to the loop, or to `factoryd pod-run` by hand"
 
 // noGoIn holds plugins written against the spec, not against Go packages.
 const noGoIn = "harness"
@@ -603,6 +633,11 @@ func checkPackages(root string, pkgs []listedPackage, only map[string]bool, size
 				out = append(out, v)
 			}
 		}
+		used, err := checkOnlyBy(p, dir)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: cannot parse, so the rules of who mints and who records pod runs were not checked: %v. Make the package build.", dir, err))
+		}
+		out = append(out, used...)
 		msgs, err := harnessBranches(p, lookup, sizes)
 		if err != nil {
 			out = append(out, fmt.Sprintf("%s: cannot type-check, so the harness-name rule was not checked: %v. Make the package build.", dir, err))
@@ -818,6 +853,33 @@ func everyBuildRule(dir, path string, standard bool) string {
 		}
 	}
 	return ""
+}
+
+// checkOnlyBy: no use (a call or a method value) named as an onlyBy key in
+// the package's files outside its directories. By name, not by type: a
+// method of that name on another type is a second writer all the same.
+func checkOnlyBy(p listedPackage, dir string) ([]string, error) {
+	var out []string
+	fset := token.NewFileSet()
+	for _, name := range append(append([]string(nil), p.GoFiles...), p.CgoFiles...) {
+		f, err := parser.ParseFile(fset, filepath.Join(p.Dir, name), nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			// Any use, not only a call: a method value handed on mints as
+			// well (review #102 r1).
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if r, ok := onlyBy[sel.Sel.Name]; ok && !slices.ContainsFunc(r.may, func(m string) bool { return under(dir, m) }) {
+				out = append(out, fmt.Sprintf("%s/%s uses %s, but only %s may (%s).", dir, name, sel.Sel.Name, strings.Join(r.may, ", "), r.why))
+			}
+			return true
+		})
+	}
+	return out, nil
 }
 
 // checkBinary: a command (package main) links neither the YAML parser nor

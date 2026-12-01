@@ -295,7 +295,32 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"cmd/factory/x/x.go":  "package x\n\nimport _ \"" + module + "/internal/domain\"\n",
 			"cmd/factory/main.go": "package main\n\nimport _ \"" + module + "/cmd/factory/x\"\n\nfunc main() {}\n"},
 			"the CLI imports only proto/api, proto/adapter, internal/jsonin"},
+		{"the runner mints a pod run", map[string]string{
+			runner: "package runner\n\ntype S interface{ NewPodRun(string) }\n\nfunc F(s S) { s.NewPodRun(\"a\") }\n", "cmd/factoryd/main.go": useRunner},
+			"uses NewPodRun, but only internal/control, internal/api may"},
+		{"the gateway writes a pod run to the store", map[string]string{
+			"internal/gateway/g.go": "package gateway\n\ntype S interface{ StartPodRun() }\n\nfunc F(s S) { s.StartPodRun() }\n",
+			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n"},
+			"uses StartPodRun, but only internal/api may"},
+		{"the gateway hands on a method value that mints", map[string]string{
+			"internal/gateway/g.go": "package gateway\n\ntype S interface{ ReplacePodRun() }\n\nfunc F(s S) func() { return s.ReplacePodRun }\n",
+			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n"},
+			"uses ReplacePodRun, but only"},
+		{"the loop records a connection", map[string]string{
+			"internal/control/c.go": "package control\n\ntype S interface{ RunConnected() }\n\nfunc F(s S) { s.RunConnected() }\n",
+			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/control\"\n\nfunc main() {}\n"},
+			"internal/control/c.go uses RunConnected, but only internal/gateway may (stage 3 module-map rule 12"},
+		{"the api hands on a method value that records a connection", map[string]string{
+			"internal/api/a.go":    "package api\n\ntype S interface{ RunConnected() }\n\nfunc F(s S) func() { return s.RunConnected }\n",
+			"cmd/factoryd/main.go": "package main\n\nimport _ \"" + module + "/internal/api\"\n\nfunc main() {}\n"},
+			"internal/api/a.go uses RunConnected, but only internal/gateway may"},
 		// allowed
+		{"the gateway records a connection", map[string]string{
+			"internal/gateway/g.go": "package gateway\n\ntype R interface{ RunConnected() error }\n\nfunc F(r R) error { return r.RunConnected() }\n",
+			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n"}, ""},
+		{"the loop mints a pod run, factoryd replaces one", map[string]string{
+			"internal/control/c.go": "package control\n\ntype P interface{ NewPodRun() }\n\nfunc F(p P) { p.NewPodRun() }\n",
+			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/control\"\n\ntype S interface{ ReplacePodRun() }\n\nfunc G(s S) { s.ReplacePodRun() }\n\nfunc main() {}\n"}, ""},
 		{"the CLI imports the public packages and jsonin", map[string]string{
 			"proto/api/a.go":       "package api\n",
 			"internal/jsonin/j.go": "package jsonin\n",
