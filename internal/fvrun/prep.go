@@ -2,13 +2,13 @@
 
 // Command fvrun runs one command in the foreground for the verify skill's fv:
 //
-//	fvrun [-run DIR] [-max SECONDS] -- CMD ARGS...
+//	fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS] -- CMD ARGS...
 //
 // It imports the standard library only, nothing imports it, and only
 // `fv up` builds it (into $FV_DIR/bin). The design is Shared
 // factory-arch/factory/2026-12-01-fv-foreground (rationale.md 13,
-// sketch/fvrun-split.go). This is U1a and U1b (-run, the run's locks);
-// -note and -tail (the transcript line) come with U1c.
+// sketch/fvrun-split.go; the kept stream and the transcript line,
+// sketch/fvrun.go).
 //
 // What a caller gets:
 //
@@ -30,6 +30,15 @@
 //     it waits for every command that runs, and a command that comes after
 //     it does not run (125). Waiting for the lock ends at the limit or a
 //     signal like any wait before CMD starts.
+//  6. With -note TEXT (and -run DIR), once CMD has run: one line
+//     "- STAMP TEXT -> exit CODE[: LAST LINE]" appended to
+//     DIR/evidence/transcript.md, the line fv writes for its commands,
+//     while the run's lock is held. With -tail stderr or -tail stdout, that
+//     stream of CMD goes to a file that never has a name (O_TMPFILE in
+//     DIR/tmp: nothing is left there however fvrun ends), is shown on fvrun's own
+//     when everything of CMD has ended, and its last line that is not empty
+//     (its last 400 bytes) is the LAST LINE. fvrun reads no environment
+//     variable: whether a command is noted at all is fv's (FV_NOTE).
 //
 // The shape: prep (all that can wait or fail) -> verdict (the one decision)
 // -> syscall.ForkExec (the one fork) -> wait -> end -> exitCode (the one
@@ -47,7 +56,8 @@ import (
 )
 
 // exitUsage: the arguments. -max not a number over 0 and up to 86400 (inf,
-// NaN, 1e10 are refused, not run), or no command.
+// NaN, 1e10 are refused, not run), no command, an empty -run or -note,
+// -note without -run, -tail without -note or other than stderr or stdout.
 const exitUsage = 2
 
 // spare and lazy: how many descriptors are needed after the fork at one time
@@ -64,10 +74,12 @@ const (
 type options struct {
 	deadline time.Time // -max, counted from fvrun's start
 	runDir   string    // -run: the run's directory, "" for none
+	note     string    // -note: the transcript line's text, "" for no line
+	tail     string    // -tail: "stderr" or "stdout", the stream kept and shown at the end; "" for none
 	argv     []string  // CMD ARGS...
 }
 
-const usage = "usage: fvrun [-run DIR] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS..."
+const usage = "usage: fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS..."
 
 func parse(args []string, began time.Time) (options, error) {
 	fs := flagSet()
@@ -80,6 +92,21 @@ func parse(args []string, began time.Time) (options, error) {
 		runDir = dir
 		return nil
 	})
+	var note, tail string
+	fs.Func("note", "", func(text string) error {
+		if text == "" {
+			return errors.New("no TEXT")
+		}
+		note = text
+		return nil
+	})
+	fs.Func("tail", "", func(stream string) error {
+		if stream != "stderr" && stream != "stdout" {
+			return errors.New("stderr or stdout")
+		}
+		tail = stream
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -88,8 +115,12 @@ func parse(args []string, began time.Time) (options, error) {
 		return options{}, errors.New("no command")
 	case !(*secs > 0 && *secs <= 86400): // NaN fails both
 		return options{}, fmt.Errorf("-max %v: not over 0 and up to 86400 seconds", *secs)
+	case note != "" && runDir == "":
+		return options{}, errors.New("-note needs -run: the line goes into the run's transcript")
+	case tail != "" && note == "":
+		return options{}, errors.New("-tail needs -note: the kept stream's last line is the note's")
 	}
-	return options{deadline: began.Add(time.Duration(*secs * float64(time.Second))), runDir: runDir, argv: fs.Args()}, nil
+	return options{deadline: began.Add(time.Duration(*secs * float64(time.Second))), runDir: runDir, note: note, tail: tail, argv: fs.Args()}, nil
 }
 
 // plan is everything the fork needs, made by prep. After the verdict
@@ -97,9 +128,10 @@ func parse(args []string, began time.Time) (options, error) {
 type plan struct {
 	path  string
 	argv  []string
-	attr  *syscall.ProcAttr // Env, Files (0, 1, 2; with -run the run's lock as 3), Sys: Setsid, Pdeathsig KILL, PidFD &pidfd
+	attr  *syscall.ProcAttr // Env, Files (0, 1, 2, the kept stream's file in place of 1 or 2; with -run the run's lock as 3), Sys: Setsid, Pdeathsig KILL, PidFD &pidfd
 	pidfd int               // CMD's handle, set by the fork
 	limit <-chan struct{}   // closed at the deadline
+	kept  *os.File          // -tail: the stream kept, shown by record
 }
 
 // prep does everything that can wait or fail, in this order, and returns at
@@ -118,8 +150,8 @@ type plan struct {
 //     every signal goes through one, there is no way by number to fall back
 //     to.
 //  3. With -run: the run's locks and bin/ (holdRun). It asks why before
-//     each try: a signal or the limit ends the wait. (U1c: the kept
-//     stream's file.)
+//     each try: a signal or the limit ends the wait. With -tail, the kept
+//     stream's file (keep), CMD's 1 or 2.
 //  4. CMD's path (exec.LookPath: a lookup only, os/exec makes no process
 //     here), the environment, the descriptors: plan.attr, whole. CMD leads
 //     a session of its own: its own process group (KILL reaches the group in
@@ -156,12 +188,20 @@ func prep(o options, why func() cause) (*plan, error) {
 		}
 		files = append(files, uintptr(lock))
 	}
+	var kept *os.File
+	if o.tail != "" {
+		var err error
+		if kept, err = keep(o.runDir); err != nil {
+			return nil, err
+		}
+		files[map[string]int{"stdout": 1, "stderr": 2}[o.tail]] = kept.Fd()
+	}
 
 	path, err := exec.LookPath(o.argv[0])
 	if err != nil {
 		return nil, err
 	}
-	p := &plan{path: path, argv: o.argv, pidfd: -1, limit: limit}
+	p := &plan{path: path, argv: o.argv, pidfd: -1, limit: limit, kept: kept}
 	p.attr = &syscall.ProcAttr{
 		Env:   os.Environ(),
 		Files: files,

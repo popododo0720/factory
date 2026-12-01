@@ -105,7 +105,7 @@ func funcName(fn *ast.FuncDecl) string {
 // mainPin: sha256 of main.go. A change of main.go is a change of what was
 // reviewed: the PR says so, its reviewer reads main.go's diff against
 // rationale 13-3 and 13-6, and this line changes with it.
-const mainPin = "99c67c7ab3341d2122b523068e91839189c8b6ebe9855203b7426775c5ece5fa"
+const mainPin = "3bc6e54282fc43d72838b0dcf7e8d7a0e035e7432e576b057d81ce5b01bd4a84"
 
 // decideUses: every name from outside decide.go that decide.go uses.
 var decideUses = []string{
@@ -129,22 +129,47 @@ var restUses = []string{
 	"(*flag.FlagSet).Func",
 	"(*flag.FlagSet).NArg",
 	"(*flag.FlagSet).Parse",
+	"(*os.File).Close",
+	"(*os.File).Fd",
+	"(*os.File).ReadAt",
+	"(*os.File).Seek",
+	"(*os.File).WriteString",
+	"(*strings.Replacer).Replace",
 	"(io/fs.FileInfo).IsDir",
 	"(syscall.Errno).Error",
 	"(time.Time).Add",
+	"(time.Time).Format",
+	"(time.Time).UTC",
 	"decide:cause",
 	"decide:none",
 	"errors.New",
 	"fmt.Errorf",
+	"fmt.Fprintf",
+	"fmt.Sprintf",
+	"io.Copy",
+	"io.SeekEnd",
+	"io.SeekStart",
 	"main:adopt",
 	"main:flagSet",
 	"main:probe",
 	"os.Environ",
+	"os.File",
 	"os.Getpid",
+	"os.MkdirAll",
+	"os.NewFile",
+	"os.O_APPEND",
+	"os.O_CREATE",
+	"os.O_WRONLY",
+	"os.OpenFile",
 	"os.Readlink",
 	"os.Stat",
+	"os.Stderr",
+	"os.Stdout",
 	"os/exec.LookPath",
 	"strconv.Itoa",
+	"strings.LastIndexByte",
+	"strings.NewReplacer",
+	"strings.TrimRight",
 	"syscall.Close",
 	"syscall.EMFILE",
 	"syscall.ENFILE",
@@ -154,6 +179,7 @@ var restUses = []string{
 	"syscall.LOCK_SH",
 	"syscall.O_CLOEXEC",
 	"syscall.O_CREAT",
+	"syscall.O_DIRECTORY",
 	"syscall.O_RDONLY",
 	"syscall.O_RDWR",
 	"syscall.Open",
@@ -163,6 +189,7 @@ var restUses = []string{
 	"time.AfterFunc",
 	"time.Duration",
 	"time.Millisecond",
+	"time.Now",
 	"time.Second",
 	"time.Sleep",
 	"time.Time",
@@ -197,6 +224,7 @@ var mainTakes = []string{
 	"rest:path",
 	"rest:pidfd",
 	"rest:prep",
+	"rest:record",
 	"rest:usage",
 }
 
@@ -254,6 +282,20 @@ func zoneRules(src map[string]string) []string {
 	if err != nil {
 		return append(out, "the package does not type-check: "+err.Error())
 	}
+	// attrField: the plan's attr, what main.go forks CMD with (toCMD).
+	var attrField *types.Var
+	if tn, ok := pkg.Scope().Lookup("plan").(*types.TypeName); ok {
+		if st, ok := tn.Type().Underlying().(*types.Struct); ok {
+			for i := range st.NumFields() {
+				if st.Field(i).Name() == "attr" {
+					attrField = st.Field(i)
+				}
+			}
+		}
+	}
+	if attrField == nil {
+		out = append(out, "the package has no plan with a field attr: the rule for the environment (toCMD) has nothing to hold to")
+	}
 	nameOf := func(obj types.Object) string {
 		if obj.Pkg() != pkg {
 			if fn, ok := obj.(*types.Func); ok {
@@ -268,7 +310,13 @@ func zoneRules(src map[string]string) []string {
 		file := at(f.Pos()).Filename
 		zone := zoneOf(file)
 		may := map[string][]string{"decide": decideUses, "rest": restUses}[zone]
+		var stack []ast.Node
 		ast.Inspect(f, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			stack = append(stack, n)
 			id, ok := n.(*ast.Ident)
 			if !ok {
 				return true
@@ -297,6 +345,11 @@ func zoneRules(src map[string]string) []string {
 				// the pinned text's
 			case !slices.Contains(may, name):
 				out = append(out, fmt.Sprintf("%v: %s uses %s, which is not on its list (%sUses): see the list for what may go on it", at(id.Pos()), file, name, zone))
+			case name == "os.Environ" && !toCMD(stack, len(stack)-1, info, attrField):
+				out = append(out, fmt.Sprintf("%v: %s uses os.Environ other than in p.attr = &syscall.ProcAttr{Env: os.Environ(), …}: fvrun reads no environment variable, it hands its environment to CMD (U1c: whether to note is fv's, FV_NOTE)", at(id.Pos()), file))
+			}
+			if v, ok := obj.(*types.Var); ok && own && v.IsField() && v == attrField && zone != "main" && !(len(stack) >= 3 && attrSet(stack, len(stack)-3, info, attrField) && stack[len(stack)-3].(*ast.AssignStmt).Lhs[0] == stack[len(stack)-2]) {
+				out = append(out, fmt.Sprintf("%v: %s uses the plan's attr other than to set it (p.attr = &syscall.ProcAttr{…}): it holds the environment CMD gets, and only main.go reads it", at(id.Pos()), file))
 			}
 			return true
 		})
@@ -305,6 +358,73 @@ func zoneRules(src map[string]string) []string {
 		out = append(out, fmt.Sprintf("main.go takes %q from the other files, want exactly %q (mainTakes): a new name here changes what the pinned text means", got, mainTakes))
 	}
 	return out
+}
+
+// toCMD: stack[i] is os.Environ, called with no arguments as the Env of a
+// syscall.ProcAttr literal that is set as the plan's attr (attrSet): the
+// environment goes to CMD, and fvrun does not look at it (os.Getenv is on
+// no list; os.Environ is on restUses for this one use). Review #122 r1: a
+// ProcAttr of its own, then its Env read, was let through by a check of
+// the literal alone.
+func toCMD(stack []ast.Node, i int, info *types.Info, attrField *types.Var) bool {
+	if i < 5 {
+		return false
+	}
+	sel, ok := stack[i-1].(*ast.SelectorExpr)
+	call, ok2 := stack[i-2].(*ast.CallExpr)
+	kv, ok3 := stack[i-3].(*ast.KeyValueExpr)
+	lit, ok4 := stack[i-4].(*ast.CompositeLit)
+	if !ok || !ok2 || !ok3 || !ok4 || sel.Sel != stack[i] || call.Fun != sel || len(call.Args) != 0 || kv.Value != call {
+		return false
+	}
+	key, ok := kv.Key.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	field, ok := info.Uses[key].(*types.Var)
+	return ok && field.IsField() && field.Pkg() != nil && field.Pkg().Path() == "syscall" && field.Name() == "Env" &&
+		slices.Contains(lit.Elts, ast.Expr(kv)) && attrSet(stack, i-5, info, attrField)
+}
+
+// attrSet: stack[i] is &syscall.ProcAttr{…}, the one right-hand side of an
+// assignment to the plan's attr (p.attr = …): what main.go forks CMD with.
+func attrSet(stack []ast.Node, i int, info *types.Info, attrField *types.Var) bool {
+	if i < 1 {
+		return false
+	}
+	var as *ast.AssignStmt
+	var amp *ast.UnaryExpr
+	switch n := stack[i].(type) {
+	case *ast.UnaryExpr: // from os.Environ: stack[i] is the &
+		amp = n
+		as, _ = stack[i-1].(*ast.AssignStmt)
+	case *ast.AssignStmt: // from attr: stack[i] is the assignment
+		as = n
+		if as != nil && len(as.Rhs) == 1 {
+			amp, _ = as.Rhs[0].(*ast.UnaryExpr)
+		}
+	}
+	if as == nil || amp == nil || amp.Op != token.AND || len(as.Lhs) != 1 || len(as.Rhs) != 1 || as.Rhs[0] != amp || as.Tok != token.ASSIGN {
+		return false
+	}
+	lit, ok := amp.X.(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	typ, ok := lit.Type.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	tn, ok := info.Uses[typ.Sel].(*types.TypeName)
+	if !ok || tn.Pkg() == nil || tn.Pkg().Path() != "syscall" || tn.Name() != "ProcAttr" {
+		return false
+	}
+	lhs, ok := as.Lhs[0].(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	v, ok := info.Uses[lhs.Sel].(*types.Var)
+	return ok && v == attrField
 }
 
 // sources: the non-test files of the package in dir, and what in dir is not
@@ -387,6 +507,15 @@ func TestTheZonesCatch(t *testing.T) {
 		{"prep finds a process and signals it", "prep.go", "\tif err := room(spare); err != nil {\n", "\tif pr, err := os.FindProcess(1); err == nil {\n\t\tpr.Signal(syscall.SIGTERM)\n\t}\n\tif err := room(spare); err != nil {\n", "uses (*os.Process).Signal"},
 		{"prep exits by itself, not through the verdict", "prep.go", "\tpath, err := exec.LookPath(o.argv[0])\n\tif err != nil {\n\t\treturn nil, err\n\t}\n", "\tpath, err := exec.LookPath(o.argv[0])\n\tif err != nil {\n\t\tos.Exit(3)\n\t}\n", "uses os.Exit"},
 		{"prep reads an environment variable of fvrun's own", "prep.go", "\tif err := room(spare); err != nil {\n", "\tif os.Getenv(\"FVRUN_NO_LIMIT\") != \"\" {\n\t\treturn p, nil\n\t}\n\tif err := room(spare); err != nil {\n", "uses os.Getenv"},
+		{"prep reads an environment variable through os.Environ (U1c: FV_NOTE is fv's)", "prep.go", "\tif err := room(spare); err != nil {\n", "\tfor _, kv := range os.Environ() {\n\t\tif kv == \"FV_NOTE=0\" {\n\t\t\to.note = \"\"\n\t\t}\n\t}\n\tif err := room(spare); err != nil {\n", "uses os.Environ other than in p.attr"},
+		{"the environment kept in a variable before it goes to CMD", "prep.go", "\tp := &plan{", "\tenv := os.Environ()\n\t_ = env\n\tp := &plan{", "uses os.Environ other than in p.attr"},
+		{"os.Environ as a value", "note.go", "\tlast := \"\"\n", "\tlast := \"\"\n\tenviron := os.Environ\n\tif len(environ()) > 0 {\n\t\treturn\n\t}\n", "uses os.Environ other than in p.attr"},
+		{"os.Environ as the Env of another struct", "note.go", "\tlast := \"\"\n", "\tlast := \"\"\n\t_ = struct{ Env []string }{Env: os.Environ()}\n", "uses os.Environ other than in p.attr"},
+		// Review #122 r1: a ProcAttr of fvrun's own, its Env read; the plan's attr read back.
+		{"a ProcAttr of its own, its Env read for FV_NOTE", "note.go", "\tlast := \"\"\n", "\tlast := \"\"\n\ta := &syscall.ProcAttr{Env: os.Environ()}\n\tfor _, kv := range a.Env {\n\t\tif kv == \"FV_NOTE=0\" {\n\t\t\treturn\n\t\t}\n\t}\n", "uses os.Environ other than in p.attr"},
+		{"the plan's attr read back for its Env", "note.go", "\tlast := \"\"\n", "\tlast := \"\"\n\tfor _, kv := range p.attr.Env {\n\t\tif kv == \"FV_NOTE=0\" {\n\t\t\treturn\n\t\t}\n\t}\n", "uses the plan's attr other than to set it"},
+		{"the plan's attr printed", "note.go", "\tlast := \"\"\n", "\tlast := fmt.Sprintf(\"%v\", p.attr)[:0]\n", "uses the plan's attr other than to set it"},
+		{"the ProcAttr made first, then set as the plan's attr", "prep.go", "\tp.attr = &syscall.ProcAttr{\n\t\tEnv:   os.Environ(),\n\t\tFiles: files,\n\t\tSys:   &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL, PidFD: &p.pidfd},\n\t}\n", "\tattr := &syscall.ProcAttr{\n\t\tEnv:   os.Environ(),\n\t\tFiles: files,\n\t\tSys:   &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL, PidFD: &p.pidfd},\n\t}\n\tp.attr = attr\n", "uses os.Environ other than in p.attr"},
 		{"prep sends a signal through main.go's send", "prep.go", "\tif err := room(spare); err != nil {\n", "\tsend(0, syscall.SIGKILL, 0)\n\tif err := room(spare); err != nil {\n", "uses main:send"},
 		{"prep ends a process through main.go's one", "prep.go", "\tif err := room(spare); err != nil {\n", "\tone(1, proc{}, syscall.SIGKILL)\n\tif err := room(spare); err != nil {\n", "uses main:one"},
 		{"prep turns the group signal off", "prep.go", "\tif err := room(spare); err != nil {\n", "\tgroupFlag = 0\n\tif err := room(spare); err != nil {\n", "uses main:groupFlag"},
