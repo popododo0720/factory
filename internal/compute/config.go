@@ -1,0 +1,135 @@
+// Package compute is the only package that imports a Kubernetes client
+// (internal/archtest). Of this module it imports internal/domain only: not
+// store, api, control or gateway. cmd/factoryd wires it into the control loop
+// (stage 3, S4).
+//
+// It holds no state of its own. The database says which pod runs are live;
+// the cluster is made to follow. Nothing here decides that a pod should start
+// or stop. This file and build.go, judge.go are the pure part: what the
+// objects look like, and which of them a listing says to delete or to end.
+package compute
+
+import (
+	"errors"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/popododo0720/factory/internal/domain"
+)
+
+// Config is the "cluster" object of factoryd's --config file, with the image
+// and adapter command of each harness. Without a "cluster" object there is
+// no Config: pods are started by hand (`factoryd pod-run`), as in stage 2.
+// No field has a default in the code: the chart fills them in, the
+// environment's values give the ones that differ per cluster.
+type Config struct {
+	Namespace    string // of the agent pods; the chart makes it
+	RuntimeClass string // on every pod the server makes
+	RunnerImage  string // carries /factory-runner and a cp
+	RunnerURL    string // ws:// or wss://: the server's runner port as an agent pod reaches it
+	Workspace    Workspace
+	Harnesses    map[domain.HarnessName]Harness
+}
+
+// Workspace is the claim each agent gets once and keeps across pod runs.
+type Workspace struct {
+	Size         string // a Kubernetes quantity, e.g. "20Gi"
+	StorageClass string // "" = the cluster default. All the server knows of storage: another kind (Ceph, a NAS) is this value and nothing in the code
+}
+
+// Harness is the part of a harness registration that a pod needs.
+type Harness struct {
+	Image   string
+	Adapter []string // the command that speaks the adapter protocol
+}
+
+// Validate says what is wrong with the first bad field, by its config key;
+// never a value from the file. A bad file stops the server at start.
+func (c Config) Validate() error {
+	if errs := validation.IsDNS1123Label(c.Namespace); len(errs) > 0 {
+		return errors.New("cluster.namespace: want a namespace name")
+	}
+	if errs := validation.IsDNS1123Subdomain(c.RuntimeClass); len(errs) > 0 {
+		return errors.New("cluster.runtimeClass: want a RuntimeClass name")
+	}
+	if !image(c.RunnerImage) {
+		return errors.New("cluster.runnerImage: want an image")
+	}
+	if !runnerURL(c.RunnerURL) {
+		return errors.New("cluster.runnerURL: want ws://HOST[:PORT][/PATH] or wss://…")
+	}
+	if _, err := size(c.Workspace.Size); err != nil {
+		return err
+	}
+	if c.Workspace.StorageClass != "" {
+		if errs := validation.IsDNS1123Subdomain(c.Workspace.StorageClass); len(errs) > 0 {
+			return errors.New(`cluster.workspace.storageClass: want a StorageClass name, or "" for the cluster's default`)
+		}
+	}
+	if len(c.Harnesses) == 0 {
+		return errors.New("harnesses: want at least one")
+	}
+	for name, h := range c.Harnesses {
+		if name == "" {
+			return errors.New("harnesses: a harness without a name")
+		}
+		if !image(h.Image) {
+			return errors.New("harnesses: a harness's image: want an image")
+		}
+		if len(h.Adapter) == 0 || h.Adapter[0] == "" || strings.ContainsRune(strings.Join(h.Adapter, ""), 0) {
+			return errors.New("harnesses: a harness's adapter: want a command, a list of strings without NUL, the first not empty")
+		}
+	}
+	return nil
+}
+
+// runnerURL: ws or wss, a host, a port from 1 to 65535 if one is given, no
+// user, query (not even an empty "?") or fragment. An IPv6 host is an
+// address in brackets: unbracketed, "2001:db8::1" splits into a host and a
+// port (review #94 r2).
+func runnerURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	if h := u.Hostname(); strings.Contains(h, ":") {
+		a, err := netip.ParseAddr(h) // a zone too: [fe80::1%25eth0] (review #94 r3)
+		if err != nil || !a.Is6() || !strings.HasPrefix(u.Host, "[") {
+			return false
+		}
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		return err == nil && n >= 1 && n <= 65535
+	}
+	return !strings.HasSuffix(u.Host, ":") // "h:" names no port
+}
+
+// size is the workspace size, a quantity above zero: Validate and BuildClaim
+// read it the same way.
+func size(s string) (resource.Quantity, error) {
+	q, err := resource.ParseQuantity(s)
+	if err != nil || q.Sign() <= 0 {
+		return resource.Quantity{}, errors.New(`cluster.workspace.size: want a size above zero such as "20Gi"`)
+	}
+	return q, nil
+}
+
+// image: not empty, and nothing a reference never holds (space, control
+// characters). The registry is the judge of the rest.
+func image(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r <= ' ' || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}

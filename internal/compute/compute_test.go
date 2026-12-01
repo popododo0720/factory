@@ -1,0 +1,430 @@
+package compute
+
+import (
+	"bytes"
+	"encoding/json"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/popododo0720/factory/internal/domain"
+)
+
+// goodConfig is example data: no value of a real environment.
+func goodConfig() Config {
+	return Config{
+		Namespace:    "agents-under-test",
+		RuntimeClass: "rc-under-test",
+		RunnerImage:  "registry.example/runner:1",
+		RunnerURL:    "ws://factory-runner.factory.svc:8081",
+		Workspace:    Workspace{Size: "10Gi", StorageClass: ""},
+		Harnesses: map[domain.HarnessName]Harness{
+			"h1": {Image: "registry.example/h1:1", Adapter: []string{"node", "/app/adapter.js"}},
+		},
+	}
+}
+
+var agent = domain.Agent{ID: "ag_x1", Name: "lead", Harness: "h1"}
+
+const (
+	run   = domain.PodRunID("pr_AbC-d_9")
+	token = "pt_the-token-value-under-test"
+)
+
+func TestName(t *testing.T) {
+	n := Name(run)
+	if !regexp.MustCompile(`^run-[0-9a-f]{32}$`).MatchString(n) || len(validation.IsDNS1123Label(n)) > 0 {
+		t.Errorf("Name = %q: want run- and 32 hex digits, a DNS label", n)
+	}
+	if Name(run) != n || Name("pr_AbC-d_8") == n || Name("pr_abc-d_9") == n {
+		t.Error("Name must be the same for a run and differ between runs (case too)")
+	}
+	c := ClaimName(agent.ID)
+	if !regexp.MustCompile(`^agent-[0-9a-f]{32}$`).MatchString(c) || len(validation.IsDNS1123Label(c)) > 0 || ClaimName("ag_x2") == c {
+		t.Errorf("ClaimName = %q", c)
+	}
+}
+
+// The isolation row of rationale 7: what every agent pod is, whatever the
+// harness.
+func TestBuildPodIsolation(t *testing.T) {
+	cfg := goodConfig()
+	p, err := BuildPod(agent, run, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.Spec
+	if p.Name != Name(run) || p.Namespace != cfg.Namespace || p.Labels[LabelManagedBy] != ManagedBy {
+		t.Errorf("metadata: %+v", p.ObjectMeta)
+	}
+	if s.RuntimeClassName == nil || *s.RuntimeClassName != cfg.RuntimeClass {
+		t.Errorf("runtimeClassName %v, want the config's", s.RuntimeClassName)
+	}
+	if s.RestartPolicy != corev1.RestartPolicyNever {
+		t.Errorf("restartPolicy %q, want Never", s.RestartPolicy)
+	}
+	if s.AutomountServiceAccountToken == nil || *s.AutomountServiceAccountToken {
+		t.Error("automountServiceAccountToken must be false")
+	}
+	if s.EnableServiceLinks == nil || *s.EnableServiceLinks {
+		t.Error("enableServiceLinks must be false")
+	}
+	if s.HostNetwork || s.HostPID || s.HostIPC || s.ServiceAccountName != "" {
+		t.Error("a host namespace or a service account")
+	}
+	// Which node a volume is on is the volume's business: no node name, node
+	// selector or affinity, so another storage is a StorageClass value and
+	// nothing here (module-map rule 7).
+	if s.NodeName != "" || s.NodeSelector != nil || s.Affinity != nil {
+		t.Errorf("nodeName %q, nodeSelector %v, affinity %v: want none", s.NodeName, s.NodeSelector, s.Affinity)
+	}
+	for _, v := range s.Volumes {
+		switch {
+		case v.HostPath != nil:
+			t.Errorf("volume %q: hostPath", v.Name)
+		case v.EmptyDir != nil:
+		case v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == ClaimName(agent.ID):
+		default:
+			t.Errorf("volume %q: only an emptyDir and the agent's own claim", v.Name)
+		}
+	}
+	all := append(slices.Clone(s.InitContainers), s.Containers...)
+	if len(s.Containers) != 1 || len(s.InitContainers) != 1 {
+		t.Fatalf("%d containers, %d init containers: want 1 and 1", len(s.Containers), len(s.InitContainers))
+	}
+	for _, c := range all {
+		sc := c.SecurityContext
+		if sc == nil || sc.Privileged == nil || *sc.Privileged || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation ||
+			sc.Capabilities == nil || !slices.Equal(sc.Capabilities.Drop, []corev1.Capability{"ALL"}) || len(sc.Capabilities.Add) > 0 {
+			t.Errorf("container %q: securityContext %+v", c.Name, sc)
+		}
+		if len(c.Ports) > 0 || c.Resources.Limits != nil || c.Resources.Requests != nil {
+			t.Errorf("container %q: ports or resources (stage 6-1 sets resources)", c.Name)
+		}
+	}
+	// The token is in no pod spec: only a reference to the secret.
+	raw, _ := json.Marshal(p)
+	if strings.Contains(string(raw), token) {
+		t.Error("the token is in the pod")
+	}
+	env := map[string]corev1.EnvVar{}
+	for _, e := range s.Containers[0].Env {
+		env[e.Name] = e
+	}
+	tok := env["FACTORY_TOKEN"].ValueFrom
+	if tok == nil || tok.SecretKeyRef == nil || tok.SecretKeyRef.Name != Name(run) || tok.SecretKeyRef.Key != TokenKey || env["FACTORY_TOKEN"].Value != "" {
+		t.Errorf("FACTORY_TOKEN: %+v, want the secret Name(run)", env["FACTORY_TOKEN"])
+	}
+}
+
+// The rest of the pod: the runner from the runner image runs the harness
+// image's adapter, with the environment the runner and the adapter
+// protocol read.
+func TestBuildPodRunsTheAdapter(t *testing.T) {
+	cfg := goodConfig()
+	p, err := BuildPod(agent, run, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init, c := p.Spec.InitContainers[0], p.Spec.Containers[0]
+	if init.Image != cfg.RunnerImage || c.Image != cfg.Harnesses["h1"].Image {
+		t.Errorf("images %q, %q", init.Image, c.Image)
+	}
+	if want := []string{runnerBin, "--", "node", "/app/adapter.js"}; !slices.Equal(c.Command, want) || len(c.Args) > 0 {
+		t.Errorf("command %q, want %q", c.Command, want)
+	}
+	if !slices.Contains(init.Command, runnerBin) || c.WorkingDir != workspaceDir {
+		t.Errorf("init %q, workingDir %q", init.Command, c.WorkingDir)
+	}
+	env := map[string]string{}
+	for _, e := range c.Env {
+		env[e.Name] = e.Value
+	}
+	want := map[string]string{
+		"FACTORY_RUNNER_URL":  cfg.RunnerURL,
+		"FACTORY_POD_RUN":     string(run),
+		"FACTORY_SPOOL_DIR":   spoolDir,
+		"FACTORY_BLOB_DIR":    blobDir,
+		"FACTORY_AGENT_ID":    string(agent.ID),
+		"FACTORY_AGENT_NAME":  agent.Name,
+		"FACTORY_WORKSPACE":   workspaceDir,
+		"FACTORY_SESSION_DIR": sessionDir,
+		"FACTORY_TOKEN":       "", // from the secret
+	}
+	if !maps.Equal(env, want) {
+		t.Errorf("env %v, want %v", env, want)
+	}
+	mounts := map[string]corev1.VolumeMount{}
+	for _, m := range c.VolumeMounts {
+		mounts[m.MountPath] = m
+	}
+	if mounts[workspaceDir].Name != volAgent || mounts[workspaceDir].SubPath != "workspace" ||
+		mounts[sessionDir].Name != volAgent || mounts[sessionDir].SubPath != "sessions" || mounts[runnerDir].Name != volRunner {
+		t.Errorf("mounts %v", mounts)
+	}
+	// The same agent gets the same claim on its next run: the same folder
+	// and conversation (rationale 7, on_demand row).
+	q, _ := BuildPod(agent, "pr_next", cfg)
+	if q.Spec.Volumes[1].PersistentVolumeClaim.ClaimName != p.Spec.Volumes[1].PersistentVolumeClaim.ClaimName || q.Name == p.Name {
+		t.Error("the next run of the agent: same claim, another pod name")
+	}
+	// A harness the config does not have is refused.
+	if _, err := BuildPod(domain.Agent{ID: "ag_y", Harness: "h2"}, run, cfg); err == nil {
+		t.Error("a harness not in the config made a pod")
+	}
+}
+
+func TestBuildToken(t *testing.T) {
+	s := BuildToken(run, token, goodConfig())
+	if s.Name != Name(run) || s.Namespace != goodConfig().Namespace || s.Labels[LabelManagedBy] != ManagedBy ||
+		string(s.Data[TokenKey]) != token || len(s.Data) != 1 || len(s.StringData) > 0 || s.Immutable == nil || !*s.Immutable {
+		t.Errorf("%+v", s)
+	}
+}
+
+func TestBuildClaim(t *testing.T) {
+	cfg := goodConfig()
+	c, err := BuildClaim(agent.ID, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Name != ClaimName(agent.ID) || c.Namespace != cfg.Namespace || c.Labels[LabelManagedBy] != ManagedBy ||
+		!slices.Equal(c.Spec.AccessModes, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod}) ||
+		c.Spec.Resources.Requests.Storage().String() != "10Gi" || c.Spec.StorageClassName != nil {
+		t.Errorf("%+v", c)
+	}
+	// The sizes Validate refuses, BuildClaim refuses too (review #94 r1).
+	for _, bad := range []string{"0", "-1Gi", "", "10X"} {
+		cfg := goodConfig()
+		cfg.Workspace.Size = bad
+		if c, err := BuildClaim(agent.ID, cfg); err == nil || c != nil || cfg.Validate() == nil {
+			t.Errorf("size %q: claim %v, %v; Validate %v", bad, c, err, cfg.Validate())
+		}
+	}
+	cfg.Workspace.StorageClass = "sc-under-test"
+	if c, _ := BuildClaim(agent.ID, cfg); c.Spec.StorageClassName == nil || *c.Spec.StorageClassName != "sc-under-test" {
+		t.Error("storageClassName: want the config's")
+	}
+}
+
+func TestValidate(t *testing.T) {
+	if err := goodConfig().Validate(); err != nil {
+		t.Fatalf("good config: %v", err)
+	}
+	for _, c := range []struct {
+		name, want string
+		bad        func(*Config)
+	}{
+		{"namespace empty", "cluster.namespace", func(c *Config) { c.Namespace = "" }},
+		{"namespace not a name", "cluster.namespace", func(c *Config) { c.Namespace = "Agents_X1" }},
+		{"runtimeClass empty", "cluster.runtimeClass", func(c *Config) { c.RuntimeClass = "" }},
+		{"runtimeClass not a name", "cluster.runtimeClass", func(c *Config) { c.RuntimeClass = "RC X1" }},
+		{"runnerImage empty", "cluster.runnerImage", func(c *Config) { c.RunnerImage = "" }},
+		{"runnerImage with a space", "cluster.runnerImage", func(c *Config) { c.RunnerImage = "a X1" }},
+		{"runnerURL http", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "http://X1:8081" }},
+		{"runnerURL no host", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws:///X1" }},
+		{"runnerURL with a password", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://u:X1@h:8081" }},
+		{"runnerURL with a query", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:8081/?X1" }},
+		{"runnerURL with a port and no host", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://:8081/X1" }},
+		{"runnerURL port too big", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://127.0.0.1:65536/X1" }},
+		{"runnerURL port zero", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:0/X1" }},
+		{"runnerURL colon and no port", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:/X1" }},
+		{"runnerURL IPv6 without brackets", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://2001:db8::1/X1" }},
+		{"runnerURL bracketed host that is no address", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://[h:x]:8081/X1" }},
+		{"runnerURL with an empty query", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h/X1?" }},
+		{"runnerURL IPv4 in brackets", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://[127.0.0.1]:8081/X1" }},
+		{"size empty", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "" }},
+		{"size not a quantity", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "10X1" }},
+		{"size zero", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "0" }},
+		{"size negative", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "-1Gi" }},
+		{"storageClass not a name", "cluster.workspace.storageClass", func(c *Config) { c.Workspace.StorageClass = "SC X1" }},
+		{"no harness", "harnesses", func(c *Config) { c.Harnesses = nil }},
+		{"harness without a name", "harnesses", func(c *Config) { c.Harnesses[""] = c.Harnesses["h1"] }},
+		{"harness without an image", "image", func(c *Config) { c.Harnesses["h1"] = Harness{Adapter: []string{"a"}} }},
+		{"harness without an adapter", "adapter", func(c *Config) { c.Harnesses["h1"] = Harness{Image: "i"} }},
+		{"adapter with an empty command", "adapter", func(c *Config) { c.Harnesses["h1"] = Harness{Image: "i", Adapter: []string{"", "X1"}} }},
+		{"adapter with a NUL", "adapter", func(c *Config) { c.Harnesses["h1"] = Harness{Image: "i", Adapter: []string{"a", "X1\x00"}} }},
+	} {
+		cfg := goodConfig()
+		cfg.Harnesses = maps.Clone(cfg.Harnesses)
+		c.bad(&cfg)
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "X1") {
+			t.Errorf("%s: %v, want an error naming %s and no value", c.name, err, c.want)
+		}
+	}
+	// Optional and edge forms that pass.
+	for _, ok := range []func(*Config){
+		func(c *Config) { c.RunnerURL = "wss://h/runner" },
+		func(c *Config) { c.RunnerURL = "ws://[fd00::1]:8081" },
+		func(c *Config) { c.RunnerURL = "wss://[::1]/runner" },
+		func(c *Config) { c.RunnerURL = "ws://[2001:db8::1]:8081" },
+		func(c *Config) { c.RunnerURL = "ws://[fe80::1%25eth0]:8081" },
+		func(c *Config) { c.RunnerURL = "ws://127.0.0.1:65535" },
+		func(c *Config) { c.Workspace.StorageClass = "local-path" },
+		func(c *Config) { c.Workspace.Size = "512Mi" },
+		func(c *Config) { c.Harnesses["h1"] = Harness{Image: "i", Adapter: []string{"a", ""}} },
+	} {
+		cfg := goodConfig()
+		cfg.Harnesses = maps.Clone(cfg.Harnesses)
+		ok(&cfg)
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%+v: %v", cfg, err)
+		}
+	}
+}
+
+func pod(run domain.PodRunID, phase corev1.PodPhase, deleting bool) corev1.Pod {
+	p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: Name(run)}, Status: corev1.PodStatus{Phase: phase}}
+	if deleting {
+		p.DeletionTimestamp = &metav1.Time{}
+	}
+	return p
+}
+
+func secret(run domain.PodRunID, deleting bool) corev1.Secret {
+	s := corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: Name(run)}}
+	if deleting {
+		s.DeletionTimestamp = &metav1.Time{}
+	}
+	return s
+}
+
+func TestJudge(t *testing.T) {
+	const a, b, c, x, y = domain.PodRunID("pr_a"), domain.PodRunID("pr_b"), domain.PodRunID("pr_c"), domain.PodRunID("pr_x"), domain.PodRunID("pr_y")
+	keep := func(runs ...domain.PodRunID) map[domain.PodRunID]domain.AgentID {
+		m := map[domain.PodRunID]domain.AgentID{}
+		for _, r := range runs {
+			m[r] = "ag_" + domain.AgentID(r)
+		}
+		return m
+	}
+	names := func(runs ...domain.PodRunID) []string {
+		var l []string
+		for _, r := range runs {
+			l = append(l, Name(r))
+		}
+		slices.Sort(l)
+		return l
+	}
+	for _, tc := range []struct {
+		name                string
+		keep                map[domain.PodRunID]domain.AgentID
+		pods                []corev1.Pod
+		secrets             []corev1.Secret
+		delPods, delSecrets []string
+		gone                map[domain.PodRunID]string
+	}{
+		{"nothing", keep(), nil, nil, nil, nil, map[domain.PodRunID]string{}},
+		{"kept, running", keep(a), []corev1.Pod{pod(a, corev1.PodRunning, false)}, []corev1.Secret{secret(a, false)}, nil, nil, map[domain.PodRunID]string{}},
+		{"kept, pending", keep(a), []corev1.Pod{pod(a, corev1.PodPending, false)}, []corev1.Secret{secret(a, false)}, nil, nil, map[domain.PodRunID]string{}},
+		{"kept, a phase this code does not know: not gone", keep(a), []corev1.Pod{pod(a, "Hibernating", false)}, nil, nil, nil, map[domain.PodRunID]string{}},
+		{"kept, phase empty: not gone", keep(a), []corev1.Pod{pod(a, "", false)}, nil, nil, nil, map[domain.PodRunID]string{}},
+		{"kept, no pod", keep(a), nil, []corev1.Secret{secret(a, false)}, nil, nil, map[domain.PodRunID]string{a: GonePod}},
+		{"kept, pod being deleted", keep(a), []corev1.Pod{pod(a, corev1.PodRunning, true)}, nil, nil, nil, map[domain.PodRunID]string{a: GonePod}},
+		{"kept, exited", keep(a, b), []corev1.Pod{pod(a, corev1.PodSucceeded, false), pod(b, corev1.PodFailed, false)}, nil, nil, nil,
+			map[domain.PodRunID]string{a: ExitedPod, b: ExitedPod}},
+		{"kept, exited and being deleted: gone", keep(a), []corev1.Pod{pod(a, corev1.PodFailed, true)}, nil, nil, nil, map[domain.PodRunID]string{a: GonePod}},
+		{"kept, secret missing, pod usable: left alone", keep(a), []corev1.Pod{pod(a, corev1.PodRunning, false)}, nil, nil, nil, map[domain.PodRunID]string{}},
+		{"not kept: pod and secret deleted", keep(a), []corev1.Pod{pod(a, corev1.PodRunning, false), pod(x, corev1.PodRunning, false), pod(y, corev1.PodSucceeded, false)},
+			[]corev1.Secret{secret(a, false), secret(x, false), secret(c, false)}, names(x, y), names(c, x), map[domain.PodRunID]string{}},
+		{"not kept and already being deleted: not again", keep(), []corev1.Pod{pod(x, corev1.PodRunning, true)}, []corev1.Secret{secret(x, true)}, nil, nil, map[domain.PodRunID]string{}},
+		{"a name of no run", keep(a), []corev1.Pod{pod(a, corev1.PodRunning, false), {ObjectMeta: metav1.ObjectMeta{Name: "someone-elses"}}}, nil,
+			[]string{"someone-elses"}, nil, map[domain.PodRunID]string{}},
+		{"all three at once", keep(a, b, c), []corev1.Pod{pod(a, corev1.PodRunning, false), pod(b, corev1.PodFailed, false), pod(x, corev1.PodRunning, false)},
+			[]corev1.Secret{secret(a, false), secret(b, false), secret(c, false), secret(x, false)}, names(x), names(x),
+			map[domain.PodRunID]string{b: ExitedPod, c: GonePod}},
+	} {
+		delPods, delSecrets, gone := judge(tc.keep, tc.pods, tc.secrets)
+		slices.Sort(delPods)
+		slices.Sort(delSecrets)
+		if !slices.Equal(delPods, tc.delPods) || !slices.Equal(delSecrets, tc.delSecrets) || !maps.Equal(gone, tc.gone) {
+			t.Errorf("%s: del pods %v secrets %v gone %v; want %v %v %v", tc.name, delPods, delSecrets, gone, tc.delPods, tc.delSecrets, tc.gone)
+		}
+	}
+}
+
+// What reaches the container is the text given, after Kubernetes expands
+// $(…) in env values and the command (review #94 r1): an agent's display
+// name and the adapter command are text, never a reference.
+func TestBuildPodValuesAreLiteral(t *testing.T) {
+	cfg := goodConfig()
+	adapterCmd := []string{"node", "literal $$ and $(FACTORY_AGENT_ID)", "$", "$(", "end$"}
+	cfg.Harnesses = map[domain.HarnessName]Harness{"h1": {Image: "i", Adapter: adapterCmd}}
+	cfg.RunnerURL = "ws://h:8081/$$x/$(FACTORY_POD_RUN)"
+	a := agent
+	a.Name = "display $(FACTORY_AGENT_ID) $$ $"
+	p, err := BuildPod(a, run, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := p.Spec.Containers[0]
+	vars := map[string]string{}
+	for _, e := range c.Env {
+		if e.ValueFrom == nil {
+			vars[e.Name] = expand(e.Value, vars) // in order, as the kubelet does
+		}
+	}
+	if vars["FACTORY_AGENT_NAME"] != a.Name || vars["FACTORY_RUNNER_URL"] != cfg.RunnerURL || vars["FACTORY_AGENT_ID"] != string(a.ID) {
+		t.Errorf("after expansion: name %q, runner URL %q, id %q", vars["FACTORY_AGENT_NAME"], vars["FACTORY_RUNNER_URL"], vars["FACTORY_AGENT_ID"])
+	}
+	var cmd []string
+	for _, s := range c.Command {
+		cmd = append(cmd, expand(s, vars))
+	}
+	if want := append([]string{runnerBin, "--"}, adapterCmd...); !slices.Equal(cmd, want) {
+		t.Errorf("command after expansion %q, want %q", cmd, want)
+	}
+}
+
+// expand is Kubernetes v1.36.7's third_party/forked/golang/expansion Expand
+// with MappingFuncFor(vars), copied (Apache License 2.0, The Kubernetes
+// Authors): the rule the kubelet applies to env values, command and args.
+func expand(input string, vars map[string]string) string {
+	mapping := func(name string) string {
+		if v, ok := vars[name]; ok {
+			return v
+		}
+		return "$(" + name + ")"
+	}
+	var buf bytes.Buffer
+	checkpoint := 0
+	for cursor := 0; cursor < len(input); cursor++ {
+		if input[cursor] == '$' && cursor+1 < len(input) {
+			buf.WriteString(input[checkpoint:cursor])
+			read, isVar, advance := tryReadVariableName(input[cursor+1:])
+			if isVar {
+				buf.WriteString(mapping(read))
+			} else {
+				buf.WriteString(read)
+			}
+			cursor += advance
+			checkpoint = cursor + 1
+		}
+	}
+	return buf.String() + input[checkpoint:]
+}
+
+func tryReadVariableName(input string) (string, bool, int) {
+	r, size := utf8.DecodeRuneInString(input)
+	switch r {
+	case '$':
+		return input[0:size], false, size
+	case '(':
+		for i := 1; i < len(input); i++ {
+			if input[i] == ')' {
+				return input[1:i], true, i + 1
+			}
+		}
+		return "$(", false, 1
+	default:
+		return "$" + string(r), false, size
+	}
+}

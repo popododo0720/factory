@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/compute"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/jsonin"
 )
@@ -18,69 +19,178 @@ import (
 // server reads, rendered by the chart with toJson, so no YAML here.
 //
 //	{
-//	  "harnesses": {"pi": {...}},                         the names are what counts
+//	  "harnesses": {"NAME": {"image": "…", "adapter": ["…"]}},
 //	  "limits": {"maxRunningPods": 6, "maxAlwaysOnPods": 3,
-//	             "maxDepth": 3, "maxChildren": 8, "sleepAfterIdle": "10m"}
+//	             "maxDepth": 3, "maxChildren": 8, "sleepAfterIdle": "10m"},
+//	  "cluster": {"namespace": "…", "runtimeClass": "…", "runnerImage": "…",
+//	              "runnerURL": "ws://…", "workspace": {"size": "10Gi", "storageClass": ""}}
 //	}
 //
+// "cluster" is optional and is the one switch: with it the server makes the
+// agent pods (stage 3), and every harness needs its image and adapter
+// command; without it pods are started by hand (`factoryd pod-run`) and only
+// the harness names count, as before.
+//
 // Read strictly (jsonin): keys spelled exactly, each once, at every depth;
-// both keys and every limit are required and any other key is refused, so a
-// typo stops the start instead of leaving a limit at 0. The errors name the
-// key, never a value from the file.
+// every key shown is required (cluster aside) and any other key is refused,
+// so a typo stops the start instead of leaving a limit at 0. The errors name
+// the key, never a value from the file.
 
-var limitKeys = []string{"maxRunningPods", "maxAlwaysOnPods", "maxDepth", "maxChildren", "sleepAfterIdle"}
+var (
+	limitKeys     = []string{"maxRunningPods", "maxAlwaysOnPods", "maxDepth", "maxChildren", "sleepAfterIdle"}
+	clusterKeys   = []string{"namespace", "runtimeClass", "runnerImage", "runnerURL", "workspace"}
+	workspaceKeys = []string{"size", "storageClass"}
+	harnessKeys   = []string{"image", "adapter"}
+)
 
-// loadRules reads the --config file into the creation rules.
-func loadRules(path string) (api.Rules, error) {
+// loadConfig reads the --config file into the creation rules and, when the
+// file has "cluster", the cluster settings (nil otherwise).
+func loadConfig(path string) (api.Rules, *compute.Config, error) {
+	r, top, err := loadRules(path)
+	if err != nil {
+		return api.Rules{}, nil, err
+	}
+	if _, ok := top["cluster"]; !ok {
+		return r, nil, nil
+	}
+	c, err := loadCluster(top)
+	if err != nil {
+		return api.Rules{}, nil, err
+	}
+	return r, c, nil
+}
+
+// loadRules reads the creation rules; top is the whole file.
+func loadRules(path string) (r api.Rules, top map[string]json.RawMessage, err error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return api.Rules{}, errors.New("cannot read the file")
+		return api.Rules{}, nil, errors.New("cannot read the file")
 	}
-	top, err := jsonin.Object(b)
+	top, err = jsonin.Object(b)
 	if err != nil {
-		return api.Rules{}, fmt.Errorf("want one JSON object: %v", err)
+		return api.Rules{}, nil, fmt.Errorf("want one JSON object: %v", err)
 	}
-	if err := onlyKeys(top, "", "harnesses", "limits"); err != nil {
-		return api.Rules{}, err
+	want := []string{"harnesses", "limits"}
+	if _, ok := top["cluster"]; ok {
+		want = append(want, "cluster")
+	}
+	if err := onlyKeys(top, "", want...); err != nil {
+		return api.Rules{}, nil, err
 	}
 	hs, err := jsonin.Object(top["harnesses"])
 	if err != nil || len(hs) == 0 {
-		return api.Rules{}, errors.New("harnesses: want an object with at least one harness")
+		return api.Rules{}, nil, errors.New("harnesses: want an object with at least one harness")
 	}
-	r := api.Rules{Harnesses: map[domain.HarnessName]bool{}}
+	r = api.Rules{Harnesses: map[domain.HarnessName]bool{}}
 	for name := range hs {
 		if name == "" {
-			return api.Rules{}, errors.New("harnesses: a harness without a name")
+			return api.Rules{}, nil, errors.New("harnesses: a harness without a name")
 		}
 		r.Harnesses[domain.HarnessName(name)] = true
 	}
 	lim, err := jsonin.Object(top["limits"])
 	if err != nil {
-		return api.Rules{}, errors.New("limits: want an object")
+		return api.Rules{}, nil, errors.New("limits: want an object")
 	}
 	if err := onlyKeys(lim, "limits.", limitKeys...); err != nil {
-		return api.Rules{}, err
+		return api.Rules{}, nil, err
 	}
 	ints := map[string]int{}
 	for _, k := range limitKeys[:4] {
 		if ints[k], err = wholeNumber(lim[k]); err != nil {
-			return api.Rules{}, fmt.Errorf("limits.%s: want a whole number", k)
+			return api.Rules{}, nil, fmt.Errorf("limits.%s: want a whole number", k)
 		}
 	}
 	var idle string
 	if json.Unmarshal(lim["sleepAfterIdle"], &idle) != nil || lim["sleepAfterIdle"][0] != '"' {
-		return api.Rules{}, errors.New(`limits.sleepAfterIdle: want a duration such as "10m"`)
+		return api.Rules{}, nil, errors.New(`limits.sleepAfterIdle: want a duration such as "10m"`)
 	}
 	d, err := time.ParseDuration(idle)
 	if err != nil {
-		return api.Rules{}, errors.New(`limits.sleepAfterIdle: want a duration such as "10m"`)
+		return api.Rules{}, nil, errors.New(`limits.sleepAfterIdle: want a duration such as "10m"`)
 	}
 	r.Limits = domain.Limits{MaxRunningPods: ints["maxRunningPods"], MaxAlwaysOnPods: ints["maxAlwaysOnPods"],
 		MaxDepth: ints["maxDepth"], MaxChildren: ints["maxChildren"], SleepAfterIdle: d}
 	if err := r.Limits.Validate(); err != nil {
-		return api.Rules{}, err
+		return api.Rules{}, nil, err
 	}
-	return r, nil
+	return r, top, nil
+}
+
+// loadCluster reads "cluster" and each harness's image and adapter into a
+// checked compute.Config. A harness is named in no error: its name is from
+// the file.
+func loadCluster(top map[string]json.RawMessage) (*compute.Config, error) {
+	cl, err := jsonin.Object(top["cluster"])
+	if err != nil {
+		return nil, errors.New("cluster: want an object")
+	}
+	if err := onlyKeys(cl, "cluster.", clusterKeys...); err != nil {
+		return nil, err
+	}
+	ws, err := jsonin.Object(cl["workspace"])
+	if err != nil {
+		return nil, errors.New("cluster.workspace: want an object")
+	}
+	if err := onlyKeys(ws, "cluster.workspace.", workspaceKeys...); err != nil {
+		return nil, err
+	}
+	c := compute.Config{Harnesses: map[domain.HarnessName]compute.Harness{}}
+	for _, f := range []struct {
+		key string
+		raw json.RawMessage
+		to  *string
+	}{
+		{"cluster.namespace", cl["namespace"], &c.Namespace},
+		{"cluster.runtimeClass", cl["runtimeClass"], &c.RuntimeClass},
+		{"cluster.runnerImage", cl["runnerImage"], &c.RunnerImage},
+		{"cluster.runnerURL", cl["runnerURL"], &c.RunnerURL},
+		{"cluster.workspace.size", ws["size"], &c.Workspace.Size},
+		{"cluster.workspace.storageClass", ws["storageClass"], &c.Workspace.StorageClass},
+	} {
+		if *f.to, err = text(f.raw); err != nil {
+			return nil, fmt.Errorf("%s: want a string", f.key)
+		}
+	}
+	hs, _ := jsonin.Object(top["harnesses"]) // loadRules read it
+	for name, raw := range hs {
+		h, err := jsonin.Object(raw)
+		if err != nil {
+			return nil, errors.New("harnesses: a harness: want an object, as cluster is set")
+		}
+		if err := onlyKeys(h, "harnesses.<a harness>.", harnessKeys...); err != nil {
+			return nil, err
+		}
+		var v compute.Harness
+		if v.Image, err = text(h["image"]); err != nil {
+			return nil, errors.New("harnesses.<a harness>.image: want a string")
+		}
+		var args []json.RawMessage
+		if h["adapter"][0] != '[' || json.Unmarshal(h["adapter"], &args) != nil {
+			return nil, errors.New("harnesses.<a harness>.adapter: want a list of strings")
+		}
+		for _, a := range args {
+			s, err := text(a)
+			if err != nil {
+				return nil, errors.New("harnesses.<a harness>.adapter: want a list of strings")
+			}
+			v.Adapter = append(v.Adapter, s)
+		}
+		c.Harnesses[domain.HarnessName(name)] = v
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// text reads a JSON string, and nothing else (not null, not a number).
+func text(raw json.RawMessage) (string, error) {
+	var s string
+	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &s) != nil {
+		return "", errors.New("not a string")
+	}
+	return s, nil
 }
 
 // onlyKeys: every key in want is there, and no other.
