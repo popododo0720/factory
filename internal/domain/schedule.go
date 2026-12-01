@@ -20,6 +20,47 @@ type Snapshot struct {
 	Pods      map[AgentID]PodInfo
 	Keepers   map[LoginID]bool // keeper pod is up
 	Limits    Limits
+	// Unstarted: for each agent, its pod runs that ended, in a row, without
+	// their runner ever connecting, as the store counted them. Managed: the
+	// server starts the pods itself (it has a cluster). Only then does an
+	// agent wait for its next start (held); with pod runs made by hand
+	// nothing starts one, and Unstarted is not looked at.
+	Unstarted map[AgentID]Unstarted
+	Managed   bool
+}
+
+// Unstarted is an agent's failed starts in a row: N pod runs ended without
+// their runner ever connecting, the last of them at LastEnd. A run of the
+// agent that connects makes it zero again. The store keeps it, in the
+// transaction that ends a run; nothing else counts.
+type Unstarted struct {
+	N       int
+	LastEnd time.Time
+}
+
+// The wait before the next start after n such ends in a row: 0, StartWaitFirst,
+// doubling, up to StartWaitMost. So a healthy pod that someone deletes comes
+// back at once, and an image that cannot start writes a pair of records
+// every StartWaitMost, not every pass. TEMPORARY VALUES (임시값).
+const (
+	StartWaitFirst = 10 * time.Second
+	StartWaitMost  = 5 * time.Minute
+)
+
+func StartWait(n int) time.Duration {
+	if n <= 1 {
+		return 0
+	}
+	if n-2 >= 16 {
+		return StartWaitMost
+	}
+	return min(StartWaitFirst<<(n-2), StartWaitMost)
+}
+
+// HeldAt: the agent's next start still waits at now. The wait counts from
+// the end of its last failed run.
+func (u Unstarted) HeldAt(now time.Time) bool {
+	return now.Before(u.LastEnd.Add(StartWait(u.N)))
 }
 
 // Plan is what should change. The server applies it; applying twice is harmless.
@@ -58,6 +99,8 @@ const (
 //  2. Every Standing{AlwaysOn} agent without a pod -> StartPods, when there is
 //     room (evicting the longest-idle OnDemand pod if needed); else it waits
 //     for the next tick. Always-on agents are started before queued turns.
+//     A Held agent is neither started nor made room for, here or in 3: its
+//     turns wait for its pod (WaitPod), and it takes no room from others.
 //  3. A queued turn whose agent needs a login with none of its group ready
 //     waits or fails with WaitLogin first, whatever its pod is doing, and no
 //     pod is started for it; if one of the group ends cooling in this plan,
@@ -269,9 +312,12 @@ func Schedule(s Snapshot) Plan {
 		}
 	}
 
+	// held: the agent's next pod start waits (Unstarted).
+	held := func(id AgentID) bool { return s.Managed && s.Unstarted[id].HeldAt(s.Now) }
+
 	// 2. Always-on pods.
 	for _, id := range ids {
-		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] && !doomed[id] && room() {
+		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] && !doomed[id] && !held(id) && room() {
 			start(id)
 		}
 	}
@@ -315,7 +361,9 @@ func Schedule(s Snapshot) Plan {
 			continue
 		}
 		if !hasPod[t.Agent] {
-			if room() {
+			if held(t.Agent) {
+				wait(t, WaitPod)
+			} else if room() {
 				start(t.Agent)
 				wait(t, WaitPod)
 			} else if heldBySettling() {

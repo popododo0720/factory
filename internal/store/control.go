@@ -221,6 +221,25 @@ func snapshot(ctx context.Context, tx *sql.Tx, now time.Time) (domain.Snapshot, 
 		}
 		snap.Pods[domain.AgentID(r.agent)] = info
 	}
+	rows, err = tx.QueryContext(ctx, `SELECT agent, n, last_end FROM unstarted`)
+	if err != nil {
+		return domain.Snapshot{}, err
+	}
+	defer rows.Close()
+	snap.Unstarted = map[domain.AgentID]domain.Unstarted{}
+	for rows.Next() {
+		var (
+			agent   string
+			n, last int64
+		)
+		if err := rows.Scan(&agent, &n, &last); err != nil {
+			return domain.Snapshot{}, err
+		}
+		snap.Unstarted[domain.AgentID(agent)] = domain.Unstarted{N: int(n), LastEnd: time.Unix(0, last).UTC()}
+	}
+	if err := rows.Err(); err != nil {
+		return domain.Snapshot{}, err
+	}
 	return snap, nil
 }
 

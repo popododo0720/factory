@@ -453,3 +453,91 @@ func TestScheduleStopReasons(t *testing.T) {
 		})
 	}
 }
+
+// An agent whose next start waits (Unstarted, on a server that starts the
+// pods itself) gets no pod and takes no room: the always agent waits, and
+// the turn of another starts without an eviction (review #102 r1: it took a
+// slot, and a healthy idle pod went). Without Managed, or once the wait is
+// over, the same failed starts hold nothing (r2).
+func TestHeldAgentsTakeNoRoom(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		managed bool
+		lastEnd time.Duration // before Now
+		held    bool
+	}{
+		{"managed, inside the wait", true, StartWait(2) - 1, true},
+		{"managed, the wait is over", true, StartWait(2), false},
+		{"by hand, inside the wait", false, StartWait(2) - 1, false},
+		{"managed, no failed start", true, -1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := snap()
+			s.Limits.MaxRunningPods = 2
+			delete(s.Pods, "lead") // always, no pod
+			s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-time.Minute)}
+			s.Turns = []Turn{queued("tu_1", "bot", human, 1, ""), queued("tu_2", "lead", human, 2, "")}
+			s.Managed = c.managed
+			if c.lastEnd >= 0 {
+				s.Unstarted = map[AgentID]Unstarted{"lead": {N: 2, LastEnd: s.Now.Add(-c.lastEnd)}}
+			}
+			got := schedule(t, s)
+			wantStart, wantStop := []AgentID{"lead", "bot"}, map[AgentID]StopReason{"oc": "evicted"}
+			if c.held {
+				wantStart, wantStop = []AgentID{"bot"}, map[AgentID]StopReason{}
+			}
+			if !reflect.DeepEqual(got.StartPods, wantStart) || !reflect.DeepEqual(got.StopPods, wantStop) {
+				t.Errorf("StartPods %v StopPods %v, want %v %v", got.StartPods, got.StopPods, wantStart, wantStop)
+			}
+			if r := got.Requeue["tu_2"]; r != WaitPod {
+				t.Errorf("lead's turn: requeue %q, want %q", r, WaitPod)
+			}
+		})
+	}
+}
+
+// The wait after n failed starts in a row: none after the first, then
+// StartWaitFirst doubling up to StartWaitMost, for any n.
+func TestStartWait(t *testing.T) {
+	want := []time.Duration{0, 0, 10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute}
+	for n, w := range want {
+		if got := StartWait(n); got != w {
+			t.Errorf("StartWait(%d) = %v, want %v", n, got, w)
+		}
+	}
+	for _, n := range []int{-1, 60, 64, 1 << 20, int(^uint(0) >> 1)} {
+		if got, w := StartWait(n), map[bool]time.Duration{true: 0, false: StartWaitMost}[n <= 1]; got != w {
+			t.Errorf("StartWait(%d) = %v, want %v", n, got, w)
+		}
+	}
+}
+
+// Without Managed (pod runs made by hand) the failed starts are not looked
+// at: whatever they say, the plan is the one without them (module-map rule
+// 14). Every agent has failed starts inside their wait, over pods up or
+// not, turns queued or not, and room for 1 to 4 pods.
+func TestUnmanagedIgnoresUnstarted(t *testing.T) {
+	ids := []AgentID{"lead", "bot", "other", "oc"}
+	for mask := range 1 << len(ids) {
+		for room := 1; room <= 4; room++ {
+			s := snap()
+			s.Limits.MaxRunningPods = room
+			s.Pods = map[AgentID]PodInfo{}
+			for i, id := range ids {
+				if mask&(1<<i) != 0 {
+					s.Pods[id] = PodInfo{Run: PodRunID("pr_" + id), Connected: true, LastBusy: s.Now.Add(-time.Minute)}
+				} else {
+					s.Turns = append(s.Turns, queued(TurnID("tu_"+id), id, human, i+1, ""))
+				}
+			}
+			without := Schedule(s)
+			s.Unstarted = map[AgentID]Unstarted{}
+			for _, id := range ids {
+				s.Unstarted[id] = Unstarted{N: 5, LastEnd: s.Now}
+			}
+			if with := Schedule(s); !reflect.DeepEqual(with, without) {
+				t.Errorf("pods %04b, room %d: with failed starts %+v, without %+v", mask, room, with, without)
+			}
+		}
+	}
+}
