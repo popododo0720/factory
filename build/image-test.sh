@@ -223,12 +223,17 @@ mounts() { # CONTAINER-PATH: docker -v options for that container's mounts
 		done
 }
 mapfile -t initv < <(mounts '.spec.initContainers[0]')
+# The pod's fsGroup, when it has one, is a supplementary group of every
+# container's processes, as the kubelet gives it.
+groups=()
+fsgroup=$(spec '.securityContext.fsGroup // empty')
+[ -z "$fsgroup" ] || groups=(--group-add "$fsgroup")
 mapfile -t agentv < <(mounts '.spec.containers[0]')
 
 # The init container, in the runner image, on the empty runner directory.
 mapfile -t -d '' initcmd < <(argv '.spec.initContainers[0].command')
 [ -z "$(ls -A "$tmp/pod/runner")" ] || fail "the runner directory is not empty before the init container"
-docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges "${initv[@]}" \
+docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges "${groups[@]}" "${initv[@]}" \
 	--entrypoint "${initcmd[0]}" "$runner_image" "${initcmd[@]:1}" ||
 	fail "the init container's command (${initcmd[*]}) failed in $runner_image"
 got=$(cd "$tmp/pod/runner" && ls -A)
@@ -245,7 +250,7 @@ ok "init container (${initcmd[*]}) in the runner image put the runner, executabl
 } >"$tmp/env"
 mapfile -t -d '' cmd < <(argv '.spec.containers[0].command')
 docker run -d --name "$agent" --network "$net" --cap-drop ALL --security-opt no-new-privileges \
-	"${agentv[@]}" --env-file "$tmp/env" -w "$(spec '.containers[0].workingDir')" \
+	"${groups[@]}" "${agentv[@]}" --env-file "$tmp/env" -w "$(spec '.containers[0].workingDir')" \
 	--entrypoint "${cmd[0]}" "$harness_image" "${cmd[@]:1}" >/dev/null ||
 	fail "the harness container did not start"
 
@@ -271,5 +276,5 @@ blob=$(sed -n 's/^data: //p' "$tmp/stream" | jq -rn '[inputs | .. | objects | .s
 docker cp "$name:/data/blobs/${blob:0:2}/$blob" - 2>/dev/null | tar -xOf - >"$tmp/blob" ||
 	fail "the server holds no blob $blob"
 printf '%s' "$input" | cmp -s - "$tmp/blob" || fail "the server's blob $blob is not the adapter's bytes"
-ok "a turn through the pod (runner from the runner image, adapter from the harness image) completed: $state, blob $blob"
+ok "a turn through the pod (runner from the runner image, adapter from the harness image, fsGroup ${fsgroup:-none}) completed: $state, blob $blob"
 echo "image-test: PASS $image $runner_image $harness_image"

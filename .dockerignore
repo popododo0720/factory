@@ -1,8 +1,10 @@
-# The image is built from these only (build/factoryd.Dockerfile). Everything
-# else, .git and harness/pi/node_modules included, stays out of the context.
+# The images are built from these only (build/*.Dockerfile; build/cp is the
+# runner image's cp). Everything else, .git and harness/pi/node_modules
+# included, stays out of the context.
 *
 !go.mod
 !go.sum
 !cmd
 !internal
 !proto
+!build/cp
