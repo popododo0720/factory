@@ -13,7 +13,9 @@
 // What a caller gets:
 //
 //  1. CMD's stdin, stdout, stderr and exit code, unchanged: fvrun's own
-//     descriptors, nothing in between.
+//     descriptors, nothing in between. But for a closed one: Go's runtime
+//     opens /dev/null for a 0, 1 or 2 that is closed when fvrun starts,
+//     before main (runtime/fds_unix.go), so CMD gets /dev/null there.
 //  2. An end: at -max seconds (60 if not given), counted from fvrun's start,
 //     CMD is ended and fvrun exits 124.
 //  3. Nothing left: when fvrun returns, no process that CMD started runs,

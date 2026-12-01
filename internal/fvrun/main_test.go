@@ -56,6 +56,12 @@ func TestMain(m *testing.M) {
 			}
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		case "closed":
+			// fvrun started with one standard descriptor closed.
+			n, _ := strconv.Atoi(os.Getenv("FVRUN_TEST_CLOSED"))
+			syscall.Close(n)
+			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
+			os.Exit(98)
 		case "pid1":
 			// Process 1 of a pid namespace of its own, with that namespace's
 			// /proc: fvrun runs as 1.
@@ -760,6 +766,28 @@ func (f *fv) terms(labels ...string) (who map[string]string, got map[string]int)
 	return who, got
 }
 
+// oneTERMEach: each role was reported by one pid, a pid of its own, and
+// each of those pids got TERM once (review #104 r1: two of one role and
+// none of another passed a count of pids).
+func (f *fv) oneTERMEach(where string, roles ...string) {
+	f.t.Helper()
+	who, got := f.terms(roles...)
+	n := map[string]int{}
+	for _, r := range who {
+		n[r]++
+	}
+	for _, r := range roles {
+		if n[r] != 1 {
+			f.t.Errorf("%s: %s reported by %d pids, want 1 (report %q)", where, r, n[r], f.all)
+		}
+	}
+	for p, r := range who {
+		if got[p] != 1 {
+			f.t.Errorf("%s: %s (%s) got TERM %d times, want once (report %q)", where, r, p, got[p], f.all)
+		}
+	}
+}
+
 // readable: fd can be read within d (POLLIN; for a pidfd: the process ended).
 func readable(fd int, d time.Duration) bool {
 	if d < 0 {
@@ -1381,6 +1409,31 @@ func TestStdio(t *testing.T) { // row 28
 			t.Errorf("CMD's 0, 1, 2 are %s, want %s", got, strings.Join(ids, " "))
 		}
 	})
+	// A descriptor closed when fvrun starts is not handed on closed: Go's
+	// runtime opens /dev/null for a closed 0, 1 or 2 before main, so CMD
+	// gets /dev/null there and the others unchanged (review #104 r1).
+	// CMD is sh: a Go CMD would open /dev/null for itself.
+	for closed := 0; closed < 3; closed++ {
+		t.Run(fmt.Sprintf("%d closed", closed), func(t *testing.T) {
+			in, out, errf := tempFile(t), tempFile(t), tempFile(t)
+			to := 1 // where CMD says what it has
+			if closed == 1 {
+				to = 2
+			}
+			f := runFv(t, setup{role: "closed", env: []string{"FVRUN_TEST_CLOSED=" + strconv.Itoa(closed)}, stdin: in, stdout: out, stderr: errf},
+				fvrunArgs(nil, "/bin/sh", "-c", fmt.Sprintf(`s=$(for n in 0 1 2; do readlink /proc/$$/fd/$n || echo closed; done); echo $s >&%d`, to)))
+			f.wantCode(0)
+			said := f.stdout()
+			if to == 2 {
+				said = f.stderr()
+			}
+			want := []string{in.Name(), out.Name(), errf.Name()}
+			want[closed] = "/dev/null"
+			if got := strings.Fields(said); !slices.Equal(got, want) {
+				t.Errorf("CMD's 0, 1, 2 are %q, want %q", got, want)
+			}
+		})
+	}
 	t.Run("3MB in and out, 2MB err", func(t *testing.T) {
 		in := tempFile(t)
 		data := make([]byte, 3_000_000)
@@ -1518,15 +1571,7 @@ func TestEachProcessGetsOneTERM(t *testing.T) {
 					f.wait()
 					f.wantCode(code)
 					f.nothingLeft()
-					who, got := f.terms(roles...)
-					if len(who) != len(roles) {
-						t.Fatalf("run %d: %d pids reported a role, want %d, one each (report %q)", k, len(who), len(roles), f.all)
-					}
-					for p, r := range who {
-						if got[p] != 1 {
-							t.Errorf("run %d: %s (%s) got TERM %d times, want once (report %q)", k, r, p, got[p], f.all)
-						}
-					}
+					f.oneTERMEach(fmt.Sprintf("run %d", k), roles...)
 					if n := len(slices.DeleteFunc(slices.Clone(f.all), func(l string) bool { return !strings.HasPrefix(l, "sig ") })); n != len(roles) {
 						t.Errorf("run %d: %d signals reported, want %d TERMs (report %q)", k, n, len(roles), f.all)
 					}
@@ -1577,15 +1622,7 @@ func TestEveryDescriptorLimit(t *testing.T) {
 					}
 				case c.code:
 					ran[n] = true
-					who, got := f.terms(c.roles...)
-					if len(who) != len(c.roles) {
-						t.Errorf("limit %d: %d of %v reported (report %q)", n, len(who), c.roles, f.all)
-					}
-					for p, r := range who {
-						if got[p] != 1 {
-							t.Errorf("limit %d: %s got TERM %d times, want once (report %q)", n, r, got[p], f.all)
-						}
-					}
+					f.oneTERMEach(fmt.Sprintf("limit %d", n), c.roles...)
 				default:
 					t.Errorf("limit %d: exit %d (signal %v), want 125 or %d; stderr: %s", n, f.code, f.sig, c.code, f.stderr())
 				}
@@ -1626,15 +1663,7 @@ func TestFvrunIsOne(t *testing.T) {
 	f.wait()
 	f.wantCode(exitLimit)
 	f.nothingLeft()
-	who, got := f.terms("kid")
-	if len(who) != 1 {
-		t.Fatalf("the child did not report (report %q)", f.all)
-	}
-	for p := range who {
-		if got[p] != 1 {
-			t.Errorf("the child in a session of its own got TERM %d times, want once (report %q)", got[p], f.all)
-		}
-	}
+	f.oneTERMEach("the child in a session of its own", "kid")
 }
 
 // When fvrun leaves something (123), the test's cleanup ends it: a stopped

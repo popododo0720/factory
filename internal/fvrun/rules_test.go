@@ -91,9 +91,14 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 	forks, wait4s := 0, 0
 	sigReads, sigUses := map[string]int{}, map[string]int{}
 	notRunUses := 0
+	terms, sigSends := 0, 0
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		f := files[name]
 		imports := importsOf(f)
+		// Where syscall.SIGTERM may be (review #104 r1): what Notify asks
+		// for, one side of a comparison, and the signal of the one TERM
+		// call: one(...) right in the body of a loop over fresh's result.
+		notified, compared, termCall, termArg := map[ast.Node]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}
 		if _, ok := imports["."]; ok {
 			bad(f, "a dot import: every package is named where it is used")
 		}
@@ -129,6 +134,12 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 						if i < 2 || !gate(x.List[i-2], x.List[i-1]) {
 							bad(s, "syscall.ForkExec: the two statements before it must be `start, ... := verdict(...)` and `if !start { ...; return ... }`")
 						}
+						// Nothing runs in the fork's own statement either:
+						// its arguments are fields of the plan prep made
+						// (review #104 r1: a call in an argument could wait).
+						if !plainFork(imports, s) {
+							bad(s, "syscall.ForkExec: its statement is `pid, err := syscall.ForkExec(p.path, p.argv, p.attr)`: ForkExec's arguments are fields read, nothing called")
+						}
 						if i+1 < len(x.List) {
 							if ifs, ok := x.List[i+1].(*ast.IfStmt); ok {
 								ast.Inspect(ifs, func(n ast.Node) bool {
@@ -144,8 +155,34 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 					if s, ok := x.X.(*ast.SelectorExpr); ok && x.Op == token.ARROW && s.Sel.Name == "sigs" {
 						sigReads[in]++
 					}
+				case *ast.BinaryExpr:
+					if x.Op == token.EQL || x.Op == token.NEQ {
+						compared[x.X], compared[x.Y] = true, true
+					}
+				case *ast.RangeStmt:
+					if c, ok := x.X.(*ast.CallExpr); ok && isIdent(c.Fun, "fresh") {
+						for _, st := range x.Body.List {
+							if e, ok := st.(*ast.ExprStmt); ok {
+								if c, ok := e.X.(*ast.CallExpr); ok && isIdent(c.Fun, "one") {
+									termCall[c] = true
+								}
+							}
+						}
+					}
 				case *ast.SelectorExpr:
 					pkg, sel := pkgOf(imports, x.X), x.Sel.Name
+					if name == "decide.go" && pkg == "syscall" && sel != "WaitStatus" {
+						bad(x, "decide.go uses syscall.%s: of syscall, it uses the type WaitStatus only (13-6 1)", sel)
+					}
+					if pkg == "syscall" && sel == "SIGTERM" {
+						switch {
+						case notified[x], compared[x]:
+						case termArg[x]:
+							terms++
+						default:
+							bad(x, "syscall.SIGTERM in %s: TERM goes in one place, `for _, p := range fresh(told, ...) { one(..., syscall.SIGTERM) }` (13-6 4)", in)
+						}
+					}
 					switch {
 					case sel == "sigs" && pkg == "":
 						sigUses[in]++
@@ -168,6 +205,39 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 						closes = true
 					}
 				case *ast.CallExpr:
+					if s, ok := x.Fun.(*ast.SelectorExpr); ok && pkgOf(imports, s.X) == "os/signal" && s.Sel.Name == "Notify" {
+						for _, a := range x.Args {
+							notified[a] = true
+						}
+					}
+					if termCall[x] {
+						termArg[x.Args[len(x.Args)-1]] = true
+					}
+					// one and send get a signal named in the call, but for
+					// the one send of one's own sig: no TERM by a variable.
+					for fn, at := range map[string]int{"one": -1, "send": 1} {
+						if !isIdent(x.Fun, fn) || len(x.Args) == 0 {
+							continue
+						}
+						if at < 0 {
+							at = len(x.Args) - 1
+						}
+						if at >= len(x.Args) {
+							continue
+						}
+						switch a := x.Args[at].(type) {
+						case *ast.SelectorExpr:
+							if pkgOf(imports, a.X) == "syscall" && strings.HasPrefix(a.Sel.Name, "SIG") {
+								continue
+							}
+						case *ast.Ident:
+							if fn == "send" && a.Name == "sig" && in == "one" {
+								sigSends++
+								continue
+							}
+						}
+						bad(x, "%s in %s with a signal that is not syscall.SIG...: the signal is named where it is sent (one's send of its own sig aside)", fn, in)
+					}
 					if s, ok := x.Fun.(*ast.SelectorExpr); ok && pkgOf(imports, s.X) == "syscall" && strings.HasPrefix(s.Sel.Name, "RawSyscall") && len(x.Args) > 0 {
 						if id, ok := x.Args[0].(*ast.Ident); ok && id.Name == "sysPidfdOpen" {
 							opensHandle = true
@@ -225,6 +295,12 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 	if sigReads["ends.cause"] != 1 || sigReads["run"] != 1 {
 		out = append(out, fmt.Sprintf("the signal channel is read %d times in ends.cause and %d in run, want once each (13-6 3)", sigReads["ends.cause"], sigReads["run"]))
 	}
+	if terms != 1 {
+		out = append(out, fmt.Sprintf("%d TERM calls in the loop over fresh's result, want 1 (13-6 4)", terms))
+	}
+	if sigSends > 1 {
+		out = append(out, fmt.Sprintf("one sends its own sig %d times, want once", sigSends))
+	}
 	if notRunUses != 0 {
 		out = append(out, fmt.Sprintf("exitNotRun outside decide.go %d times more than the one after a failed fork (13-6 3)", notRunUses))
 	}
@@ -243,6 +319,37 @@ func forkStmt(imports map[string]string, s ast.Stmt) bool {
 		return !found
 	})
 	return found
+}
+
+// plainFork: s is `x, y := syscall.ForkExec(a.b, c.d, e.f)`, every argument
+// a field of a variable.
+func plainFork(imports map[string]string, s ast.Stmt) bool {
+	a, ok := s.(*ast.AssignStmt)
+	if !ok || len(a.Rhs) != 1 {
+		return false
+	}
+	c, ok := a.Rhs[0].(*ast.CallExpr)
+	if !ok || len(c.Args) != 3 {
+		return false
+	}
+	if sel, ok := c.Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != "ForkExec" || pkgOf(imports, sel.X) != "syscall" {
+		return false
+	}
+	for _, arg := range c.Args {
+		f, ok := arg.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		if v, ok := f.X.(*ast.Ident); !ok || pkgOf(imports, v) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func isIdent(x ast.Expr, name string) bool {
+	id, ok := x.(*ast.Ident)
+	return ok && id.Name == name
 }
 
 // gate: decide is `start, ... := verdict(...)` and check `if !start { ...;
@@ -344,16 +451,37 @@ import (
 
 type ends struct{ sigs chan os.Signal }
 
+type plan struct {
+	path string
+	argv []string
+	attr *syscall.ProcAttr
+}
+
 func (e *ends) cause() { <-e.sigs }
 
 func reap() { syscall.Wait4(-1, nil, 0, nil) }
 
-func run(e *ends) int {
+func end() {
+	told := map[int]bool{}
+	for _, p := range fresh(told, nil) {
+		one(0, p, syscall.SIGTERM)
+	}
+	one(0, 0, syscall.SIGKILL)
+}
+
+func one(_, _ int, sig syscall.Signal) {
+	send(0, sig, 0)
+	if sig == syscall.SIGTERM {
+		send(0, syscall.SIGCONT, 0)
+	}
+}
+
+func run(e *ends, p *plan) int {
 	start, code, _ := verdict()
 	if !start {
 		return code
 	}
-	_, err := syscall.ForkExec("", nil, nil)
+	_, err := syscall.ForkExec(p.path, p.argv, p.attr)
 	if err != nil {
 		return exitNotRun
 	}
@@ -369,6 +497,14 @@ func run(e *ends) int {
 		{"os/exec under another name", "main.go", "\t\"syscall\"\n)\n", "\t\"syscall\"\n\tx \"os/exec\"\n)\n\nvar _ = x.Command\n", "exec.Command"},
 		{"syscall under another name", "main.go", "\"syscall\"\n)", "\"syscall\"\n\tsc \"syscall\"\n)\n\nfunc g() { sc.Kill(1, 9) }", "syscall.Kill"},
 		{"a second fork", "main.go", "func reap()", "func g() { syscall.ForkExec(\"\", nil, nil) }\n\nfunc reap()", "2 calls of syscall.ForkExec"},
+		{"a call in the fork's arguments", "main.go", "ForkExec(p.path,", "ForkExec(again(p).path,", "ForkExec's arguments"},
+		{"a literal in the fork's arguments", "main.go", "ForkExec(p.path,", "ForkExec(\"/bin/sh\",", "ForkExec's arguments"},
+		{"a second TERM in the loop", "main.go", "\t\tone(0, p, syscall.SIGTERM)\n", "\t\tone(0, p, syscall.SIGTERM)\n\t\tone(0, p, syscall.SIGTERM)\n", "2 TERM calls"},
+		{"a TERM outside the loop", "main.go", "func reap()", "func g() { one(0, 0, syscall.SIGTERM) }\n\nfunc reap()", "syscall.SIGTERM in g"},
+		{"a TERM by a variable", "main.go", "func reap()", "func g() { s := syscall.SIGTERM; one(0, 0, s) }\n\nfunc reap()", "one in g with a signal"},
+		{"a TERM sent directly", "main.go", "func reap()", "func g() { send(0, syscall.SIGTERM, 0) }\n\nfunc reap()", "syscall.SIGTERM in g"},
+		{"one sends its sig twice", "main.go", "\tsend(0, sig, 0)\n", "\tsend(0, sig, 0)\n\tsend(0, sig, 0)\n", "sends its own sig 2 times"},
+		{"decide.go calls syscall", "decide.go", "return st.ExitStatus()", "return st.ExitStatus() + syscall.Getpid()", "decide.go uses syscall.Getpid"},
 		{"a statement before the fork", "main.go", "\t_, err := syscall.ForkExec", "\tcode++\n\t_, err := syscall.ForkExec", "the two statements before it"},
 		{"a third read of the signals", "main.go", "func reap()", "func g(e *ends) { <-e.sigs }\n\nfunc reap()", "the signal channel in g"},
 		{"a group TERM", "main.go", "func reap()", "func g() { send(0, syscall.SIGTERM, groupFlag) }\n\nfunc reap()", "without syscall.SIGKILL"},
@@ -428,6 +564,9 @@ func testRules(fset *token.FileSet, files map[string]*ast.File) []string {
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		f := files[name]
 		imports := importsOf(f)
+		if _, ok := imports["."]; ok {
+			out = append(out, fmt.Sprintf("%s: a dot import: every package is named where it is used (review #104 r1)", name))
+		}
 		for _, d := range f.Decls {
 			in := ""
 			if fn, ok := d.(*ast.FuncDecl); ok {
@@ -465,6 +604,7 @@ func TestTheTestsSignalWhatTheyOwn(t *testing.T) {
 		"package main\n\nimport sc \"syscall\"\n\nfunc f() { sc.Kill(1, 9) }\n",
 		"package main\n\nimport \"syscall\"\n\nvar k = syscall.Kill\n",
 		"package main\n\nimport o \"os\"\n\nfunc f() { o.FindProcess(1) }\n",
+		"package main\n\nimport . \"syscall\"\n\nfunc f() { Kill(1, 9) }\n",
 	} {
 		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, "x_test.go", src, 0)
