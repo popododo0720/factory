@@ -182,6 +182,11 @@ func TestAnEndCountsOnce(t *testing.T) {
 type sqlUnit struct {
 	owner string // "endRun", "Store.RunConnected", "var q", "migrations[8]"
 	words map[string]bool
+	// firsts: the first SQL word of each string; semicolon: a string has
+	// one; execs: the unit calls a method named Exec or ExecContext.
+	firsts    []string
+	semicolon bool
+	execs     bool
 }
 
 // sqlUnits: the units of files and the SQL words (lower case; spaces, line
@@ -192,16 +197,26 @@ type sqlUnit struct {
 func sqlUnits(files []*ast.File) []sqlUnit {
 	word := regexp.MustCompile(`[a-z_][a-z0-9_]*`)
 	read := func(owner string, n ast.Node) sqlUnit {
-		u := sqlUnit{owner, map[string]bool{}}
+		u := sqlUnit{owner: owner, words: map[string]bool{}}
 		ast.Inspect(n, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := c.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Exec" || sel.Sel.Name == "ExecContext") {
+					u.execs = true
+				}
+			}
 			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
 				text, err := strconv.Unquote(lit.Value)
 				if err != nil {
 					text = lit.Value
 				}
-				for _, w := range word.FindAllString(strings.ToLower(text), -1) {
+				ws := word.FindAllString(strings.ToLower(text), -1)
+				for _, w := range ws {
 					u.words[w] = true
 				}
+				if len(ws) > 0 {
+					u.firsts = append(u.firsts, ws[0])
+				}
+				u.semicolon = u.semicolon || strings.Contains(text, ";")
 			}
 			return true
 		})
@@ -270,8 +285,11 @@ func historyRule(units []sqlUnit) []string {
 		case u.owner == "endRun" || u.owner == "Store.RunConnected":
 			wrote[u.owner] = names && writes
 		case u.owner == "snapshot":
-			if writes {
-				out = append(out, "snapshot has a writing verb in its SQL: it reads the start history and writes nothing (stage 3 module-map rule 11)")
+			// Read only, by what is there, not by what is not (review
+			// #107 r3: an ALTER TABLE had none of the writing verbs): no
+			// Exec, every string a single SELECT.
+			if writes || u.execs || u.semicolon || slices.ContainsFunc(u.firsts, func(w string) bool { return w != "select" }) {
+				out = append(out, fmt.Sprintf("snapshot runs more than SELECTs (first words %v, Exec %v, ';' %v, a writing verb %v): it reads the start history and changes nothing (stage 3 module-map rule 11)", u.firsts, u.execs, u.semicolon, writes))
 			}
 		case strings.HasPrefix(u.owner, "migrations["):
 			if names && writes {
@@ -358,8 +376,11 @@ func TestTheStartHistoryRuleCatches(t *testing.T) {
 	// Changes to the good source itself: a write in snapshot, also split
 	// in two strings (review #107 r2), and a migration that writes rows.
 	for _, c := range []struct{ name, from, to, want string }{
-		{"snapshot writes", "SELECT agent, n, last_end FROM unstarted", "DELETE FROM unstarted", "snapshot has a writing verb"},
-		{"snapshot writes in two strings", "exec(`SELECT agent, n, last_end FROM unstarted`)", "exec(`SELECT agent, n, last_end FROM unstarted`); exec(\"DELETE \" + \"FROM unstarted\")", "snapshot has a writing verb"},
+		{"snapshot writes", "SELECT agent, n, last_end FROM unstarted", "DELETE FROM unstarted", "snapshot runs more than SELECTs"},
+		{"snapshot writes in two strings", "exec(`SELECT agent, n, last_end FROM unstarted`)", "exec(`SELECT agent, n, last_end FROM unstarted`); exec(\"DELETE \" + \"FROM unstarted\")", "snapshot runs more than SELECTs"},
+		{"snapshot alters the table", "exec(`SELECT agent, n, last_end FROM unstarted`)", "exec(`SELECT agent, n, last_end FROM unstarted`); exec(`ALTER TABLE unstarted RENAME TO old_start_history`)", "snapshot runs more than SELECTs"},
+		{"snapshot drops it after a SELECT", "SELECT agent, n, last_end FROM unstarted", "SELECT 1; DROP TABLE unstarted", "snapshot runs more than SELECTs"},
+		{"snapshot calls Exec", "exec(`SELECT agent, n, last_end FROM unstarted`)", "exec(`SELECT agent, n, last_end FROM unstarted`); tx.ExecContext(nil, `SELECT 1`)", "snapshot runs more than SELECTs"},
 		{"a migration writes the history", "`CREATE TABLE unstarted (agent TEXT)`", "`CREATE TABLE unstarted (agent TEXT); INSERT INTO unstarted VALUES (1)`", "migrations[1] names the start history and writes rows"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
