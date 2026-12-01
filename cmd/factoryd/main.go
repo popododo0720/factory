@@ -103,7 +103,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var rules api.Rules
 	if config != nil {
 		var err error
-		if rules, err = loadRules(*config); err != nil {
+		// The cluster part is checked here, so a bad one stops the start; the
+		// server makes pods with it from stage 3 S4 on.
+		if rules, _, err = loadConfig(*config); err != nil {
 			fmt.Fprintf(stderr, "factoryd: --config: %v\n", err)
 			return 2
 		}

@@ -67,14 +67,23 @@ var leaves = map[string][]string{
 }
 
 // kubernetesOnlyIn is the one directory that may import a Kubernetes client.
+// It imports the standard library, kubernetesClients and, of this module,
+// computeMay only (stage 3 rationale 6; review #97 r1: another module's
+// package passed), and no file in it names the
+// runtime the cluster happens to use (noRuntimeWord): the RuntimeClass is a
+// value of the config (stage 3 module-map rules 2 and 6).
 const kubernetesOnlyIn = "internal/compute"
 
+var computeMay = []string{"internal/domain"}
+
+const noRuntimeWord = "kata"
+
 // kubernetesClients are the import paths (and everything below them) that
-// count as a Kubernetes client. Helpers such as sigs.k8s.io/yaml are not.
+// only kubernetesOnlyIn may import: all of k8s.io/ (stage 3 module-map rule
+// 1; review #94 r1: k8s.io/klog and k8s.io/utils passed a list of four), and
+// controller-runtime. Helpers such as sigs.k8s.io/yaml are not.
 var kubernetesClients = []string{
-	"k8s.io/client-go",
-	"k8s.io/api",
-	"k8s.io/apimachinery",
+	"k8s.io",
 	"sigs.k8s.io/controller-runtime",
 }
 
@@ -112,7 +121,7 @@ var (
 // packages it reaches only through its own interfaces (module-map.md).
 var (
 	controlIn  = "internal/control"
-	controlNot = []string{"internal/gateway", "internal/api"}
+	controlNot = []string{"internal/gateway", "internal/api", "internal/compute"}
 )
 
 // noGoIn holds plugins written against the spec, not against Go packages.
@@ -160,6 +169,29 @@ func check(root string) ([]string, error) {
 			if !d.IsDir() && (strings.HasSuffix(path, ".go") || d.Name() == "go.mod") {
 				rel, _ := filepath.Rel(root, path)
 				out = append(out, fmt.Sprintf("%s: Go under %s/. A harness plugin is built from proto/adapter/SPEC.md and schema/ only (module-map.md); write it in the harness's own language, or move shared Go code to proto/adapter.", filepath.ToSlash(rel), noGoIn))
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Every Go file under it, tests too: a test that names the runtime makes
+	// the code it checks look right only on that runtime.
+	cdir := filepath.Join(root, filepath.FromSlash(kubernetesOnlyIn))
+	if _, err := os.Stat(cdir); err == nil {
+		err := filepath.WalkDir(cdir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") {
+				return err
+			}
+			src, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if strings.Contains(strings.ToLower(string(src)), noRuntimeWord) {
+				rel, _ := filepath.Rel(root, p)
+				out = append(out, fmt.Sprintf("%s: names %q. The server makes every pod with the RuntimeClass of its config and knows no runtime by name (stage 3 module-map rule 6); read it from compute.Config.", filepath.ToSlash(rel), noRuntimeWord))
 			}
 			return nil
 		})
@@ -581,6 +613,11 @@ func checkImport(dir, path string, standard bool) string {
 		}
 		return fmt.Sprintf("%s imports %s, but %s may import only the standard library and %s (module-map.md). Pass the value in from the caller.", dir, path, leaf, strings.Join(may, ", "))
 	}
+	if under(dir, kubernetesOnlyIn) && !standard && !under(path, module+"/"+kubernetesOnlyIn) &&
+		!slices.ContainsFunc(computeMay, func(m string) bool { return under(path, module+"/"+m) }) &&
+		!slices.ContainsFunc(kubernetesClients, func(k string) bool { return under(path, k) }) {
+		return fmt.Sprintf("%s imports %s, but %s imports only the standard library, a Kubernetes client (%s) and %s of this module (stage 3 rationale 6, module-map rule 2): it knows no database, turn or schedule. Pass what it needs in from cmd/factoryd.", dir, path, kubernetesOnlyIn, strings.Join(kubernetesClients, ", "), strings.Join(computeMay, ", "))
+	}
 	for _, k := range kubernetesClients {
 		if under(path, k) && !under(dir, kubernetesOnlyIn) {
 			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
@@ -607,7 +644,7 @@ func checkImport(dir, path string, standard bool) string {
 	}
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
-			return fmt.Sprintf("%s imports %s, but %s imports neither %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, " nor "), controlIn)
+			return fmt.Sprintf("%s imports %s, but %s imports none of %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, ", "), controlIn)
 		}
 	}
 	return ""

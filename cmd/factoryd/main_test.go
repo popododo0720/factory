@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/popododo0720/factory/internal/api"
+	"github.com/popododo0720/factory/internal/compute"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/gateway"
 	"github.com/popododo0720/factory/internal/runnerwire"
@@ -124,6 +126,23 @@ func TestUsage(t *testing.T) {
 		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":31415.9265e1,"sleepAfterIdle":"10m"}}`, "limits.maxChildren: want a whole number"},
 		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":"8","sleepAfterIdle":"10m"}}`, "limits.maxChildren: want a whole number"},
 		{`{"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"31415s9265"}}`, "sleepAfterIdle"},
+		// cluster: read as strictly, then checked by compute.Config.Validate
+		{withCluster(goodHarnesses, `[]`), "cluster: want an object"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","workspace":`+goodWorkspace+`}`), "cluster.runnerURL: required"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"MAXCHILDREN":1}`), "cluster.a key other than"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":{"size":"20Gi"}}`), "cluster.workspace.storageClass: required"},
+		{withCluster(goodHarnesses, `{"namespace":31415,"runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`}`), "cluster.namespace: want a string"},
+		{withCluster(goodHarnesses, `{"namespace":null,"runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`}`), "cluster.namespace: want a string"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"http://31415:1","workspace":`+goodWorkspace+`}`), "cluster.runnerURL: want ws://"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":{"size":"31415X","storageClass":""}}`), "cluster.workspace.size"},
+		{withCluster(`{"pi":{}}`, goodCluster), "harnesses.<a harness>.image: required"},
+		{withCluster(`{"pi":[]}`, goodCluster), "harnesses: a harness: want an object"},
+		{withCluster(`{"pi":{"image":"i","adapter":"node main.js"}}`, goodCluster), "harnesses.<a harness>.adapter: want a list of strings"},
+		{withCluster(`{"pi":{"image":"i","adapter":["node",null]}}`, goodCluster), "harnesses.<a harness>.adapter: want a list of strings"},
+		{withCluster(`{"pi":{"image":"i","adapter":[]}}`, goodCluster), "adapter: want a command"},
+		{withCluster(`{"pi":{"image":"","adapter":["a"]}}`, goodCluster), "image: want an image"},
+		{withCluster(`{"pi":{"image":"i","adapter":["a"],"MAXCHILDREN":1}}`, goodCluster), "harnesses.<a harness>.a key other than"},
+		{withCluster(`{"pi":{"image":"i","adapter":["a"]},"pi31415":{"adapter":["a"]}}`, goodCluster), "harnesses.<a harness>.image: required"},
 	} {
 		path := filepath.Join(t.TempDir(), "c.json")
 		if c.file != "" {
@@ -148,7 +167,15 @@ const (
 	goodLimits = `{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}`
 	// The shape the chart renders: harness entries keep their own fields.
 	goodConfig = `{"harnesses":{"pi":{"image":"ghcr.io/x/pi:1","adapter":["node","main.js"]}},"limits":` + goodLimits + `}`
+	// Example data, no environment's values.
+	goodHarnesses = `{"pi":{"image":"registry.example/pi:1","adapter":["node","main.js"]}}`
+	goodWorkspace = `{"size":"20Gi","storageClass":""}`
+	goodCluster   = `{"namespace":"agents-x","runtimeClass":"rc-x","runnerImage":"registry.example/runner:1","runnerURL":"ws://factory-runner.factory.svc:8081","workspace":` + goodWorkspace + `}`
 )
+
+func withCluster(harnesses, cluster string) string {
+	return `{"harnesses":` + harnesses + `,"limits":` + goodLimits + `,"cluster":` + cluster + `}`
+}
 
 func config(t *testing.T, content string) string {
 	t.Helper()
@@ -159,11 +186,25 @@ func config(t *testing.T, content string) string {
 	return path
 }
 
-func TestLoadRules(t *testing.T) {
-	r, err := loadRules(config(t, goodConfig))
-	if err != nil || len(r.Harnesses) != 1 || !r.Harnesses["pi"] ||
-		r.Limits != (domain.Limits{MaxDepth: 3, MaxChildren: 8, MaxRunningPods: 6, MaxAlwaysOnPods: 3, SleepAfterIdle: 10 * time.Minute}) {
-		t.Errorf("%+v, %v", r, err)
+func TestLoadConfig(t *testing.T) {
+	limits := domain.Limits{MaxDepth: 3, MaxChildren: 8, MaxRunningPods: 6, MaxAlwaysOnPods: 3, SleepAfterIdle: 10 * time.Minute}
+	// Without cluster: the names count, what a harness holds is not read (fv
+	// and the chart's pi: {}), and there is no compute config.
+	for _, f := range []string{goodConfig, `{"harnesses":{"pi":{}},"limits":` + goodLimits + `}`} {
+		r, c, err := loadConfig(config(t, f))
+		if err != nil || len(r.Harnesses) != 1 || !r.Harnesses["pi"] || r.Limits != limits || c != nil {
+			t.Errorf("%s: %+v, %+v, %v", f, r, c, err)
+		}
+	}
+	// With it: the same rules, and the cluster part read whole.
+	r, c, err := loadConfig(config(t, withCluster(goodHarnesses, goodCluster)))
+	want := compute.Config{
+		Namespace: "agents-x", RuntimeClass: "rc-x", RunnerImage: "registry.example/runner:1",
+		RunnerURL: "ws://factory-runner.factory.svc:8081", Workspace: compute.Workspace{Size: "20Gi"},
+		Harnesses: map[domain.HarnessName]compute.Harness{"pi": {Image: "registry.example/pi:1", Adapter: []string{"node", "main.js"}}},
+	}
+	if err != nil || !r.Harnesses["pi"] || r.Limits != limits || c == nil || !reflect.DeepEqual(*c, want) {
+		t.Errorf("%+v, %+v, %v", r, c, err)
 	}
 }
 

@@ -144,6 +144,37 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"towire imports domain, proto/api and stdlib", map[string]string{
 			"proto/api/a.go":       "package api\n",
 			"internal/towire/t.go": "package towire\n\nimport (\n\t_ \"fmt\"\n\n\t_ \"" + module + "/internal/domain\"\n\t_ \"" + module + "/proto/api\"\n)\n"}, ""},
+		{"compute imports the store", map[string]string{
+			"internal/store/s.go":   "package store\n",
+			"internal/compute/c.go": "package compute\n\nimport _ \"" + module + "/internal/store\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"compute imports the public api", map[string]string{
+			"proto/api/a.go":        "package api\n",
+			"internal/compute/c.go": "package compute\n\nimport _ \"" + module + "/proto/api\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"compute imports another module", map[string]string{
+			"internal/compute/c.go": "package compute\n\nimport _ \"github.com/google/uuid\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"compute names the runtime", map[string]string{
+			"internal/compute/c.go": "package compute\n\nconst RuntimeClass = \"Kata\"\n"},
+			"internal/compute/c.go: names \"kata\""},
+		{"compute's test names the runtime", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "package compute\n\n// kata-qemu\n"},
+			"internal/compute/c_test.go: names \"kata\""},
+		{"control imports compute", map[string]string{
+			"internal/compute/c.go": "package compute\n",
+			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/compute\"\n"},
+			"internal/control imports none of internal/gateway, internal/api, internal/compute"},
+		{"compute imports domain and its own subtree", map[string]string{
+			"internal/compute/sub/s.go": "package sub\n",
+			"internal/compute/c.go":     "package compute\n\nimport (\n\t_ \"" + module + "/internal/compute/sub\"\n\t_ \"" + module + "/internal/domain\"\n)\n"}, ""},
+		{"klog outside compute", map[string]string{
+			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/klog/v2\"\n"},
+			"only internal/compute may import a Kubernetes client"},
+		{"k8s.io/utils outside compute", map[string]string{
+			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/utils/ptr\"\n"},
+			"only internal/compute may import a Kubernetes client"},
 		{"kubernetes client outside compute", map[string]string{
 			"internal/store/s.go": "package store\n\nimport _ \"k8s.io/client-go/kubernetes\"\n"},
 			"only internal/compute may import a Kubernetes client"},
@@ -158,11 +189,11 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"control imports the gateway", map[string]string{
 			"internal/gateway/g.go": "package gateway\n",
 			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/gateway\"\n"},
-			"internal/control imports neither internal/gateway nor internal/api"},
+			"internal/control imports none of internal/gateway, internal/api, internal/compute"},
 		{"control imports the api", map[string]string{
 			"internal/api/a.go":     "package api\n",
 			"internal/control/c.go": "package control\n\nimport _ \"" + module + "/internal/api\"\n"},
-			"internal/control imports neither internal/gateway nor internal/api"},
+			"internal/control imports none of internal/gateway, internal/api, internal/compute"},
 		{"the CLI imports an internal package", map[string]string{
 			"internal/towire/t.go": "package towire\n",
 			"cmd/factory/main.go":  "package main\n\nimport _ \"" + module + "/internal/towire\"\n\nfunc main() {}\n"},
