@@ -597,7 +597,7 @@ func TestStaleDeltasAreDropped(t *testing.T) {
 func TestGateLeftEarlyCloses(t *testing.T) {
 	srv := newFakeServer(t)
 	var g net.Conn
-	t.Run("ends before the delta", func(t *testing.T) {
+	ok := t.Run("ends before the delta", func(t *testing.T) {
 		p := newPod(t, srv.url())
 		p.gate(srv)
 		addr, err := os.ReadFile(p.cmdLog + ".gate")
@@ -616,6 +616,9 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 			t.Fatalf("the gate's first line: %q, %v", b, err)
 		}
 	}) // its cleanup ran
+	if !ok { // its own error says why; g may be nil
+		return
+	}
 	defer g.Close()
 	b := make([]byte, 1)
 	var err error
@@ -627,6 +630,41 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 	})
 	if err != io.EOF {
 		t.Fatalf("after the cleanup the gate read %q, %v; want EOF", b, err)
+	}
+}
+
+// A gate's cleanup ends while its hook waits in Accept, holding the gate's
+// lock, with no adapter dialed: the cleanup closes the listener first, which
+// lets the hook go, and only then takes the lock (review #119 r1). The other
+// order waits for the lock forever.
+func TestGateCleanupWhileAccepting(t *testing.T) {
+	srv := newFakeServer(t)
+	accepting := make(chan struct{}, 1)
+	hookDone := make(chan struct{})
+	ended := make(chan bool, 1)
+	go func() {
+		ended <- t.Run("ends while the hook waits", func(t *testing.T) {
+			p := newPod(t, srv.url())
+			p.accepting = accepting
+			p.gate(srv)
+			srv.mu.Lock()
+			seen := srv.seen
+			srv.mu.Unlock()
+			go func() { seen(2); close(hookDone) }() // step_start, and no adapter dials
+			<-accepting                              // the hook holds the lock, in Accept
+		}) // its cleanup runs here
+	}()
+	eventually(t, "the gate's cleanup to end", func() bool { return len(ended) == 1 })
+	eventually(t, "the hook to return", func() bool {
+		select {
+		case <-hookDone:
+			return true
+		default:
+			return false
+		}
+	})
+	if !<-ended {
+		t.Error("the subtest failed")
 	}
 }
 

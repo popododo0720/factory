@@ -466,6 +466,9 @@ type pod struct {
 	adapter   []string // nil: this test binary as testAdapter
 	cfg       Config   // timings
 	logs      *syncBuf
+	// accepting, when set, is told each time a gate's hook, holding the
+	// gate's lock, is about to wait in Accept (TestGateCleanupWhileAccepting).
+	accepting chan<- struct{}
 }
 
 type syncBuf struct {
@@ -569,6 +572,9 @@ func (p *pod) gate(srv *fakeServer) {
 			return
 		}
 		if c == nil {
+			if p.accepting != nil {
+				p.accepting <- struct{}{}
+			}
 			var err error
 			if c, err = ln.Accept(); err != nil { // dialed before its first line
 				done = true
