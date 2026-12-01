@@ -35,6 +35,33 @@ sketch/chart.md). A missing one stops the render, not the server's start.
 {{- fail (printf "%s is required (the environment's values file gives it)" $name) }}
 {{- end }}
 {{- end }}
+{{- /*
+The agents' namespace is the server's boundary: the Role, the default deny
+and the way out are all for it, so it is a namespace name and never the
+release's own (the server would get pod and secret rights over itself, and
+the deny would catch the server pod). A key the chart does not read under
+agents or agents.workspace is a typo, refused: a misspelt storageClass
+would leave the cluster default in its place.
+*/ -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" .Values.agents.namespace) }}
+{{- fail "agents.namespace must be a namespace name (lower case letters, digits, '-', at most 63)" }}
+{{- end }}
+{{- if eq .Values.agents.namespace .Release.Namespace }}
+{{- fail (printf "agents.namespace must not be the release's namespace (%s): the agents get a namespace of their own" .Release.Namespace) }}
+{{- end }}
+{{- if not (and (regexMatch "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$" .Values.agents.workspace.size) (regexMatch "[1-9]" .Values.agents.workspace.size)) }}
+{{- fail "agents.workspace.size must be a size above zero such as 20Gi" }}
+{{- end }}
+{{- range $k, $_ := .Values.agents }}
+{{- if not (has $k (list "namespace" "runtimeClass" "runnerImage" "workspace" "limits")) }}
+{{- fail (printf "agents.%s: not a value of this chart (a typo?)" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k, $_ := .Values.agents.workspace }}
+{{- if not (has $k (list "size" "storageClass")) }}
+{{- fail (printf "agents.workspace.%s: not a value of this chart (a typo? size, storageClass)" $k) }}
+{{- end }}
+{{- end }}
 {{- if not (kindIs "map" .Values.harnesses) }}
 {{- fail "harnesses must be a map of NAME: {image, adapter}" }}
 {{- end }}

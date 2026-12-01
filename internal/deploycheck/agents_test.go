@@ -166,7 +166,12 @@ func agentEgress(render []map[string]any, release, agents string) []string {
 				proto = "TCP"
 			}
 			m, _ := p.(map[string]any)
-			if len(m) > 2 || !slices.Contains(want, fmt.Sprintf("%s %v", proto, at(p, "port"))) {
+			for k := range m {
+				if k != "protocol" && k != "port" { // endPort makes a range
+					return false
+				}
+			}
+			if !slices.Contains(want, fmt.Sprintf("%s %v", proto, at(p, "port"))) {
 				return false
 			}
 		}
@@ -182,7 +187,21 @@ func agentEgress(render []map[string]any, release, agents string) []string {
 		return len(to) > 0
 	}
 	var out []string
-	deny, toRunner := false, false
+	deny := false
+	// What every agent pod may reach: rules of a policy with podSelector {}.
+	opened := map[string]bool{}
+	open := func(sel map[string]any, ports []any, as func(proto string, port any) string) {
+		if len(sel) != 0 {
+			return
+		}
+		for _, p := range ports {
+			proto := str(p, "protocol")
+			if proto == "" {
+				proto = "TCP"
+			}
+			opened[as(proto, at(p, "port"))] = true
+		}
+	}
 	for _, o := range render {
 		if str(o, "kind") != "NetworkPolicy" || namespace(o) != agents {
 			continue
@@ -199,8 +218,9 @@ func agentEgress(render []map[string]any, release, agents string) []string {
 		for i, r := range list(o, "spec", "egress") {
 			switch to, ports := list(r, "to"), list(r, "ports"); {
 			case peersAre(to, server) && portsAre(ports, fmt.Sprintf("TCP %d", runner), "TCP runner"):
-				toRunner = true
+				open(sel, ports, func(string, any) string { return "the runner port" })
 			case peersAre(to, dns) && portsAre(ports, "UDP 53", "TCP 53"):
+				open(sel, ports, func(proto string, _ any) string { return "DNS " + proto + " 53" })
 			default:
 				out = append(out, fmt.Sprintf("%s: egress %d %v is wider than the server's runner port (TCP %d) and the cluster DNS (53)", name(o), i, r, runner))
 			}
@@ -209,8 +229,10 @@ func agentEgress(render []map[string]any, release, agents string) []string {
 	if !deny {
 		out = append(out, fmt.Sprintf("no default deny both ways (podSelector {}) in %s", agents))
 	}
-	if !toRunner {
-		out = append(out, fmt.Sprintf("no way from %s to the server's runner port", agents))
+	for _, w := range []string{"the runner port", "DNS UDP 53", "DNS TCP 53"} {
+		if !opened[w] {
+			out = append(out, fmt.Sprintf("no way from every pod in %s to %s", agents, w))
+		}
 	}
 	return out
 }
@@ -260,6 +282,9 @@ func clusterConfig(render []map[string]any, release string) (string, []string) {
 	}
 	if !made {
 		out = append(out, fmt.Sprintf("config.json cluster.namespace %q is no Namespace the chart makes", agents))
+	}
+	if agents == release {
+		out = append(out, fmt.Sprintf("config.json cluster.namespace is the release's own namespace %s", release))
 	}
 	runner, _, err := serverPort(render, release, "runner")
 	if err != nil {
@@ -395,10 +420,17 @@ func TestAgentsRules(t *testing.T) {
 		{rep("  policyTypes: [Egress]\n  egress:", "  policyTypes: [Egress]\n  ingress: [{}]\n  egress:"), "lets something in"},
 		{agentsRender + "---\nkind: NetworkPolicy\nmetadata: {name: all, namespace: factory-agents}\nspec: {podSelector: {}, policyTypes: [Egress], egress: [{}]}\n", "NetworkPolicy factory-agents/all: egress 0"},
 		{rep("spec: {podSelector: {}, policyTypes: [Ingress, Egress]}", "spec: {podSelector: {}, policyTypes: [Ingress]}"), "no default deny"},
-		{rep("ports: [{protocol: TCP, port: 8081}]", "ports: [{protocol: UDP, port: 53}]"), "no way from factory-agents to the server's runner port"},
+		{rep("ports: [{protocol: TCP, port: 8081}]", "ports: [{protocol: UDP, port: 53}]"), "no way from every pod in factory-agents to the runner port"},
+		// review #101 r1: a range without a protocol, DNS missing or half
+		// of it, the runner allowed to some pods only.
+		{rep("ports: [{protocol: TCP, port: 8081}]", "ports: [{port: 8081, endPort: 9000}]"), "wider than"},
+		{rep("ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]", "ports: [{protocol: UDP, port: 53}]"), "no way from every pod in factory-agents to DNS TCP 53"},
+		{rep("    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]\n      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]\n", ""), "to DNS UDP 53"},
+		{rep("metadata: {name: to-the-runner-port, namespace: factory-agents}\nspec:\n  podSelector: {}", "metadata: {name: to-the-runner-port, namespace: factory-agents}\nspec:\n  podSelector: {matchLabels: {some: pods}}"), "no way from every pod in factory-agents to the runner port"},
 		// config.json: another namespace, another Service, a key the
 		// server does not read or a missing one.
 		{rep(`"namespace":"factory-agents"`, `"namespace":"elsewhere"`), `"elsewhere" is no Namespace the chart makes`},
+		{rep(`"namespace":"factory-agents"`, `"namespace":"factory"`), "the release's own namespace factory"},
 		{rep("ws://factory-runner.factory.svc:8081", "ws://factory-api.factory.svc:8081"), "cluster.runnerURL"},
 		{rep("ws://factory-runner.factory.svc:8081", "ws://factory-runner.other.svc:8081"), "cluster.runnerURL"},
 		{rep("ws://factory-runner.factory.svc:8081", "ws://factory-runner.factory.svc:8080"), "cluster.runnerURL"},
@@ -492,6 +524,16 @@ func TestChartAgents(t *testing.T) {
 		{[]string{"--set-json", "harnesses.fake.adapter=[1]"}, "harnesses.fake.adapter must be a list of strings"},
 		{[]string{"--set-json", `harnesses.fake.adapter=[""]`}, "harnesses.fake.adapter: the first word"},
 		{[]string{"--set", "harnesses.fake.extra=1"}, "harnesses.fake: only image and adapter, not extra"},
+		// review #101 r1: one namespace for both, no namespace, a size the
+		// server refuses, a misspelt key.
+		{[]string{"--set", "agents.namespace=" + ns}, "agents.namespace must not be the release's namespace"},
+		{[]string{"--set", "agents.namespace="}, "agents.namespace must be a namespace name"},
+		{[]string{"--set", "agents.namespace=Agents"}, "agents.namespace must be a namespace name"},
+		{[]string{"--set-string", "agents.workspace.size=0"}, "agents.workspace.size must be a size above zero"},
+		{[]string{"--set", "agents.workspace.size=0Gi"}, "agents.workspace.size must be a size above zero"},
+		{[]string{"--set", "agents.workspace.size=20Gx"}, "agents.workspace.size must be a size above zero"},
+		{[]string{"--set", "agents.workspace.storageClas=x"}, "agents.workspace.storageClas: not a value of this chart"},
+		{[]string{"--set", "agents.runtimeclass=x"}, "agents.runtimeclass: not a value of this chart"},
 	} {
 		_, stderr, err := helm(t, bin, chart, ns, append(slices.Clone(example), c.set...)...)
 		if err == nil || !strings.Contains(stderr, c.want) {

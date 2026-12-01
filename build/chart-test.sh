@@ -139,17 +139,31 @@ ok "the pod deleted and Ready again: the same connection lists the same agent"
 sa=system:serviceaccount:$ns:factory-server
 [ "$(kubectl -n "$ns" get pod factory-server-0 -o jsonpath='{.spec.serviceAccountName} {.spec.automountServiceAccountToken}')" = "factory-server true" ] ||
 	fail "the server pod does not run as factory-server with its token"
-can() { kubectl auth can-i --as="$sa" "$@" >/dev/null 2>&1; }
+# answer ARGS...: kubectl auth can-i's answer as the server, "yes" or "no",
+# each with its exit status (0, 1); anything else (an error reaching the
+# API, a bad request) is "error …", which neither side takes (review #101
+# r1).
+answer() {
+	local o rc=0
+	o=$(kubectl auth can-i --as="$sa" "$@" 2>&1) || rc=$?
+	case "$rc ${o%%$'\n'*}" in
+	"0 yes") echo yes ;;
+	"1 no"*) echo no ;;
+	*) echo "error $rc: $o" ;;
+	esac
+}
 for v in "create pods" "list pods" "delete pods" "create secrets" "list secrets" "delete secrets" "create persistentvolumeclaims"; do
 	# shellcheck disable=SC2086 # verb and resource, two words
-	can $v -n "$agents" || fail "the server may not $v in $agents"
+	got=$(answer $v -n "$agents")
+	[ "$got" = yes ] || fail "may the server $v in $agents: $got, want yes"
 done
 # kubectl reads pods/exec as the pod called exec: --subresource asks for exec.
 for v in "get pods -n $agents" "watch pods -n $agents" "patch pods -n $agents" "create pods --subresource=exec -n $agents" \
 	"delete persistentvolumeclaims -n $agents" "get secrets -n $agents" "create pods -n $ns" "list secrets -n $ns" \
 	"create pods -n default" "list nodes"; do
 	# shellcheck disable=SC2086
-	! can $v || fail "the server may $v"
+	got=$(answer $v)
+	[ "$got" = no ] || fail "may the server $v: $got, want no"
 done
 ok "the server's account: pods and secrets create/list/delete, claims create, in $agents; nothing else asked"
 
