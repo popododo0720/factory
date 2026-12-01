@@ -235,6 +235,18 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/control/c_test.go": "package control\n\nimport _ \"" + module + "/internal/_reviewh\"\n",
 			"internal/_reviewh/h.go":     "package reviewh\n\nimport \"" + module + "/internal/domain\"\n\nfunc F(h domain.HarnessName) bool { return h == \"pi\" }\n"},
 			"must not branch on a harness name"},
+		// Review #98 r2: a helper is checked in the test build it is part of.
+		{"a helper uses what a test file of its package exports", map[string]string{
+			"internal/control/c.go":                 "package control\n\nfunc hook() int { return 1 }\n",
+			"internal/control/export_test.go":       "package control\n\nvar ReviewHook = hook\n",
+			"internal/control/c_test.go":            "package control_test\n\nimport \"" + module + "/internal/control/testdata/helper\"\n\nvar _ = helper.Call\n",
+			"internal/control/testdata/helper/h.go": "package helper\n\nimport \"" + module + "/internal/control\"\n\nfunc Call() int { return control.ReviewHook() }\n"}, ""},
+		{"such a helper branches on a harness", map[string]string{
+			"internal/control/c.go":                 "package control\n\nfunc hook() int { return 1 }\n",
+			"internal/control/export_test.go":       "package control\n\nvar ReviewHook = hook\n",
+			"internal/control/c_test.go":            "package control_test\n\nimport \"" + module + "/internal/control/testdata/helper\"\n\nvar _ = helper.Call\n",
+			"internal/control/testdata/helper/h.go": "package helper\n\nimport (\n\t\"" + module + "/internal/control\"\n\t\"" + module + "/internal/domain\"\n)\n\nfunc Call(h domain.HarnessName) int {\n\tif h == \"pi\" {\n\t\treturn 0\n\t}\n\treturn control.ReviewHook()\n}\n"},
+			"must not branch on a harness name"},
 		{"a BOM before go:build ignore: never built, not reported", map[string]string{
 			"internal/store/s.go": "package store\n",
 			"internal/store/x.go": "\uFEFF//go:build ignore\n\npackage store\n\nimport _ \"k8s.io/utils/ptr\"\n"}, ""},

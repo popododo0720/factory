@@ -160,7 +160,8 @@ type listedPackage struct {
 	CgoFiles                  []string
 	TestGoFiles, XTestGoFiles []string
 	Imports                   []string
-	Deps                      []string // every package it needs, indirect ones too
+	Deps                      []string          // every package it needs, indirect ones too
+	ImportMap                 map[string]string // an import path in the source -> the listed package, when they differ ("q" -> "q [p.test]")
 	Export                    string
 	Module                    *struct{ Path string }
 	Error                     *struct{ Err string }
@@ -533,7 +534,7 @@ func fileConstraint(src []byte) constraint.Expr {
 // built gets the slash path (from root) of every file it checked.
 func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, error) {
 	var out []string
-	pkgs, err := goList(root, cfg, false)
+	pkgs, err := goList(root, cfg, []string{"-export"})
 	if err != nil {
 		return nil, err
 	}
@@ -554,30 +555,36 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 }
 
 // checkPackages applies every rule of the build (imports, binaries, harness
-// branches) to the packages of this module in pkgs, a `go list -export
-// -deps` listing; to those in only when only is not nil.
+// branches) to the packages of this module in pkgs, a listing with export
+// data; to those whose import path is in only, when only is not nil. A
+// package go rebuilt for a test ("q [p.test]") is type-checked against what
+// that test build imports (its ImportMap): q may use what an _test.go file of
+// p exports (review #98 r2).
 func checkPackages(root string, pkgs []listedPackage, only map[string]bool, sizes types.Sizes, built map[string]bool) []string {
 	var out []string
 	byPath := map[string]listedPackage{}
 	for _, p := range pkgs {
 		byPath[p.ImportPath] = p
 	}
-	lookup := func(path string) (io.ReadCloser, error) {
-		p, ok := byPath[path]
-		if !ok || p.Export == "" {
-			return nil, fmt.Errorf("no export data for %s", path)
-		}
-		return os.Open(p.Export)
-	}
 	for _, p := range pkgs {
-		if p.Module == nil || p.Module.Path != module || (only != nil && !only[p.ImportPath]) {
+		if p.Module == nil || p.Module.Path != module || testMain(p) || (only != nil && !only[pkgPath(p.ImportPath)]) {
 			continue
 		}
 		if p.Error != nil {
 			out = append(out, fmt.Sprintf("%s: %s", p.ImportPath, p.Error.Err))
 			continue
 		}
-		dir := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
+		lookup := func(path string) (io.ReadCloser, error) {
+			if m, ok := p.ImportMap[path]; ok {
+				path = m
+			}
+			q, ok := byPath[path]
+			if !ok || q.Export == "" {
+				return nil, fmt.Errorf("no export data for %s", path)
+			}
+			return os.Open(q.Export)
+		}
+		dir := strings.TrimPrefix(strings.TrimPrefix(pkgPath(p.ImportPath), module), "/")
 		for _, f := range append(append([]string(nil), p.GoFiles...), p.CgoFiles...) {
 			if rel, err := filepath.Rel(root, filepath.Join(p.Dir, f)); err == nil {
 				built[filepath.ToSlash(rel)] = true
@@ -587,7 +594,7 @@ func checkPackages(root string, pkgs []listedPackage, only map[string]bool, size
 			built[filepath.ToSlash(rel)+"/"] = true // listed, so its files count
 		}
 		for _, im := range p.Imports {
-			if v := checkImport(dir, im, byPath[im].Standard); v != "" {
+			if v := checkImport(dir, pkgPath(im), byPath[im].Standard); v != "" {
 				out = append(out, v)
 			}
 		}
@@ -625,7 +632,7 @@ func checkPackages(root string, pkgs []listedPackage, only map[string]bool, size
 // prod is the listing of the build itself; built as in checkBuild.
 func checkTests(root string, cfg buildConfig, prod map[string]listedPackage, sizes types.Sizes, built map[string]bool) ([]string, error) {
 	var out []string
-	pkgs, err := goList(root, cfg, true)
+	pkgs, err := goList(root, cfg, []string{"-test"})
 	if err != nil {
 		return nil, err
 	}
@@ -663,19 +670,33 @@ func checkTests(root string, cfg buildConfig, prod map[string]listedPackage, siz
 			testOnly[base] = true
 		}
 	}
-	if len(testOnly) > 0 {
-		var paths []string
-		for p := range testOnly {
-			paths = append(paths, p)
-		}
-		sort.Strings(paths)
-		listed, err := goList(root, cfg, false, paths...)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, checkPackages(root, listed, testOnly, sizes, built)...)
+	if len(testOnly) == 0 {
+		return out, nil
 	}
-	return out, nil
+	// The tests that build them, listed again with export data: each helper
+	// is type-checked in the test build it is part of, not on its own.
+	roots := map[string]bool{}
+	for _, p := range pkgs {
+		if p.ForTest == "" || roots[p.ForTest] {
+			continue
+		}
+		for _, d := range p.Deps {
+			if testOnly[pkgPath(d)] {
+				roots[p.ForTest] = true
+				break
+			}
+		}
+	}
+	var paths []string
+	for r := range roots {
+		paths = append(paths, r)
+	}
+	sort.Strings(paths)
+	listed, err := goList(root, cfg, []string{"-test", "-export"}, paths...)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, checkPackages(root, listed, testOnly, sizes, built)...), nil
 }
 
 // testMain: the main package go generates for a test. Its one file is in
@@ -696,16 +717,13 @@ func goEnv(root, name string) (string, error) {
 }
 
 // goList lists the packages ./... (or the given import paths) builds under
-// cfg, and all they import. test: the packages go test builds instead
-// (-test), without export data.
-func goList(root string, cfg buildConfig, test bool, paths ...string) ([]listedPackage, error) {
+// cfg, and all they import: `go list -e -deps -json` with flags (-export for
+// export data, -test for what go test builds).
+func goList(root string, cfg buildConfig, flags []string, paths ...string) ([]listedPackage, error) {
 	if len(paths) == 0 {
 		paths = []string{"./..."}
 	}
-	args := []string{"list", "-e", "-export", "-deps", "-json"}
-	if test {
-		args = []string{"list", "-e", "-test", "-deps", "-json"}
-	}
+	args := append([]string{"list", "-e", "-deps", "-json"}, flags...)
 	if cfg.set {
 		args = append(args, "-tags="+strings.Join(cfg.Tags, ","))
 	}
@@ -839,7 +857,7 @@ func harnessBranches(p listedPackage, lookup importer.Lookup, sizes types.Sizes)
 	}
 
 	var out []string
-	rel := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
+	rel := strings.TrimPrefix(strings.TrimPrefix(pkgPath(p.ImportPath), module), "/")
 	report := func(n ast.Node, what string) {
 		pos := fset.Position(n.Pos())
 		out = append(out, fmt.Sprintf("%s/%s:%d: %s: %s", rel, filepath.Base(pos.Filename), pos.Line, what, fix))
