@@ -13,11 +13,14 @@
 //     proto/adapter and internal/jsonin (a stdlib-only leaf) only: it goes
 //     into every agent's pod, and a server package would bring the store
 //     and SQLite with it;
-//   - internal/control imports neither internal/gateway nor internal/api: it
-//     reaches them through the interfaces cmd/factoryd hands it;
+//   - internal/control imports none of internal/gateway, internal/api and
+//     internal/compute: it reaches them through the interfaces cmd/factoryd
+//     hands it;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
-//   - no code branches on a harness name (`if harness == "pi"`).
+//   - no code branches on a harness name (`if harness == "pi"`);
+//   - a pod run is minted only by the control loop and `factoryd pod-run`,
+//     through internal/api (minters; stage 3 module-map rule 5).
 //
 // What is checked: every package of this module that `go list -deps ./...`
 // reaches, with the files the go tool compiles for it (so "_x.go" files are
@@ -133,6 +136,19 @@ var (
 // package below it, and that nothing imports. The rule is here before the
 // code so it holds from the code's first commit, tests too.
 const fvrunIn = "internal/fvrun"
+
+// minters: the calls that mint a pod run, and the directories whose
+// (non-test) code may make them. A run is minted by the control loop
+// (Pods.NewPodRun) and by `factoryd pod-run` (ReplacePodRun), both through
+// internal/api, which alone writes it to the store. Anything else that
+// mints one makes a second writer of pod runs, and the order between it and
+// the loop is everything (Shared 2026-12-01-stage3-pods rationale 3 C,
+// module-map rule 5).
+var minters = map[string][]string{
+	"NewPodRun":     {"internal/control", "internal/api"},
+	"ReplacePodRun": {"cmd/factoryd", "internal/api"},
+	"StartPodRun":   {"internal/api"},
+}
 
 // noGoIn holds plugins written against the spec, not against Go packages.
 const noGoIn = "harness"
@@ -603,6 +619,11 @@ func checkPackages(root string, pkgs []listedPackage, only map[string]bool, size
 				out = append(out, v)
 			}
 		}
+		minted, err := checkMinters(p, dir)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: cannot parse, so the pod-run minting rule was not checked: %v. Make the package build.", dir, err))
+		}
+		out = append(out, minted...)
 		msgs, err := harnessBranches(p, lookup, sizes)
 		if err != nil {
 			out = append(out, fmt.Sprintf("%s: cannot type-check, so the harness-name rule was not checked: %v. Make the package build.", dir, err))
@@ -818,6 +839,35 @@ func everyBuildRule(dir, path string, standard bool) string {
 		}
 	}
 	return ""
+}
+
+// checkMinters: no call named as a minters key in the package's files
+// outside its directories. By name, not by type: a method of that name on
+// another type is a second minter all the same.
+func checkMinters(p listedPackage, dir string) ([]string, error) {
+	var out []string
+	fset := token.NewFileSet()
+	for _, name := range append(append([]string(nil), p.GoFiles...), p.CgoFiles...) {
+		f, err := parser.ParseFile(fset, filepath.Join(p.Dir, name), nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if may, ok := minters[sel.Sel.Name]; ok && !slices.ContainsFunc(may, func(m string) bool { return under(dir, m) }) {
+				out = append(out, fmt.Sprintf("%s/%s calls %s, but only %s may (stage 3 module-map rule 5): the control loop mints the agents' pod runs. Leave it to the loop, or to `factoryd pod-run` by hand.", dir, name, sel.Sel.Name, strings.Join(may, ", ")))
+			}
+			return true
+		})
+	}
+	return out, nil
 }
 
 // checkBinary: a command (package main) links neither the YAML parser nor

@@ -12,13 +12,18 @@
 //	go loop.Run(ctx)
 //
 // It is the only code that dispatches a turn and the only code that sends
-// "turn" or "stop" to a runner.
+// "turn" or "stop" to a runner. With a Cluster (stage 3) it is also the only
+// code that starts and stops the agents' pods: it mints and ends their pod
+// runs, and the cluster follows (Shared 2026-12-01-stage3-pods). It does not
+// import internal/compute either; cmd/factoryd wires that too.
 package control
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -47,6 +52,18 @@ const (
 	// another process on the same database, and nothing else tells this one
 	// about its pod run.
 	Every = 3 * time.Second
+	// DefaultSyncEvery: with a Cluster, the cluster is read at most this
+	// often when a pass neither started nor stopped a pod. A pass runs on
+	// every commit of the server (each stored record wakes it), and a
+	// listing per record would be a flood. It is also the longest a deleted
+	// pod goes unnoticed.
+	DefaultSyncEvery = 3 * time.Second
+	// The back-off of an agent whose runs keep ending without a runner
+	// (retry): the next start waits 0, then retryFirst, doubling, up to
+	// retryMost. So an image that cannot start writes a pair of records
+	// every retryMost, not every pass.
+	retryFirst = 10 * time.Second
+	retryMost  = 5 * time.Minute
 )
 
 // The pod_stopped reasons the loop's deadlines write.
@@ -54,6 +71,28 @@ const (
 	ReasonLost       = "crashed"
 	ReasonAbortGrace = "abort_grace"
 )
+
+// ReasonStartFailed: a run was minted and its pod could not be made. The
+// loop's other stage 3 reasons are the plan's domain.StopReason ("idle",
+// "evicted", "agent_done") and what Cluster.Sync says ("pod_gone",
+// "pod_exited").
+const ReasonStartFailed = "start_failed"
+
+// Cluster is the compute side as the loop sees it (internal/compute.Kube).
+// The loop does not import internal/compute; cmd/factoryd wires it.
+// Config.Cluster == nil: there is no cluster. Then the pass is exactly
+// what it was before stage 3: StartPods and StopPods are left alone and a
+// pod starts when someone runs `factoryd pod-run`.
+type Cluster interface {
+	// Image: the image of a registered harness, for the pod_started record.
+	Image(h domain.HarnessName) (string, bool)
+	// Start makes the pod of a run that was just minted.
+	Start(ctx context.Context, a domain.Agent, run domain.PodRunID, token string) error
+	// Sync deletes what belongs to no run of keep and returns the runs of
+	// keep that have no usable pod, each with the reason for its pod_stopped
+	// record. An error means the cluster could not be read: nothing is known.
+	Sync(ctx context.Context, keep map[domain.PodRunID]domain.AgentID) (gone map[domain.PodRunID]string, err error)
+}
 
 // Store is the store as the loop sees it.
 type Store interface {
@@ -103,10 +142,13 @@ type Runners interface {
 	Tell(run domain.PodRunID, want runnerwire.ToRunner)
 }
 
-// Pods ends a pod run, its Running turn with it (api.Service.EndPodRun).
-// With a turn, only while that turn is still the run's Running turn with an
-// abort asked for, checked in the ending transaction.
+// Pods mints and ends pod runs (api.Service.NewPodRun, EndPodRun).
+// NewPodRun stores the run with its pod_started record and returns its
+// token, once. EndPodRun ends a run, its Running turn with it; with a turn,
+// only while that turn is still the run's Running turn with an abort asked
+// for, checked in the ending transaction.
 type Pods interface {
+	NewPodRun(ctx context.Context, agent domain.AgentID, image string) (domain.PodRunID, string, error)
 	EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error
 }
 
@@ -116,6 +158,8 @@ type Config struct {
 	AbortGrace time.Duration    // 0 = DefaultAbortGrace
 	Now        func() time.Time // nil = time.Now
 	Log        func(error)      // a failed pass, from Run; nil = dropped
+	Cluster    Cluster          // nil = no cluster: pods start by `factoryd pod-run`
+	SyncEvery  time.Duration    // 0 = DefaultSyncEvery
 }
 
 type Loop struct {
@@ -124,9 +168,47 @@ type Loop struct {
 	pods Pods
 	cfg  Config
 	wake chan struct{}
-	// lastSeen: when each live pod run was last seen connected, or first
-	// seen live by this loop. The only state the loop keeps; it starts empty.
-	lastSeen map[domain.PodRunID]time.Time
+	// What the loop keeps, in memory only (a restarted server starts from
+	// nothing), all of it keyed by the live pod runs as last read:
+	//
+	// lastSeen: when each live run was last seen connected, or first seen
+	// live by this loop. agentOf: its agent. connected: its runner was seen
+	// connected at least once.
+	lastSeen  map[domain.PodRunID]time.Time
+	agentOf   map[domain.PodRunID]domain.AgentID
+	connected map[domain.PodRunID]bool
+	// With a Cluster: when the cluster was last read, and the agents whose
+	// runs keep ending without a runner (retry).
+	lastSync time.Time
+	retry    map[domain.AgentID]retry
+}
+
+// retry is what the loop remembers about an agent whose runs keep ending
+// without a runner: how many in a row, and when the next start may be
+// minted.
+//
+//	a run of the agent ended as start_failed, pod_gone, pod_exited or
+//	crashed, and its runner was never seen connected  -> n++, at = now + backoff(n)
+//	a run of the agent is seen connected               -> forgotten
+//
+// So a healthy pod that someone deletes comes back at once, and an image
+// that cannot start writes a pair of records every retryMost, not every
+// pass.
+type retry struct {
+	n  int
+	at time.Time
+}
+
+// backoff: the wait before the next start after n such ends in a row: 0,
+// retryFirst, twice that, ... up to retryMost.
+func backoff(n int) time.Duration {
+	if n <= 1 {
+		return 0
+	}
+	if n-2 >= 16 {
+		return retryMost
+	}
+	return min(retryFirst<<(n-2), retryMost)
 }
 
 func New(st Store, rn Runners, pods Pods, cfg Config) *Loop {
@@ -139,7 +221,11 @@ func New(st Store, rn Runners, pods Pods, cfg Config) *Loop {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Loop{st: st, rn: rn, pods: pods, cfg: cfg, wake: make(chan struct{}, 1), lastSeen: map[domain.PodRunID]time.Time{}}
+	if cfg.SyncEvery == 0 {
+		cfg.SyncEvery = DefaultSyncEvery
+	}
+	return &Loop{st: st, rn: rn, pods: pods, cfg: cfg, wake: make(chan struct{}, 1), lastSeen: map[domain.PodRunID]time.Time{},
+		agentOf: map[domain.PodRunID]domain.AgentID{}, connected: map[domain.PodRunID]bool{}, retry: map[domain.AgentID]retry{}}
 }
 
 // Wake asks for a pass soon. It never blocks; wake-ups that arrive during a
@@ -174,24 +260,64 @@ func (l *Loop) Run(ctx context.Context) error {
 //  1. Schedule: one step in one write transaction. decide marks each pod
 //     Connected from the gateway, sets the limits and calls domain.Schedule.
 //     A plan part this server cannot carry out yet is the store's error.
-//     StartPods and StopPods are left alone on purpose: in step 2 a pod
-//     starts when someone runs `factoryd pod-run`.
-//  2. Deadlines (overdue): end every live run that is lost or whose aborted
+//     It also keeps each agent of the snapshot and each agent's live run.
+//
+//     With a Cluster, steps 2 to 5 (pods), only when Schedule read the
+//     snapshot and succeeded in THIS pass (a failed Schedule leaves the
+//     cluster alone). Without one, StartPods and StopPods are left alone: a
+//     pod starts when someone runs `factoryd pod-run`.
+//
+//  2. Stop: each agent of plan.StopPods has its run ended with the plan's
+//     reason. Only the database: the pod goes in step 4.
+//
+//  3. Start: each agent of plan.StartPods whose retry allows it and whose
+//     harness has an image gets a run (NewPodRun) and then its pod
+//     (Cluster.Start). If Start fails, the run ends as start_failed. The
+//     token exists only here, between the two calls: never stored, never
+//     logged.
+//
+//  4. Sync, when step 2 or 3 did something or SyncEvery has passed: keep is
+//     the snapshot's live runs, minus the ones ended in 2 and 3, plus the
+//     ones minted in 3. A listing that fails ends nothing: what could not
+//     be read is not gone.
+//
+//  5. Each run of keep that Sync says is gone is ended with Sync's reason.
+//     Its commit wakes the loop, and the next pass's Schedule starts the pod
+//     again if the agent still needs one. This is the whole of "delete the
+//     pod and it comes back", and of recovery after a crash between
+//     NewPodRun and Start: such a run has no pod, so it is gone.
+//
+//  6. Deadlines (overdue): end every live run that is lost or whose aborted
 //     turn is past its grace. EndPodRun ends the turn in its transaction.
-//  3. Tell every connected run that has a Running turn "turn", or "stop"
+//     A pod that never connects is ended here as "crashed" after LostAfter
+//     (an image that cannot be pulled, a node with no room).
+//
+//  7. Tell every connected run that has a Running turn "turn", or "stop"
 //     when its abort was asked for. This runs whatever came before: after a
 //     server restart, a dropped connection or a lost message, the next pass
 //     tells the new connection the same thing again. That is the whole
 //     recovery.
+//
+// Why one loop and this order (Shared 2026-12-01-stage3-pods, proof/): it
+// was walked through every crash point of steps 3 to 5, a run ended by
+// anything else, and pods deleted or exiting from outside. After quiet
+// passes each agent that wants a pod has one live run with one pod, nothing
+// of another run is left, and a settled world is not touched again.
 func (l *Loop) Tick(ctx context.Context) error {
 	now := l.cfg.Now()
 	conn := l.rn.Connected()
 	live := map[domain.PodRunID]bool{}
+	agents := map[domain.AgentID]domain.Agent{}
+	runOf := map[domain.AgentID]domain.PodRunID{}
 	read := false
-	_, schedErr := l.st.Schedule(ctx, now, func(s domain.Snapshot) domain.Plan {
+	plan, schedErr := l.st.Schedule(ctx, now, func(s domain.Snapshot) domain.Plan {
 		read = true
+		for _, a := range s.Agents {
+			agents[a.ID] = a
+		}
 		for a, p := range s.Pods {
 			live[p.Run] = true
+			runOf[a] = p.Run
 			p.Connected = conn[p.Run] == a
 			s.Pods[a] = p
 		}
@@ -201,6 +327,26 @@ func (l *Loop) Tick(ctx context.Context) error {
 	if schedErr != nil {
 		schedErr = fmt.Errorf("control: schedule: %w", schedErr)
 	}
+	errs := []error{schedErr}
+	for run, a := range conn {
+		l.connected[run] = true
+		delete(l.retry, a)
+	}
+	if read {
+		for a, run := range runOf {
+			l.agentOf[run] = a
+		}
+	}
+	if l.cfg.Cluster != nil && read && schedErr == nil {
+		ended, minted, err := l.podSteps(ctx, now, plan, agents, runOf)
+		errs = append(errs, err)
+		for run := range minted {
+			live[run] = true // LostAfter counts from its mint
+		}
+		for run := range ended {
+			delete(live, run) // not overdue in this pass too
+		}
+	}
 	if !read { // the live runs are unknown: keep what was seen before
 		for run := range l.lastSeen {
 			live[run] = true
@@ -209,6 +355,13 @@ func (l *Loop) Tick(ctx context.Context) error {
 	for run := range l.lastSeen {
 		if !live[run] {
 			delete(l.lastSeen, run)
+			delete(l.agentOf, run)
+			delete(l.connected, run)
+		}
+	}
+	for run := range l.connected {
+		if !live[run] {
+			delete(l.connected, run)
 		}
 	}
 	for run := range live {
@@ -218,9 +371,8 @@ func (l *Loop) Tick(ctx context.Context) error {
 	}
 	running, err := l.st.RunningTurns(ctx)
 	if err != nil {
-		return errors.Join(schedErr, fmt.Errorf("control: running turns: %w", err))
+		return errors.Join(append(errs, fmt.Errorf("control: running turns: %w", err))...)
 	}
-	errs := []error{schedErr}
 	for run, why := range overdue(now, l.lastSeen, running, l.cfg) {
 		var turn domain.TurnID
 		switch why {
@@ -240,6 +392,9 @@ func (l *Loop) Tick(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("control: end pod run %s (%s): %w", run, why, err))
 			continue
 		}
+		if why == ReasonLost {
+			l.failed(run, now)
+		}
 		delete(running, run)
 	}
 	for run, rt := range running {
@@ -248,6 +403,94 @@ func (l *Loop) Tick(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// podSteps is steps 2 to 5 of Tick: the runs it ended and minted.
+func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, agents map[domain.AgentID]domain.Agent, runOf map[domain.AgentID]domain.PodRunID) (ended map[domain.PodRunID]bool, minted map[domain.PodRunID]domain.AgentID, err error) {
+	cl := l.cfg.Cluster
+	ended, minted = map[domain.PodRunID]bool{}, map[domain.PodRunID]domain.AgentID{}
+	var errs []error
+	end := func(run domain.PodRunID, why string) bool {
+		if err := l.pods.EndPodRun(ctx, run, "", why); err != nil {
+			errs = append(errs, fmt.Errorf("control: end pod run %s (%s): %w", run, why, err))
+			return false
+		}
+		ended[run] = true
+		return true
+	}
+	// 2. Stop.
+	for _, a := range slices.Sorted(maps.Keys(plan.StopPods)) {
+		if run, ok := runOf[a]; ok {
+			end(run, string(plan.StopPods[a]))
+		}
+	}
+	// 3. Start.
+	for _, a := range plan.StartPods {
+		if now.Before(l.retry[a].at) {
+			continue
+		}
+		ag, ok := agents[a]
+		if !ok {
+			continue
+		}
+		image, ok := cl.Image(ag.Harness)
+		if !ok { // the server's config is checked for this when it starts
+			errs = append(errs, fmt.Errorf("control: no image for harness %q of agent %s", ag.Harness, a))
+			continue
+		}
+		run, token, err := l.pods.NewPodRun(ctx, a, image)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("control: new pod run of %s: %w", a, err))
+			continue
+		}
+		minted[run] = a
+		l.agentOf[run] = a
+		if err := cl.Start(ctx, ag, run, token); err != nil {
+			errs = append(errs, fmt.Errorf("control: start the pod of run %s: %w", run, err))
+			if end(run, ReasonStartFailed) { // else it is kept, has no pod, and step 5 ends it
+				l.failed(run, now)
+			}
+		}
+	}
+	// 4. Sync.
+	if len(ended) == 0 && len(minted) == 0 && now.Sub(l.lastSync) < l.cfg.SyncEvery {
+		return ended, minted, errors.Join(errs...)
+	}
+	keep := map[domain.PodRunID]domain.AgentID{}
+	for a, run := range runOf {
+		keep[run] = a
+	}
+	for run, a := range minted {
+		keep[run] = a
+	}
+	for run := range ended {
+		delete(keep, run)
+	}
+	l.lastSync = now
+	gone, err := cl.Sync(ctx, keep)
+	if err != nil {
+		return ended, minted, errors.Join(append(errs, fmt.Errorf("control: read the cluster: %w", err))...)
+	}
+	// 5. End what is gone.
+	for _, run := range slices.Sorted(maps.Keys(gone)) {
+		if _, kept := keep[run]; kept && end(run, gone[run]) {
+			l.failed(run, now)
+		}
+	}
+	return ended, minted, errors.Join(errs...)
+}
+
+// failed: run ended without a pod to work in. If its runner was never seen
+// connected, its agent's next start waits (retry).
+func (l *Loop) failed(run domain.PodRunID, now time.Time) {
+	a, ok := l.agentOf[run]
+	if !ok || l.connected[run] {
+		return
+	}
+	r := l.retry[a]
+	r.n++
+	r.at = now.Add(backoff(r.n))
+	l.retry[a] = r
 }
 
 // tell is what the runner of a run with this Running turn should be told.

@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,15 +63,40 @@ func (r *runners) take() []string {
 	return out
 }
 
-// pods ends runs the way api.Service does, and keeps the reasons.
+// pods mints and ends runs the way api.Service does, and keeps the reasons.
 type pods struct {
-	st    *store.Store
-	now   *time.Time
-	ended []string
-	after func(run domain.PodRunID) // after each end, when set
+	st      *store.Store
+	now     *time.Time
+	ended   []string
+	after   func(run domain.PodRunID) // after each end, when set
+	minted  int
+	failNew func(agent domain.AgentID) error               // when set: NewPodRun fails with what it returns
+	failEnd func(run domain.PodRunID, reason string) error // when set: EndPodRun fails with what it returns
+}
+
+// NewPodRun mints pr_sN with the token "pod.tN" and its pod_started record.
+func (p *pods) NewPodRun(ctx context.Context, agent domain.AgentID, image string) (domain.PodRunID, string, error) {
+	if p.failNew != nil {
+		if err := p.failNew(agent); err != nil {
+			return "", "", err
+		}
+	}
+	p.minted++
+	run := domain.PodRunID(fmt.Sprintf("pr_s%d", p.minted))
+	hash := sha256.Sum256([]byte(run))
+	payload := json.RawMessage(fmt.Sprintf(`{"pod_run":%q,"harness":"pi","image":%q}`, run, image))
+	if err := p.st.StartPodRun(ctx, agent, run, hash[:], *p.now, payload); err != nil {
+		return "", "", err
+	}
+	return run, fmt.Sprintf("pod.t%d", p.minted), nil
 }
 
 func (p *pods) EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error {
+	if p.failEnd != nil {
+		if err := p.failEnd(run, reason); err != nil {
+			return err
+		}
+	}
 	p.ended = append(p.ended, string(run)+" "+reason)
 	payload := json.RawMessage(fmt.Sprintf(`{"pod_run":%q,"reason":%q}`, run, reason))
 	var err error
