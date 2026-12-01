@@ -122,6 +122,17 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 				in = funcName(fn)
 			}
 			opensHandle, closes := false, false
+			// The calls that are statements of the function's own body, not
+			// in a loop or a branch: one's send of its sig is one of them
+			// (review #104 r2: in a loop of two it was counted once).
+			direct := map[ast.Node]bool{}
+			if ok && fn.Body != nil {
+				for _, st := range fn.Body.List {
+					if e, isExpr := st.(*ast.ExprStmt); isExpr {
+						direct[e.X] = true
+					}
+				}
+			}
 			ast.Inspect(d, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.BlockStmt:
@@ -231,7 +242,7 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 								continue
 							}
 						case *ast.Ident:
-							if fn == "send" && a.Name == "sig" && in == "one" {
+							if fn == "send" && a.Name == "sig" && in == "one" && direct[x] {
 								sigSends++
 								continue
 							}
@@ -321,12 +332,19 @@ func forkStmt(imports map[string]string, s ast.Stmt) bool {
 	return found
 }
 
-// plainFork: s is `x, y := syscall.ForkExec(a.b, c.d, e.f)`, every argument
-// a field of a variable.
+// plainFork: s is `x, y := syscall.ForkExec(a.b, c.d, e.f)`, two names on
+// the left and every argument a field of a variable: nothing on either side
+// is evaluated before the fork but reads (review #104 r2: a call in an index
+// on the left ran first).
 func plainFork(imports map[string]string, s ast.Stmt) bool {
 	a, ok := s.(*ast.AssignStmt)
-	if !ok || len(a.Rhs) != 1 {
+	if !ok || a.Tok != token.DEFINE || len(a.Lhs) != 2 || len(a.Rhs) != 1 {
 		return false
+	}
+	for _, l := range a.Lhs {
+		if _, ok := l.(*ast.Ident); !ok {
+			return false
+		}
 	}
 	c, ok := a.Rhs[0].(*ast.CallExpr)
 	if !ok || len(c.Args) != 3 {
@@ -504,6 +522,10 @@ func run(e *ends, p *plan) int {
 		{"a TERM by a variable", "main.go", "func reap()", "func g() { s := syscall.SIGTERM; one(0, 0, s) }\n\nfunc reap()", "one in g with a signal"},
 		{"a TERM sent directly", "main.go", "func reap()", "func g() { send(0, syscall.SIGTERM, 0) }\n\nfunc reap()", "syscall.SIGTERM in g"},
 		{"one sends its sig twice", "main.go", "\tsend(0, sig, 0)\n", "\tsend(0, sig, 0)\n\tsend(0, sig, 0)\n", "sends its own sig 2 times"},
+		{"one sends its sig in a loop", "main.go", "\tsend(0, sig, 0)\n", "\tfor range 2 {\n\t\tsend(0, sig, 0)\n\t}\n", "send in one with a signal"},
+		{"one sends its sig in a branch", "main.go", "\tsend(0, sig, 0)\n", "\tif sig != 0 {\n\t\tsend(0, sig, 0)\n\t}\n", "send in one with a signal"},
+		{"a call on the fork's left", "main.go", "\t_, err := syscall.ForkExec(p.path, p.argv, p.attr)", "\tvar pids [1]int\n\tvar err error\n\tpids[again()], err = syscall.ForkExec(p.path, p.argv, p.attr)", "ForkExec's arguments are fields read"},
+		{"the fork's results assigned, not declared", "main.go", "\t_, err := syscall.ForkExec(p.path, p.argv, p.attr)", "\tvar err error\n\t_, err = syscall.ForkExec(p.path, p.argv, p.attr)", "ForkExec's arguments are fields read"},
 		{"decide.go calls syscall", "decide.go", "return st.ExitStatus()", "return st.ExitStatus() + syscall.Getpid()", "decide.go uses syscall.Getpid"},
 		{"a statement before the fork", "main.go", "\t_, err := syscall.ForkExec", "\tcode++\n\t_, err := syscall.ForkExec", "the two statements before it"},
 		{"a third read of the signals", "main.go", "func reap()", "func g(e *ends) { <-e.sigs }\n\nfunc reap()", "the signal channel in g"},
