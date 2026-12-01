@@ -27,9 +27,9 @@ type Snapshot struct {
 // no turn_state record.
 type Plan struct {
 	StartPods       []AgentID
-	StopPods        []AgentID // idle OnDemand pods (past SleepAfterIdle, or evicted to make room), and the pods of DeleteDone subtrees
-	StartKeepers    []LoginID // every Login has a keeper pod
-	EndCooling      []LoginID // cooling is over: the server sets Ready (with the credential it holds) or NeedsHuman, with a login_state record
+	StopPods        map[AgentID]StopReason // idle OnDemand pods (past SleepAfterIdle, or evicted to make room), and the pods of DeleteDone subtrees, each with why
+	StartKeepers    []LoginID              // every Login has a keeper pod
+	EndCooling      []LoginID              // cooling is over: the server sets Ready (with the credential it holds) or NeedsHuman, with a login_state record
 	Deliver         map[AgentID]LoginID
 	Dispatch        []TurnID
 	Requeue         map[TurnID]WaitReason
@@ -37,6 +37,17 @@ type Plan struct {
 	DeleteDone      []AgentID    // OneTask agents with no open turn: their one turn is Done
 	CancelApprovals []ApprovalID // ByTurn is no longer Running
 }
+
+// StopReason says why the schedule takes a pod away. The loop writes it as
+// the reason of the run's pod_stopped record, so the record says whether a
+// pod slept or was pushed out.
+type StopReason string
+
+const (
+	StopIdle      StopReason = "idle"       // rule 5: OnDemand, no open turn for SleepAfterIdle
+	StopEvicted   StopReason = "evicted"    // room(): OnDemand, idle or waiting for a login, taken to make room
+	StopAgentDone StopReason = "agent_done" // rule 6: the pod of a finished OneTask agent, or of an agent below it
+)
 
 // Schedule is the whole dispatch policy as one pure function. Its rules:
 //
@@ -81,6 +92,7 @@ type Plan struct {
 // waits for it. A turn that depends on either keeps its state for a tick.
 func Schedule(s Snapshot) Plan {
 	p := Plan{
+		StopPods:  map[AgentID]StopReason{},
 		Deliver:   map[AgentID]LoginID{},
 		Requeue:   map[TurnID]WaitReason{},
 		FailTurns: map[TurnID]string{},
@@ -165,8 +177,8 @@ func Schedule(s Snapshot) Plan {
 	sort.Slice(podIDs, func(i, j int) bool { return podIDs[i] < podIDs[j] })
 	stopped := map[AgentID]bool{}
 	starting := map[AgentID]bool{}
-	stop := func(id AgentID) {
-		p.StopPods = append(p.StopPods, id)
+	stop := func(id AgentID, why StopReason) {
+		p.StopPods[id] = why
 		stopped[id] = true
 		delete(hasPod, id)
 	}
@@ -178,7 +190,7 @@ func Schedule(s Snapshot) Plan {
 	// Rule 6: the doomed subtrees' pods go now, so their room is free.
 	for _, id := range podIDs {
 		if doomed[id] {
-			stop(id)
+			stop(id, StopAgentDone)
 		}
 	}
 	fits := func(a Agent, l Login) bool { return l.Group == a.Grants.LoginGroup && l.Harness == a.Harness }
@@ -245,7 +257,7 @@ func Schedule(s Snapshot) Plan {
 			if !found {
 				return false
 			}
-			stop(victim)
+			stop(victim, StopEvicted)
 		}
 		return true
 	}
@@ -253,7 +265,7 @@ func Schedule(s Snapshot) Plan {
 	// 5. Sleep idle OnDemand pods.
 	for _, id := range podIDs {
 		if idleOnDemand(id) && s.Now.Sub(s.Pods[id].LastBusy) >= s.Limits.SleepAfterIdle {
-			stop(id)
+			stop(id, StopIdle)
 		}
 	}
 

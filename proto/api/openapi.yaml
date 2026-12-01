@@ -765,7 +765,7 @@ components:
         seq: { type: integer, minimum: 1, description: With source adapter. }
         at: { type: string, format: date-time }
         type: { type: string, description: 'Record types are only ever added: skip one you do not know.' }
-        payload: { type: object, description: As fixed for its type. }
+        payload: { type: object, description: 'As fixed for its type (api.go). pod_stopped: pod_run and reason; reason is crashed, abort_grace, turn_mismatch, replaced, bad_message or not_delivered, and from a server that starts and stops the agents'' pods itself also idle, evicted, agent_done, start_failed, pod_gone or pod_exited (PodStoppedPayload in api.go says what each means; reasons are only ever added).' }
     RecordPage:
       type: object
       required: [records, next, end]

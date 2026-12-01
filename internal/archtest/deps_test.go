@@ -17,18 +17,19 @@
 //     reaches them through the interfaces cmd/factoryd hands it;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
-//   - no code branches on a harness name (`if harness == "pi"`);
-//   - internal/fvrun (fv's foreground helper, a command) imports only the
-//     standard library, not even a package below it, and nothing imports
-//     it or a package below it; test files included (fvrunSources).
+//   - no code branches on a harness name (`if harness == "pi"`).
 //
 // What is checked: every package of this module that `go list -deps ./...`
-// reaches, with the files the go tool compiles for it (so "_x.go" and test
-// files are out, and an "_dir" package is in as soon as something imports
-// it). This runs once under the caller's build settings and once per
-// platform and set of custom build tags (configs), so a file behind a GOOS,
-// a tag, or several of them is checked too, and a file that none of these
-// builds is reported. harness/ is checked on disk.
+// reaches, with the files the go tool compiles for it (so "_x.go" files are
+// out, and an "_dir" package is in as soon as something imports it). Then
+// what go test builds, from `go list -test -deps ./...`: the tests get the
+// rules of everyBuildRule (Kubernetes, compute, control, fvrun), and a
+// package of this module only a test imports (testdata, "_dir") gets every
+// rule. The go tool reads the constraints and import paths, never this code.
+// This runs once under the caller's build settings and once per platform and
+// set of custom build tags, test files' tags too (configs), so a file behind
+// a GOOS, a tag, or several of them is checked too, and a file that none of
+// these builds is reported. harness/ is checked on disk.
 //
 // The test walks the whole module itself, so a new file anywhere changes its
 // cache key and `go test` never reports a stale pass.
@@ -63,12 +64,6 @@ const module = "github.com/popododo0720/factory"
 // library and their own subtree.
 var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin", "internal/blobfile"}
 
-// fvrunIn is the verify skill's foreground helper: only `fv up` builds it,
-// it imports only the standard library, and no package imports it or
-// anything below it (Shared 2026-12-01-fv-foreground module-map.md). Not in
-// stdlibOnly: that list lets a package import its own subtree.
-const fvrunIn = "internal/fvrun"
-
 // leaves: packages under these directories import only the standard
 // library, their own subtree and the listed directories of this module.
 var leaves = map[string][]string{
@@ -76,14 +71,23 @@ var leaves = map[string][]string{
 }
 
 // kubernetesOnlyIn is the one directory that may import a Kubernetes client.
+// It imports the standard library, kubernetesClients and, of this module,
+// computeMay only (stage 3 rationale 6; review #97 r1: another module's
+// package passed), and no file in it names the
+// runtime the cluster happens to use (noRuntimeWord): the RuntimeClass is a
+// value of the config (stage 3 module-map rules 2 and 6).
 const kubernetesOnlyIn = "internal/compute"
 
+var computeMay = []string{"internal/domain"}
+
+const noRuntimeWord = "kata"
+
 // kubernetesClients are the import paths (and everything below them) that
-// count as a Kubernetes client. Helpers such as sigs.k8s.io/yaml are not.
+// only kubernetesOnlyIn may import: all of k8s.io/ (stage 3 module-map rule
+// 1; review #94 r1: k8s.io/klog and k8s.io/utils passed a list of four), and
+// controller-runtime. Helpers such as sigs.k8s.io/yaml are not.
 var kubernetesClients = []string{
-	"k8s.io/client-go",
-	"k8s.io/api",
-	"k8s.io/apimachinery",
+	"k8s.io",
 	"sigs.k8s.io/controller-runtime",
 }
 
@@ -95,8 +99,8 @@ const websocketLib = "github.com/coder/websocket"
 
 // yamlOnlyIn is the one directory that may import yamlLib, and that no
 // package imports: tests read openapi.yaml through it (Shared
-// agent-update-cli rationale 4-9), and neither goes into a binary. This
-// check does not look at test files, which may import it.
+// agent-update-cli rationale 4-9), and neither goes into a binary. Tests
+// may import it: these rules are the build's, not everyBuildRule.
 const (
 	yamlOnlyIn = "internal/openapidoc"
 	yamlLib    = "go.yaml.in/yaml/v3"
@@ -121,8 +125,14 @@ var (
 // packages it reaches only through its own interfaces (module-map.md).
 var (
 	controlIn  = "internal/control"
-	controlNot = []string{"internal/gateway", "internal/api"}
+	controlNot = []string{"internal/gateway", "internal/api", "internal/compute"}
 )
+
+// fvrunIn is fv's foreground helper (Shared factory-arch fv-foreground,
+// PR #95): a command that imports the standard library only, not even a
+// package below it, and that nothing imports. The rule is here before the
+// code so it holds from the code's first commit, tests too.
+const fvrunIn = "internal/fvrun"
 
 // noGoIn holds plugins written against the spec, not against Go packages.
 const noGoIn = "harness"
@@ -141,17 +151,20 @@ func TestDependencyRules(t *testing.T) {
 }
 
 type listedPackage struct {
-	ImportPath string
-	Name       string
-	Dir        string
-	Standard   bool
-	GoFiles    []string
-	CgoFiles   []string
-	Imports    []string
-	Deps       []string // every package it needs, indirect ones too
-	Export     string
-	Module     *struct{ Path string }
-	Error      *struct{ Err string }
+	ImportPath                string
+	Name                      string
+	Dir                       string
+	Standard                  bool
+	ForTest                   string // set on a package built for a test: "p [p.test]", "p_test [p.test]"
+	GoFiles                   []string
+	CgoFiles                  []string
+	TestGoFiles, XTestGoFiles []string
+	Imports                   []string
+	Deps                      []string          // every package it needs, indirect ones too
+	ImportMap                 map[string]string // an import path in the source -> the listed package, when they differ ("q" -> "q [p.test]")
+	Export                    string
+	Module                    *struct{ Path string }
+	Error                     *struct{ Err string }
 }
 
 // check returns one message per broken rule in the module at root. Each
@@ -169,6 +182,29 @@ func check(root string) ([]string, error) {
 			if !d.IsDir() && (strings.HasSuffix(path, ".go") || d.Name() == "go.mod") {
 				rel, _ := filepath.Rel(root, path)
 				out = append(out, fmt.Sprintf("%s: Go under %s/. A harness plugin is built from proto/adapter/SPEC.md and schema/ only (module-map.md); write it in the harness's own language, or move shared Go code to proto/adapter.", filepath.ToSlash(rel), noGoIn))
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Every Go file under it, tests too: a test that names the runtime makes
+	// the code it checks look right only on that runtime.
+	cdir := filepath.Join(root, filepath.FromSlash(kubernetesOnlyIn))
+	if _, err := os.Stat(cdir); err == nil {
+		err := filepath.WalkDir(cdir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") {
+				return err
+			}
+			src, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if strings.Contains(strings.ToLower(string(src)), noRuntimeWord) {
+				rel, _ := filepath.Rel(root, p)
+				out = append(out, fmt.Sprintf("%s: names %q. The server makes every pod with the RuntimeClass of its config and knows no runtime by name (stage 3 module-map rule 6); read it from compute.Config.", filepath.ToSlash(rel), noRuntimeWord))
 			}
 			return nil
 		})
@@ -225,97 +261,7 @@ func check(root string) ([]string, error) {
 			out = append(out, fmt.Sprintf("%s: built under none of the settings archtest checks (the caller's, and %s with every set of the tags %v), so its rules were not checked. Add the GOOS/GOARCH it needs to platforms in internal/archtest/deps_test.go, or change its build constraint.", f.path, platformList(), tags))
 		}
 	}
-	// fvrun's rule holds for test files too, which no listing above compiles.
-	msgs, err := fvrunSources(root, built)
-	if err != nil {
-		return nil, err
-	}
-	out = append(out, msgs...)
 	sort.Strings(out)
-	return out, nil
-}
-
-// fvrunSources applies fvrunImport to the imports, as written, of every Go
-// file of the module that no listing compiled (built): test files, whatever
-// their tags, and files of packages only tests import. A test of fvrun that
-// imports a package of the module, or a test anywhere that imports fvrun or
-// a package below it, builds all the same (review #95 r1). Whether an
-// import is standard is go list's answer. Skipped as the go tool skips
-// them: nested modules, testdata, names starting with "_" or ".", and
-// //go:build ignore files.
-func fvrunSources(root string, built map[string]bool) ([]string, error) {
-	type use struct{ file, dir, path string }
-	var uses []use
-	var out []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, p)
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			if p == root {
-				return nil
-			}
-			if d.Name() == ".git" || d.Name() == "testdata" {
-				return filepath.SkipDir
-			}
-			if _, err := os.Stat(filepath.Join(p, "go.mod")); err == nil {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		name := path.Base(rel)
-		if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || built[rel] {
-			return nil
-		}
-		src, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if expr := fileConstraint(src); expr != nil && !satisfiable(expr, "ignore") {
-			return nil
-		}
-		f, err := parser.ParseFile(token.NewFileSet(), p, src, parser.ImportsOnly)
-		if err != nil {
-			out = append(out, fmt.Sprintf("%s: cannot read its imports, so fvrun's rule was not checked: %v", rel, err))
-			return nil
-		}
-		for _, im := range f.Imports {
-			if u := (use{rel, path.Dir(rel), strings.Trim(im.Path.Value, "`\"")}); under(u.dir, fvrunIn) || under(u.path, module+"/"+fvrunIn) {
-				uses = append(uses, u)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	standard := map[string]bool{}
-	var ask []string
-	for _, u := range uses {
-		if !slices.Contains(ask, u.path) {
-			ask = append(ask, u.path)
-		}
-	}
-	if len(ask) > 0 {
-		cmd := exec.Command("go", append([]string{"list", "-e", "-f", "{{.ImportPath}} {{.Standard}}"}, ask...)...)
-		cmd.Dir = root
-		raw, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("go list %v: %v", ask, err)
-		}
-		for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			if p, std, ok := strings.Cut(l, " "); ok {
-				standard[p] = std == "true"
-			}
-		}
-	}
-	for _, u := range uses {
-		if v := fvrunImport(u.dir, u.path, standard[u.path]); v != "" {
-			out = append(out, v+" ("+u.file+")")
-		}
-	}
 	return out, nil
 }
 
@@ -401,12 +347,18 @@ func platformWords(root string) (map[string]bool, error) {
 type moduleFile struct {
 	path   string // slash path from root
 	hidden bool
+	test   bool     // a _test.go file
 	tags   []string // the custom tags its constraint uses
 }
 
 // inBuild: the file's package is one the go tool builds: not hidden, or
 // listed by some config (built holds the directories of listed packages).
+// A test file is built only where go test ./... goes: a hidden package's
+// tests never run, even when a test imports the package.
 func (f moduleFile) inBuild(built map[string]bool) bool {
+	if f.test {
+		return !f.hidden
+	}
 	return !f.hidden || built[path.Dir(f.path)+"/"]
 }
 
@@ -429,7 +381,7 @@ func tagsOf(files []moduleFile, built map[string]bool) []string {
 }
 
 // walkModule reads every directory and Go file of the module. It returns the
-// files the go tool could build (no test file, nothing in a nested module or
+// files the go tool could build, test files too (nothing in a nested module or
 // under harness/, no file whose name starts with "_" or ".", and no file
 // whose constraint holds only with the "ignore" tag), and the custom tags
 // their constraints use, //go:build and the older // +build alike.
@@ -468,14 +420,14 @@ func walkModule(root string) (files []moduleFile, err error) {
 			return err
 		}
 		name := path.Base(rel)
-		if strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || under(rel, noGoIn) {
+		if strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || under(rel, noGoIn) {
 			return nil
 		}
 		expr := fileConstraint(src)
 		if expr != nil && !satisfiable(expr, "ignore") {
 			return nil // a //go:build ignore file: never built
 		}
-		f := moduleFile{path: rel, hidden: skippedByGo(path.Dir(rel))}
+		f := moduleFile{path: rel, hidden: skippedByGo(path.Dir(rel)), test: strings.HasSuffix(name, "_test.go")}
 		if expr != nil {
 			found := map[string]bool{}
 			expr.Eval(func(tag string) bool {
@@ -533,26 +485,41 @@ func skippedByGo(rel string) bool {
 }
 
 // fileConstraint is the build constraint the go tool uses for src: its
-// //go:build line, else its // +build lines together, read from the header
-// before the package clause. Nil when there is none.
+// //go:build line, else its // +build lines together. A constraint is a line
+// comment alone on its line in the header before the package clause; a line
+// inside a /* */ comment is text, not a constraint (review #94 r3: a
+// "//go:build ignore" in a block comment hid a test). go/parser finds the
+// comments and the package clause, so no line is read by hand. Nil when
+// there is none, or when src has no package clause.
 func fileConstraint(src []byte) constraint.Expr {
+	src = bytes.TrimPrefix(src, []byte("\uFEFF")) // the go tool skips a leading BOM (review #98 r1)
+	fset := token.NewFileSet()
+	f, _ := parser.ParseFile(fset, "", src, parser.PackageClauseOnly|parser.ParseComments)
+	if f == nil || !f.Package.IsValid() {
+		return nil
+	}
 	var plus constraint.Expr
-	for _, line := range strings.Split(string(src), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "package ") {
-			break
-		}
-		switch {
-		case constraint.IsGoBuild(line):
-			if e, err := constraint.Parse(line); err == nil {
-				return e
+	for _, g := range f.Comments {
+		for _, c := range g.List {
+			if c.Pos() >= f.Package {
+				return plus
 			}
-		case constraint.IsPlusBuild(line):
-			if e, err := constraint.Parse(line); err == nil {
-				if plus == nil {
-					plus = e
-				} else {
-					plus = &constraint.AndExpr{X: plus, Y: e}
+			off := fset.Position(c.Pos()).Offset
+			if !strings.HasPrefix(c.Text, "//") || len(bytes.TrimSpace(src[bytes.LastIndexByte(src[:off], '\n')+1:off])) != 0 {
+				continue // a /* */ comment, or a comment after other text on its line
+			}
+			switch {
+			case constraint.IsGoBuild(c.Text):
+				if e, err := constraint.Parse(c.Text); err == nil {
+					return e
+				}
+			case constraint.IsPlusBuild(c.Text):
+				if e, err := constraint.Parse(c.Text); err == nil {
+					if plus == nil {
+						plus = e
+					} else {
+						plus = &constraint.AndExpr{X: plus, Y: e}
+					}
 				}
 			}
 		}
@@ -567,20 +534,13 @@ func fileConstraint(src []byte) constraint.Expr {
 // built gets the slash path (from root) of every file it checked.
 func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, error) {
 	var out []string
-	pkgs, err := goList(root, cfg)
+	pkgs, err := goList(root, cfg, []string{"-export"})
 	if err != nil {
 		return nil, err
 	}
 	byPath := map[string]listedPackage{}
 	for _, p := range pkgs {
 		byPath[p.ImportPath] = p
-	}
-	lookup := func(path string) (io.ReadCloser, error) {
-		p, ok := byPath[path]
-		if !ok || p.Export == "" {
-			return nil, fmt.Errorf("no export data for %s", path)
-		}
-		return os.Open(p.Export)
 	}
 	arch := cfg.GOARCH
 	if !cfg.set {
@@ -589,16 +549,42 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 		}
 	}
 	sizes := types.SizesFor("gc", arch)
+	out = checkPackages(root, pkgs, nil, sizes, built)
+	msgs, err := checkTests(root, cfg, byPath, sizes, built)
+	return append(out, msgs...), err
+}
 
+// checkPackages applies every rule of the build (imports, binaries, harness
+// branches) to the packages of this module in pkgs, a listing with export
+// data; to those whose import path is in only, when only is not nil. A
+// package go rebuilt for a test ("q [p.test]") is type-checked against what
+// that test build imports (its ImportMap): q may use what an _test.go file of
+// p exports (review #98 r2).
+func checkPackages(root string, pkgs []listedPackage, only map[string]bool, sizes types.Sizes, built map[string]bool) []string {
+	var out []string
+	byPath := map[string]listedPackage{}
 	for _, p := range pkgs {
-		if p.Module == nil || p.Module.Path != module {
+		byPath[p.ImportPath] = p
+	}
+	for _, p := range pkgs {
+		if p.Module == nil || p.Module.Path != module || testMain(p) || (only != nil && !only[pkgPath(p.ImportPath)]) {
 			continue
 		}
 		if p.Error != nil {
 			out = append(out, fmt.Sprintf("%s: %s", p.ImportPath, p.Error.Err))
 			continue
 		}
-		dir := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
+		lookup := func(path string) (io.ReadCloser, error) {
+			if m, ok := p.ImportMap[path]; ok {
+				path = m
+			}
+			q, ok := byPath[path]
+			if !ok || q.Export == "" {
+				return nil, fmt.Errorf("no export data for %s", path)
+			}
+			return os.Open(q.Export)
+		}
+		dir := strings.TrimPrefix(strings.TrimPrefix(pkgPath(p.ImportPath), module), "/")
 		for _, f := range append(append([]string(nil), p.GoFiles...), p.CgoFiles...) {
 			if rel, err := filepath.Rel(root, filepath.Join(p.Dir, f)); err == nil {
 				built[filepath.ToSlash(rel)] = true
@@ -608,7 +594,7 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 			built[filepath.ToSlash(rel)+"/"] = true // listed, so its files count
 		}
 		for _, im := range p.Imports {
-			if v := checkImport(dir, im, byPath[im].Standard); v != "" {
+			if v := checkImport(dir, pkgPath(im), byPath[im].Standard); v != "" {
 				out = append(out, v)
 			}
 		}
@@ -624,7 +610,100 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 		}
 		out = append(out, msgs...)
 	}
-	return out, nil
+	return out
+}
+
+// checkTests checks what go test builds under cfg, as `go list -test -deps`
+// lists it: the go tool reads the build constraints, resolves the import
+// paths (escapes included) and follows every import of a test, so nothing
+// here reads a header or a path by hand (review #94 r1-r3, #95 r1).
+//
+//   - A package with test files ("p [p.test]", "p_test [p.test]") gets
+//     everyBuildRule: the stage 3 rules, which hold for tests too.
+//   - A package of this module the build did not list, that a test builds
+//     (a testdata or "_x" package, one below a test-only tag, also when go
+//     lists it only rebuilt for a test, "q [p.test]"), is code like any
+//     other: checkPackages gives it every rule of the build, harness
+//     branches included (review #98 r1).
+//   - The test main go generates ("p.test") is no code of ours. It is told
+//     by its file, which lives in the build cache, not by its name: a
+//     package of ours may be called "x.test" (review #98 r1).
+//
+// prod is the listing of the build itself; built as in checkBuild.
+func checkTests(root string, cfg buildConfig, prod map[string]listedPackage, sizes types.Sizes, built map[string]bool) ([]string, error) {
+	var out []string
+	pkgs, err := goList(root, cfg, []string{"-test"})
+	if err != nil {
+		return nil, err
+	}
+	std := map[string]bool{}
+	for _, p := range pkgs {
+		std[p.ImportPath] = p.Standard
+	}
+	testOnly := map[string]bool{}
+	for _, p := range pkgs {
+		if p.Module == nil || p.Module.Path != module || testMain(p) {
+			continue
+		}
+		if p.Error != nil {
+			out = append(out, fmt.Sprintf("%s: %s", p.ImportPath, p.Error.Err))
+			continue
+		}
+		rel, err := filepath.Rel(root, p.Dir)
+		if err != nil {
+			return nil, err
+		}
+		dir := filepath.ToSlash(rel)
+		base := pkgPath(p.ImportPath)
+		for _, f := range append(append([]string(nil), p.TestGoFiles...), p.XTestGoFiles...) {
+			built[path.Join(dir, f)] = true
+		}
+		if p.ForTest != "" && (base == p.ForTest || base == p.ForTest+"_test") {
+			for _, im := range p.Imports {
+				if v := everyBuildRule(dir, pkgPath(im), std[im]); v != "" {
+					out = append(out, v)
+				}
+			}
+			continue
+		}
+		if _, ok := prod[base]; !ok {
+			testOnly[base] = true
+		}
+	}
+	if len(testOnly) == 0 {
+		return out, nil
+	}
+	// The tests that build them, listed again with export data: each helper
+	// is type-checked in the test build it is part of, not on its own.
+	roots := map[string]bool{}
+	for _, p := range pkgs {
+		if p.ForTest == "" || roots[p.ForTest] {
+			continue
+		}
+		for _, d := range p.Deps {
+			if testOnly[pkgPath(d)] {
+				roots[p.ForTest] = true
+				break
+			}
+		}
+	}
+	var paths []string
+	for r := range roots {
+		paths = append(paths, r)
+	}
+	sort.Strings(paths)
+	listed, err := goList(root, cfg, []string{"-test", "-export"}, paths...)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, checkPackages(root, listed, testOnly, sizes, built)...), nil
+}
+
+// testMain: the main package go generates for a test. Its one file is in
+// the build cache, an absolute path; a package's own files are names in its
+// directory.
+func testMain(p listedPackage) bool {
+	return p.Name == "main" && p.ForTest == "" && len(p.GoFiles) == 1 && filepath.IsAbs(p.GoFiles[0])
 }
 
 func goEnv(root, name string) (string, error) {
@@ -637,12 +716,18 @@ func goEnv(root, name string) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
-func goList(root string, cfg buildConfig) ([]listedPackage, error) {
-	args := []string{"list", "-e", "-export", "-deps", "-json"}
+// goList lists the packages ./... (or the given import paths) builds under
+// cfg, and all they import: `go list -e -deps -json` with flags (-export for
+// export data, -test for what go test builds).
+func goList(root string, cfg buildConfig, flags []string, paths ...string) ([]listedPackage, error) {
+	if len(paths) == 0 {
+		paths = []string{"./..."}
+	}
+	args := append([]string{"list", "-e", "-deps", "-json"}, flags...)
 	if cfg.set {
 		args = append(args, "-tags="+strings.Join(cfg.Tags, ","))
 	}
-	cmd := exec.Command("go", append(args, "./...")...)
+	cmd := exec.Command("go", append(args, paths...)...)
 	cmd.Dir = root
 	if cfg.set {
 		cmd.Env = append(os.Environ(), "GOOS="+cfg.GOOS, "GOARCH="+cfg.GOARCH, "CGO_ENABLED=0")
@@ -668,9 +753,6 @@ func goList(root string, cfg buildConfig) ([]listedPackage, error) {
 // checkImport: standard is what `go list` says about the imported package,
 // not a guess from its path.
 func checkImport(dir, path string, standard bool) string {
-	if v := fvrunImport(dir, path, standard); v != "" {
-		return v
-	}
 	for _, p := range stdlibOnly {
 		if !under(dir, p) || standard || under(path, module+"/"+p) {
 			continue
@@ -683,10 +765,8 @@ func checkImport(dir, path string, standard bool) string {
 		}
 		return fmt.Sprintf("%s imports %s, but %s may import only the standard library and %s (module-map.md). Pass the value in from the caller.", dir, path, leaf, strings.Join(may, ", "))
 	}
-	for _, k := range kubernetesClients {
-		if under(path, k) && !under(dir, kubernetesOnlyIn) {
-			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
-		}
+	if v := everyBuildRule(dir, path, standard); v != "" {
+		return v
 	}
 	if under(path, websocketLib) && !slices.ContainsFunc(websocketOnlyIn, func(d string) bool { return under(dir, d) }) {
 		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, strings.Join(websocketOnlyIn, " and "))
@@ -707,23 +787,35 @@ func checkImport(dir, path string, standard bool) string {
 	if under(dir, cliIn) && under(path, module) && !slices.ContainsFunc(cliMay, func(m string) bool { return under(path, module+"/"+m) }) {
 		return fmt.Sprintf("%s imports %s, but the CLI imports only %s of this module (module-map.md): it goes into every pod, and a server package would bring the store and SQLite with it. Call the server over the API instead.", dir, path, strings.Join(cliMay, ", "))
 	}
-	for _, n := range controlNot {
-		if under(dir, controlIn) && under(path, module+"/"+n) {
-			return fmt.Sprintf("%s imports %s, but %s imports neither %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, " nor "), controlIn)
-		}
-	}
 	return ""
 }
 
-// fvrunImport: fvrun's rule, for its files and test files alike: nothing
-// imports it or a package below it (not even fvrun itself), and it imports
-// only the standard library.
-func fvrunImport(dir, path string, standard bool) string {
-	if under(path, module+"/"+fvrunIn) {
-		return fmt.Sprintf("%s imports %s, but nothing imports %s or a package below it: it is fv's foreground helper, one file built by `fv up` alone (module-map.md). Copy what you need instead.", dir, path, fvrunIn)
-	}
+// everyBuildRule: the rules that hold for every file the go tool builds,
+// tests and test-only packages too (review #94 r1-r3, #95 r1: a test, a tag
+// only tests use, or a package only a test imports took a forbidden import
+// past a check of the build alone). checkImport applies them to the build,
+// checkTests to go test's.
+func everyBuildRule(dir, path string, standard bool) string {
 	if under(dir, fvrunIn) && !standard {
-		return fmt.Sprintf("%s imports %s, but %s may import only the standard library (module-map.md), in its tests too. Copy what you need instead.", dir, path, fvrunIn)
+		return fmt.Sprintf("%s imports %s, but %s imports only the standard library, not even a package below it (Shared fv-foreground module-map; review #95 r1): it is the parent of every command fv runs. Write it with the standard library.", dir, path, fvrunIn)
+	}
+	if under(path, module+"/"+fvrunIn) && !(dir == fvrunIn && path == module+"/"+fvrunIn) {
+		return fmt.Sprintf("%s imports %s, but nothing imports %s (Shared fv-foreground module-map; review #95 r1): it is a command of its own. Run the binary.", dir, path, fvrunIn)
+	}
+	if under(dir, kubernetesOnlyIn) && !standard && !under(path, module+"/"+kubernetesOnlyIn) &&
+		!slices.ContainsFunc(computeMay, func(m string) bool { return under(path, module+"/"+m) }) &&
+		!slices.ContainsFunc(kubernetesClients, func(k string) bool { return under(path, k) }) {
+		return fmt.Sprintf("%s imports %s, but %s imports only the standard library, a Kubernetes client (%s) and %s of this module (stage 3 rationale 6, module-map rule 2): it knows no database, turn or schedule. Pass what it needs in from cmd/factoryd.", dir, path, kubernetesOnlyIn, strings.Join(kubernetesClients, ", "), strings.Join(computeMay, ", "))
+	}
+	for _, k := range kubernetesClients {
+		if under(path, k) && !under(dir, kubernetesOnlyIn) {
+			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
+		}
+	}
+	for _, n := range controlNot {
+		if under(dir, controlIn) && under(path, module+"/"+n) {
+			return fmt.Sprintf("%s imports %s, but %s imports none of %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, ", "), controlIn)
+		}
 	}
 	return ""
 }
@@ -765,7 +857,7 @@ func harnessBranches(p listedPackage, lookup importer.Lookup, sizes types.Sizes)
 	}
 
 	var out []string
-	rel := strings.TrimPrefix(strings.TrimPrefix(p.ImportPath, module), "/")
+	rel := strings.TrimPrefix(strings.TrimPrefix(pkgPath(p.ImportPath), module), "/")
 	report := func(n ast.Node, what string) {
 		pos := fset.Position(n.Pos())
 		out = append(out, fmt.Sprintf("%s/%s:%d: %s: %s", rel, filepath.Base(pos.Filename), pos.Line, what, fix))
@@ -900,6 +992,13 @@ func calledFunc(info *types.Info, fun ast.Expr) *types.Func {
 	}
 	fn, _ := info.Uses[id].(*types.Func)
 	return fn
+}
+
+// pkgPath is the import path of a listed package: "p [p.test]" is p built
+// for p's test.
+func pkgPath(listed string) string {
+	p, _, _ := strings.Cut(listed, " ")
+	return p
 }
 
 func under(path, dir string) bool { return path == dir || strings.HasPrefix(path, dir+"/") }
