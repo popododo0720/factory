@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
-# image-test.sh IMAGE: run the factoryd image the way the chart and an
-# operator do, and fail unless it works.
+# image-test.sh IMAGE [RUNNER_IMAGE HARNESS_IMAGE FACTORY_CLI]: run the
+# factoryd image the way the chart and an operator do, and fail unless it
+# works. With the stage 3 images (build/runner.Dockerfile,
+# build/fakeadapter.Dockerfile) and a factory CLI binary, also run an agent
+# pod made of them, as compute.BuildPod makes it (build/podspec), against
+# that server:
+#
+#   - each image runs as 65532, has no shell, and holds only its own
+#     executables (the runner and cp; the adapter)
+#   - `factory adapter-test` passes against the adapter inside its image
+#   - the init container's command, run in the runner image on an empty
+#     directory, leaves exactly the runner there, executable
+#   - the harness container's command, environment, mounts and working
+#     directory, run in the harness image with that directory, connect to
+#     the server and run a turn to completed (a blob in it): the stream is
+#     followed until the server closes it, no clock
 #
 #   - runs as 65532, and has no shell (`sh` cannot start in it)
 #   - `serve` with the chart's flags opens the api and the runner port;
@@ -13,12 +27,32 @@
 # command line or into the output.
 set -euo pipefail
 
-image=${1:?usage: image-test.sh IMAGE}
+image=${1:?usage: image-test.sh IMAGE [RUNNER_IMAGE HARNESS_IMAGE FACTORY_CLI]}
+runner_image=${2:-} harness_image=${3:-} cli=${4:-}
+if [ -n "$runner_image" ] && { [ -z "$harness_image" ] || [ -z "$cli" ]; }; then
+	echo "usage: image-test.sh IMAGE [RUNNER_IMAGE HARNESS_IMAGE FACTORY_CLI]" >&2
+	exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
 # A made-up address (RFC 2606): this repository holds no deployment's values.
 public=http://factory.example:30080
 name=factoryd-image-test-$$
+agent=$name-agent
+net=$name-net
 tmp=$(mktemp -d)
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+# The pod's directories hold files the container user (65532) made, which
+# this user cannot remove: a container of the same pinned busybox as the
+# runner image's cp removes them, as root.
+busybox=busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
+cleanup() {
+	docker rm -f "$name" "$agent" >/dev/null 2>&1 || true
+	docker network rm "$net" >/dev/null 2>&1 || true
+	if [ -d "$tmp/pod" ]; then
+		docker run --rm --user 0 --network none -v "$tmp:/t" "$busybox" rm -rf /t/pod >/dev/null 2>&1 || true
+	fi
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
 fail() { echo "image-test: FAIL: $*" >&2; docker logs "$name" >&2 2>&1 || true; exit 1; }
 ok() { echo "image-test: ok: $*"; }
 
@@ -79,4 +113,131 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -H @"$tmp/auth" "http://$api/api
 ok "the code paired a device and its token reads GET /api/v1/devices"
 
 docker exec "$name" factoryd help >/dev/null || fail "factoryd is not on PATH for exec"
-echo "image-test: PASS $image"
+if [ -z "$runner_image" ]; then
+	echo "image-test: PASS $image"
+	exit 0
+fi
+
+# --- stage 3: the runner and harness images, as an agent pod --------------
+
+# executables IMAGE: the programs in the image, the regular files with an
+# execute bit that are ELF binaries. (The distroless base has three files
+# with the bit and no program among them: a motd script with no shell to
+# run it, and two text files.)
+executables() {
+	local c d f
+	c=$(docker create "$1") || fail "docker create $1"
+	d=$(mktemp -d "$tmp/x.XXXX")
+	mapfile -t files < <(docker export "$c" | tar -tvf - | awk '$1 ~ /^-..x/ {print $NF}')
+	[ ${#files[@]} = 0 ] || docker export "$c" | tar -xf - -C "$d" "${files[@]}"
+	docker rm "$c" >/dev/null
+	for f in "${files[@]}"; do
+		if [ "$(head -c 4 "$d/$f" | od -An -c | tr -d ' ')" = 177ELF ]; then echo "/$f"; fi
+	done | sort
+	rm -rf "$d"
+}
+for img in "$runner_image" "$harness_image"; do
+	user=$(docker image inspect -f '{{.Config.User}}' "$img")
+	[ "$user" = 65532:65532 ] || fail "$img: user is '$user', want 65532:65532"
+	if docker run --rm --network none --entrypoint sh "$img" -c true >/dev/null 2>&1; then
+		fail "$img: a shell runs in the image"
+	fi
+done
+got=$(executables "$runner_image" | tr '\n' ' ')
+[ "$got" = "/factory-runner /usr/bin/cp " ] || fail "$runner_image: executables are '$got', want the runner and cp only"
+ok "runner image: user 65532, no shell, executables: $got"
+got=$(executables "$harness_image" | tr '\n' ' ')
+[ "$got" = "/usr/local/bin/fakeadapter " ] || fail "$harness_image: executables are '$got', want the adapter only"
+ok "harness image: user 65532, no shell, executables: $got"
+
+# The adapter command is the harness image's entrypoint; the config names
+# the same command (compute.Harness.Adapter).
+adapter=$(docker image inspect -f '{{json .Config.Entrypoint}}' "$harness_image")
+cp "$cli" "$tmp/factory" && chmod 755 "$tmp/factory"
+docker run --rm --network none -v "$tmp/factory:/opt/factory:ro" --entrypoint /opt/factory "$harness_image" \
+	adapter-test -- $(jq -r '.[]' <<<"$adapter") >"$tmp/conformance" 2>&1 ||
+	{ cat "$tmp/conformance" >&2; fail "factory adapter-test failed against the adapter in $harness_image"; }
+ok "$(tail -1 "$tmp/conformance")"
+
+# An agent and a pod run, as the server's control loop will make them.
+docker network create "$net" >/dev/null
+docker network connect --alias factoryd "$net" "$name"
+status=$(curl -s -o "$tmp/agent" -w '%{http_code}' -H @"$tmp/auth" -H 'Content-Type: application/json' \
+	--data-binary '{"name":"image-test","harness":"pi","model":"m1","instructions":"be brief","lifetime":{"type":"standing","pod":"on_demand"}}' \
+	"http://$api/api/v1/agents")
+[ "$status" = 201 ] || fail "POST /api/v1/agents: $status, want 201"
+ag=$(jq -r .id "$tmp/agent")
+# Fixed failure message: the output holds the pod token.
+docker exec "$name" factoryd pod-run --db=/data/factory.db --agent "$ag" >"$tmp/podrun" 2>/dev/null ||
+	fail "factoryd pod-run failed (output not shown: it holds a token)"
+run=$(sed -n 's/^FACTORY_POD_RUN=//p' "$tmp/podrun")
+
+# The pod compute.BuildPod makes for it.
+(cd "$here/.." && go run ./build/podspec -runner-image "$runner_image" -harness-image "$harness_image" \
+	-adapter "$adapter" -runner-url ws://factoryd:8081 -agent "$ag" -pod-run "$run") >"$tmp/pod.json" ||
+	fail "build/podspec failed"
+spec() { jq -r ".spec$1" "$tmp/pod.json"; }
+[ "$(spec '.initContainers | length')" = 1 ] && [ "$(spec '.containers | length')" = 1 ] ||
+	fail "the pod has $(spec '.initContainers | length') init containers and $(spec '.containers | length') containers, want 1 and 1"
+[ "$(spec '.initContainers[0].image')" = "$runner_image" ] && [ "$(spec '.containers[0].image')" = "$harness_image" ] ||
+	fail "the pod's images are not the runner and harness images"
+
+# Its volumes as directories, a directory per volume and subPath, open to
+# the container user as an emptyDir is (0777). A claim's subPaths are made
+# here, as the kubelet makes them.
+mkdir "$tmp/pod"
+mounts() { # CONTAINER-PATH: docker -v options for that container's mounts
+	# Fields apart by US (0x1f): a tab is white space to read, and an empty
+	# subPath between two would vanish.
+	jq -r "$1"'.volumeMounts[] | [.name, (.subPath // ""), .mountPath, (.readOnly // false | tostring)] | join("\u001f")' "$tmp/pod.json" |
+		while IFS=$'\x1f' read -r vol sub at ro; do
+			d="$tmp/pod/$vol${sub:+/$sub}"
+			mkdir -p "$d" && chmod 0777 "$tmp/pod/$vol" "$d"
+			printf -- '-v\n%s:%s%s\n' "$d" "$at" "$([ "$ro" = true ] && echo :ro)"
+		done
+}
+mapfile -t initv < <(mounts '.spec.initContainers[0]')
+mapfile -t agentv < <(mounts '.spec.containers[0]')
+
+# The init container, in the runner image, on the empty runner directory.
+mapfile -t initcmd < <(spec '.initContainers[0].command[]')
+[ -z "$(ls -A "$tmp/pod/runner")" ] || fail "the runner directory is not empty before the init container"
+docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges "${initv[@]}" \
+	--entrypoint "${initcmd[0]}" "$runner_image" "${initcmd[@]:1}" ||
+	fail "the init container's command (${initcmd[*]}) failed in $runner_image"
+got=$(cd "$tmp/pod/runner" && ls -A)
+[ "$got" = factory-runner ] || fail "the runner directory holds '$got' after the init container, want factory-runner"
+[ -x "$tmp/pod/runner/factory-runner" ] || fail "the copied runner is not executable"
+ok "init container (${initcmd[*]}) in the runner image put the runner, executable, in the empty directory"
+
+# The harness container: the pod's command, environment (values as the
+# kubelet expands them: $$ is $; the token from the pod run, as its secret
+# holds it), mounts and working directory, in the harness image.
+{
+	jq -r '.spec.containers[0].env[] | select(.value != null) | "\(.name)=\(.value | gsub("\\$\\$"; "$"))"' "$tmp/pod.json"
+	grep '^FACTORY_TOKEN=' "$tmp/podrun"
+} >"$tmp/env"
+mapfile -t cmd < <(spec '.containers[0].command[]')
+docker run -d --name "$agent" --network "$net" --cap-drop ALL --security-opt no-new-privileges \
+	"${agentv[@]}" --env-file "$tmp/env" -w "$(spec '.containers[0].workingDir')" \
+	--entrypoint "${cmd[0]}" "$harness_image" "${cmd[@]:1}" >/dev/null ||
+	fail "the harness container did not start"
+
+# A turn: the server queues it until the runner is in, the stream closes
+# once the turn is done (curl's limit is a failure bound, not a wait).
+status=$(curl -s -o "$tmp/turn" -w '%{http_code}' -H @"$tmp/auth" -H 'Content-Type: application/json' \
+	--data-binary '{"input":"through the images"}' "http://$api/api/v1/agents/$ag/turns")
+[ "$status" = 201 ] || fail "POST /api/v1/agents/$ag/turns: $status, want 201"
+turn=$(jq -r .id "$tmp/turn")
+curl -sN --max-time 120 -H @"$tmp/auth" "http://$api/api/v1/turns/$turn/stream" >"$tmp/stream" ||
+	{ docker logs "$agent" >&2 2>&1; fail "the turn's stream did not end"; }
+curl -s -H @"$tmp/auth" "http://$api/api/v1/turns/$turn" >"$tmp/turn"
+state=$(jq -c '.state | {type, outcome}' "$tmp/turn")
+[ "$state" = '{"type":"done","outcome":"completed"}' ] ||
+	{ docker logs "$agent" >&2 2>&1; fail "the turn ended $(jq -c .state "$tmp/turn"), want completed"; }
+# The adapter's file in the blob directory reached the server: a tool_end
+# result's saved.blob is its sha256 (fv turns-blob).
+blob=$(sed -n 's/^data: //p' "$tmp/stream" | jq -rn '[inputs | .. | objects | .saved?.blob? // empty | strings] | first // ""')
+[[ $blob =~ ^[0-9a-f]{64}$ ]] || fail "the turn's records carry no blob the server kept"
+ok "a turn through the pod (runner from the runner image, adapter from the harness image) completed: $state, blob $blob"
+echo "image-test: PASS $image $runner_image $harness_image"
