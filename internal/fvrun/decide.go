@@ -6,9 +6,10 @@ import "syscall"
 
 // Everything in this file is pure: no clock, no file, no signal, no process,
 // no package variable. The places where fvrun DECIDES are here, each once,
-// and decide_test.go walks every input. It imports syscall for one type
-// (WaitStatus) and nothing else; TestTheSourceKeepsItsRules type-checks it
-// alone to hold that (Shared fv-foreground rationale 13-6 1).
+// and decide_test.go walks every input. Of all that is outside this file it
+// uses one type, syscall.WaitStatus, and three of its methods;
+// TestTheZonesKeepTheirRules holds that (decideUses; Shared fv-foreground
+// rationale 13-6 1, 13-12).
 
 // The exit codes that are not CMD's own. factory's are 0-4 and 130. Only
 // this file returns them, but for the one 125 of a fork that failed (13-6 3).
