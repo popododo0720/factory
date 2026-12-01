@@ -150,7 +150,7 @@ if on stage0; then
 	echo "== stage0 (클러스터 없이)"
 	# The addresses here are examples (RFC 5737), not a real network's.
 	s0=$(mktemp -d)
-	mkdir -p "$s0/bin" "$s0/home/.kube"
+	mkdir -p "$s0/bin" "$s0/gobin" "$s0/home/.kube" "$s0/chart"
 	echo "apiVersion: v1" >"$s0/home/.kube/config" # a current context the script must not use
 	echo "apiVersion: v1" >"$s0/kubeconfig"
 	envs=(STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://192.0.2.10:30999)
@@ -183,7 +183,39 @@ case "$1 $2" in
 esac
 exit 0
 EOF
-	chmod +x "$s0/bin/kubectl" "$s0/bin/factory"
+	# helm: helm template as the chart's shape renders it; FAKE_BAD adds a
+	# hostPort.
+	cat >"$s0/bin/helm" <<'EOF'
+#!/usr/bin/env bash
+case " $* " in
+*" server.ingress.enabled=true "*)
+	case " $* " in *" server.ingress.tlsSecretName=factory-tls "*) ;; *) echo "Error: server.ingress.enabled needs server.ingress.tlsSecretName" >&2; exit 1 ;; esac
+	printf 'kind: Ingress\nmetadata: {name: factory-api}\nspec: {rules: [{http: {paths: [{backend: {service: {name: factory-api, port: {name: api}}}}]}}]}\n---\n' ;;
+esac
+cat <<'R'
+kind: Service
+metadata: {name: factory-api}
+spec: {selector: {app: f}, ports: [{name: api, port: 8080, targetPort: api}]}
+---
+kind: StatefulSet
+metadata: {name: factory-server}
+spec:
+  template:
+    metadata: {labels: {app: f}}
+    spec: {containers: [{name: factoryd, ports: [{name: api, containerPort: 8080}, {name: runner, containerPort: 8081}]}]}
+R
+[ -z "${FAKE_BAD:-}" ] || printf -- '---\nkind: Pod\nmetadata: {name: p}\nspec: {containers: [{ports: [{containerPort: 8081, hostPort: 8081}]}]}\n'
+EOF
+	# go: prints TestChart's PASS line and fails.
+	printf '#!/bin/sh\necho "--- PASS: TestChart (0.00s)"\nexit 1\n' >"$s0/gobin/go"
+	chmod +x "$s0/bin/kubectl" "$s0/bin/helm" "$s0/gobin/go" "$s0/bin/factory"
+	echo "server: {image: x}" >"$s0/values.yaml"
+	cat >"$s0/lan.yaml" <<'EOF'
+kind: Service
+metadata: {name: api-on-the-lan, namespace: factory}
+spec: {type: NodePort, selector: {app: f}, ports: [{name: api, port: 8080, targetPort: api, nodePort: 30999}]}
+EOF
+	sed 's/targetPort: api/targetPort: runner/' "$s0/lan.yaml" >"$s0/lan-runner.yaml"
 	# st0 ENV... -- ARGS: stage0 with the fake tools first on PATH (ENV is
 	# env's: options, then assignments); the output (both streams) and
 	# "exit N" last.
@@ -192,7 +224,7 @@ EOF
 		while [ "$1" != -- ]; do e+=("$1"); shift; done
 		shift
 		: >"$s0/log"
-		out=$(env "${e[@]}" PATH="$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
+		out=$(env "${e[@]}" PATH="${FAKE_PATH:-}$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
 	out=$(st0 -u KUBECONFIG HOME="$s0/home" "${envs[@]}" -- cluster)
@@ -248,6 +280,24 @@ EOF
 	done
 	out=$(st0 -- cluster 3)
 	check stage0-cluster-usage has "$out" 'exit 2$'
+	out=$(st0 -- render "$s0/none")
+	check stage0-render-no-chart has "$out" '차트 없음'
+	out=$(st0 FACTORY_HELM="$s0/none" -- render "$s0/chart")
+	check stage0-render-no-helm has "$out" 'helm 없음'
+	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
+	check stage0-render-ok has "$out" 'ok   3-and-4ga-render'
+	check stage0-render-ok-exit has "$out" 'exit 0$'
+	out=$(st0 FAKE_BAD=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
+	check stage0-render-hostport has "$out" 'hostPort'
+	check stage0-render-hostport-exit has "$out" 'exit 1$'
+	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan-runner.yaml" "$s0/chart")
+	check stage0-render-expose-runner has "$out" 'leads to port 8081'
+	check stage0-render-expose-runner-exit has "$out" 'exit 1$'
+	out=$(st0 -- render "$s0/chart")
+	check stage0-render-no-env-files has "$out" '못함 4ga-values'
+	check stage0-render-no-env-files-exit has "$out" 'exit 3$'
+	out=$(FAKE_PATH="$s0/gobin:" st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
+	check stage0-render-go-failed has "$out" 'FAIL 3-and-4ga-render'
 	rm -rf "$s0"
 fi
 if [ "$want" = stage0 ]; then # no run to bring up
