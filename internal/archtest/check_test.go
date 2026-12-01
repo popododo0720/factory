@@ -218,6 +218,29 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/fvrun/sub/s.go":   "package sub\n",
 			"cmd/factoryd/main_test.go": "package main\n\nimport _ \"" + module + "/internal/fvrun/sub\"\n"},
 			"but nothing imports internal/fvrun"},
+		// Review #98 r1.
+		{"a helper go lists only rebuilt for a test", map[string]string{
+			"internal/control/c.go":                 "package control\n",
+			"internal/control/c_test.go":            "package control_test\n\nimport _ \"" + module + "/internal/control/testdata/helper\"\n",
+			"internal/control/testdata/helper/h.go": "package helper\n\nimport (\n\t_ \"" + module + "/internal/control\"\n\t_ \"k8s.io/utils/ptr\"\n)\n"},
+			"internal/control/testdata/helper imports k8s.io/utils/ptr, but only internal/compute may import a Kubernetes client"},
+		{"a package of ours whose path ends in .test", map[string]string{
+			"internal/control/c.go":                      "package control\n",
+			"internal/control/c_test.go":                 "package control\n\nimport _ \"" + module + "/internal/control/testdata/helper.test\"\n",
+			"internal/control/testdata/helper.test/h.go": "package helper\n\nimport _ \"k8s.io/utils/ptr\"\n"},
+			"internal/control/testdata/helper.test imports k8s.io/utils/ptr, but only internal/compute may import a Kubernetes client"},
+		{"a helper only a test builds branches on a harness", map[string]string{
+			"internal/control/c.go":      "package control\n",
+			"internal/control/c_test.go": "package control\n\nimport _ \"" + module + "/internal/_reviewh\"\n",
+			"internal/_reviewh/h.go":     "package reviewh\n\nimport \"" + module + "/internal/domain\"\n\nfunc F(h domain.HarnessName) bool { return h == \"pi\" }\n"},
+			"must not branch on a harness name"},
+		{"a BOM before go:build ignore: never built, not reported", map[string]string{
+			"internal/store/s.go": "package store\n",
+			"internal/store/x.go": "\uFEFF//go:build ignore\n\npackage store\n\nimport _ \"k8s.io/utils/ptr\"\n"}, ""},
+		{"a BOM before a tag: the tag counts", map[string]string{
+			"internal/store/s.go": "package store\n",
+			"internal/store/x.go": "\uFEFF//go:build t9\n\npackage store\n\nimport _ \"k8s.io/utils/ptr\"\n"},
+			"internal/store imports k8s.io/utils/ptr, but only internal/compute may import a Kubernetes client"},
 		{"a test may import what its package may, and the YAML reader", map[string]string{
 			"internal/compute/c.go":       "package compute\n",
 			"internal/compute/c_test.go":  "package compute\n\nimport (\n\t_ \"fmt\"\n\n\t_ \"" + module + "/internal/domain\"\n)\n",

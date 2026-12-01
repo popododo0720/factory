@@ -491,6 +491,7 @@ func skippedByGo(rel string) bool {
 // comments and the package clause, so no line is read by hand. Nil when
 // there is none, or when src has no package clause.
 func fileConstraint(src []byte) constraint.Expr {
+	src = bytes.TrimPrefix(src, []byte("\uFEFF")) // the go tool skips a leading BOM (review #98 r1)
 	fset := token.NewFileSet()
 	f, _ := parser.ParseFile(fset, "", src, parser.PackageClauseOnly|parser.ParseComments)
 	if f == nil || !f.Package.IsValid() {
@@ -540,13 +541,6 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 	for _, p := range pkgs {
 		byPath[p.ImportPath] = p
 	}
-	lookup := func(path string) (io.ReadCloser, error) {
-		p, ok := byPath[path]
-		if !ok || p.Export == "" {
-			return nil, fmt.Errorf("no export data for %s", path)
-		}
-		return os.Open(p.Export)
-	}
 	arch := cfg.GOARCH
 	if !cfg.set {
 		if arch, err = goEnv(root, "GOARCH"); err != nil {
@@ -554,9 +548,29 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 		}
 	}
 	sizes := types.SizesFor("gc", arch)
+	out = checkPackages(root, pkgs, nil, sizes, built)
+	msgs, err := checkTests(root, cfg, byPath, sizes, built)
+	return append(out, msgs...), err
+}
 
+// checkPackages applies every rule of the build (imports, binaries, harness
+// branches) to the packages of this module in pkgs, a `go list -export
+// -deps` listing; to those in only when only is not nil.
+func checkPackages(root string, pkgs []listedPackage, only map[string]bool, sizes types.Sizes, built map[string]bool) []string {
+	var out []string
+	byPath := map[string]listedPackage{}
 	for _, p := range pkgs {
-		if p.Module == nil || p.Module.Path != module {
+		byPath[p.ImportPath] = p
+	}
+	lookup := func(path string) (io.ReadCloser, error) {
+		p, ok := byPath[path]
+		if !ok || p.Export == "" {
+			return nil, fmt.Errorf("no export data for %s", path)
+		}
+		return os.Open(p.Export)
+	}
+	for _, p := range pkgs {
+		if p.Module == nil || p.Module.Path != module || (only != nil && !only[p.ImportPath]) {
 			continue
 		}
 		if p.Error != nil {
@@ -589,8 +603,7 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 		}
 		out = append(out, msgs...)
 	}
-	msgs, err := checkTests(root, cfg, byPath, built)
-	return append(out, msgs...), err
+	return out
 }
 
 // checkTests checks what go test builds under cfg, as `go list -test -deps`
@@ -600,12 +613,17 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 //
 //   - A package with test files ("p [p.test]", "p_test [p.test]") gets
 //     everyBuildRule: the stage 3 rules, which hold for tests too.
-//   - A package of this module that only a test imports (a testdata or "_x"
-//     package, or one below a test-only tag) is code like any other: it
-//     gets every rule of checkImport.
+//   - A package of this module the build did not list, that a test builds
+//     (a testdata or "_x" package, one below a test-only tag, also when go
+//     lists it only rebuilt for a test, "q [p.test]"), is code like any
+//     other: checkPackages gives it every rule of the build, harness
+//     branches included (review #98 r1).
+//   - The test main go generates ("p.test") is no code of ours. It is told
+//     by its file, which lives in the build cache, not by its name: a
+//     package of ours may be called "x.test" (review #98 r1).
 //
 // prod is the listing of the build itself; built as in checkBuild.
-func checkTests(root string, cfg buildConfig, prod map[string]listedPackage, built map[string]bool) ([]string, error) {
+func checkTests(root string, cfg buildConfig, prod map[string]listedPackage, sizes types.Sizes, built map[string]bool) ([]string, error) {
 	var out []string
 	pkgs, err := goList(root, cfg, true)
 	if err != nil {
@@ -615,9 +633,10 @@ func checkTests(root string, cfg buildConfig, prod map[string]listedPackage, bui
 	for _, p := range pkgs {
 		std[p.ImportPath] = p.Standard
 	}
+	testOnly := map[string]bool{}
 	for _, p := range pkgs {
-		if p.Module == nil || p.Module.Path != module || strings.HasSuffix(p.ImportPath, ".test") {
-			continue // not ours, or the generated test main
+		if p.Module == nil || p.Module.Path != module || testMain(p) {
+			continue
 		}
 		if p.Error != nil {
 			out = append(out, fmt.Sprintf("%s: %s", p.ImportPath, p.Error.Err))
@@ -628,30 +647,42 @@ func checkTests(root string, cfg buildConfig, prod map[string]listedPackage, bui
 			return nil, err
 		}
 		dir := filepath.ToSlash(rel)
-		base, _, variant := strings.Cut(p.ImportPath, " ")
+		base := pkgPath(p.ImportPath)
 		for _, f := range append(append([]string(nil), p.TestGoFiles...), p.XTestGoFiles...) {
 			built[path.Join(dir, f)] = true
 		}
-		var rule func(dir, path string, standard bool) string
-		switch {
-		case variant && (base == p.ForTest || base == p.ForTest+"_test"):
-			rule = everyBuildRule
-		case !variant && prod[p.ImportPath].ImportPath == "":
-			rule = checkImport // reached only from a test
-			for _, f := range append(append([]string(nil), p.GoFiles...), p.CgoFiles...) {
-				built[path.Join(dir, f)] = true
+		if p.ForTest != "" && (base == p.ForTest || base == p.ForTest+"_test") {
+			for _, im := range p.Imports {
+				if v := everyBuildRule(dir, pkgPath(im), std[im]); v != "" {
+					out = append(out, v)
+				}
 			}
-			built[dir+"/"] = true
-		default:
-			continue // the build's own package (checked there), or one rebuilt for a test
+			continue
 		}
-		for _, im := range p.Imports {
-			if v := rule(dir, pkgPath(im), std[im]); v != "" {
-				out = append(out, v)
-			}
+		if _, ok := prod[base]; !ok {
+			testOnly[base] = true
 		}
 	}
+	if len(testOnly) > 0 {
+		var paths []string
+		for p := range testOnly {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		listed, err := goList(root, cfg, false, paths...)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, checkPackages(root, listed, testOnly, sizes, built)...)
+	}
 	return out, nil
+}
+
+// testMain: the main package go generates for a test. Its one file is in
+// the build cache, an absolute path; a package's own files are names in its
+// directory.
+func testMain(p listedPackage) bool {
+	return p.Name == "main" && p.ForTest == "" && len(p.GoFiles) == 1 && filepath.IsAbs(p.GoFiles[0])
 }
 
 func goEnv(root, name string) (string, error) {
@@ -664,9 +695,13 @@ func goEnv(root, name string) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
-// goList lists the packages ./... builds under cfg, and all they import.
-// test: the packages go test builds instead (-test), without export data.
-func goList(root string, cfg buildConfig, test bool) ([]listedPackage, error) {
+// goList lists the packages ./... (or the given import paths) builds under
+// cfg, and all they import. test: the packages go test builds instead
+// (-test), without export data.
+func goList(root string, cfg buildConfig, test bool, paths ...string) ([]listedPackage, error) {
+	if len(paths) == 0 {
+		paths = []string{"./..."}
+	}
 	args := []string{"list", "-e", "-export", "-deps", "-json"}
 	if test {
 		args = []string{"list", "-e", "-test", "-deps", "-json"}
@@ -674,7 +709,7 @@ func goList(root string, cfg buildConfig, test bool) ([]listedPackage, error) {
 	if cfg.set {
 		args = append(args, "-tags="+strings.Join(cfg.Tags, ","))
 	}
-	cmd := exec.Command("go", append(args, "./...")...)
+	cmd := exec.Command("go", append(args, paths...)...)
 	cmd.Dir = root
 	if cfg.set {
 		cmd.Env = append(os.Environ(), "GOOS="+cfg.GOOS, "GOARCH="+cfg.GOARCH, "CGO_ENABLED=0")
