@@ -480,6 +480,11 @@ func TestChartAgents(t *testing.T) {
 	ns := "factory"
 	example := []string{"-f", filepath.Join(chart, "ci", "example-values.yaml")}
 	renders := [][]string{example}
+	// Sizes the server takes as above zero render (review #101 r2: the
+	// server reads a Kubernetes quantity, exponents and a sign too).
+	for _, size := range []string{"2e10", "+20Gi", "0.5Gi", "500M", "1E+3"} {
+		renders = append(renders, append(slices.Clone(example), "--set-string", "agents.workspace.size="+size))
+	}
 	if v := os.Getenv("FACTORY_VALUES"); v != "" {
 		renders = append(renders, []string{"-f", v})
 	}
@@ -529,9 +534,15 @@ func TestChartAgents(t *testing.T) {
 		{[]string{"--set", "agents.namespace=" + ns}, "agents.namespace must not be the release's namespace"},
 		{[]string{"--set", "agents.namespace="}, "agents.namespace must be a namespace name"},
 		{[]string{"--set", "agents.namespace=Agents"}, "agents.namespace must be a namespace name"},
-		{[]string{"--set-string", "agents.workspace.size=0"}, "agents.workspace.size must be a size above zero"},
-		{[]string{"--set", "agents.workspace.size=0Gi"}, "agents.workspace.size must be a size above zero"},
-		{[]string{"--set", "agents.workspace.size=20Gx"}, "agents.workspace.size must be a size above zero"},
+		{[]string{"--set-string", "agents.workspace.size=0"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set", "agents.workspace.size=0Gi"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set", "agents.workspace.size=20Gx"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		// review #101 r2: the server's grammar (resource.ParseQuantity), not a
+		// narrower one: these are refused there too.
+		{[]string{"--set-string", "agents.workspace.size=0e5"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set-string", "agents.workspace.size=-1Gi"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set-string", "agents.workspace.size=1K"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set-string", "agents.workspace.size=1e"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
 		{[]string{"--set", "agents.workspace.storageClas=x"}, "agents.workspace.storageClas: not a value of this chart"},
 		{[]string{"--set", "agents.runtimeclass=x"}, "agents.runtimeclass: not a value of this chart"},
 	} {
@@ -554,5 +565,48 @@ func TestChartAgents(t *testing.T) {
 	}
 	if _, stderr, err := helm(t, bin, chart, ns, "--set", "server.image=x"); err == nil || !strings.Contains(stderr, "is required") {
 		t.Errorf("the defaults with only an image rendered (exit %v, %q): a required value has a default", err, stderr)
+	}
+}
+
+// TestWorkspaceSizesInTheChart: the chart takes a workspace size exactly
+// when the server does, over testdata/workspace-sizes.txt, which
+// TestWorkspaceSizes (internal/compute) holds the server to (review #101
+// r2, #103 r1).
+func TestWorkspaceSizesInTheChart(t *testing.T) {
+	chart := filepath.Join("..", "..", "charts", "factory")
+	bin := os.Getenv("FACTORY_HELM")
+	if bin == "" {
+		bin = "helm"
+	}
+	if _, err := exec.LookPath(bin); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("no helm (%v): the size rule needs it in CI", err)
+		}
+		t.Skipf("no helm (%v)", err)
+	}
+	b, err := os.ReadFile(filepath.Join("testdata", "workspace-sizes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, line := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		v, want, ok := strings.Cut(line, "\t")
+		if !ok || (want != "yes" && want != "no") {
+			t.Fatalf("workspace-sizes.txt: %q is not VALUE<tab>yes|no", line)
+		}
+		n++
+		_, stderr, err := helm(t, bin, chart, "factory", "-f", filepath.Join(chart, "ci", "example-values.yaml"), "--set-string", "agents.workspace.size="+v)
+		switch {
+		case want == "yes" && err != nil:
+			t.Errorf("size %q: the server takes it, the chart refused it: %s", v, stderr)
+		case want == "no" && (err == nil || !strings.Contains(stderr, "agents.workspace.size")):
+			t.Errorf("size %q: the server refuses it, the chart: exit %v, %q", v, err, stderr)
+		}
+	}
+	if n < 40 {
+		t.Errorf("workspace-sizes.txt has %d sizes: the list is what holds the chart to the server", n)
 	}
 }
