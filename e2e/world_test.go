@@ -491,6 +491,10 @@ func (c *client) stream(turn string, lastID ...string) *sse {
 	return c.open("/api/v1/turns/"+turn+"/stream", id)
 }
 
+// follow opens a Follow. It returns once the server answered 200, and the
+// server takes the stream's cursor before it answers (internal/api
+// streams.go): a record written after follow returns is in the stream, with
+// no wait.
 func (c *client) follow(types string, lastID ...string) *sse {
 	id := ""
 	if len(lastID) > 0 {
