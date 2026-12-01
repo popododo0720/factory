@@ -8,7 +8,8 @@
 #   helm upgrade factory charts/factory -n factory -f <env>/values.yaml --wait
 #
 # Only what a template reads is here; more arrives with the stage whose code
-# reads it.
+# reads it. Names and addresses are strings: quote one that YAML would read
+# as something else ("on", "yes", "123"); the chart refuses a bare one.
 
 server:
   # Required: the factoryd image by its commit, e.g.
