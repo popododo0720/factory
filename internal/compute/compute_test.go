@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -536,7 +537,8 @@ func soon(t *testing.T, v string, f func() error) error {
 }
 
 // TestTheLargestSizesAreWrittenSoon: a size at the bounds (64 characters,
-// exponent 1000) is read and its claim written, what Start sends, at once.
+// exponent 1000) is read and, if taken, its claim written, what Start
+// sends, at once.
 // Writing grows with the exponent times the digits: at exponent 1000000,
 // 12345678901234567890e1000000 took more than 3 s (review #109 r1).
 func TestTheLargestSizesAreWrittenSoon(t *testing.T) {
@@ -567,10 +569,113 @@ func TestTheLargestSizesAreWrittenSoon(t *testing.T) {
 			_, err = json.Marshal(c)
 			return err
 		})
-		if err != nil {
-			t.Errorf("size %q: %v", v, err)
+		// Past 4Ei it is refused (at once): that is not what this times.
+		if over := exactBytes(t, v).Cmp(maxBytes) > 0; (err != nil) != over {
+			t.Errorf("size %q: %v, want refused: %v", v, err, over)
 		}
 	}
+}
+
+// TestEverySizeTakenIsWrittenAsRead: for each size of the shared list that
+// is taken, the claim Start sends holds that size: parsed, written as the
+// claim's JSON and read back, it is the number the text says (exactBytes,
+// read without the parser, rounded up to a nanobyte as the parser does) and
+// the same whole bytes. Past 4Ei it was not: 8Ei read as 2^63-1 bytes, 1000E
+// written back as "1".
+func TestEverySizeTakenIsWrittenAsRead(t *testing.T) {
+	n := 0
+	for v, want := range sizeCases(t) {
+		if !want {
+			continue
+		}
+		n++
+		cfg := goodConfig()
+		cfg.Workspace.Size = v
+		var c *corev1.PersistentVolumeClaim
+		if err := soon(t, v, func() (err error) { c, err = BuildClaim(agent.ID, cfg); return err }); err != nil {
+			t.Errorf("size %q: %v", v, err)
+			continue
+		}
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back corev1.PersistentVolumeClaim
+		if err := json.Unmarshal(b, &back); err != nil {
+			t.Fatalf("size %q: the claim written does not read back: %v", v, err)
+		}
+		got := back.Spec.Resources.Requests[corev1.ResourceStorage]
+		gotRat, ok := new(big.Rat).SetString(got.AsDec().String())
+		if !ok {
+			t.Fatalf("size %q: read back as %q", v, got.AsDec())
+		}
+		want := ceilNano(exactBytes(t, v))
+		if gotRat.Cmp(want) != 0 {
+			t.Errorf("size %q: the claim says %s (%s bytes), the text %s", v, got.String(), gotRat.FloatString(9), want.FloatString(9))
+		}
+		if whole := new(big.Int).Quo(new(big.Int).Add(want.Num(), new(big.Int).Sub(want.Denom(), big.NewInt(1))), want.Denom()); !whole.IsInt64() || got.Value() != whole.Int64() {
+			t.Errorf("size %q: the claim's bytes %d, the text's %s", v, got.Value(), whole)
+		}
+	}
+	if n < 40 {
+		t.Errorf("%d sizes taken in the list: want the bounds and the ordinary ones", n)
+	}
+}
+
+// maxBytes is 4Ei, 2^62 bytes, read without the parser.
+var maxBytes = new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 62))
+
+// quantityText is the grammar of a size (the chart's values-check has it too).
+var quantityText = regexp.MustCompile(`^\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$`)
+
+// exactBytes is the number of bytes v says, read from the text without the
+// parser: the number times its suffix, exactly.
+func exactBytes(t *testing.T, v string) *big.Rat {
+	t.Helper()
+	m := quantityText.FindStringSubmatch(v)
+	if m == nil {
+		t.Fatalf("size %q: not a quantity", v)
+	}
+	num := strings.TrimSuffix(m[1], ".")
+	if strings.HasPrefix(num, ".") {
+		num = "0" + num
+	}
+	r, ok := new(big.Rat).SetString(num)
+	if !ok {
+		t.Fatalf("size %q: number %q", v, num)
+	}
+	pow := func(base int64, e int) *big.Rat {
+		p := new(big.Int).Exp(big.NewInt(base), big.NewInt(int64(max(e, -e))), nil)
+		if e < 0 {
+			return new(big.Rat).SetFrac(big.NewInt(1), p)
+		}
+		return new(big.Rat).SetInt(p)
+	}
+	binary := map[string]int{"Ki": 1, "Mi": 2, "Gi": 3, "Ti": 4, "Pi": 5, "Ei": 6}
+	decimal := map[string]int{"": 0, "n": -9, "u": -6, "m": -3, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
+	switch s := m[2]; {
+	case binary[s] > 0:
+		return r.Mul(r, pow(1024, binary[s]))
+	case s == "" || len(s) == 1:
+		return r.Mul(r, pow(10, decimal[s]))
+	default:
+		e, err := strconv.Atoi(s[1:])
+		if err != nil {
+			t.Fatalf("size %q: exponent %q", v, s[1:])
+		}
+		return r.Mul(r, pow(10, e))
+	}
+}
+
+// ceilNano is r rounded up to a whole nanobyte: the parser takes any size
+// above zero as at least 1n.
+func ceilNano(r *big.Rat) *big.Rat {
+	n := new(big.Rat).Mul(r, big.NewRat(1e9, 1))
+	q := new(big.Int).Quo(n.Num(), n.Denom())
+	if new(big.Rat).SetInt(q).Cmp(n) < 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	return new(big.Rat).SetFrac(q, big.NewInt(1e9))
 }
 
 // TestWorkspaceSizesEndSoon: size answers at once on what the parser reads

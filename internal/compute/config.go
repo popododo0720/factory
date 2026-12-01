@@ -140,8 +140,20 @@ func size(s string) (resource.Quantity, error) {
 	if err != nil || q.Sign() <= 0 {
 		return resource.Quantity{}, errors.New(`cluster.workspace.size: want a size above zero such as "20Gi"`)
 	}
+	if q.Cmp(maxSize) > 0 {
+		return resource.Quantity{}, errors.New("cluster.workspace.size: at most 4Ei (2^62 bytes)")
+	}
 	return q, nil
 }
+
+// maxSize is the largest workspace size, 4Ei (2^62 bytes): below both places
+// where a quantity stops being what was written. The parser reads a binary
+// size (Ki…Ei) past 2^63-1 bytes as 2^63-1 (8Ei and 100Ei alike), so the
+// limit sits below that cap and every capped size is refused; and a decimal
+// size from 10^21 bytes on is written back wrong (1000E as "1"), far above.
+// A power of two keeps the chart's check exact: per binary suffix the limit
+// is a whole number (4Ei, 4096Pi, …, 4503599627370496Ki).
+var maxSize = *resource.NewQuantity(1<<62, resource.BinarySI)
 
 // exponentInRange: s has no exponent suffix (e or E, a sign or none, digits,
 // at the end: a number has no letters, so that is the suffix), or one of at
