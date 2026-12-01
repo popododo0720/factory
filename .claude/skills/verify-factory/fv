@@ -794,12 +794,13 @@ cmd_cli_start() { # NAME JOB ARGS...: cli NAME ARGS... in the background; stdout
 		die "cli-start: $job runs, or its end is not taken yet (cli-wait $job)"
 	mkdir -p "$FV_DIR/tmp" "$FV_DIR/pids"
 	rm -f "$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err"
-	# This run's id: a cli-wait acts only on the run it began waiting for
-	# (another cli-wait may take its end, and the name start again).
-	echo "$$.$(date +%s).$RANDOM$RANDOM" >"$FV_DIR/pids/cli-$job.run"
 	launch "cli-$job" "$FV_DIR/logs/cli-$job.log" sh -c 'o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e"' sh \
 		"$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" \
 		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@"
+	# This run's id, once it started (a failed start leaves no claim on the
+	# name): a cli-wait acts only on the run it began waiting for (another
+	# cli-wait may take its end, and the name start again).
+	echo "$$.$(date +%s).$RANDOM$RANDOM" >"$FV_DIR/pids/cli-$job.run"
 	note "- $(stamp) cli $name: factory $* (in the background as $job)"
 }
 

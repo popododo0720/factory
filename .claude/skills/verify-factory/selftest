@@ -137,7 +137,9 @@ same_total() {
 unset FV_DIR
 run=$("$fv" up) || { rm -f "$musts"; exit 1; } # a failed up cleans itself and prints nothing
 eval "$run"
-trap 'rc=$?; rm -f "$musts"; "$fv" down || rc=1; exit $rc' EXIT
+# On the way out, this shell's own background jobs end too (a stopped
+# one gets SIGCONT to see its SIGTERM); then down.
+trap 'rc=$?; rm -f "$musts"; bg=$(jobs -p); [ -z "$bg" ] || { kill -TERM $bg; kill -CONT $bg; wait; } 2>/dev/null; "$fv" down || rc=1; exit $rc' EXIT
 trap 'exit 130' INT # so the EXIT trap downs the run (and the CLIs started in the background)
 trap 'exit 143' TERM HUP
 
@@ -494,24 +496,28 @@ exit 0"
 	check guard-cli-wait-limit-stopped eq "$(ps -eo args | awk -v f="$FV_DIR/bin/" -v a="$hang" '$1 == f "factory" && $2 == "ask" && $3 == a' | wc -l | tr -d ' ')" 0
 	check guard-cli-start-name-free "$fv" cli-start g hang device ls --json
 	check guard-cli-start-name-free-0 "$fv" cli-wait hang 20
-	# Two cli-waits on one run: one takes its end and the name starts
-	# again; the other (paused meanwhile) neither takes the new run's end
-	# nor stops it.
+	# Two cli-waits on one run: one takes its end (at its limit) and the
+	# name starts again; the other, still waiting, neither takes the new
+	# run's end nor stops it at its own limit.
 	"$fv" cli-start g two ask "$hang" "no runner either"
-	"$fv" cli-wait two 30 >/dev/null 2>&1 &
+	"$fv" cli-wait two 8 >/dev/null 2>&1 &
 	w1=$!
 	sleep 0.5
-	kill -STOP "$w1"
 	"$fv" cli-wait two 2 2>/dev/null
 	check guard-cli-wait-two-first-124 eq "$?" 124
 	"$fv" cli-start g two ask "$hang" "the next run"
-	kill -CONT "$w1"
 	r=0
 	wait "$w1" || r=$?
 	check guard-cli-wait-two-other-refused eq "$r" 1
 	check guard-cli-wait-two-next-runs eq "$(ps -eo args | awk -v f="$FV_DIR/bin/" -v a="$hang" '$1 == f "factory" && $2 == "ask" && $3 == a' | wc -l | tr -d ' ')" 1
 	"$fv" cli-wait two 2 2>/dev/null
 	check guard-cli-wait-two-next-own-124 eq "$?" 124
+	# A start that failed (its log cannot be opened) does not hold the name.
+	mkdir "$FV_DIR/logs/cli-retry.log"
+	check guard-cli-start-failed not "$fv" cli-start g retry device ls
+	rmdir "$FV_DIR/logs/cli-retry.log"
+	check guard-cli-start-again "$fv" cli-start g retry device ls
+	check guard-cli-start-again-0 "$fv" cli-wait retry 20
 	# A JOB is a name, never a path: nothing outside the run is touched.
 	d=$(mktemp -d)
 	echo keep >"$d/victim.out"
