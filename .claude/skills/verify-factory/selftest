@@ -805,7 +805,8 @@ exit 0"
 			else
 				check "guard-cli-session-$os-unread-read-failed" test -e "$shim/failed" # the failure was there to meet
 				check "guard-cli-session-$os-unread-not-lost" test -n "$kept" -o "$left" = 0
-				check "guard-cli-session-$os-unread-fails" test -z "$kept" -o "$rc" != 0 # kept: not "exit 0, all ended"
+				check "guard-cli-session-$os-unread-kept" test -n "$kept"
+				check "guard-cli-session-$os-unread-fails" test "$rc" != 0
 			fi
 			[ -z "$kept" ] || { pkill -KILL -s "$(cat "$kept")"; rm -f "$kept" "$kept.start"; } # its session, as down would
 			end_all "$o"
@@ -999,6 +1000,36 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-space-path-up-to-down eq "$?" 0
 	check guard-space-path-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
 	rm -rf "$(dirname "$d")"
+	# down while fv cli records its process (the pid written, its start
+	# time not yet): that record is not "not ours", so down neither forgets
+	# it nor says it is done; once the CLI has ended, down is (#86 split
+	# r1: down returned 0, the record went and the CLI ran on).
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) sleep "${PS_SLEEP:-0}" ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	out=$("$fv" up 2>/dev/null) && (
+		eval "$out"
+		"$fv" code | "$fv" cli d connect "http://$(. "$FV_DIR/state.env" && echo "$FV_API")" --name d >/dev/null 2>&1
+		env PATH="$shim:$PATH" PS_SLEEP=2 FV_CLI_MAX=3 "$fv" cli d adapter-test -- sleep 3077 >/dev/null 2>&1 &
+		cs=$!
+		sleep 0.7
+		r=0
+		"$fv" down >/dev/null 2>&1 || r=$?
+		echo "down $r"
+		[ ! -s "$FV_DIR/pids/fg.$cs" ] || echo "record kept"
+		r=0
+		wait "$cs" || r=$?
+		echo "cli $r"
+		r=0
+		"$fv" down >/dev/null 2>&1 || r=$?
+		echo "down after $r"
+	) >"$shim/out" 2>&1
+	o=$(cat "$shim/out")
+	check guard-cli-down-while-recording-not-done lacks "$o" 'down 0'
+	check guard-cli-down-while-recording-kept has "$o" 'record kept'
+	check guard-cli-down-while-recording-cli-limit has "$o" 'cli 124'
+	check guard-cli-down-while-recording-then-down has "$o" 'down after 0'
+	rm -rf "$shim"
 	# Two streams of one turn at once, from different cursors: a capture each,
 	# and each prints what it prints alone.
 	ag=$("$fv" spawn captured)
