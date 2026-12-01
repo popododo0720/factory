@@ -177,7 +177,9 @@ real() { [ -n "$1" ] && [[ $1 != ERROR* ]]; }
 
 check1() {
 	echo "== 1. Kata 파드와 기본 차단"
-	local nk ka kp kn t ip1 ip2
+	local nk ka kp kn t ip1 ip2 srv
+	srv=$(obs ip_of "$ns" factory-server-0)
+	real "$srv" || { bad 1-server-pod "$ns/factory-server-0 의 파드 IP 없음 ($srv)"; return; }
 	nk=$(obs k get nodes -o jsonpath='{.items[0].status.nodeInfo.kernelVersion}')
 	ka=$(obs k -n "$agents" exec "kata-probe-$run" -- uname -r)
 	kp=$(obs k -n "$probe_ns" exec kata-probe -- uname -r)
@@ -286,7 +288,11 @@ asyncio.run(main())' "$@"
 
 check4() {
 	echo "== 4(나). 집 안 다른 기기 (여기)에서"
-	local st want=
+	local st want= srv
+	# Read here, not before the checks: check 2 makes the server pod anew,
+	# and a new pod has a new IP (C3: 4(다) went to the old one).
+	srv=$(obs ip_of "$ns" factory-server-0)
+	real "$srv" || { bad 4-server-pod "$ns/factory-server-0 의 파드 IP 없음 ($srv)"; return; }
 	expect 4na-contrast-api-401 "$(curl -q -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$api/api/v1/agents")" 401
 	if ! command -v python3 >/dev/null; then
 		cannot 4na-scan "python3 없음"
@@ -353,10 +359,11 @@ cluster() {
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	probe_ns=stage0-probe-$run
 	echo "stage0: 이번 실행의 이름: $run"
-	# Every check reaches for the server pod: without its IP a "blocked"
-	# would prove nothing.
-	srv=$(obs ip_of "$ns" factory-server-0)
-	real "$srv" || { bad server-pod "$ns/factory-server-0 의 파드 IP 없음 ($srv)"; finish; }
+	# Every check reaches for the server pod: without it a "blocked" would
+	# prove nothing. Its IP is read by each check that uses it, where it
+	# uses it: an observation stays in the check that made it (check 2
+	# makes the pod anew, with a new IP; selftest stage0 holds this).
+	real "$(obs ip_of "$ns" factory-server-0)" || { bad server-pod "$ns/factory-server-0 의 파드 IP 없음"; finish; }
 	if [[ " $want " == *" 1 "* || " $want " == *" 4 "* ]]; then
 		if ! { k create namespace "$probe_ns" >/dev/null && made+=("- namespace $probe_ns") &&
 			pod "$agents" "kata-probe-$run" kata && pod "$probe_ns" kata-probe kata &&

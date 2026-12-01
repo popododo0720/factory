@@ -158,12 +158,40 @@ if on stage0; then
 	# FAKE_FULL every other call succeeds: a pod IP for "get pod", for exec
 	# "BLOCKED" with exit $FAKE_EXEC_RC, nothing for the rest. Without it
 	# every other call fails. Every call goes to the log with its
-	# KUBECONFIG.
+	# KUBECONFIG. With FAKE_STATE (a directory) it is a cluster that
+	# changes: deleting factory-server-0 makes it anew with another IP and
+	# uid (Ready), a runner probe reaches only the server pod's IP of now,
+	# from the agent namespace and only while the run's policy is in, and
+	# the API answers.
 	cat >"$s0/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "${KUBECONFIG:-}|$*" >>"$FAKE_LOG"
 case " $* " in *" get nodes "*) echo "$FAKE_NODES"; exit "${FAKE_RC:-0}" ;; esac
 [ -n "${FAKE_FULL:-}" ] || exit 1
+if [ -n "${FAKE_STATE:-}" ]; then
+	n=1
+	[ ! -e "$FAKE_STATE/anew" ] || n=2
+	case " $* " in
+	*" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit 0 ;;
+	*" exec "*)
+		t=${!#}
+		case $t in
+		*:8080/*) echo REACHED ;;
+		*:8081/*)
+			ip=${t#http://} ip=${ip%%:*}
+			if [ -e "$FAKE_STATE/policy" ] && [ "$ip" = "198.51.100.$((6 + n))" ] && [[ " $* " == *" factory-agents "* ]]; then echo REACHED; else echo BLOCKED; fi ;;
+		*) echo BLOCKED ;;
+		esac
+		exit 0 ;;
+	*" get pod factory-server-0 "*podIP*) echo "198.51.100.$((6 + n))" ;;
+	*" get pod factory-server-0 "*Ready*) echo "uid-$n True" ;;
+	*" get pod factory-server-0 "*metadata.uid*) echo "uid-$n" ;;
+	*" delete pod factory-server-0 "*) : >"$FAKE_STATE/anew" ;;
+	*" apply "*) cat >/dev/null; : >"$FAKE_STATE/policy" ;;
+	*" delete networkpolicy stage0-runner-"*) rm -f "$FAKE_STATE/policy" ;;
+	esac
+	exit 0
+fi
 case " $* " in
 *" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit "${FAKE_PAIR_RC:-0}" ;;
 *" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
@@ -286,6 +314,27 @@ EOF
 		check "stage0-check2-failed-step-exit ($1)" has "$out" 'exit 1$'
 		check "stage0-check2-no-ok-after ($1)" eq "$(grep -c "^ok   $3\|^ok   2-data-on-volume" <<<"$out")" 0
 	done
+	# Checks 2 and 4 in one run (C3): check 2 makes the server pod anew,
+	# with another IP; 4(다) goes to the new one (it went to the old IP
+	# read at the start, and the contrast failed).
+	mkdir "$s0/state" "$s0/py"
+	printf '#!/bin/sh\nexit 0\n' >"$s0/py/python3" # the port scan finds nothing (no scan of an example address)
+	chmod +x "$s0/py/python3"
+	out=$(FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
+	check stage0-pod-anew-data has "$out" '^ok   2-data-on-volume'
+	check stage0-pod-anew-runner-pod-blocked has "$out" '^ok   4da-runner-pod-blocked'
+	check stage0-pod-anew-contrast-agents has "$out" '^ok   4da-contrast-agents'
+	check stage0-pod-anew-closed-again has "$out" '^ok   4da-closed-again'
+	rm -rf "$s0/state" "$s0/py"
+	# An observation stays in the check that made it: every variable set
+	# from obs is local to its function, so no check reads another's (a
+	# server IP read once at the start went stale when check 2 made the
+	# pod anew, C3).
+	check stage0-observations-stay-in-their-check eq "$(awk '
+		/^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/ { f = $1; sub(/\(\)$/, "", f); split("", loc); next }
+		/^\}/ { f = ""; next }
+		f != "" && match($0, /^[ \t]*local /) { n = split(substr($0, RSTART + RLENGTH), a, /[ =]/); for (i = 1; i <= n; i++) loc[a[i]] = 1 }
+		{ s = $0; while (match(s, /[A-Za-z_][A-Za-z0-9_]*=\$\(obs /)) { v = substr(s, RSTART, RLENGTH); sub(/=.*/, "", v); if (f == "" || !(v in loc)) print (f == "" ? "top" : f) ": " v; s = substr(s, RSTART + RLENGTH) } }' "$here/stage0")" ""
 	out=$(st0 -- cluster 3)
 	check stage0-cluster-usage has "$out" 'exit 2$'
 	out=$(st0 -- render "$s0/none")
