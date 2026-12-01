@@ -87,16 +87,30 @@ leader_is_ours() { # NAME: the recorded leader is alive and is the process we st
 	kill -0 "$pid" 2>/dev/null && [ "$(started_at "$pid")" = "$(cat "$f.start" 2>/dev/null)" ]
 }
 
-# ps_table: "pid ppid sid" for every process. The session column is known
-# from the system, not asked at run time: an answer that fails cannot be
-# told from "not supported", and one failure must not make it read less
-# (#86 r1, #82 r3). macOS ps has no sid: the process group stands in for
-# it there (a session leader's group has the leader's id; what moved to a
-# group of its own in that session is not seen). A failed read is a
-# failure (exit non-zero).
-ps_table() { ps -eo pid=,ppid=,"$ps_sid"= 2>/dev/null; }
-ps_sid=sid
-[ "$(uname -s 2>/dev/null)" != Darwin ] || ps_sid=pgid
+# ps_table: "pid ppid sid" for every process, the sid the real session.
+# How to read it is known from the system, not asked at run time: an
+# answer that fails cannot be told from "not supported", and one failure
+# must not make it read less (#86 r1, #82 r3). macOS ps has no sid and its
+# process group misses what moved to a group of its own once the leader
+# ended (#86 r2), so there python3 asks getsid(2) of each process. A
+# failed read is a failure (exit non-zero).
+ps_table() {
+	if [ "$ps_sid" = ps ]; then
+		ps -eo pid=,ppid=,sid= 2>/dev/null
+		return
+	fi
+	ps -eo pid=,ppid= 2>/dev/null | python3 -c '
+import os, sys
+for line in sys.stdin:
+    pid, ppid = line.split()
+    try:
+        sid = os.getsid(int(pid))
+    except ProcessLookupError:
+        continue  # ended since ps listed it
+    print(pid, ppid, sid)' 2>/dev/null
+}
+ps_sid=ps
+[ "$(uname -s 2>/dev/null)" != Darwin ] || ps_sid=getsid
 
 # procs NAME: the pids of what we started as NAME that still run. Exit 2,
 # printing nothing, when ps could not tell (no process table, or no start
