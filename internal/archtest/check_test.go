@@ -171,7 +171,16 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"cmd/factory/x/x.go":  "package x\n\nimport _ \"" + module + "/internal/domain\"\n",
 			"cmd/factory/main.go": "package main\n\nimport _ \"" + module + "/cmd/factory/x\"\n\nfunc main() {}\n"},
 			"the CLI imports only proto/api, proto/adapter, internal/jsonin"},
+		{"fvrun imports a package of the module", map[string]string{
+			"internal/fvrun/main.go": "package main\n\nimport _ \"" + module + "/proto/adapter\"\n\nfunc main() {}\n"},
+			"internal/fvrun may import only the standard library"},
+		{"a package imports fvrun", map[string]string{
+			"internal/fvrun/x/x.go": "package x\n",
+			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/fvrun/x\"\n\nfunc main() {}\n"},
+			"but nothing imports internal/fvrun"},
 		// allowed
+		{"fvrun, linux only, with the standard library", map[string]string{
+			"internal/fvrun/main.go": "//go:build linux\n\npackage main\n\nimport _ \"syscall\"\n\nfunc main() {}\n"}, ""},
 		{"the CLI imports the public packages and jsonin", map[string]string{
 			"proto/api/a.go":       "package api\n",
 			"internal/jsonin/j.go": "package jsonin\n",

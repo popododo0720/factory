@@ -15,8 +15,9 @@ factory: 에이전트 서버(factoryd), CLI, 러너, 헬름 차트.
 - `harness/` 에는 Go 코드를 두지 않는다. 플러그인은 `proto/adapter/SPEC.md` 와 `schema/` 만 보고 만든다.
 - `cmd/factory` (CLI) 는 `internal/*` 를 import 하지 않는다. 공개 패키지(`proto/api`, `proto/adapter`)와, 답을 읽는 표준 라이브러리 잎 `internal/jsonin` 만 쓴다.
 - 하네스 이름으로 분기하지 않는다 (`if harness == "pi"` 금지).
+- `internal/fvrun` (검증 스킬 `fv` 의 전경 도우미, Linux 전용 명령) 은 표준 라이브러리만 import 하고, 아무도 그것을 import 하지 않는다.
 
-다섯 줄 모두 `internal/archtest` 테스트가 검사한다.
+여섯 줄 모두 `internal/archtest` 테스트가 검사한다.
 
 ## 확인
 

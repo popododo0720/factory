@@ -17,7 +17,9 @@
 //     reaches them through the interfaces cmd/factoryd hands it;
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
-//   - no code branches on a harness name (`if harness == "pi"`).
+//   - no code branches on a harness name (`if harness == "pi"`);
+//   - internal/fvrun (fv's foreground helper, a command) imports only the
+//     standard library, and nothing imports it.
 //
 // What is checked: every package of this module that `go list -deps ./...`
 // reaches, with the files the go tool compiles for it (so "_x.go" and test
@@ -58,7 +60,11 @@ const module = "github.com/popododo0720/factory"
 
 // stdlibOnly: packages under these directories import only the standard
 // library and their own subtree.
-var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin", "internal/blobfile"}
+var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin", "internal/blobfile", fvrunIn}
+
+// fvrunIn is the verify skill's foreground helper: only `fv up` builds it,
+// and no package imports it (Shared 2026-12-01-fv-foreground module-map.md).
+const fvrunIn = "internal/fvrun"
 
 // leaves: packages under these directories import only the standard
 // library, their own subtree and the listed directories of this module.
@@ -604,6 +610,9 @@ func checkImport(dir, path string, standard bool) string {
 	}
 	if under(dir, cliIn) && under(path, module) && !slices.ContainsFunc(cliMay, func(m string) bool { return under(path, module+"/"+m) }) {
 		return fmt.Sprintf("%s imports %s, but the CLI imports only %s of this module (module-map.md): it goes into every pod, and a server package would bring the store and SQLite with it. Call the server over the API instead.", dir, path, strings.Join(cliMay, ", "))
+	}
+	if under(path, module+"/"+fvrunIn) && !under(dir, fvrunIn) {
+		return fmt.Sprintf("%s imports %s, but nothing imports %s: it is fv's foreground helper, built by `fv up` alone (module-map.md). Copy what you need instead.", dir, path, fvrunIn)
 	}
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
