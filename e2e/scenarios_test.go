@@ -168,7 +168,9 @@ func TestE3Follow(t *testing.T) {
 	// The runner is connected once a turn of it is done. Before that, a turn
 	// waits for the pod (queued, pod_starting) however long the runner takes
 	// to start: under load longer than the 200 ms this test once slept.
-	a.waitDone(a.send(ag, "warm up", "").ID)
+	if warm := a.waitDone(a.send(ag, "warm up", "").ID); warm.State.Outcome != "completed" {
+		t.Fatalf("warm-up turn: %+v", warm.State)
+	}
 	f := b.follow("turn_input,turn_state")
 	tu := a.send(ag, "hi", "")
 	recs := []wire.Record{f.next(), f.next(), f.next(), f.next()}
