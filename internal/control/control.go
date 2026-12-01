@@ -84,7 +84,10 @@ type Cluster interface {
 	Start(ctx context.Context, a domain.Agent, run domain.PodRunID, token string) error
 	// Sync deletes what belongs to no run of keep and returns the runs of
 	// keep that have no usable pod, each with the reason for its pod_stopped
-	// record. An error means the cluster could not be read: nothing is known.
+	// record. An error with no gone: the cluster could not be read, nothing
+	// is known. An error with gone: what could not be deleted (it is deleted
+	// again on the next Sync); gone was judged from a whole listing and holds
+	// (compute.Kube.Sync).
 	Sync(ctx context.Context, keep map[domain.PodRunID]domain.AgentID) (gone map[domain.PodRunID]string, err error)
 }
 
@@ -412,9 +415,11 @@ func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, ag
 	l.lastSync = now
 	gone, err := cl.Sync(ctx, keep)
 	if err != nil {
-		return ended, errors.Join(append(errs, fmt.Errorf("control: read the cluster: %w", err))...)
+		errs = append(errs, fmt.Errorf("control: sync the cluster: %w", err))
 	}
-	// 5. End what is gone.
+	// 5. End what is gone: nothing when the cluster could not be read (no
+	// gone), what it says when only a delete failed (review #115 r1: a
+	// delete that keeps failing held every other agent's pod back).
 	for _, run := range slices.Sorted(maps.Keys(gone)) {
 		if _, kept := keep[run]; kept {
 			end(run, gone[run])

@@ -33,6 +33,7 @@ type cluster struct {
 	exit      bool                            // the pods it starts exit at once
 	failStart func(run domain.PodRunID) error // when set: Start fails with what it returns, making nothing
 	failSync  func() error                    // when set: Sync fails with what it returns, deleting nothing
+	failDel   func() error                    // when set: each delete fails with what it returns; Sync still judges, as compute.Kube does
 	inSync    func()                          // when set: runs in each Sync, before it judges
 }
 
@@ -66,8 +67,15 @@ func (c *cluster) Sync(_ context.Context, keep map[domain.PodRunID]domain.AgentI
 	if c.inSync != nil {
 		c.inSync()
 	}
+	var errs []error
 	for run := range c.pods {
 		if _, ok := keep[run]; !ok {
+			if c.failDel != nil {
+				if err := c.failDel(); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+			}
 			delete(c.pods, run)
 		}
 	}
@@ -80,7 +88,7 @@ func (c *cluster) Sync(_ context.Context, keep map[domain.PodRunID]domain.AgentI
 			gone[run] = "pod_exited"
 		}
 	}
-	return gone, nil
+	return gone, errors.Join(errs...)
 }
 
 // lastRun: the run minted last.
@@ -1033,5 +1041,31 @@ func TestARunEndedByThePodStepsIsNotAlsoOverdue(t *testing.T) {
 	f.tick() // lost, and its pod gone: Sync ends it first
 	if !slices.Equal(f.pods.ended, []string{string(run) + " pod_gone"}) {
 		t.Errorf("ended %q, want %s once, as pod_gone", f.pods.ended, run)
+	}
+}
+
+// review #115 r1: a delete that fails does not hold back what Sync judged.
+// A pod of no run stays (its delete fails every time); the pod of another
+// agent is deleted from outside: its run ends as pod_gone in that pass, and
+// the next pass starts it again, while the error is still reported.
+func TestAFailedDeleteStillEndsWhatIsGone(t *testing.T) {
+	f := newPodFixture(t, podLimits, agent("ag_a", domain.AlwaysOn), agent("ag_b", domain.AlwaysOn))
+	f.tick()
+	f.connect("ag_a", "ag_b")
+	f.settled("ag_a", "ag_b")
+	f.cl.pods["pr_orphan"] = "running" // of no run
+	f.cl.failDel = func() error { return errors.New("forbidden") }
+	run := f.live()["ag_a"]
+	delete(f.cl.pods, run)
+	f.now = f.now.Add(DefaultSyncEvery)
+	if err := f.loop.Tick(ctx); err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Fatalf("the failed delete: %v", err)
+	}
+	if got := f.stopped(); got[len(got)-1] != "pod_gone" || f.live()["ag_a"] == run {
+		t.Fatalf("stopped %q, live %v: the gone pod's run did not end", got, f.live())
+	}
+	f.loop.Tick(ctx) // the delete fails again; ag_a starts again
+	if f.cl.pods[f.live()["ag_a"]] != "running" || f.cl.pods["pr_orphan"] != "running" {
+		t.Errorf("live %v, cluster %v: want ag_a running again and the orphan still there", f.live(), f.cl.pods)
 	}
 }
