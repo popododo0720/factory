@@ -208,6 +208,16 @@ var migrations = []string{
 	// from the cursor (agentPageQuery).
 	`CREATE INDEX agents_live_order ON agents (created_at, id) WHERE deleted_at IS NULL;
 	CREATE INDEX agents_live_name_order ON agents (name, created_at, id) WHERE deleted_at IS NULL;`,
+	// 9: an agent's failed starts in a row (domain.Unstarted). connected_at:
+	// when the run's runner first connected; NULL = never. unstarted has a
+	// row for an agent whose last ended run never connected. Both are
+	// written only by endRun and RunConnected.
+	`ALTER TABLE pod_runs ADD COLUMN connected_at INTEGER;
+	CREATE TABLE unstarted (
+		agent    TEXT    PRIMARY KEY REFERENCES agents (id),
+		n        INTEGER NOT NULL CHECK (n > 0),
+		last_end INTEGER NOT NULL
+	) STRICT;`,
 }
 
 // migrationHints[v] is added to the error when the migration to version v

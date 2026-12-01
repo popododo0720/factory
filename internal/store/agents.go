@@ -683,9 +683,22 @@ func (s *Store) endPodRun(ctx context.Context, run domain.PodRunID, turn domain.
 // endRun ends a live pod run in the caller's transaction: ended_at, the
 // pod_stopped record (payload), and the agent's Running turn, if any:
 // Done{Aborted} when an abort was asked for, else Done{Failed, why}.
+//
+// It is also the one place an agent's failed starts are counted
+// (domain.Unstarted): the statement that ends the row says whether its
+// runner ever connected, and a row ends once. So an end is counted once,
+// when it commits, at the time it commits.
 func endRun(ctx context.Context, tx *sql.Tx, agent domain.AgentID, run domain.PodRunID, now time.Time, payload json.RawMessage, why string) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE pod_runs SET ended_at = ? WHERE id = ?`, nanos(now), string(run)); err != nil {
-		return err
+	var connected sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `UPDATE pod_runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL RETURNING connected_at`,
+		nanos(now), string(run)).Scan(&connected); err != nil {
+		return err // sql.ErrNoRows: the caller did not hold a live run
+	}
+	if !connected.Valid {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO unstarted (agent, n, last_end) VALUES (?, 1, ?)
+			ON CONFLICT (agent) DO UPDATE SET n = n + 1, last_end = excluded.last_end`, string(agent), nanos(now)); err != nil {
+			return err
+		}
 	}
 	if err := insertServerRecord(ctx, tx, agent, domain.ServerPodStopped, now, payload); err != nil {
 		return err
@@ -703,6 +716,44 @@ func endRun(ctx context.Context, tx *sql.Tx, agent domain.AgentID, run domain.Po
 		to = domain.Done{Outcome: domain.Aborted, EndedAt: end}
 	}
 	return setTurnState(ctx, tx, *t, to, now)
+}
+
+// RunConnected: the runner of run is connected, at now. The first time, the
+// run is marked and its agent's failed starts are forgotten
+// (domain.Unstarted), in one transaction; after that it writes nothing.
+// ErrRunEnded for a run that has ended, ErrNotFound for none: a connection
+// of an ended run proves nothing, whoever still lists it.
+func (s *Store) RunConnected(ctx context.Context, run domain.PodRunID, now time.Time) error {
+	if !storable(now) {
+		return errTime
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var (
+		agent            string
+		ended, connected sql.NullInt64
+	)
+	err = tx.QueryRowContext(ctx, `SELECT agent, ended_at, connected_at FROM pod_runs WHERE id = ?`, string(run)).Scan(&agent, &ended, &connected)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrNotFound
+	case err != nil:
+		return err
+	case ended.Valid:
+		return ErrRunEnded
+	case connected.Valid:
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE pod_runs SET connected_at = ? WHERE id = ?`, nanos(now), string(run)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM unstarted WHERE agent = ?`, agent); err != nil {
+		return err
+	}
+	return s.commit(tx)
 }
 
 // PodRunByTokenHash finds the live run of a live agent that a pod token
