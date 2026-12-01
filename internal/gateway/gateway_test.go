@@ -34,6 +34,7 @@ type fixture struct {
 	srv   *httptest.Server
 	ended atomic.Bool  // the token's run has ended, as PodAuth sees it
 	wakes atomic.Int32 // calls of wake
+	pings atomic.Int32 // pings its runners received (a runner answers each while it reads)
 }
 
 // newFixture serves a gateway on a real store. The one valid token is "tok".
@@ -66,7 +67,8 @@ func (f *fixture) dial(t *testing.T, header http.Header) (*websocket.Conn, *http
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
-	return websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.srv.URL, "http"), &websocket.DialOptions{HTTPHeader: header})
+	return websocket.Dial(ctx, "ws"+strings.TrimPrefix(f.srv.URL, "http"), &websocket.DialOptions{HTTPHeader: header,
+		OnPingReceived: func(context.Context, []byte) bool { f.pings.Add(1); return true }})
 }
 
 // runner is one connection, as a runner holds it. hello is the server's
@@ -583,10 +585,14 @@ func TestEventLongerThanALineIsRefused(t *testing.T) {
 }
 
 // A runner that stops answering pings is dropped; one that answers stays,
-// however long it is quiet.
+// however long it is quiet. Both halves wait for what happened, not for a
+// time: the answering runner for ten pings answered (the gateway sends the
+// next only after the pong), with the real pong timeout (a 20 ms one dropped it when CI was busy); the
+// silent runner for the gateway to have dropped it, and only then reads (a
+// read answers pings).
 func TestUnansweredPingDropsTheConnection(t *testing.T) {
 	f := newFixture(t)
-	f.gw.pingEvery, f.gw.pingTimeout = 20*time.Millisecond, 20*time.Millisecond
+	f.gw.pingEvery = 20 * time.Millisecond
 
 	live := f.connect(t)
 	acks := make(chan int64, 4)
@@ -603,14 +609,17 @@ func TestUnansweredPingDropsTheConnection(t *testing.T) {
 		}
 	}()
 	live.send(msg(1, line(1, adapter.EvNote)))
-	time.Sleep(200 * time.Millisecond) // ten pings
+	pinged := f.pings.Load()
+	eventually(t, "ten pings answered", func() bool { return f.pings.Load() >= pinged+11 }) // the tenth answered before the eleventh came
 	live.send(msg(2, line(2, adapter.EvNote)))
 	if a, b := <-acks, <-acks; a != 1 || b != 2 {
 		t.Errorf("acks %d %d from a quiet runner that answers pings", a, b)
 	}
 
-	dead := f.connect(t) // never reads, so never answers
-	time.Sleep(200 * time.Millisecond)
+	g := newFixture(t)
+	g.gw.pingEvery, g.gw.pingTimeout = 20*time.Millisecond, 20*time.Millisecond
+	dead := g.connect(t) // never reads, so never answers
+	eventually(t, "listed, then dropped", func() bool { return g.wakes.Load() == 2 })
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_, _, err := dead.c.Read(ctx)
