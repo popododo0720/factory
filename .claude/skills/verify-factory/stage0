@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# stage0: the four checks of stage 0 (Shared 2026-12-01-stage0-omni
+# verify.md), each with its contrast. features/stage0.md is the map.
+#
+#   stage0 render [CHART [FLUX]]   checks 3 and 4(가): helm and go, no cluster.
+#                                  Default: this checkout's charts/factory and
+#                                  clusters/factory/flux. helm is FACTORY_HELM
+#                                  or helm on PATH.
+#   stage0 cluster [1] [2] [4]     checks 1, 2 (the cluster's part), 4(나) and
+#                                  4(다) on the factory cluster: KUBECONFIG
+#                                  must be its kubeconfig file. Default: all.
+#
+# A line per check: "ok   NAME", "FAIL NAME: …", "못함 NAME: …" (could not
+# run here, which is no pass). Exit 0 only if every check ran and held;
+# 1 a check failed; 3 none failed but some could not run; 2 nothing ran
+# (no cluster, another cluster, no tool, usage).
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+node=192.168.200.230 # the factory cluster's one node
+api=http://$node:30080
+
+fails=0 skips=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+cannot() { echo "못함 $1: $2"; skips=$((skips + 1)); }
+expect() { # NAME GOT WANT [DETAIL]
+	if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2', want '$3'${4:+ ($4)}"; fi
+}
+stop() { echo "stage0: $*" >&2; exit 2; }
+finish() {
+	echo "stage0: ok 아닌 것 $((fails + skips)) (FAIL $fails, 못함 $skips)"
+	[ "$fails" = 0 ] || exit 1
+	[ "$skips" = 0 ] || exit 3
+	exit 0
+}
+
+render() {
+	[ $# -le 2 ] || stop "usage: stage0 render [CHART [FLUX]]"
+	local chart=${1:-$root/charts/factory} flux=${2:-$root/clusters/factory/flux} helm out
+	[ -z "${2:-}" ] || [ -d "$2" ] || stop "flux 디렉터리 없음: $2"
+	[ -d "$chart" ] || stop "차트 없음: $chart (R2 전이면 sketch/charts/factory 를 줘라)"
+	helm=$(command -v "${FACTORY_HELM:-helm}") || stop "helm 없음 (FACTORY_HELM 이나 PATH)"
+	command -v go >/dev/null || stop "go 없음"
+	chart=$(cd "$chart" && pwd)
+	if [ -d "$flux" ]; then flux=$(cd "$flux" && pwd); else flux=; fi
+	# FACTORY_FLUX empty is the repository's; a missing one is said below.
+	out=$(cd "$root" && FACTORY_CHART=$chart FACTORY_FLUX=$flux FACTORY_HELM=$helm CI=1 \
+		go test -count=1 -v -run '^TestChart$' ./internal/deploycheck 2>&1)
+	printf '%s\n' "$out" | sed 's/^/  | /'
+	# A skip is no pass: only the test's own PASS line counts.
+	if grep -q -- '^--- PASS: TestChart ' <<<"$out"; then ok 3-and-4ga-render; else bad 3-and-4ga-render "go test ./internal/deploycheck (위)"; fi
+	[ -n "$flux" ] || cannot 4ga-flux "flux 디렉터리 없음 (${2:-$root/clusters/factory/flux})"
+	finish
+}
+
+# ---- the cluster ----
+
+work=
+k() { kubectl "$@"; }
+
+# guard: nothing is written before this holds. KUBECONFIG is a file (never
+# the current context of ~/.kube/config, which may be bots) and its cluster
+# has one node, the factory node. The file is copied first, so the cluster
+# the guard saw is the one every later call goes to.
+guard() {
+	[ -n "${KUBECONFIG:-}" ] && [ -f "$KUBECONFIG" ] ||
+		stop "클러스터 없음: KUBECONFIG 가 factory 클러스터의 kubeconfig 파일이어야 한다 (지금: '${KUBECONFIG:-}'). 현재 컨텍스트에는 기대지 않는다"
+	command -v kubectl >/dev/null || stop "kubectl 없음"
+	work=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/stage0.XXXXXX") || stop "임시 디렉터리를 못 만듦"
+	trap 'cleanup; rm -rf "$work"' EXIT
+	(umask 077 && cp "$KUBECONFIG" "$work/kubeconfig") || stop "KUBECONFIG 를 못 읽음"
+	export KUBECONFIG=$work/kubeconfig
+	local ips
+	ips=$(k get nodes --request-timeout=20s -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}' 2>&1) ||
+		stop "클러스터 없음: 노드를 못 읽음 ($ips)"
+	[ "$ips" = "$node" ] || stop "다른 클러스터: 노드 InternalIP '$ips' (factory 는 $node 하나). 아무것도 안 씀"
+}
+
+wrote= route=
+cleanup() {
+	[ -z "$route" ] || ip route del "$route" via "$node" || echo "stage0: 경로 $route 를 못 지움: ip route del $route via $node" >&2
+	route=
+	[ -n "$wrote" ] || return 0
+	k -n factory-agents delete networkpolicy stage0-probe-runner --ignore-not-found --wait=true >/dev/null 2>&1
+	k -n factory-agents delete pod kata-probe --ignore-not-found --wait=true --timeout=120s >/dev/null 2>&1
+	k delete namespace stage0-probe --ignore-not-found --wait=true --timeout=180s >/dev/null 2>&1
+	wrote=
+}
+
+# pod NS NAME [kata]: a busybox pod that sleeps, Ready.
+pod() {
+	local over=()
+	[ "${3:-}" = kata ] && over=(--overrides='{"apiVersion":"v1","spec":{"runtimeClassName":"kata"}}')
+	k -n "$1" run "$2" --image=busybox:1.37 --restart=Never "${over[@]}" -- sleep 3600 >/dev/null &&
+		k -n "$1" wait --for=condition=Ready "pod/$2" --timeout=180s >/dev/null
+}
+
+# probe NS POD KIND TARGET: REACHED or BLOCKED, from inside the pod; any
+# other answer (the exec failed) is printed as is, so that a failed exec is
+# never read as "blocked". http: any HTTP answer within 5 s (401 too).
+probe() {
+	local script
+	case $3 in
+	http) script='wget -T 5 -S --spider "$1" 2>&1 | grep -q "HTTP/"' ;;
+	dns) script='timeout 10 nslookup "$1" >/dev/null 2>&1' ;;
+	ping) script='ping -c 2 -W 3 "$1" >/dev/null 2>&1' ;;
+	esac
+	k -n "$1" exec "$2" -- sh -c "if $script; then echo REACHED; else echo BLOCKED; fi" sh "$4" 2>&1 | tail -n 1
+}
+
+# until_probe WANT NS POD KIND TARGET: probe until WANT, 10 tries a second
+# apart (a policy takes a moment to apply); the last answer.
+until_probe() {
+	local got
+	for _ in $(seq 10); do
+		got=$(probe "$2" "$3" "$4" "$5")
+		[ "$got" = "$1" ] && break
+		sleep 1
+	done
+	echo "$got"
+}
+
+ip_of() { k -n "$1" get pod "$2" -o jsonpath='{.status.podIP}'; }
+
+check1() {
+	echo "== 1. Kata 파드와 기본 차단"
+	local nk ka kp kn target agents probe2 t
+	nk=$(k get nodes -o jsonpath='{.items[0].status.nodeInfo.kernelVersion}')
+	ka=$(k -n factory-agents exec kata-probe -- uname -r 2>&1)
+	kp=$(k -n stage0-probe exec kata-probe -- uname -r 2>&1)
+	kn=$(k -n stage0-probe exec plain-probe -- uname -r 2>&1)
+	if [ -n "$nk" ] && [ -n "$ka" ] && [ "$ka" != "$nk" ] && [ "$kp" = "$ka" ]; then ok 1-kata-vm; else bad 1-kata-vm "노드 '$nk', Kata 파드 '$ka'·'$kp' (노드와 달라야 함)"; fi
+	expect 1-contrast-plain-pod "$kn" "$nk" "runtimeClassName 없는 파드는 노드 커널"
+	for t in "http http://1.1.1.1/" "dns kubernetes.default.svc.cluster.local" "http http://$node:6443/" \
+		"http http://factory-api.factory.svc:8080/api/v1/agents" "http http://$srv:8080/api/v1/agents"; do
+		set -- $t
+		expect "1-egress-blocked $2" "$(probe factory-agents kata-probe "$1" "$2")" BLOCKED
+		expect "1-contrast-egress $2" "$(probe stage0-probe kata-probe "$1" "$2")" REACHED "정책 없는 곳에서는 닿아야 함"
+	done
+	agents=$(ip_of factory-agents kata-probe)
+	probe2=$(ip_of stage0-probe kata-probe-2)
+	if [ -z "$agents" ] || [ -z "$probe2" ]; then
+		bad 1-ingress-blocked "시험 파드의 IP 를 못 읽음 ('$agents', '$probe2')"
+		return
+	fi
+	expect 1-ingress-blocked "$(probe stage0-probe kata-probe ping "$agents")" BLOCKED
+	expect 1-contrast-ingress "$(probe stage0-probe kata-probe ping "$probe2")" REACHED
+}
+
+check2() {
+	echo "== 2. 서버 (클러스터)"
+	local cli st code dev name uid ready
+	expect 2-helmrelease-ready "$(k -n factory get helmrelease factory -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>&1)" True
+	expect 2-contrast-api-401 "$(curl -q -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$api/api/v1/agents")" 401 "토큰 없는 호출"
+	command -v go >/dev/null || { cannot 2-connect "go 없음 (factory CLI 를 이 checkout 에서 빌드)"; return; }
+	(cd "$root" && go build -o "$work/factory" ./cmd/factory) || { bad 2-connect "factory CLI 빌드 실패"; return; }
+	cli() { env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$work/cli.json" "$work/factory" "$@"; }
+	# The code goes from the pod to the CLI's stdin: never on a command line
+	# or in the output.
+	code=$(k -n factory exec factory-server-0 -- factoryd pair --db /data/factory.db 2>/dev/null | sed -n 's/^code: *//p')
+	[ -n "$code" ] || { bad 2-connect "factoryd pair 가 코드를 안 냄"; return; }
+	dev=$(printf '%s\n' "$code" | cli connect "$api" --allow-http --name "stage0-verify" --json 2>&1 | jq -r '.id // empty' 2>/dev/null)
+	code=
+	[ -n "$dev" ] || { bad 2-connect "connect 실패"; return; }
+	ok 2-connect
+	name=stage0-$(date +%Y%m%d%H%M%S)
+	cli agent create "$name" --harness pi --model stage0 >/dev/null 2>&1
+	st=$(cli agent ls 2>&1)
+	if grep -q -- "$name" <<<"$st"; then ok 2-agent-create; else bad 2-agent-create "agent ls 에 $name 없음"; fi
+	uid=$(k -n factory get pod factory-server-0 -o jsonpath='{.metadata.uid}')
+	k -n factory delete pod factory-server-0 --wait=true --timeout=120s >/dev/null 2>&1
+	ready=
+	for _ in $(seq 90); do
+		st=$(k -n factory get pod factory-server-0 -o jsonpath='{.metadata.uid} {.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+		[ "${st% *}" != "$uid" ] && [ "${st#* }" = True ] && { ready=1; break; }
+		sleep 2
+	done
+	[ -n "$ready" ] || { bad 2-data-on-volume "지운 뒤 새 파드가 180초 안에 Ready 가 안 됨"; return; }
+	st=$(cli agent ls 2>&1)
+	if grep -q -- "$name" <<<"$st"; then ok 2-data-on-volume; else bad 2-data-on-volume "다시 연결 없이 agent ls 에 $name 없음: $st"; fi
+	expect 2-pv-bound "$(k get pv factory-server-data -o jsonpath='{.status.phase} {.spec.capacity.storage}' 2>&1)" "Bound 30Gi"
+	if [ -n "${TALOSCONFIG:-}" ] && command -v talosctl >/dev/null; then
+		st=$(talosctl -n "$node" get volumestatus u-factory-server -o json 2>&1 | jq -r '.spec.phase' 2>/dev/null)
+		expect 2-volume-ready "$st" ready "talosctl get volumestatus u-factory-server"
+	else
+		cannot 2-volume-ready "TALOSCONFIG 와 talosctl 없음 (Omni 를 거친 talosconfig 로: talosctl -n $node get volumestatus u-factory-server)"
+	fi
+	cli device revoke "$dev" >/dev/null 2>&1 || echo "stage0: 기기 $dev (stage0-verify) 를 못 지움: 다른 기기에서 factory device revoke $dev" >&2
+}
+
+# tcp HOST PORT...: the ports that take a connection within 2 s, ascending.
+tcp() {
+	python3 -c 'import asyncio, sys
+async def one(h, p, sem):
+    async with sem:
+        try:
+            _, w = await asyncio.wait_for(asyncio.open_connection(h, p), 2)
+            w.close(); return p
+        except Exception: return None
+async def main():
+    sem = asyncio.Semaphore(256)
+    got = await asyncio.gather(*(one(sys.argv[1], int(p), sem) for p in sys.argv[2:]))
+    print(" ".join(str(p) for p in sorted(p for p in got if p)))
+asyncio.run(main())' "$@"
+}
+
+check4() {
+	echo "== 4(나). 집 안 다른 기기 (여기)에서"
+	local st
+	expect 4na-contrast-api-401 "$(curl -q -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$api/api/v1/agents")" 401
+	if ! command -v python3 >/dev/null; then
+		cannot 4na-scan "python3 없음"
+	else
+		# nc to 8081 alone proves nothing (nothing listens there on the node);
+		# the scan is over the whole NodePort range and both server ports.
+		expect 4na-scan "$(tcp "$node" 8080 8081 $(seq 30000 32767))" 30080 "노드에서 열린 포트"
+		if ip -o addr show 2>/dev/null | grep -q " $node/"; then
+			cannot 4na-pod-ip "여기가 노드다: 집 안의 다른 기기에서 돌려라"
+		elif [ "$(id -u)" != 0 ] || ! command -v ip >/dev/null; then
+			cannot 4na-pod-ip "관리자 권한(ip route)이 없음. (다)로 대신하지 않는다"
+		elif ! ip route add "$srv/32" via "$node" 2>/dev/null; then
+			cannot 4na-pod-ip "ip route add $srv/32 via $node 실패"
+		else
+			route=$srv/32
+			st=$(tcp "$srv" 8080 8081)
+			ip route del "$route" via "$node" && route=
+			# 8080 must answer: if it does not, the route did not take and the
+			# check showed nothing.
+			expect 4na-pod-ip "$st" 8080 "파드 IP 로 직접: 8080 만 닿아야 함"
+		fi
+	fi
+
+	echo "== 4(다). 클러스터 안에서"
+	expect 4da-runner-svc-blocked "$(probe stage0-probe kata-probe http http://factory-runner.factory.svc:8081/)" BLOCKED
+	expect 4da-runner-pod-blocked "$(probe stage0-probe kata-probe http "http://$srv:8081/")" BLOCKED
+	expect 4da-contrast-api "$(probe stage0-probe kata-probe http http://factory-api.factory.svc:8080/api/v1/agents)" REACHED
+	# The contrast that splits "open to no one" from "open to agents only":
+	# a policy that lets the agent namespace's probe out to the runner port.
+	k apply -f - >/dev/null <<EOF || bad 4da-contrast-agents "임시 정책을 못 넣음"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: stage0-probe-runner, namespace: factory-agents}
+spec:
+  podSelector: {matchLabels: {run: kata-probe}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: factory}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: factory, app.kubernetes.io/component: server}}
+      ports: [{port: 8081, protocol: TCP}]
+EOF
+	expect 4da-contrast-agents "$(until_probe REACHED factory-agents kata-probe http "http://$srv:8081/")" REACHED "임시 정책 아래 에이전트 네임스페이스에서"
+	k -n factory-agents delete networkpolicy stage0-probe-runner --wait=true >/dev/null 2>&1
+	expect 4da-closed-again "$(until_probe BLOCKED factory-agents kata-probe http "http://$srv:8081/")" BLOCKED "정책을 지운 뒤"
+}
+
+cluster() {
+	local want=${*:-1 2 4} w
+	for w in $want; do [[ " 1 2 4 " == *" $w "* ]] || stop "usage: stage0 cluster [1] [2] [4] (확인 3 은 render)"; done
+	guard
+	command -v curl >/dev/null && command -v jq >/dev/null || stop "curl 과 jq 가 있어야 함"
+	wrote=1
+	cleanup # what an earlier run left: only our own names
+	wrote=1
+	# Every check reaches for the server pod: without its IP a "blocked"
+	# would prove nothing.
+	srv=$(ip_of factory factory-server-0 2>/dev/null)
+	[ -n "$srv" ] || { bad server-pod "factory/factory-server-0 의 파드 IP 없음"; finish; }
+	if [[ " $want " == *" 1 "* || " $want " == *" 4 "* ]]; then
+		if ! { k create namespace stage0-probe >/dev/null &&
+			pod factory-agents kata-probe kata && pod stage0-probe kata-probe kata &&
+			pod stage0-probe kata-probe-2 kata && pod stage0-probe plain-probe; }; then
+			bad probes "시험 파드를 못 띄움 (Kata, factory-agents 네임스페이스?)"
+			finish
+		fi
+	fi
+	[[ " $want " == *" 1 "* ]] && check1
+	[[ " $want " == *" 2 "* ]] && check2
+	[[ " $want " == *" 4 "* ]] && check4
+	echo "== 정리"
+	cleanup
+	expect cleanup-default-deny-only "$(k -n factory-agents get networkpolicy -o name 2>&1)" networkpolicy.networking.k8s.io/default-deny
+	expect cleanup-no-probe "$(k get namespace stage0-probe -o name --ignore-not-found 2>&1)$(k -n factory-agents get pod kata-probe -o name --ignore-not-found 2>&1)" ""
+	finish
+}
+
+case ${1:-} in
+render) shift && render "$@" ;;
+cluster) shift && cluster "$@" ;;
+*) stop "usage: stage0 render [CHART [FLUX]] | stage0 cluster [1] [2] [4]" ;;
+esac

@@ -31,9 +31,10 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `cmd/factory` audit (`audit.go`, `resolveAgent`) | `TestE16AuditThroughTheCLI` (+ `go test ./cmd/factory`) | `cli-audit` |
 | `cmd/factory adapter-test` | E13 (+ `go test ./cmd/factory`) | `adapter-test` |
 | `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
+| `charts/factory`, `clusters/factory/flux`, `internal/deploycheck` (단계 0) | 없음: `go test ./internal/deploycheck` 와 `stage0 render` (클러스터 없이), 클러스터에서 `stage0 cluster` | `stage0-render`, `stage0-kata`, `stage0-install`, `stage0-runner-closed`, `stage0-no-cluster` |
 
 - 표에 없는 곳(`internal/domain` 만의 계산, `towire`, `jsonin`)은 단위 테스트가 원본이다. 사용자에게 보이는 동작이 바뀌었으면 위 줄 중 그 동작의 줄을 따른다.
-- 이 지도에 없는 사용자 길: 진짜 pi 하네스(`harness/pi`, Node, `test/offline.sh`), k8s 위의 파드(아직 없음), `-race`. 이 스킬로는 증명되지 않는다고 적어라.
+- 이 지도에 없는 사용자 길: 진짜 pi 하네스(`harness/pi`, Node, `test/offline.sh`), 서버가 띄우는 에이전트 파드(단계 3), `-race`. 이 스킬로는 증명되지 않는다고 적어라. 클러스터 위의 서버(단계 0)는 `fv` 가 아니라 `stage0` 이 본다: [stage0.md](stage0.md).
 
 ## 기본 전제
 
@@ -66,3 +67,4 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 - [재시작](restarts.md): 서버 죽였다 살리기, SIGTERM, 러너 재시작, 다른 스풀, 새 pod run.
 - [factory CLI](cli.md): connect, device pair·ls·revoke, audit, 종료 코드.
 - [어댑터 규격](adapter-protocol.md): `factory adapter-test`, 규격을 깬 어댑터.
+- [단계 0](stage0.md): 클러스터 위의 서버. 차트 렌더 규칙(클러스터 없이)과 클러스터의 확인 4개, `stage0` 로.

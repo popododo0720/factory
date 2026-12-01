@@ -1,6 +1,6 @@
 ---
 name: verify-factory
-description: Drive a real factory stack (factoryd serve, factoryd pair and pod-run, factory-runner with the fake adapter) over its HTTP API the way a person does, and capture evidence. Use it to prove a change to factoryd, the API, the gateway, the control loop, the runner, or the adapter protocol works end to end (ask, stream, Follow, reading records back, abort, changing an agent, pairing, revoke, restarts), or to reproduce an e2e (E1–E18) failure by hand. Local only; needs go, curl, jq, bash.
+description: Drive a real factory stack (factoryd serve, factoryd pair and pod-run, factory-runner with the fake adapter) over its HTTP API the way a person does, and capture evidence. Use it to prove a change to factoryd, the API, the gateway, the control loop, the runner, or the adapter protocol works end to end (ask, stream, Follow, reading records back, abort, changing an agent, pairing, revoke, restarts), or to reproduce an e2e (E1–E18) failure by hand. Local only; needs go, curl, jq, bash. Also stage 0's four checks on the factory cluster (Kata, helm install, Ingress TLS, runner port closed) with the stage0 script.
 ---
 
 # factory 검증 (verify-factory)
@@ -113,11 +113,12 @@ $fv down
 ## Helpers
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
-- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob·record 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패). 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `stage0` (실행 파일): 단계 0 의 확인 4개. `stage0 render` 는 클러스터 없이 차트와 flux 파일(확인 3, 4(가)), `stage0 cluster` 는 factory 클러스터에서(확인 1, 2, 4(나)·(다)). `fv` 의 run 과 상관없다. [features/stage0.md](features/stage0.md).
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob·record 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패). `stage0` 은 클러스터 없이 `stage0` 스크립트를 본다(가짜 `kubectl`·`helm`): `KUBECONFIG` 가 없거나 파일이 아니면 `kubectl` 을 안 부르고 `클러스터 없음`, 다른 노드면 읽기 하나 뒤 `다른 클러스터`, factory 노드면 가드 뒤 모든 호출이 kubeconfig 복사본으로, `render` 의 통과·`hostPort` 실패·차트·helm·flux 없음. run 을 안 띄운다. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
 .claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2, 시간 제한도 python3 로 해서 `timeout` 은 안 씀)
-.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort change adapter guards restarts
+.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort change records cli adapter guards restarts stage0
 ```
 
 지도나 `fv` 를 고쳤으면 `selftest` 를 돌려 지도가 아직 참인지 본다. 코드를 고쳤으면 그 기능의 이름으로 돌린다. `selftest` 의 확인은 지도 문장과 하나씩 맞는다: 지도를 고치면 같은 PR 에서 `selftest` 도 고친다.
