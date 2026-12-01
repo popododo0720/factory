@@ -162,6 +162,13 @@ func sourceRules(fset *token.FileSet, files map[string]*ast.File) []string {
 							}
 						}
 					}
+				case *ast.BranchStmt:
+					// A statement runs as often as its place says: a goto
+					// back runs the one TERM, or the fork's gate, again
+					// (review #104 r3).
+					if x.Tok == token.GOTO {
+						bad(x, "goto in %s: fvrun has none, so that each statement that signals or forks runs where it stands", in)
+					}
 				case *ast.UnaryExpr:
 					if s, ok := x.X.(*ast.SelectorExpr); ok && x.Op == token.ARROW && s.Sel.Name == "sigs" {
 						sigReads[in]++
@@ -523,6 +530,7 @@ func run(e *ends, p *plan) int {
 		{"a TERM sent directly", "main.go", "func reap()", "func g() { send(0, syscall.SIGTERM, 0) }\n\nfunc reap()", "syscall.SIGTERM in g"},
 		{"one sends its sig twice", "main.go", "\tsend(0, sig, 0)\n", "\tsend(0, sig, 0)\n\tsend(0, sig, 0)\n", "sends its own sig 2 times"},
 		{"one sends its sig in a loop", "main.go", "\tsend(0, sig, 0)\n", "\tfor range 2 {\n\t\tsend(0, sig, 0)\n\t}\n", "send in one with a signal"},
+		{"one sends its sig again by a goto", "main.go", "\tsend(0, sig, 0)\n", "\tn := 0\nagain:\n\tn++\n\tsend(0, sig, 0)\n\tif n < 2 {\n\t\tgoto again\n\t}\n", "goto in one"},
 		{"one sends its sig in a branch", "main.go", "\tsend(0, sig, 0)\n", "\tif sig != 0 {\n\t\tsend(0, sig, 0)\n\t}\n", "send in one with a signal"},
 		{"a call on the fork's left", "main.go", "\t_, err := syscall.ForkExec(p.path, p.argv, p.attr)", "\tvar pids [1]int\n\tvar err error\n\tpids[again()], err = syscall.ForkExec(p.path, p.argv, p.attr)", "ForkExec's arguments are fields read"},
 		{"the fork's results assigned, not declared", "main.go", "\t_, err := syscall.ForkExec(p.path, p.argv, p.attr)", "\tvar err error\n\t_, err = syscall.ForkExec(p.path, p.argv, p.attr)", "ForkExec's arguments are fields read"},
