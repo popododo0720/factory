@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
@@ -504,8 +505,46 @@ func sizeCases(t *testing.T) map[string]bool {
 // past 64 bits).
 func TestWorkspaceSizes(t *testing.T) {
 	for v, want := range sizeCases(t) {
-		if _, err := size(v); (err == nil) != want {
+		if err := sizeSoon(t, v); (err == nil) != want {
 			t.Errorf("size(%q): %v, want a size above zero: %v", v, err, want)
+		}
+	}
+}
+
+// sizeSoon is size(v)'s error, or the test's end if it has none within a
+// bound: size must answer at once on any input. The bound only judges a
+// failure; nothing waits for it.
+func sizeSoon(t *testing.T, v string) error {
+	t.Helper()
+	const bound = 2 * time.Second
+	done := make(chan error, 1)
+	go func() { _, err := size(v); done <- err }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(bound):
+		t.Fatalf("size(%.20q…, %d bytes): no answer in %v", v, len(v), bound)
+		return nil
+	}
+}
+
+// TestWorkspaceSizesEndSoon: size answers at once on what the parser reads
+// for long or never ends on. Without the checks before it, 1e2147483648 does
+// not end, 1e-2147483647 neither, and a number of a million digits takes
+// seconds.
+func TestWorkspaceSizesEndSoon(t *testing.T) {
+	for _, v := range []string{
+		"1e2147483648",
+		"1e-2147483647",
+		"1e-2147483648",
+		"1e-10000000",
+		"1e-" + strings.Repeat("9", 60),
+		"1" + strings.Repeat("0", 1000000),
+		"0." + strings.Repeat("0", 4000000) + "1",
+		strings.Repeat("9", 1000000) + "e-1000000",
+	} {
+		if sizeSoon(t, v) == nil {
+			t.Errorf("size(%.20q…, %d bytes) took it", v, len(v))
 		}
 	}
 }

@@ -11,6 +11,7 @@ package compute
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -112,14 +113,51 @@ func runnerURL(s string) bool {
 	return !strings.HasSuffix(u.Host, ":") // "h:" names no port
 }
 
+// The bounds size checks before the parser, which does not read past them as
+// written or does not end soon: it keeps only the low 32 bits of an exponent
+// (1e4294967297 is read as 10, 1e2147483648 as 1e-2147483648, which never
+// ends rounding), takes seconds to round 1e-10000000 and to read a number of
+// a million digits. The chart's values-check holds the same bounds; both
+// judge internal/deploycheck/testdata/workspace-sizes.txt.
+const (
+	maxSizeLen      = 64      // bytes of the whole size
+	maxSizeExponent = 1000000 // of an exponent suffix, either sign (1e1000000, 1e-1000000)
+)
+
 // size is the workspace size, a quantity above zero: Validate and BuildClaim
 // read it the same way.
 func size(s string) (resource.Quantity, error) {
+	if len(s) > maxSizeLen {
+		return resource.Quantity{}, fmt.Errorf("cluster.workspace.size: at most %d characters", maxSizeLen)
+	}
+	if !exponentInRange(s) {
+		return resource.Quantity{}, fmt.Errorf("cluster.workspace.size: an exponent between -%d and %d", maxSizeExponent, maxSizeExponent)
+	}
 	q, err := resource.ParseQuantity(s)
 	if err != nil || q.Sign() <= 0 {
 		return resource.Quantity{}, errors.New(`cluster.workspace.size: want a size above zero such as "20Gi"`)
 	}
 	return q, nil
+}
+
+// exponentInRange: s has no exponent suffix (e or E, a sign or none, digits,
+// at the end: a number has no letters, so that is the suffix), or one of at
+// most maxSizeExponent, leading zeros aside. Anything else after an e is the
+// parser's to refuse.
+func exponentInRange(s string) bool {
+	i := strings.LastIndexAny(s, "eE")
+	if i < 0 {
+		return true
+	}
+	e := s[i+1:]
+	if e != "" && (e[0] == '+' || e[0] == '-') {
+		e = e[1:]
+	}
+	if e == "" || strings.Trim(e, "0123456789") != "" {
+		return true
+	}
+	n, err := strconv.ParseUint(strings.TrimLeft(e, "0"), 10, 32)
+	return e == strings.Repeat("0", len(e)) || err == nil && n <= maxSizeExponent
 }
 
 // image: not empty, and nothing a reference never holds (space, control

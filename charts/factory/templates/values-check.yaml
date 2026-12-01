@@ -54,20 +54,23 @@ A Kubernetes quantity above zero, the grammar the server reads it with
 (resource.ParseQuantity): an optional +, a number, then a binary suffix
 (Ki…Ei), a decimal one (n u m k M G T P E) or an exponent (e10, E+3). Above
 zero: the number has a digit other than 0 (2e10, +20Gi, 0.5Gi pass; 0,
-0Gi, 0e5, -1Gi do not). The exponent is a 64-bit integer there
-(strconv.ParseInt): past that range the server refuses it, so the chart
-does too (review #103 r1). Leading zeros and a + are fine there.
+0Gi, 0e5, -1Gi do not). At most 64 characters, and an exponent between
+-1000000 and 1000000 (leading zeros and a + are fine): the server checks
+both before its parser, which reads past them wrongly or for seconds
+(compute.size, maxSizeLen and maxSizeExponent).
 */ -}}
 {{- $size := .Values.agents.workspace.size }}
+{{- if gt (len $size) 64 }}
+{{- fail "agents.workspace.size: at most 64 characters" }}
+{{- end }}
 {{- $number := regexFind "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)" $size }}
 {{- if not (and (regexMatch "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$" $size) (regexMatch "[1-9]" $number)) }}
 {{- fail "agents.workspace.size must be a Kubernetes quantity above zero, such as 20Gi, 500M or 2e10" }}
 {{- end }}
 {{- with regexFind "[eE][+-]?[0-9]+$" $size }}
 {{- $digits := regexReplaceAll "^[eE][+-]?0*" . "" }}
-{{- $most := ternary "9223372036854775808" "9223372036854775807" (hasPrefix "-" (substr 1 2 .)) }}
-{{- if or (gt (len $digits) 19) (and (eq (len $digits) 19) (gt $digits $most)) }}
-{{- fail (printf "agents.workspace.size: the exponent of %s is past a 64-bit integer, which the server does not read" $size) }}
+{{- if or (gt (len $digits) 7) (and (eq (len $digits) 7) (gt $digits "1000000")) }}
+{{- fail (printf "agents.workspace.size: the exponent of %s is past 1000000 either way, which the server does not take" $size) }}
 {{- end }}
 {{- end }}
 {{- range $k, $_ := .Values.agents }}
