@@ -10,7 +10,9 @@
 #       is rendered in STAGE0_NAMESPACE (default factory), as installed.
 #   stage0 cluster [1] [2] [4]
 #       checks 1, 2 (the cluster's part), 4(나) and 4(다) on the cluster
-#       the server was installed on. Default: all.
+#       the server was installed on. Default: all. Needs kubectl, curl,
+#       jq and go (build/serverconfig reads the server's config.json the way
+#       factoryd does, before anything is written).
 #
 # The environment's values never live in this repository: cluster reads
 # them from the environment (set -a; . <file outside the repository>):
@@ -235,7 +237,7 @@ check2() {
 	ok 2-connect
 	# A harness the server has: the first of its config.json (the chart has
 	# no default one; the environment's values name them).
-	harness=$(k -n "$ns" get configmap factory-config -o jsonpath='{.data.config\.json}' 2>/dev/null | jq -er '.harnesses | keys | first | strings') ||
+	harness=$(k -n "$ns" get configmap factory-config -o jsonpath='{.data.config\.json}' 2>/dev/null | "$work/serverconfig" harness 2>/dev/null) ||
 		{ bad 2-agent-create "서버 설정(factory-config)에서 하네스를 못 읽음"; revoke "$dev"; return; }
 	st=$(cli agent create "stage0-$run" --harness "$harness" --model stage0 --json 2>/dev/null) &&
 		aid=$(jq -er '.id | select(type == "string" and startswith("ag_"))' <<<"$st") &&
@@ -346,17 +348,19 @@ cluster() {
 	# The agents' namespace is the one the installed server makes pods in:
 	# its config.json's cluster.namespace (agents.namespace in the values,
 	# any name the chart takes), not a name written here (review #101 r2).
-	# Read before anything is written, and taken only as the JSON string
-	# holds it: one DNS label, not the server's own namespace. jq checks the
-	# string itself (\A…\z), before the shell drops a trailing newline: a
-	# value of "\n" became "" and kubectl -n '' went to the kubeconfig's
-	# namespace (review #103 r1).
+	# Read before anything is written, the way factoryd reads the file
+	# (build/serverconfig, internal/jsonin: one object, no key twice), and taken
+	# only as one namespace name that is not the server's own. jq and the
+	# shell took the last of two "namespace" keys, the second of two
+	# objects, and a "\n" that became "" so that kubectl -n '' went to the
+	# kubeconfig's namespace (review #103 r1, r2).
+	command -v go >/dev/null || stop "go 없음: 서버 설정을 서버처럼 읽는 build/serverconfig 를 이 checkout 에서 빌드함"
+	(cd "$root" && go build -o "$work/serverconfig" ./build/serverconfig) || stop "build/serverconfig 빌드 실패"
 	local config
-	config=$(k -n "$ns" get configmap factory-config -o jsonpath='{.data.config\.json}' 2>/dev/null) &&
-		jq -e '.cluster.namespace | strings' <<<"$config" >/dev/null 2>&1 ||
-		stop "서버 설정(factory-config)에서 cluster.namespace 를 못 읽음: 단계 3 차트가 설치돼 있어야 함"
-	agents=$(jq -er --arg ns "$ns" '.cluster.namespace | select(test("\\A[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\\z") and . != $ns)' <<<"$config") ||
-		stop "서버 설정의 cluster.namespace $(jq -c .cluster.namespace <<<"$config") 가 네임스페이스 이름 하나가 아니거나 서버의 네임스페이스($ns)와 같음"
+	config=$(k -n "$ns" get configmap factory-config -o jsonpath='{.data.config\.json}' 2>/dev/null) ||
+		stop "서버 설정(factory-config)에서 cluster.namespace 를 못 읽음: ConfigMap 이 없음 (단계 3 차트가 설치돼 있어야 함)"
+	agents=$("$work/serverconfig" namespace -release "$ns" <<<"$config" 2>&1) ||
+		stop "서버 설정(factory-config)에서 cluster.namespace 를 못 읽음: $agents"
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	probe_ns=stage0-probe-$run
 	echo "stage0: 이번 실행의 이름: $run"

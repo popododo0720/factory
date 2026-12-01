@@ -209,7 +209,7 @@ case " $* " in
 *" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
 *" get pod "*podIP*) echo 198.51.100.7 ;;
 *" get pod "*metadata.uid*) echo uid-1 ;;
-*" get configmap factory-config "*) [ -n "${FAKE_NO_CLUSTER:-}" ] && echo '{"harnesses":{"fake":{}}}' || echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS-factory-agents}"'"}}' ;;
+*" get configmap factory-config "*) if [ -n "${FAKE_CONFIG:-}" ]; then printf '%s' "$FAKE_CONFIG"; exit 0; fi; [ -n "${FAKE_NO_CLUSTER:-}" ] && echo '{"harnesses":{"fake":{}}}' || echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS-factory-agents}"'"}}' ;;
 *" delete pod factory-server-0 "*) exit "${FAKE_DELETE_RC:-0}" ;;
 esac
 exit 0
@@ -329,16 +329,21 @@ EOF
 	# factory-agents; without it nothing is made (review #101 r2).
 	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 FAKE_AGENTS_NS=tenant-agents -- cluster 1)
 	check stage0-agents-namespace-read eq "$(cut -d'|' -f2- "$s0/log" | awk '$3 == "run" && $4 ~ /^kata-probe-/ {print $2}' | grep -v '^stage0-probe-' | sort -u)" tenant-agents
-	# Missing, or not one namespace name, or the server's own: stop before
-	# anything is written, every call a read (review #103 r1: "\n" became
-	# "" in the shell, and kubectl -n '' went to the kubeconfig's
-	# namespace). FAKE_AGENTS_NS goes into the JSON as written: \n is the
-	# JSON escape.
-	for c in "FAKE_NO_CLUSTER=1|cluster.namespace 를 못 읽음" 'FAKE_AGENTS_NS=\n|cluster.namespace "\\n" 가' \
-		'FAKE_AGENTS_NS=tenant\n|cluster.namespace "tenant\\n" 가' "FAKE_AGENTS_NS=factory|cluster.namespace \"factory\" 가" \
-		"FAKE_AGENTS_NS=Tenant|cluster.namespace \"Tenant\" 가" "FAKE_AGENTS_NS=|cluster.namespace \"\" 가"; do
+	# Missing, or not one namespace name, or the server's own, or a file
+	# factoryd refuses: stop before anything is written, every call a read.
+	# Review #103 r1: "\n" became "" in the shell, and kubectl -n '' went to
+	# the kubeconfig's namespace. Review #103 r2: jq took the second of two
+	# objects and the last of two "namespace" keys, which factoryd refuses.
+	# FAKE_AGENTS_NS goes into the JSON as written (\n is the JSON escape);
+	# FAKE_CONFIG is the whole file.
+	for c in "FAKE_NO_CLUSTER=1|no cluster" 'FAKE_AGENTS_NS=\n|want a namespace name' \
+		'FAKE_AGENTS_NS=tenant\n|want a namespace name' "FAKE_AGENTS_NS=factory|the server's own namespace" \
+		"FAKE_AGENTS_NS=Tenant|want a namespace name" "FAKE_AGENTS_NS=|want a namespace name" \
+		'FAKE_CONFIG={"cluster":{"namespace":"factory"}}{"cluster":{"namespace":"tenant-agents"}}|data after the object' \
+		'FAKE_CONFIG={"cluster":{"namespace":"factory","namespace":"tenant-agents"}}|a key twice' \
+		'FAKE_CONFIG={"cluster":{"namespace":"tenant-agents"},"cluster":{"namespace":"tenant-agents"}}|a key twice'; do
 		out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 "${c%%|*}" -- cluster 1)
-		check "stage0-agents-namespace-refused (${c%%|*})" has "$out" "${c#*|}"
+		check "stage0-agents-namespace-refused (${c%%|*})" has "$out" "cluster.namespace 를 못 읽음: .*${c#*|}"
 		check "stage0-agents-namespace-refused-exit (${c%%|*})" has "$out" 'exit 2$'
 		check "stage0-agents-namespace-refused-only-reads (${c%%|*})" eq "$(cut -d'|' -f2- "$s0/log" | grep -cvE '^(-n [^ ]+ )?get ')" 0
 	done
@@ -407,6 +412,12 @@ route del 198.51.100.8/32 via 192.0.2.10"
 		{ s = $0; while (match(s, /[A-Za-z_][A-Za-z0-9_]*="?\$\(obs[ \t]/)) { v = substr(s, RSTART, RLENGTH); sub(/=.*/, "", v); if (f == "" || !(v in loc)) print (f == "" ? "top" : f) ": " v; s = substr(s, RSTART + RLENGTH) } }' "$1"
 	}
 	check stage0-observations-stay-in-their-check eq "$(obs_outside "$here/stage0")" ""
+	# The server's config.json is read only by build/serverconfig, the way
+	# factoryd reads it: jq took the second of two objects and the last of
+	# two keys, and stage0 wrote to another namespace (review #103 r2). A
+	# line that reads factory-config and does not pipe it to serverconfig,
+	# or a jq filter on .cluster or .harnesses, is that again.
+	check stage0-config-read-only-by-serverconfig eq "$(grep -nE 'jq[^|]*[.](cluster|harnesses)|configmap factory-config' "$here/stage0" | grep -vE 'serverconfig|^[0-9]+:[[:space:]]*#|^[0-9]+:[[:space:]]*config=\$\(k -n "\$ns" get configmap factory-config ')" ""
 	printf '%s\n' 'a() {' '	x=$(obs k get a)' '	y="$(obs k get b)"' "	z=\$(obs${tab:-	}k get c)" '	local w' '	w=$(obs k get d)' '	local v=$(obs k get e)' '}' 'u=$(obs k get f)' >"$s0/obs-sample"
 	check stage0-observations-lint-forms eq "$(obs_outside "$s0/obs-sample" | tr '\n' ' ')" "a: x a: y a: z top: u "
 	out=$(st0 -- cluster 3)
