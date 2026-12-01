@@ -528,12 +528,55 @@ exit 0"
 	cs=$!
 	for _ in $(seq 100); do [ -s "$FV_DIR/pids/cli-halt.exit" ] && break; sleep 0.1; done
 	kill -STOP "$cs"
-	pkill -KILL -P "$cs" # its sleep, which holds fv's lock too
+	pkill -KILL -x sleep -P "$cs" # its sleep, which holds fv's lock too
 	kill -KILL "$cs"
 	wait "$cs" 2>/dev/null
 	check guard-cli-start-stopped-waitable "$fv" cli-wait halt 20
 	check guard-cli-start-stopped-name-free "$fv" cli-start g halt device ls --json
 	check guard-cli-start-stopped-name-free-0 "$fv" cli-wait halt 20
+	# fv stopped (SIGKILL) inside launch, after the process started: its
+	# record is whole (it writes its own start time), so cli-wait stops it
+	# and nothing of it is left.
+	FV_LAUNCH_PAUSE=30 "$fv" cli-start g lp ask "$hang" lp3071 >/dev/null 2>&1 &
+	cs=$!
+	for _ in $(seq 100); do [ -s "$FV_DIR/pids/cli-lp" ] && break; sleep 0.1; done
+	sleep 0.3
+	kill -STOP "$cs"
+	pkill -KILL -x sleep -P "$cs"
+	kill -KILL "$cs"
+	wait "$cs" 2>/dev/null
+	"$fv" cli-wait lp 1 2>/dev/null
+	check guard-launch-stopped-waited-124 eq "$?" 124
+	check guard-launch-stopped-nothing-left eq "$(ps -eo args | awk -v a="$hang" '$2 == "ask" && $3 == a && $4 == "lp3071"' | wc -l | tr -d ' ')" 0
+	# A cli-wait killed while it waits for fv's common lock: the helper
+	# still waiting for that lock does not hold the job's lock, so the next
+	# cli-wait gets the job and its end.
+	"$fv" cli-start g held device ls --json
+	for _ in $(seq 100); do [ -s "$FV_DIR/pids/cli-held.exit" ] && break; sleep 0.1; done
+	python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(3)' "$FV_DIR/.lock" >"$FV_DIR/.held" &
+	hp=$!
+	waitfor held "$FV_DIR/.held"
+	"$fv" cli-wait held 20 >/dev/null 2>&1 &
+	w1=$!
+	sleep 0.5
+	kill -KILL "$w1"
+	wait "$w1" 2>/dev/null
+	"$fv" cli-wait held 20 2>/dev/null
+	check guard-cli-wait-after-one-killed-at-the-lock eq "$?" 0
+	wait "$hp"
+	# A job stopped and cleared while it is waited for (as down does): the
+	# wait ends at once with 1, not at its limit with 124.
+	"$fv" cli-start g gone ask "$hang" gone3071
+	"$fv" cli-wait gone 20 >/dev/null 2>&1 &
+	w1=$!
+	sleep 0.5
+	t0=$(date +%s)
+	pkill -KILL -s "$(cat "$FV_DIR/pids/cli-gone")"
+	rm -f "$FV_DIR/pids/cli-gone" "$FV_DIR/pids/cli-gone.start" "$FV_DIR/pids/cli-gone.exit"
+	r=0
+	wait "$w1" || r=$?
+	check guard-cli-wait-job-cleared-1 eq "$r" 1
+	check guard-cli-wait-job-cleared-at-once lt "$(($(date +%s) - t0))" 5
 	# A start that failed (its log cannot be opened) does not hold the name.
 	mkdir "$FV_DIR/logs/cli-retry.log"
 	check guard-cli-start-failed not "$fv" cli-start g retry device ls

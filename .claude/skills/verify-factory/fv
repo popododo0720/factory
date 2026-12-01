@@ -57,9 +57,11 @@ flock_fd() { # FD sh|ex FILE
 	local how=-x py=LOCK_EX
 	[ "$2" = sh ] && how=-s py=LOCK_SH
 	if have flock; then
-		flock "$how" -w 120 "$1" || die "another $me command held $3 for 120s"
+		# 7>&-: not cli-wait's job lock; a helper left waiting here by a
+		# killed cli-wait must not hold it.
+		flock "$how" -w 120 "$1" 7>&- || die "another $me command held $3 for 120s"
 	elif have python3; then
-		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" ||
+		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" 7>&- ||
 			die "another $me command held $3 for 120s"
 	else
 		die "need flock or python3 to lock $3"
@@ -170,7 +172,10 @@ launch() {
 	[ -z "$(procs "$name")" ] || die "$name still runs: stop it first"
 	forget "$name"
 	rm -f "$FV_DIR/pids/$name.exit"
-	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
+	# The process records itself, start time first and then its pid (whole,
+	# by mv), before it runs anything: a pid record always has the start
+	# time that makes it ours, also if this fv is stopped half way.
+	local wrap='ps -o lstart= -p $$ | sed "s/^ *//" >"$FV_PIDF.start"; echo $$ >"$FV_PIDF.tmp" && mv "$FV_PIDF.tmp" "$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
 		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
 	elif have python3; then
@@ -182,9 +187,9 @@ launch() {
 	local pid=""
 	for _ in $(seq 50); do [ -s "$FV_DIR/pids/$name" ] && pid=$(cat "$FV_DIR/pids/$name") && break; sleep 0.1; done
 	[ -n "$pid" ] || die "$name did not start"
-	# A command that ends at once (a runner on a wrong spool) may be gone
-	# already: then there is no start time, and nothing of it to stop.
-	started_at "$pid" >"$FV_DIR/pids/$name.start" || true
+	[ -z "${FV_LAUNCH_PAUSE:-}" ] || sleep "$FV_LAUNCH_PAUSE" # selftest: an fv stopped here
+	# Where ps gave the process no start time: ours from here.
+	[ -s "$FV_DIR/pids/$name.start" ] || started_at "$pid" >"$FV_DIR/pids/$name.start" || true
 }
 
 # ---- factoryd serve ----------------------------------------------------------
@@ -459,7 +464,7 @@ cmd_doctor() {
 	rm -f "$st"
 	for f in "$FV_DIR"/pids/runner-*; do
 		[ -e "$f" ] || continue
-		case $f in *.exit | *.start | *.wait) continue ;; esac
+		case $f in *.exit | *.start | *.wait | *.tmp) continue ;; esac
 		local n=${f##*/}
 		if alive "$n"; then echo "$n: running"; else echo "$n: exited $(cat "$f.exit" 2>/dev/null || echo '?')"; fi
 	done
@@ -838,8 +843,13 @@ cmd_cli_wait() { # JOB [SECONDS]: until JOB's run ends (60s); its exit code. Sti
 	exec 7>>"$f.wait"
 	try_lock 7 "$f.wait" || die "cli-wait: another cli-wait waits for $job"
 	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: no $job (cli-start it)"
-	for _ in $(seq $((secs * 10))); do [ -s "$f.exit" ] && break; sleep 0.1; done
+	for _ in $(seq $((secs * 10))); do
+		[ -s "$f.exit" ] && break
+		[ -e "$f" ] || [ -e "$f.exit" ] || break # stopped and cleared meanwhile (down)
+		sleep 0.1
+	done
 	lock # stop starts or stops processes, one at a time
+	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: $job was stopped and cleared meanwhile (down?)"
 	if [ ! -s "$f.exit" ]; then
 		stop "cli-$job" TERM
 		rm -f "$f.exit"
@@ -908,7 +918,7 @@ cmd_down() { # stop what this run started; keep logs/ and evidence/
 	local -a waits=()
 	for f in "$FV_DIR"/pids/*; do
 		[ -e "$f" ] || continue
-		case $f in *.exit | *.start | *.wait) continue ;; esac
+		case $f in *.exit | *.start | *.wait | *.tmp) continue ;; esac
 		(stop "${f##*/}" TERM) &
 		waits+=($!)
 	done
