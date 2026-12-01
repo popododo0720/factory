@@ -5,6 +5,9 @@ package runner
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"log"
 	"net"
@@ -597,15 +600,12 @@ func TestStaleDeltasAreDropped(t *testing.T) {
 func TestGateLeftEarlyCloses(t *testing.T) {
 	srv := newFakeServer(t)
 	var g net.Conn
-	ok := t.Run("ends before the delta", func(t *testing.T) {
-		p := newPod(t, srv.url())
+	ok := t.Run("ends before the delta", func(st *testing.T) {
+		p := newPod(st, srv.url())
 		p.gate(srv)
-		addr, err := os.ReadFile(p.cmdLog + ".gate")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if g, err = net.Dial("tcp", string(addr)); err != nil { // as the adapter does
-			t.Fatal(err)
+		var err error
+		if g, err = dialGate(t, p); err != nil { // t's: open after this subtest
+			st.Fatal(err)
 		}
 		srv.mu.Lock()
 		seen := srv.seen
@@ -613,13 +613,12 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 		seen(2) // step_start reached the server
 		b := make([]byte, 1)
 		if _, err := io.ReadFull(g, b); err != nil || b[0] != '\n' {
-			t.Fatalf("the gate's first line: %q, %v", b, err)
+			st.Fatalf("the gate's first line: %q, %v", b, err)
 		}
 	}) // its cleanup ran
-	if !ok { // its own error says why; g may be nil
+	if !ok { // its own error says why; g, if made, closes as t ends (dialGate)
 		return
 	}
-	defer g.Close()
 	b := make([]byte, 1)
 	var err error
 	eventually(t, "EOF at the gate", func() bool {
@@ -640,13 +639,15 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 func TestGateCleanupWhileAccepting(t *testing.T) {
 	srv := newFakeServer(t)
 	accepting := make(chan struct{}, 1)
+	pods := make(chan *pod, 1)
 	hookDone := make(chan struct{})
 	ended := make(chan bool, 1)
 	go func() {
-		ended <- t.Run("ends while the hook waits", func(t *testing.T) {
-			p := newPod(t, srv.url())
+		ended <- t.Run("ends while the hook waits", func(st *testing.T) {
+			p := newPod(st, srv.url())
 			p.accepting = accepting
 			p.gate(srv)
+			pods <- p
 			srv.mu.Lock()
 			seen := srv.seen
 			srv.mu.Unlock()
@@ -654,17 +655,70 @@ func TestGateCleanupWhileAccepting(t *testing.T) {
 			<-accepting                              // the hook holds the lock, in Accept
 		}) // its cleanup runs here
 	}()
-	eventually(t, "the gate's cleanup to end", func() bool { return len(ended) == 1 })
-	eventually(t, "the hook to return", func() bool {
-		select {
-		case <-hookDone:
-			return true
-		default:
-			return false
+	if !soon(func() bool { return len(ended) == 1 }) {
+		// Stuck. Dial, so that Accept returns and the hook lets go of the
+		// lock; then the cleanup and the subtest end, and nothing of this
+		// test is left running when it fails.
+		if _, err := dialGate(t, <-pods); err != nil {
+			t.Errorf("dialing the gate to let it go: %v", err)
 		}
-	})
+		<-hookDone
+		<-ended
+		t.Fatal("the gate's cleanup did not end while its hook waited in Accept: it must close the listener before it takes the lock")
+	}
+	<-hookDone // the listener is closed: Accept has returned
 	if !<-ended {
 		t.Error("the subtest failed")
+	}
+}
+
+// dialGate's connection stays open while its owner runs and is closed once
+// the owner has ended (its cleanup), passed or failed.
+func TestDialGateClosesAtItsOwnersEnd(t *testing.T) {
+	srv := newFakeServer(t)
+	var g net.Conn
+	if !t.Run("owner", func(owner *testing.T) {
+		p := newPod(owner, srv.url())
+		p.gate(srv)
+		var err error
+		if g, err = dialGate(owner, p); err != nil {
+			owner.Fatal(err)
+		}
+		if err := g.SetReadDeadline(time.Now()); err != nil {
+			owner.Fatalf("closed before its owner ended: %v", err)
+		}
+	}) {
+		return
+	}
+	if _, err := g.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("after its owner ended the connection read %v; want net.ErrClosed", err)
+	}
+}
+
+// A test makes a gate connection only through dialGate, which closes it as
+// its owner ends: a test that dialed the gate itself left the connection
+// open when it failed (review #118 r1, #119 r1). The gate's address is
+// read in three places only: gate writes it, dialGate dials it, and
+// testAdapter, the adapter process, whose connection ends with it.
+func TestGateConnectionsAreMadeByDialGate(t *testing.T) {
+	allowed := map[string]bool{"gate": true, "dialGate": true, "testAdapter": true,
+		"TestGateConnectionsAreMadeByDialGate": true} // names it to find it
+	files, _ := filepath.Glob("*_test.go")
+	fset := token.NewFileSet()
+	for _, name := range files {
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			fn, _ := d.(*ast.FuncDecl)
+			ast.Inspect(d, func(n ast.Node) bool {
+				if l, ok := n.(*ast.BasicLit); ok && l.Kind == token.STRING && strings.Contains(l.Value, ".gate") && (fn == nil || !allowed[fn.Name.Name]) {
+					t.Errorf("%s: a gate's address is read here: connect with dialGate(owner, p), which closes the connection as owner ends", fset.Position(l.Pos()))
+				}
+				return true
+			})
+		}
 	}
 }
 

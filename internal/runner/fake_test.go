@@ -446,12 +446,20 @@ func (f *fakeServer) noRefusals() {
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
+	if !soon(ok) {
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// soon reports whether ok holds within eventually's bound, for a test that
+// has to clean up before it fails.
+func soon(ok func() bool) bool {
 	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		if ok() {
-			return
+			return true
 		}
 	}
-	t.Fatalf("timed out waiting for %s", what)
+	return false
 }
 
 // pod is one pod run's disk: the spool and the adapter's command log outlive
@@ -587,6 +595,26 @@ func (p *pod) gate(srv *fakeServer) {
 			done = true
 		}
 	}
+}
+
+// dialGate connects to p's gate as the adapter does and closes that
+// connection when owner ends, whatever became of the test that called it:
+// the one way a test makes a gate connection (TestGateConnectionsAreMadeByDialGate;
+// review #118 r1 and #119 r1 both found one left open). owner may be a test
+// above the caller's, which keeps the connection after the caller's subtest
+// ended. Errors are returned, not failed on: owner may not be the calling
+// goroutine's test.
+func dialGate(owner *testing.T, p *pod) (net.Conn, error) {
+	addr, err := os.ReadFile(p.cmdLog + ".gate")
+	if err != nil {
+		return nil, err
+	}
+	g, err := net.Dial("tcp", string(addr))
+	if err != nil {
+		return nil, err
+	}
+	owner.Cleanup(func() { g.Close() })
+	return g, nil
 }
 
 // commands returns the turn ids of the commands of type typ the adapters read.
