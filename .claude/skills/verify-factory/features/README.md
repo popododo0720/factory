@@ -29,6 +29,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `proto/adapter` 규격·적합성 검사, `fakeadapter`, 러너의 줄 거르기 | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |
 | `cmd/factory` (CLI: connect, device, agent, ask, log, abort, 신호, 종료 코드, 연결 파일) | 없음 (`go test ./cmd/factory`) | `cli-connect`, `cli-devices`, `cli-agents`, `cli-ask`, `cli-log`, `cli-abort`, `cli-signals`, `cli-exit-codes` |
 | `cmd/factory` audit (`audit.go`, `resolveAgent`) | `TestE16AuditThroughTheCLI` (+ `go test ./cmd/factory`) | `cli-audit` |
+| 단계 2 줄 전체를 CLI 로 (connect·기기·해지·대화·재시작·모델·지시문·audit 이 한 사람의 길로 이어지는지): `cmd/factory`, 서버의 기기 해지·대화·재시작·에이전트 바꾸기 중 어느 것을 바꿔도 | 각 줄의 시나리오 (E1, E2, E6, E7, E15, E16) + `TestE16AuditThroughTheCLI` | `stage2-connect`, `stage2-revoke`, `stage2-conversation`, `stage2-restart-log`, `stage2-model`, `stage2-instructions-audit` |
 | `cmd/factory adapter-test` | E13 (+ `go test ./cmd/factory`) | `adapter-test` |
 | `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
 
@@ -65,4 +66,5 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 - [에이전트 바꾸기](agent-change.md): 모델·지시문 PATCH, 같은 값, 다음 턴, 도는 턴, `context_change`, 거절.
 - [재시작](restarts.md): 서버 죽였다 살리기, SIGTERM, 러너 재시작, 다른 스풀, 새 pod run.
 - [factory CLI](cli.md): connect, device pair·ls·revoke, audit, 종료 코드.
+- [단계 2 줄을 CLI 로](stage2.md): 설계 §10 단계 2 의 확인 항목을 `factory` 바이너리로 한 여정에서 순서대로.
 - [어댑터 규격](adapter-protocol.md): `factory adapter-test`, 규격을 깬 어댑터.
