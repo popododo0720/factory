@@ -422,27 +422,27 @@ func TestScheduleStopReasons(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		set  func(s *Snapshot)
-		want map[AgentID]StopReason
+		want map[AgentID]StopReason // spelled out, not the constants: the words are what pod_stopped carries (review #96 r1)
 	}{
-		{"idle", func(s *Snapshot) { idle(*s, "oc", s.Limits.SleepAfterIdle) }, map[AgentID]StopReason{"oc": StopIdle}},
+		{"idle", func(s *Snapshot) { idle(*s, "oc", s.Limits.SleepAfterIdle) }, map[AgentID]StopReason{"oc": "idle"}},
 		{"evicted", func(s *Snapshot) {
 			s.Limits.MaxRunningPods = 2
 			idle(*s, "oc", time.Minute)
 			s.Turns = []Turn{queued("tu_1", "bot", human, 1, "")}
-		}, map[AgentID]StopReason{"oc": StopEvicted}},
+		}, map[AgentID]StopReason{"oc": "evicted"}},
 		{"agent_done, and the agent below", func(s *Snapshot) {
 			done(s)
 			idle(*s, "kid", time.Minute)
-		}, map[AgentID]StopReason{"tmp_done": StopAgentDone, "kid": StopAgentDone}},
+		}, map[AgentID]StopReason{"tmp_done": "agent_done", "kid": "agent_done"}},
 		{"idle, not evicted, when room is needed", func(s *Snapshot) {
 			s.Limits.MaxRunningPods = 2
 			idle(*s, "oc", s.Limits.SleepAfterIdle)
 			s.Turns = []Turn{queued("tu_1", "bot", human, 1, "")}
-		}, map[AgentID]StopReason{"oc": StopIdle}},
+		}, map[AgentID]StopReason{"oc": "idle"}},
 		{"agent_done, not idle", func(s *Snapshot) {
 			done(s)
 			idle(*s, "kid", s.Limits.SleepAfterIdle)
-		}, map[AgentID]StopReason{"tmp_done": StopAgentDone, "kid": StopAgentDone}},
+		}, map[AgentID]StopReason{"tmp_done": "agent_done", "kid": "agent_done"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := snap()
