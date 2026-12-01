@@ -612,15 +612,15 @@ cmd_stream() { # TURN [LAST_ID]: the turn's records until the server ends the st
 	[ $rc = 0 ] || die "stream not closed by the server (curl exit $rc)"
 }
 
-cmd_record() { # TURN TYPE: the turn's records of TYPE in full, one JSON line each (a stream the server ends)
+cmd_record() { # TURN [TYPE]: the turn's records (of TYPE) in full, one JSON line each (a stream the server ends)
 	need_run
-	local id=${1:?usage: $me record TURN TYPE} typ=${2:?TYPE} out rc=0
+	local id=${1:?usage: $me record TURN [TYPE]} typ=${2:-} out rc=0
 	out=$(next_capture "$id")
 	sse "/api/v1/turns/$id/stream" "$out" "${FV_STREAM_MAX:-60}" || rc=$?
 	[ $rc = 22 ] && { note "- $(stamp) record $id: no event stream ($out.head)"; die "no event stream for $id"; }
-	note "- $(stamp) record $id $typ -> $(records "$out" | awk -v t="$typ" '$2==t' | wc -l | tr -d ' ') records, $([ $rc = 0 ] && echo 'closed by the server' || echo "curl exit $rc") ($out)"
+	note "- $(stamp) record $id ${typ:-all} -> $(records "$out" | awk -v t="$typ" 't == "" || $2 == t' | wc -l | tr -d ' ') records, $([ $rc = 0 ] && echo 'closed by the server' || echo "curl exit $rc") ($out)"
 	[ $rc = 0 ] || die "stream not closed by the server (curl exit $rc)"
-	sed -n 's/^data: //p' "$out" | jq -c --arg t "$typ" 'select(.type == $t)'
+	sed -n 's/^data: //p' "$out" | jq -c --arg t "$typ" 'select($t == "" or .type == $t)'
 }
 
 cmd_stream_until() { # TURN TYPE [SECONDS]: until the turn has a record of TYPE
