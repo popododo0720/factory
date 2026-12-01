@@ -264,7 +264,7 @@ EOF
 		: >"$s0/log"
 		# The calling shell may be set up for a real cluster: none of
 		# stage0's settings reach it unless the case gives them (#90 r2).
-		for v in $(compgen -e | grep -E '^(STAGE0_.*|TALOSCONFIG|KUBECONFIG)$'); do u+=(-u "$v"); done
+		for v in $(compgen -e | grep -E '^(STAGE0_.*|TALOSCONFIG|KUBECONFIG|FACTORY_HELM)$'); do u+=(-u "$v"); done
 		out=$(env "${u[@]}" "${e[@]}" PATH="${FAKE_PATH:-}$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
@@ -371,8 +371,13 @@ route del 198.51.100.8/32 via 192.0.2.10"
 	check stage0-render-no-chart has "$out" '차트 없음'
 	out=$(st0 FACTORY_HELM="$s0/none" -- render "$s0/chart")
 	check stage0-render-no-helm has "$out" 'helm 없음'
-	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
+	# The calling shell names its own helm: the case uses the stand-in
+	# (#90 r3).
+	printf '#!/bin/sh\necho "$*" >>"%s/caller-helm.log"\nexit 1\n' "$s0" >"$s0/caller-helm"
+	chmod +x "$s0/caller-helm"
+	out=$(export FACTORY_HELM="$s0/caller-helm"; st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-ok has "$out" 'ok   3-and-4ga-render'
+	check stage0-render-no-caller-helm eq "$(cat "$s0/caller-helm.log" 2>/dev/null)" ""
 	check stage0-render-ok-exit has "$out" 'exit 0$'
 	out=$(st0 FAKE_BAD=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-hostport has "$out" 'hostPort'
