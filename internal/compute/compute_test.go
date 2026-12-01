@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -121,6 +122,34 @@ func TestBuildPodIsolation(t *testing.T) {
 	tok := env["FACTORY_TOKEN"].ValueFrom
 	if tok == nil || tok.SecretKeyRef == nil || tok.SecretKeyRef.Name != Name(run) || tok.SecretKeyRef.Key != TokenKey || env["FACTORY_TOKEN"].Value != "" {
 		t.Errorf("FACTORY_TOKEN: %+v, want the secret Name(run)", env["FACTORY_TOKEN"])
+	}
+}
+
+// The pod's user can write its folders on a storage whose root is root's:
+// the pod's fsGroup is 65532, changed only when the volume's root does not
+// have it. Nothing else at the pod's level and no user anywhere: which user
+// an image runs as is the harness image contract's (Shared stage3-pods
+// rationale 4 "폴더에 쓰기", module-map rule 8).
+func TestBuildPodFolderGroup(t *testing.T) {
+	p, err := BuildPod(agent, run, goodConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, policy := int64(65532), corev1.PodFSGroupChangePolicy("OnRootMismatch")
+	want := &corev1.PodSecurityContext{
+		FSGroup:             &group,
+		FSGroupChangePolicy: &policy,
+		SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+	if got := p.Spec.SecurityContext; !reflect.DeepEqual(got, want) {
+		g, _ := json.Marshal(got)
+		w, _ := json.Marshal(want)
+		t.Errorf("pod securityContext %s, want %s", g, w)
+	}
+	for _, c := range append(slices.Clone(p.Spec.InitContainers), p.Spec.Containers...) {
+		if sc := c.SecurityContext; sc != nil && (sc.RunAsUser != nil || sc.RunAsGroup != nil || sc.RunAsNonRoot != nil) {
+			t.Errorf("container %q: runAsUser %v, runAsGroup %v, runAsNonRoot %v: want none (the image's)", c.Name, sc.RunAsUser, sc.RunAsGroup, sc.RunAsNonRoot)
+		}
 	}
 }
 
