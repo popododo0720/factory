@@ -6,7 +6,8 @@
 #       checks 3 and 4(가), no cluster: helm and go. CHART is this
 #       checkout's charts/factory by default; FILE is the environment's
 #       values file and PATH a manifest (or a directory of them) it applies
-#       beside the chart. helm is FACTORY_HELM or helm on PATH.
+#       beside the chart. helm is FACTORY_HELM or helm on PATH. The chart
+#       is rendered in STAGE0_NAMESPACE (default factory), as installed.
 #   stage0 cluster [1] [2] [4]
 #       checks 1, 2 (the cluster's part), 4(나) and 4(다) on the cluster
 #       the server was installed on. Default: all.
@@ -73,7 +74,7 @@ render() {
 	chart=$(cd "$chart" && pwd)
 	for p in "${expose[@]}"; do [[ $p != *:* ]] || stop "--expose 경로에 ':' 가 있음: $p"; done
 	out=$(cd "$root" && FACTORY_CHART=$chart FACTORY_VALUES=$values FACTORY_EXPOSE=$(IFS=:; echo "${expose[*]}") \
-		FACTORY_HELM=$helm CI=1 go test -count=1 -v -run '^TestChart$' ./internal/deploycheck 2>&1) || rc=$?
+		FACTORY_NAMESPACE=${STAGE0_NAMESPACE:-factory} FACTORY_HELM=$helm CI=1 go test -count=1 -v -run '^TestChart$' ./internal/deploycheck 2>&1) || rc=$?
 	printf '%s\n' "$out" | sed 's/^/  | /'
 	# A skip is no pass, and neither is a PASS line from a run that failed.
 	if [ "$rc" = 0 ] && grep -q -- '^--- PASS: TestChart ' <<<"$out"; then

@@ -72,7 +72,26 @@ func list(v any, keys ...string) []any {
 }
 
 func name(o map[string]any) string {
-	return fmt.Sprintf("%s %s/%s", str(o, "kind"), str(o, "metadata", "namespace"), str(o, "metadata", "name"))
+	return fmt.Sprintf("%s %s/%s", str(o, "kind"), namespace(o), str(o, "metadata", "name"))
+}
+
+func namespace(o map[string]any) string { return str(o, "metadata", "namespace") }
+
+// place puts every object that names no namespace in ns, the way installing
+// it does: helm install -n puts the chart's objects in the release's
+// namespace (review #84 r3).
+func place(objs []map[string]any, ns string) []map[string]any {
+	for _, o := range objs {
+		m, _ := o["metadata"].(map[string]any)
+		if m == nil {
+			m = map[string]any{}
+			o["metadata"] = m
+		}
+		if s, _ := m["namespace"].(string); s == "" {
+			m["namespace"] = ns
+		}
+	}
+	return objs
 }
 
 // opensKeys are the fields that open a port past the cluster's own network.
@@ -122,10 +141,13 @@ func renderOpens(render []map[string]any) []string {
 	return out
 }
 
-// podTemplates are the pod specs of the render, by object.
-func podTemplates(render []map[string]any) map[string]map[string]any {
+// podTemplates are the pod specs of the render in namespace ns, by object.
+func podTemplates(render []map[string]any, ns string) map[string]map[string]any {
 	out := map[string]map[string]any{}
 	for _, o := range render {
+		if namespace(o) != ns {
+			continue
+		}
 		switch str(o, "kind") {
 		case "StatefulSet", "Deployment", "DaemonSet", "ReplicaSet", "Job":
 			out[name(o)], _ = at(o, "spec", "template").(map[string]any)
@@ -176,14 +198,14 @@ func targetPort(pod map[string]any, port map[string]any) (int, error) {
 }
 
 // leadsTo follows one port of a Service to the container port it reaches in
-// the render: the Service must select the pods of exactly one object. By
-// what it points at, not by its name: a port named api that leads to 8081
-// is 8081.
+// the render: the Service must select the pods of exactly one object, in its
+// own namespace (a Service selects no pod of another). By what it points
+// at, not by its name: a port named api that leads to 8081 is 8081.
 func leadsTo(svc, port map[string]any, render []map[string]any) (int, error) {
 	sel, _ := at(svc, "spec", "selector").(map[string]any)
 	var to []string
 	got, err := 0, error(nil)
-	for n, pod := range podTemplates(render) {
+	for n, pod := range podTemplates(render, namespace(svc)) {
 		labels, _ := at(pod, "metadata", "labels").(map[string]any)
 		if selects(sel, labels) {
 			to = append(to, n)
@@ -196,22 +218,28 @@ func leadsTo(svc, port map[string]any, render []map[string]any) (int, error) {
 	return got, err
 }
 
-// servicePort is the port of the Service called svc in the render that a
-// reference (a name or a number) names.
-func servicePort(render []map[string]any, svc string, ref any) (map[string]any, map[string]any, error) {
+// servicePort is the port of the Service called svc in namespace ns of the
+// render that a reference (a name or a number) names. An Ingress backend is
+// a Service of the Ingress's own namespace: one of the same name elsewhere
+// is not it (review #84 r3).
+func servicePort(render []map[string]any, ns, svc string, ref any) (map[string]any, map[string]any, error) {
+	var found []map[string]any
 	for _, o := range render {
-		if str(o, "kind") != "Service" || str(o, "metadata", "name") != svc {
-			continue
+		if str(o, "kind") == "Service" && namespace(o) == ns && str(o, "metadata", "name") == svc {
+			found = append(found, o)
 		}
-		for _, p := range list(o, "spec", "ports") {
-			p, _ := p.(map[string]any)
-			if (ref != nil && (ref == at(p, "name") || ref == at(p, "port"))) || (ref == nil && len(list(o, "spec", "ports")) == 1) {
-				return o, p, nil
-			}
-		}
-		return nil, nil, fmt.Errorf("Service %s has no port %v", svc, ref)
 	}
-	return nil, nil, fmt.Errorf("no Service %s in the render", svc)
+	if len(found) != 1 {
+		return nil, nil, fmt.Errorf("%d Services %s/%s in the render, want 1", len(found), ns, svc)
+	}
+	o := found[0]
+	for _, p := range list(o, "spec", "ports") {
+		p, _ := p.(map[string]any)
+		if (ref != nil && (ref == at(p, "name") || ref == at(p, "port"))) || (ref == nil && len(list(o, "spec", "ports")) == 1) {
+			return o, p, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("Service %s/%s has no port %v", ns, svc, ref)
 }
 
 // ingressBackends: checks 3 and 4(가). The render has one Ingress, and
@@ -231,8 +259,9 @@ func ingressBackends(render []map[string]any) []string {
 }
 
 // ingressesLead: every Ingress among objs has a backend, and every backend
-// is the Service factory-api of the render on a port that leads to the
-// server's API port: by the Service's port and on to the pod, not by names.
+// is the Service factory-api of the render in the Ingress's namespace on a
+// port that leads to the server's API port: by the Service's port and on to
+// the pod of that namespace, not by names.
 // Any Ingress: the chart's, one the environment's values make the chart
 // render, one the environment applies beside it (review #84 r2).
 func ingressesLead(objs, render []map[string]any) []string {
@@ -263,7 +292,7 @@ func ingressesLead(objs, render []map[string]any) []string {
 			if ref == nil {
 				ref = at(b, "service", "port", "number")
 			}
-			svc, port, err := servicePort(render, s, ref)
+			svc, port, err := servicePort(render, namespace(o), s, ref)
 			if err == nil {
 				var got int
 				got, err = leadsTo(svc, port, render)
@@ -283,9 +312,17 @@ func ingressesLead(objs, render []map[string]any) []string {
 // the chart. A Service of type NodePort or LoadBalancer has one port and it
 // leads to the server's API port in the render (with the environment's
 // values); it may name its nodePort. An Ingress among them leads to the
-// API port (ingressesLead). Nothing else opens a port past the cluster.
+// API port (ingressesLead). Nothing else opens a port past the cluster. A
+// Service or an Ingress names its namespace: kubectl apply -f puts one that
+// does not in the kubeconfig context's namespace, which this cannot see.
 func exposeOpens(expose, render []map[string]any) []string {
-	out := ingressesLead(expose, render)
+	var out []string
+	for _, o := range expose {
+		if k := str(o, "kind"); (k == "Service" || k == "Ingress") && namespace(o) == "" {
+			out = append(out, name(o)+": no namespace (kubectl apply would put it in the context's)")
+		}
+	}
+	out = append(out, ingressesLead(expose, render)...)
 	for _, o := range expose {
 		found := opens(o, "")
 		typ := str(o, "spec", "type")
@@ -320,6 +357,12 @@ func mustObjects(t *testing.T, s string) []map[string]any {
 		t.Fatal(err)
 	}
 	return o
+}
+
+// rendered is a render installed in namespace factory.
+func rendered(t *testing.T, s string) []map[string]any {
+	t.Helper()
+	return place(mustObjects(t, s), "factory")
 }
 
 // render is the shape of the chart's: two ClusterIP Services and the server.
@@ -407,11 +450,11 @@ func TestRenderOpens(t *testing.T) {
 }
 
 func TestIngressBackends(t *testing.T) {
-	if got := ingressBackends(mustObjects(t, render+"---\n"+ingress)); len(got) != 0 {
+	if got := ingressBackends(rendered(t, render+"---\n"+ingress)); len(got) != 0 {
 		t.Errorf("the chart's shape: %v", got)
 	}
 	byNumber := strings.Replace(ingress, "port: {name: api}", "port: {number: 8080}", 1)
-	if got := ingressBackends(mustObjects(t, render+"---\n"+byNumber)); len(got) != 0 {
+	if got := ingressBackends(rendered(t, render+"---\n"+byNumber)); len(got) != 0 {
 		t.Errorf("a backend port by number: %v", got)
 	}
 	for _, c := range []struct{ doc, want string }{
@@ -425,9 +468,15 @@ func TestIngressBackends(t *testing.T) {
 		{strings.Replace(render, "port: 8080, targetPort: api", "port: 8080, targetPort: 8081", 1) + "---\n" + ingress, "leads to port 8081"},
 		{render + "---\n" + strings.Replace(ingress, "port: {name: api}", "port: {name: runner}", 1), "has no port runner"},
 		{render + "---\n" + strings.Replace(ingress, "port: {name: api}", "port: {number: 8081}", 1), "has no port 8081"},
-		{ingress, "no Service factory-api"},
+		{ingress, "0 Services factory/factory-api"},
+		// review #84 r3: a Service of the same name in another namespace,
+		// first in the render, is not the backend; nor are pods there.
+		{strings.Replace(strings.Replace(render, "metadata: {name: factory-api}", "metadata: {name: factory-api, namespace: other}", 1), "kind: StatefulSet\nmetadata: {name: factory-server}", "kind: StatefulSet\nmetadata: {name: factory-server, namespace: other}", 1) +
+			"---\n" + strings.Replace(strings.Replace(render, "port: 8080, targetPort: api", "port: 8080, targetPort: runner", 1), "kind: Service\nmetadata: {name: factory-runner}", "kind: ConfigMap\nmetadata: {name: r}", 1) + "---\n" + ingress, "leads to port 8081"},
+		{strings.Replace(render, "kind: StatefulSet\nmetadata: {name: factory-server}", "kind: StatefulSet\nmetadata: {name: factory-server, namespace: other}", 1) + "---\n" + ingress, "selects [] in the render"},
+		{render + "---\n" + strings.Replace(ingress, "metadata: {name: factory-api}", "metadata: {name: factory-api, namespace: other}", 1), "0 Services other/factory-api"},
 	} {
-		got := strings.Join(ingressBackends(mustObjects(t, c.doc)), "; ")
+		got := strings.Join(ingressBackends(rendered(t, c.doc)), "; ")
 		if !strings.Contains(got, c.want) {
 			t.Errorf("%q:\n%q, want %q", c.doc, got, c.want)
 		}
@@ -438,22 +487,27 @@ func TestIngressBackends(t *testing.T) {
 // applies beside the chart, is followed like the chart's (review #84 r2).
 func TestIngressesLead(t *testing.T) {
 	runnerRender := strings.Replace(render, "port: 8080, targetPort: api", "port: 8080, targetPort: runner", 1)
-	if got := ingressesLead(mustObjects(t, render), mustObjects(t, render)); len(got) != 0 {
+	ingressIn := strings.Replace(ingress, "metadata: {name: factory-api}", "metadata: {name: factory-api, namespace: factory}", 1)
+	if got := ingressesLead(rendered(t, render), rendered(t, render)); len(got) != 0 {
 		t.Errorf("no Ingress: %v", got)
 	}
-	if got := strings.Join(ingressesLead(mustObjects(t, runnerRender+"---\n"+ingress), mustObjects(t, runnerRender)), "; "); !strings.Contains(got, "leads to port 8081") {
+	if got := strings.Join(ingressesLead(rendered(t, runnerRender+"---\n"+ingress), rendered(t, runnerRender)), "; "); !strings.Contains(got, "leads to port 8081") {
 		t.Errorf("the values' render: %q", got)
 	}
-	if got := strings.Join(exposeOpens(mustObjects(t, ingress), mustObjects(t, runnerRender)), "; "); !strings.Contains(got, "leads to port 8081") {
+	if got := strings.Join(exposeOpens(mustObjects(t, ingressIn), rendered(t, runnerRender)), "; "); !strings.Contains(got, "leads to port 8081") {
 		t.Errorf("an Ingress beside the chart: %q", got)
 	}
-	if got := exposeOpens(mustObjects(t, ingress), mustObjects(t, render)); len(got) != 0 {
+	if got := exposeOpens(mustObjects(t, ingressIn), rendered(t, render)); len(got) != 0 {
 		t.Errorf("an Ingress beside the chart to the API: %v", got)
+	}
+	// One that names no namespace goes wherever the kubeconfig points.
+	if got := strings.Join(exposeOpens(mustObjects(t, ingress), rendered(t, render)), "; "); !strings.Contains(got, "no namespace") {
+		t.Errorf("an Ingress beside the chart without a namespace: %q", got)
 	}
 }
 
 func TestExposeOpens(t *testing.T) {
-	r := mustObjects(t, render)
+	r := rendered(t, render)
 	for _, good := range []string{
 		fmt.Sprintf(lan, lanPort),
 		fmt.Sprintf(lan, "    - {name: api, port: 8080, targetPort: 8080}\n"),
@@ -473,6 +527,9 @@ func TestExposeOpens(t *testing.T) {
 		{strings.Replace(fmt.Sprintf(lan, lanPort), "component: server", "component: other", 1), "selects [] in the render"},
 		{strings.Replace(fmt.Sprintf(lan, lanPort), "  type: NodePort\n", "  type: NodePort\n  externalIPs: [192.0.2.10]\n", 1), ".spec.externalIPs"},
 		{"kind: Service\nmetadata: {name: s}\nspec: {ports: [{port: 8081, nodePort: 30998}]}\n", "Service /s: .spec.ports[0].nodePort"},
+		{strings.Replace(fmt.Sprintf(lan, lanPort), ", namespace: factory}", "}", 1), "Service /api-on-the-lan: no namespace"},
+		// review #84 r3: the pods it selects are in another namespace.
+		{strings.Replace(fmt.Sprintf(lan, lanPort), "namespace: factory}", "namespace: other}", 1), "selects [] in the render"},
 		{"kind: Deployment\nmetadata: {name: d}\nspec: {template: {spec: {hostNetwork: true}}}\n", "Deployment /d: .spec.template.spec.hostNetwork"},
 	} {
 		got := strings.Join(exposeOpens(mustObjects(t, c.expose), r), "; ")
@@ -482,11 +539,12 @@ func TestExposeOpens(t *testing.T) {
 	}
 }
 
-// helm runs helm template on the chart with --set server.image=x and args.
-func helm(t *testing.T, bin, chart string, args ...string) (stdout []byte, stderr string, err error) {
+// helm runs helm template on the chart in namespace ns with --set
+// server.image=x and args.
+func helm(t *testing.T, bin, chart, ns string, args ...string) (stdout []byte, stderr string, err error) {
 	t.Helper()
 	var o, e bytes.Buffer
-	cmd := exec.Command(bin, append([]string{"template", "f", chart, "--set", "server.image=x"}, args...)...)
+	cmd := exec.Command(bin, append([]string{"template", "f", chart, "--namespace", ns, "--set", "server.image=x"}, args...)...)
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err = cmd.Run()
 	return o.Bytes(), e.String(), err
@@ -523,7 +581,8 @@ func readObjects(paths []string) ([]map[string]any, error) {
 // repository's charts/factory. FACTORY_VALUES is the environment's values
 // file and FACTORY_EXPOSE the manifests it applies beside the chart (paths,
 // ':' between them); both are optional and live outside the repository.
-// helm is FACTORY_HELM, by default helm on PATH. Without a chart it is
+// FACTORY_NAMESPACE is the namespace it is installed in (helm install -n),
+// by default factory. helm is FACTORY_HELM, by default helm on PATH. Without a chart it is
 // skipped (stage 0 R2 adds it); without helm it fails under CI and is
 // skipped elsewhere.
 func TestChart(t *testing.T) {
@@ -546,7 +605,11 @@ func TestChart(t *testing.T) {
 		}
 		t.Skipf("no helm (%v)", err)
 	}
-	t.Logf("chart %s", chart)
+	ns := os.Getenv("FACTORY_NAMESPACE")
+	if ns == "" {
+		ns = "factory"
+	}
+	t.Logf("chart %s, namespace %s", chart, ns)
 
 	renders := [][]string{nil}
 	if v := os.Getenv("FACTORY_VALUES"); v != "" {
@@ -554,7 +617,7 @@ func TestChart(t *testing.T) {
 	}
 	var withValues []map[string]any
 	for _, args := range renders {
-		out, stderr, err := helm(t, bin, chart, args...)
+		out, stderr, err := helm(t, bin, chart, ns, args...)
 		if err != nil {
 			t.Fatalf("the render %v failed: %v\n%s", args, err, stderr)
 		}
@@ -562,6 +625,7 @@ func TestChart(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the render %v: %v", args, err)
 		}
+		r = place(r, ns)
 		if got := renderOpens(r); len(got) != 0 {
 			t.Errorf("4(가) the render %v opens a port past the cluster: %v", args, got)
 		}
@@ -574,14 +638,14 @@ func TestChart(t *testing.T) {
 	// 3: an Ingress without TLS does not render; a blank name is none.
 	ing := []string{"--set", "server.ingress.enabled=true", "--set", "server.ingress.host=factory.example.com"}
 	for _, extra := range [][]string{nil, {"--set", "server.ingress.tlsSecretName= "}} {
-		_, stderr, err := helm(t, bin, chart, append(ing, extra...)...)
+		_, stderr, err := helm(t, bin, chart, ns, append(ing, extra...)...)
 		if err == nil || !strings.Contains(stderr, "tlsSecretName") {
 			t.Errorf("3 the Ingress without TLS %v: exit %v, stderr %q, want a failure that names tlsSecretName", extra, err, stderr)
 		}
 	}
 	// 3, the contrast: with a certificate it renders, one Ingress that leads
 	// to the server's API port, and still nothing else opens.
-	out, stderr, err := helm(t, bin, chart, append(ing, "--set", "server.ingress.tlsSecretName=factory-tls")...)
+	out, stderr, err := helm(t, bin, chart, ns, append(ing, "--set", "server.ingress.tlsSecretName=factory-tls")...)
 	if err != nil {
 		t.Fatalf("3 the Ingress with TLS did not render: %v\n%s", err, stderr)
 	}
@@ -589,6 +653,7 @@ func TestChart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the Ingress render: %v", err)
 	}
+	ri = place(ri, ns)
 	if got := ingressBackends(ri); len(got) != 0 {
 		t.Errorf("3/4(가) the Ingress: %v", got)
 	}

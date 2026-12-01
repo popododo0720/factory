@@ -184,7 +184,8 @@ esac
 exit 0
 EOF
 	# helm: helm template as the chart's shape renders it; FAKE_BAD adds a
-	# hostPort.
+	# hostPort; FAKE_OTHER_NS puts a factory-api to the API in another
+	# namespace first and points the release's own at the runner.
 	cat >"$s0/bin/helm" <<'EOF'
 #!/usr/bin/env bash
 case " $* " in
@@ -192,10 +193,13 @@ case " $* " in
 	case " $* " in *" server.ingress.tlsSecretName=factory-tls "*) ;; *) echo "Error: server.ingress.enabled needs server.ingress.tlsSecretName" >&2; exit 1 ;; esac
 	printf 'kind: Ingress\nmetadata: {name: factory-api}\nspec: {rules: [{http: {paths: [{backend: {service: {name: factory-api, port: {name: api}}}}]}}]}\n---\n' ;;
 esac
-cat <<'R'
+tp=api
+[ -z "${FAKE_OTHER_NS:-}" ] || tp=runner
+[ -z "${FAKE_OTHER_NS:-}" ] || printf 'kind: Service\nmetadata: {name: factory-api, namespace: other}\nspec: {selector: {app: f}, ports: [{name: api, port: 8080, targetPort: api}]}\n---\n'
+cat <<R
 kind: Service
 metadata: {name: factory-api}
-spec: {selector: {app: f}, ports: [{name: api, port: 8080, targetPort: api}]}
+spec: {selector: {app: f}, ports: [{name: api, port: 8080, targetPort: $tp}]}
 ---
 kind: StatefulSet
 metadata: {name: factory-server}
@@ -293,6 +297,11 @@ EOF
 	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan-runner.yaml" "$s0/chart")
 	check stage0-render-expose-runner has "$out" 'leads to port 8081'
 	check stage0-render-expose-runner-exit has "$out" 'exit 1$'
+	# review #84 r3: a Service of the same name in another namespace is not
+	# the Ingress's backend.
+	out=$(st0 FAKE_OTHER_NS=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
+	check stage0-render-other-namespace has "$out" 'backend factory-api api: leads to port 8081'
+	check stage0-render-other-namespace-exit has "$out" 'exit 1$'
 	out=$(st0 -- render "$s0/chart")
 	check stage0-render-no-env-files has "$out" '못함 4ga-values'
 	check stage0-render-no-env-files-exit has "$out" 'exit 3$'
