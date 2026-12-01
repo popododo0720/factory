@@ -107,9 +107,10 @@ type conn struct {
 	// does anything, so no two connections of a run ever work at once.
 	cancel context.CancelFunc
 	done   chan struct{}
-	// ready is set under the gateway's mu once the hello is written: only
-	// then is c listed by Connected and the loop woken, so no turn is
-	// dispatched to a connection whose hello failed.
+	// ready is set under the gateway's mu once the hello is written and
+	// RunConnected has recorded the run: only then is c listed by Connected
+	// and the loop woken, so no turn is dispatched to a connection whose
+	// hello or record failed.
 	ready bool
 }
 
@@ -122,7 +123,8 @@ func New(st Records, auth PodAuth, wake func()) *Gateway {
 }
 
 // Connected lists the pod runs whose runner is connected now: the newest
-// connection of the run, once its hello is written.
+// connection of the run, once its hello is written and RunConnected has
+// recorded the run.
 func (g *Gateway) Connected() map[domain.PodRunID]domain.AgentID {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -136,9 +138,9 @@ func (g *Gateway) Connected() map[domain.PodRunID]domain.AgentID {
 }
 
 // listedConn is the connection of run that the loop may use: the newest,
-// once its hello is written; nil when there is none. Connected and Tell
-// read connections only through it, so neither can see or use one the
-// other does not. Callers hold mu.
+// once its hello is written and RunConnected has recorded the run; nil when
+// there is none. Connected and Tell read connections only through it, so
+// neither can see or use one the other does not. Callers hold mu.
 func (g *Gateway) listedConn(run domain.PodRunID) *conn {
 	if c := g.conns[run]; c != nil && c.ready {
 		return c

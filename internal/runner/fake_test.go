@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,7 +61,8 @@ func TestMain(m *testing.M) {
 //	blob-odd      write b-<turn>.txt and c-<turn>.txt and refer to them where a
 //	              guess from the line would miss them, then complete
 //	anything else one step that answers the input, completed; with input
-//	              "pause ..." it waits 100ms before and after the delta
+//	              "pause ..." it prints the delta, and then the step_end,
+//	              only when the test's gate lets it (pod.gate)
 //
 // Every command it reads is appended to the command log, and its pid to
 // <command log>.pid. Modes:
@@ -173,9 +175,20 @@ func testAdapter(mode, cmdLog string) {
 				fmt.Printf(`{"type":"step_start","turn_id":%q,"step":1,"step":2}`+"\n", id)
 				mu.Unlock()
 			default:
-				pause := func() {
-					if strings.HasPrefix(c.Input, "pause") {
-						time.Sleep(100 * time.Millisecond)
+				pause := func() {}
+				if strings.HasPrefix(c.Input, "pause") {
+					// Dialed before the first line, so the gate's accept
+					// never waits for it.
+					addr, _ := os.ReadFile(cmdLog + ".gate")
+					g, err := net.Dial("tcp", string(addr))
+					if err != nil {
+						os.Exit(4)
+					}
+					r := bufio.NewReader(g)
+					pause = func() {
+						if _, err := r.ReadString('\n'); err != nil {
+							os.Exit(4)
+						}
 					}
 				}
 				emit(adapter.Event{Type: adapter.EvContext, TurnID: id, Model: c.Model, SystemPrompt: "<sys>"})
@@ -203,6 +216,7 @@ type fakeServer struct {
 	conns   int
 	noAck   bool
 	hello   func(stored int64) int64 // what the hello says; nil = the truth
+	seen    func(seq int64)          // called with each seq received, in order, outside mu; nil = none
 	records []runnerwire.FromRunner  // stored, seq 1..n
 	sends   []int64                  // every seq received, resends included
 	order   []int64                  // every seq received, deltas (0) included
@@ -271,6 +285,11 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.order = append(f.order, m.Seq)
+		if seen := f.seen; seen != nil {
+			f.mu.Unlock()
+			seen(m.Seq)
+			f.mu.Lock()
+		}
 		if m.Seq == 0 {
 			f.deltas = append(f.deltas, m)
 			f.mu.Unlock()
@@ -508,6 +527,60 @@ func (p *pod) start() (stop func() error) {
 		}
 	})
 	return stop
+}
+
+// gate lets a "pause" turn's adapter go on: it prints its delta once the
+// server has received step_start (seq 2), and its step_end once the server has
+// received the delta. A delta that a later record overtakes is dropped
+// (TestStaleDeltasAreDropped), so where the delta lands is left to no timing.
+// Call before start. Its address is in <command log>.gate (a unix socket's
+// path there could pass the length limit).
+func (p *pod) gate(srv *fakeServer) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	var (
+		mu   sync.Mutex // c and done, between the hook and the cleanup
+		c    net.Conn
+		done bool
+	)
+	p.t.Cleanup(func() {
+		ln.Close() // first: a hook in Accept returns, and lets go of mu
+		mu.Lock()
+		defer mu.Unlock()
+		done = true
+		if c != nil {
+			c.Close() // the adapter reads EOF, not a hang
+		}
+	})
+	if err := os.WriteFile(p.cmdLog+".gate", []byte(ln.Addr().String()), 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.seen = func(seq int64) {
+		if seq != 2 && seq != 0 {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return
+		}
+		if c == nil {
+			var err error
+			if c, err = ln.Accept(); err != nil { // dialed before its first line
+				done = true
+				return
+			}
+		}
+		c.Write([]byte("\n"))
+		if seq == 0 { // the last it waits for
+			c.Close()
+			done = true
+		}
+	}
 }
 
 // commands returns the turn ids of the commands of type typ the adapters read.

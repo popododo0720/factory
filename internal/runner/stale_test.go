@@ -238,6 +238,10 @@ func (noPods) EndPodRun(context.Context, domain.PodRunID, domain.TurnID, string)
 	return errors.New("test: no run ends here")
 }
 
+func (noPods) NewPodRun(context.Context, domain.AgentID, string) (domain.PodRunID, string, error) {
+	return "", "", errors.New("test: no run is made here")
+}
+
 // cutProxy forwards TCP to the gateway. cut closes the runner's side of the
 // newest connection and leaves the gateway's side open, as a network that
 // dropped: the runner dials again while the gateway still holds the old one.

@@ -126,11 +126,14 @@ var decideUses = []string{
 var restUses = []string{
 	"(*flag.FlagSet).Args",
 	"(*flag.FlagSet).Float64",
+	"(*flag.FlagSet).Func",
 	"(*flag.FlagSet).NArg",
 	"(*flag.FlagSet).Parse",
+	"(io/fs.FileInfo).IsDir",
 	"(syscall.Errno).Error",
 	"(time.Time).Add",
 	"decide:cause",
+	"decide:none",
 	"errors.New",
 	"fmt.Errorf",
 	"main:adopt",
@@ -139,20 +142,29 @@ var restUses = []string{
 	"os.Environ",
 	"os.Getpid",
 	"os.Readlink",
+	"os.Stat",
 	"os/exec.LookPath",
 	"strconv.Itoa",
 	"syscall.Close",
 	"syscall.EMFILE",
 	"syscall.ENFILE",
+	"syscall.EWOULDBLOCK",
+	"syscall.Flock",
+	"syscall.LOCK_NB",
+	"syscall.LOCK_SH",
 	"syscall.O_CLOEXEC",
+	"syscall.O_CREAT",
 	"syscall.O_RDONLY",
+	"syscall.O_RDWR",
 	"syscall.Open",
 	"syscall.ProcAttr",
 	"syscall.SIGKILL",
 	"syscall.SysProcAttr",
 	"time.AfterFunc",
 	"time.Duration",
+	"time.Millisecond",
 	"time.Second",
+	"time.Sleep",
 	"time.Time",
 	"time.Until",
 }
@@ -187,6 +199,10 @@ var mainTakes = []string{
 	"rest:prep",
 	"rest:usage",
 }
+
+// decideRefuses: the builtins that write (to fvrun's stderr). They are of
+// the universe, so on no list, and decide.go is pure (review #114 r1).
+var decideRefuses = []string{"print", "println"}
 
 func zoneOf(file string) string {
 	switch file {
@@ -258,6 +274,9 @@ func zoneRules(src map[string]string) []string {
 				return true
 			}
 			obj := info.Uses[id]
+			if b, ok := obj.(*types.Builtin); ok && zone == "decide" && slices.Contains(decideRefuses, b.Name()) {
+				out = append(out, fmt.Sprintf("%v: decide.go uses the builtin %s: its functions are pure (decideRefuses)", at(id.Pos()), b.Name()))
+			}
 			if obj == nil || obj.Pkg() == nil {
 				return true // not a use, or of the universe
 			}
@@ -399,6 +418,8 @@ func TestTheZonesCatch(t *testing.T) {
 		{"decide.go keeps a package variable", "decide.go", "type cause int", "var calls int\n\ntype cause int", "decide.go has a package variable"},
 		{"decide.go reads main.go's grace", "decide.go", "\treturn st.ExitStatus()\n", "\treturn st.ExitStatus() + int(termGrace)*0\n", "decide.go uses main:termGrace"},
 		{"decide.go gives true another meaning for the whole package", "decide.go", "type cause int", "const true = false\n\ntype cause int", "main.go takes"},
+		{"decide.go writes to stderr by println (#114 r1)", "decide.go", "\treturn st.ExitStatus()\n", "\tprintln(\"x\")\n\treturn st.ExitStatus()\n", "decide.go uses the builtin println"},
+		{"decide.go writes to stderr by print (#114 r1)", "decide.go", "\treturn st.ExitStatus()\n", "\tprint(\"x\")\n\treturn st.ExitStatus()\n", "decide.go uses the builtin print"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			src := maps.Clone(real)
