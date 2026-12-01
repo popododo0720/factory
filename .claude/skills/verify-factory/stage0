@@ -89,7 +89,7 @@ render() {
 
 # ---- the cluster ----
 
-work= node= api= api_host= api_port= ns= agents=factory-agents run=
+work= node= api= api_host= api_port= ns= agents= run=
 k() { kubectl "$@"; }
 
 # guard: nothing is written before this holds. KUBECONFIG is a file (never
@@ -343,6 +343,11 @@ cluster() {
 	for w in $want; do [[ " 1 2 4 " == *" $w "* ]] || stop "usage: stage0 cluster [1] [2] [4] (확인 3 은 render)"; done
 	guard
 	command -v curl >/dev/null && command -v jq >/dev/null || stop "curl 과 jq 가 있어야 함"
+	# The agents' namespace is the one the installed server makes pods in:
+	# its config.json's cluster.namespace (agents.namespace in the values,
+	# any name the chart takes), not a name written here (review #101 r2).
+	agents=$(k -n "$ns" get configmap factory-config -o jsonpath='{.data.config\.json}' 2>/dev/null | jq -er '.cluster.namespace | strings | select(. != "")') ||
+		stop "서버 설정(factory-config)에서 cluster.namespace 를 못 읽음: 단계 3 차트가 설치돼 있어야 함"
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	probe_ns=stage0-probe-$run
 	echo "stage0: 이번 실행의 이름: $run"

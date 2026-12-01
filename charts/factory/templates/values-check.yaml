@@ -49,8 +49,17 @@ would leave the cluster default in its place.
 {{- if eq .Values.agents.namespace .Release.Namespace }}
 {{- fail (printf "agents.namespace must not be the release's namespace (%s): the agents get a namespace of their own" .Release.Namespace) }}
 {{- end }}
-{{- if not (and (regexMatch "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$" .Values.agents.workspace.size) (regexMatch "[1-9]" .Values.agents.workspace.size)) }}
-{{- fail "agents.workspace.size must be a size above zero such as 20Gi" }}
+{{- /*
+A Kubernetes quantity above zero, the grammar the server reads it with
+(resource.ParseQuantity): an optional +, a number, then a binary suffix
+(Ki…Ei), a decimal one (n u m k M G T P E) or an exponent (e10, E+3). Above
+zero: the number has a digit other than 0 (2e10, +20Gi, 0.5Gi pass; 0,
+0Gi, 0e5, -1Gi do not).
+*/ -}}
+{{- $size := .Values.agents.workspace.size }}
+{{- $number := regexFind "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)" $size }}
+{{- if not (and (regexMatch "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$" $size) (regexMatch "[1-9]" $number)) }}
+{{- fail "agents.workspace.size must be a Kubernetes quantity above zero, such as 20Gi, 500M or 2e10" }}
 {{- end }}
 {{- range $k, $_ := .Values.agents }}
 {{- if not (has $k (list "namespace" "runtimeClass" "runnerImage" "workspace" "limits")) }}

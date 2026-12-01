@@ -480,6 +480,11 @@ func TestChartAgents(t *testing.T) {
 	ns := "factory"
 	example := []string{"-f", filepath.Join(chart, "ci", "example-values.yaml")}
 	renders := [][]string{example}
+	// Sizes the server takes as above zero render (review #101 r2: the
+	// server reads a Kubernetes quantity, exponents and a sign too).
+	for _, size := range []string{"2e10", "+20Gi", "0.5Gi", "500M", "1E+3"} {
+		renders = append(renders, append(slices.Clone(example), "--set-string", "agents.workspace.size="+size))
+	}
 	if v := os.Getenv("FACTORY_VALUES"); v != "" {
 		renders = append(renders, []string{"-f", v})
 	}
@@ -529,9 +534,15 @@ func TestChartAgents(t *testing.T) {
 		{[]string{"--set", "agents.namespace=" + ns}, "agents.namespace must not be the release's namespace"},
 		{[]string{"--set", "agents.namespace="}, "agents.namespace must be a namespace name"},
 		{[]string{"--set", "agents.namespace=Agents"}, "agents.namespace must be a namespace name"},
-		{[]string{"--set-string", "agents.workspace.size=0"}, "agents.workspace.size must be a size above zero"},
-		{[]string{"--set", "agents.workspace.size=0Gi"}, "agents.workspace.size must be a size above zero"},
-		{[]string{"--set", "agents.workspace.size=20Gx"}, "agents.workspace.size must be a size above zero"},
+		{[]string{"--set-string", "agents.workspace.size=0"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set", "agents.workspace.size=0Gi"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set", "agents.workspace.size=20Gx"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		// review #101 r2: the server's grammar (resource.ParseQuantity), not a
+		// narrower one: these are refused there too.
+		{[]string{"--set-string", "agents.workspace.size=0e5"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set-string", "agents.workspace.size=-1Gi"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set-string", "agents.workspace.size=1K"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
+		{[]string{"--set-string", "agents.workspace.size=1e"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
 		{[]string{"--set", "agents.workspace.storageClas=x"}, "agents.workspace.storageClas: not a value of this chart"},
 		{[]string{"--set", "agents.runtimeclass=x"}, "agents.runtimeclass: not a value of this chart"},
 	} {

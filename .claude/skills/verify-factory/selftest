@@ -179,7 +179,7 @@ if [ -n "${FAKE_STATE:-}" ]; then
 		*:8080/*) echo REACHED ;;
 		*:8081/*)
 			ip=${t#http://} ip=${ip%%:*}
-			if { [ "$ip" = "198.51.100.$((6 + n))" ] || [ "$ip" = factory-runner.factory.svc ]; } && [[ " $* " == *" factory-agents "* ]]; then echo REACHED; else echo BLOCKED; fi ;;
+			if { [ "$ip" = "198.51.100.$((6 + n))" ] || [ "$ip" = factory-runner.factory.svc ]; } && [[ " $* " == *" ${FAKE_AGENTS_NS:-factory-agents} "* ]]; then echo REACHED; else echo BLOCKED; fi ;;
 		*) echo BLOCKED ;;
 		esac
 		exit 0 ;;
@@ -188,17 +188,18 @@ if [ -n "${FAKE_STATE:-}" ]; then
 	*" get pod factory-server-0 "*metadata.uid*) echo "uid-$n" ;;
 	*" get statefulset factory-server "*readyReplicas*) echo 1 ;;
 	*" get networkpolicy default-deny "*) echo networkpolicy.networking.k8s.io/default-deny ;;
-	*" get configmap factory-config "*) echo '{"harnesses":{"fake":{}}}' ;;
+	*" get configmap factory-config "*) echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS:-factory-agents}"'"}}' ;;
 	*" delete pod factory-server-0 "*) : >"$FAKE_STATE/anew" ;;
 	esac
 	exit 0
 fi
 case " $* " in
 *" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit "${FAKE_PAIR_RC:-0}" ;;
+*" exec "*" nslookup "*) echo "${FAKE_DNS:-BLOCKED}"; exit "${FAKE_EXEC_RC:-0}" ;;
 *" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
 *" get pod "*podIP*) echo 198.51.100.7 ;;
 *" get pod "*metadata.uid*) echo uid-1 ;;
-*" get configmap factory-config "*) echo '{"harnesses":{"fake":{}}}' ;;
+*" get configmap factory-config "*) [ -n "${FAKE_NO_CLUSTER:-}" ] && echo '{"harnesses":{"fake":{}}}' || echo '{"harnesses":{"fake":{}},"cluster":{"namespace":"'"${FAKE_AGENTS_NS:-factory-agents}"'"}}' ;;
 *" delete pod factory-server-0 "*) exit "${FAKE_DELETE_RC:-0}" ;;
 esac
 exit 0
@@ -294,8 +295,10 @@ EOF
 	# file the guard read (gone at the end), and nothing is deleted that this
 	# run did not make (review #84 r1).
 	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 -- cluster)
-	check stage0-node-proceeds has "$out" 'FAIL server-pod'
-	check stage0-node-exit has "$out" 'exit 1$'
+	# Past the guard the first call reads the server's config (the agents'
+	# namespace); here every call fails, so it stops there, writing nothing.
+	check stage0-node-proceeds has "$out" 'cluster.namespace 를 못 읽음'
+	check stage0-node-exit has "$out" 'exit 2$'
 	check stage0-node-guard-first eq "$(head -n 1 "$s0/log" | cut -d'|' -f2 | awk '{print $1, $2}')" "get nodes"
 	check stage0-node-deletes-nothing lacks "$(cat "$s0/log")" ' delete '
 	kc=$(cut -d'|' -f1 "$s0/log" | sort -u)
@@ -311,6 +314,21 @@ EOF
 	gone=$(cut -d'|' -f2- "$s0/log" | awk '$1 == "delete" && $2 == "namespace" { print "-", $3 } $1 == "-n" && $3 == "delete" { print $2, $5 }' | sort)
 	check "stage0-deletes-what-it-made ($run)" eq "$(wc -l <<<"$made") $gone" "5 $made"
 	check stage0-names-carry-the-run bash -c '[ -n "$1" ] && [ "$(grep -c "$1" <<<"$2")" = 2 ]' _ "$run" "$(cut -d'|' -f2- "$s0/log" | grep -E ' delete (namespace|pod kata-probe-)')"
+	# DNS from an agent pod: the chart lets it out to the cluster DNS, so it
+	# must answer; blocked is a failure (review #101 r2).
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 FAKE_DNS=REACHED -- cluster 1)
+	check stage0-dns-answers has "$out" '^ok   1-egress-dns'
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 FAKE_DNS=BLOCKED -- cluster 1)
+	check stage0-dns-blocked-fails has "$out" '^FAIL 1-egress-dns'
+	check stage0-dns-blocked-exit has "$out" 'exit 1$'
+	# The agents' namespace is the installed server's (config.json
+	# cluster.namespace), any name: the probe goes there, not to
+	# factory-agents; without it nothing is made (review #101 r2).
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 FAKE_AGENTS_NS=tenant-agents -- cluster 1)
+	check stage0-agents-namespace-read eq "$(cut -d'|' -f2- "$s0/log" | awk '$3 == "run" && $4 ~ /^kata-probe-/ {print $2}' | grep -v '^stage0-probe-' | sort -u)" tenant-agents
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 FAKE_NO_CLUSTER=1 -- cluster 1)
+	check stage0-agents-namespace-missing has "$out" 'cluster.namespace 를 못 읽음'
+	check stage0-agents-namespace-missing-writes-nothing lacks "$(cut -d'|' -f2- "$s0/log")" ' run '
 	# Check 2 reads what a step printed only once the step succeeded
 	# (review #84 r2): each failure stops the chain with its FAIL.
 	c2=(KUBECONFIG="$s0/kubeconfig" STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://127.0.0.1:9 FAKE_NODES=192.0.2.10 FAKE_FULL=1 STAGE0_FACTORY="$s0/bin/factory")
