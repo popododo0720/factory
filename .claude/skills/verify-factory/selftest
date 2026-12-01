@@ -135,13 +135,13 @@ same_lines() {
 }
 # same_total SERVER LOG: log's total is the time of the turn's done, within
 # 1ms: on the totals line, the one right after the record lines (before the
-# answer), with one total, at its end: "total S.mmms".
+# answer): "steps N", one total field, at its end: "total S.mmms".
 same_total() {
 	local want got
 	want=$(awk '$2 == "done" { print $1 }' <<<"$1" | tail -n 1)
 	got=$(awk '/^\+/ { r = 1; next }
 		r { n = 0; for (i = 1; i <= NF; i++) if ($i == "total") n++
-		    if ($1 == "steps" && n == 1 && $(NF - 1) == "total" && $NF ~ /^[0-9]+\.[0-9][0-9][0-9]s$/) print substr($NF, 1, length($NF) - 1)
+		    if ($1 == "steps" && $2 ~ /^[0-9]+$/ && n == 1 && $(NF - 1) == "total" && $NF ~ /^[0-9]+\.[0-9][0-9][0-9]s$/) print substr($NF, 1, length($NF) - 1)
 		    exit }' <<<"$2")
 	[ -n "$want" ] && [ -n "$got" ] && awk -v w="$want" -v g="$got" 'BEGIN { d = int(g * 1000 + 0.5) - w; exit !(d >= -1 && d <= 1) }'
 }
@@ -666,6 +666,8 @@ exit 0"
 	check guard-lines-none not same_lines "" ""
 	check guard-lines-total-zero not same_total "$srv" "${log/total 2.700s/total 0.000s}"
 	check guard-lines-total-twice not same_total "$srv" "${log/total 2.700s/total 0.500s  total 2.700s}"
+	check guard-lines-total-steps-not-a-number not same_total "$srv" "${log/steps 1 /steps broken }"
+	check guard-lines-total-steps-missing not same_total "$srv" "$(sed 's/^steps .* total/steps total/' <<<"$log")"
 	check guard-lines-total-word-twice not same_total "$srv" "${log/total 2.700s/total total 2.700s}"
 	tab=$'\t'
 	check guard-lines-total-tab not same_total "$srv" "${log/  total 2.700s/${tab}total 0.500s  total 2.700s}"
@@ -673,8 +675,8 @@ exit 0"
 	check guard-lines-total-in-the-answer not same_total "$srv" "$(printf '%s\n\n%s\n' "$(grep -v '^steps' <<<"$log")" 'steps 1  tool calls 1  in 0  out 0  waited 0.600s  total 2.700s')"
 	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
 	check guard-lines-answer-not-a-record same_lines "$srv" "$(printf '%s\n\n%s\n' "$log" '+ an answer that starts with a plus' | cli_lines)"
-	# fv runs the factory binary only in fv cli and adapter-test, each of
-	# which waits for it with a limit: fv keeps no CLI running in the
+	# The fv functions that name the factory binary (not its build) are
+	# cmd_cli and cmd_adapter_test only: fv keeps no CLI running in the
 	# background (cli-start, cli-wait took nine review rounds of races,
 	# #76–#79, and were taken out: AGENTS.md).
 	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
