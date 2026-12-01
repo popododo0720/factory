@@ -363,7 +363,9 @@ cluster() {
 	# prove nothing. Its IP is read by each check that uses it, where it
 	# uses it: an observation stays in the check that made it (check 2
 	# makes the pod anew, with a new IP; selftest stage0 holds this).
-	real "$(obs ip_of "$ns" factory-server-0)" || { bad server-pod "$ns/factory-server-0 의 파드 IP 없음"; finish; }
+	local pod_ip
+	pod_ip=$(obs ip_of "$ns" factory-server-0)
+	real "$pod_ip" || { bad server-pod "$ns/factory-server-0 의 파드 IP 없음 ($pod_ip)"; finish; }
 	if [[ " $want " == *" 1 "* || " $want " == *" 4 "* ]]; then
 		if ! { k create namespace "$probe_ns" >/dev/null && made+=("- namespace $probe_ns") &&
 			pod "$agents" "kata-probe-$run" kata && pod "$probe_ns" kata-probe kata &&

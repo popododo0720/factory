@@ -33,7 +33,7 @@ Preconditions: `render` 는 `go`, `helm` (`FACTORY_HELM` 이나 PATH). `cluster`
 
 ## Gotchas
 
-- `stage0 cluster` 의 명령은 클러스터에서 돌려 본 적이 없다 (클러스터가 아직 없다). C3 에서 처음 돈다. busybox `wget -S --spider` 가 HTTP 답(401, 301, API 서버의 400)을 "닿음" 으로 본다는 것, `nslookup`·`ping` 의 종료 코드가 그 판단이다. 안 맞으면 C3 에서 고친다.
+- `stage0 cluster` 는 C3 에서 실제 클러스터로 처음 돌았다(main `70e25d4` 의 스크립트, Shared/factory-env/factory/proof.md "C3"). `1 2 4` 를 함께 돌리자 4(다)가 확인 2 전에 읽은 서버 파드 IP 로 가서 `4da-contrast-agents` 가 실패했고, 이 문서의 지금 스크립트는 그것을 고친 것이다: 고친 뒤 클러스터에서 다시 돌린 적은 아직 없다(merge 뒤). busybox `wget -S --spider` 가 HTTP 답(401, 301, API 서버의 400)을 "닿음" 으로 본다는 것, `nslookup`·`ping` 의 종료 코드가 그 판단이다.
 - verify.md 의 인터넷 확인은 `wget http://1.1.1.1` 이었다. 여기서는 HTTP 답 한 줄이 보이면 닿은 것으로 본다(301 뒤 https 로 못 가도). 파드 안의 결과는 `REACHED`·`BLOCKED` 로만 받고, `exec` 나 다른 관찰 명령이 실패하면 그 답은 `ERROR …` 라 어느 확인도 통과하지 않는다.
 - 확인 2 는 서버 파드를 지운다(데이터는 볼륨에 남는다). 새 파드는 IP 가 다르다: 서버 파드 IP 를 쓰는 확인(1, 4)은 그 확인 안에서 IP 를 다시 읽는다(C3 에서 `1 2 4` 를 함께 돌리자 4(다)가 옛 IP 로 가서 `4da-contrast-agents` 가 실패했다).
 - 시험 에이전트 `stage0-<id>` 는 서버 DB 에 남는다: 정리 단계도 지우지 않는다(에이전트를 지우는 API·CLI 가 아직 없다). 돌릴 때마다 하나씩 `factory agent ls` 에 쌓인다. 기기 `stage0-<id>` 는 끝에 스스로 해지한다.

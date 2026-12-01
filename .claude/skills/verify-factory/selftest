@@ -186,6 +186,8 @@ if [ -n "${FAKE_STATE:-}" ]; then
 	*" get pod factory-server-0 "*podIP*) echo "198.51.100.$((6 + n))" ;;
 	*" get pod factory-server-0 "*Ready*) echo "uid-$n True" ;;
 	*" get pod factory-server-0 "*metadata.uid*) echo "uid-$n" ;;
+	*" get statefulset factory-server "*readyReplicas*) echo 1 ;;
+	*" get networkpolicy default-deny "*) echo networkpolicy.networking.k8s.io/default-deny ;;
 	*" delete pod factory-server-0 "*) : >"$FAKE_STATE/anew" ;;
 	*" apply "*) cat >/dev/null; : >"$FAKE_STATE/policy" ;;
 	*" delete networkpolicy stage0-runner-"*) rm -f "$FAKE_STATE/policy" ;;
@@ -315,26 +317,46 @@ EOF
 		check "stage0-check2-no-ok-after ($1)" eq "$(grep -c "^ok   $3\|^ok   2-data-on-volume" <<<"$out")" 0
 	done
 	# Checks 2 and 4 in one run (C3): check 2 makes the server pod anew,
-	# with another IP; 4(다) goes to the new one (it went to the old IP
-	# read at the start, and the contrast failed).
+	# with another IP; 4(나)'s route and 4(다) go to the new one (they went
+	# to the old IP read at the start, and the contrast failed). Every
+	# host-facing tool is a stand-in here: curl (the API's 401), id (root,
+	# so 4(나)'s route branch runs), ip (logs the route, touches no host
+	# network), python3 (the port scan: only the pod IP's 8080, once routed).
 	mkdir "$s0/state" "$s0/py"
-	printf '#!/bin/sh\nexit 0\n' >"$s0/py/python3" # the port scan finds nothing (no scan of an example address)
-	chmod +x "$s0/py/python3"
+	printf '#!/bin/sh\necho 401\n' >"$s0/py/curl"
+	printf '#!/bin/sh\necho 0\n' >"$s0/py/id"
+	printf '#!/bin/sh\necho "$*" >>"%s/ip.log"\nexit 0\n' "$s0/state" >"$s0/py/ip"
+	printf '#!/bin/sh\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" "%s/ip.log" 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state" >"$s0/py/python3"
+	chmod +x "$s0/py/"*
 	out=$(FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
 	check stage0-pod-anew-data has "$out" '^ok   2-data-on-volume'
+	check stage0-pod-anew-pod-ip has "$out" '^ok   4na-pod-ip'
+	check stage0-pod-anew-route eq "$(cat "$s0/state/ip.log" 2>/dev/null | grep route)" "route add 198.51.100.8/32 via 192.0.2.10
+route del 198.51.100.8/32 via 192.0.2.10"
 	check stage0-pod-anew-runner-pod-blocked has "$out" '^ok   4da-runner-pod-blocked'
 	check stage0-pod-anew-contrast-agents has "$out" '^ok   4da-contrast-agents'
 	check stage0-pod-anew-closed-again has "$out" '^ok   4da-closed-again'
+	# Nothing else failed; the skips are the two the stand-ins do not give
+	# (the PV and the Talos volume).
+	check stage0-pod-anew-only-skips has "$out" '(FAIL 0, 못함 2)'
+	check stage0-pod-anew-exit has "$out" 'exit 3$'
 	rm -rf "$s0/state" "$s0/py"
 	# An observation stays in the check that made it: every variable set
 	# from obs is local to its function, so no check reads another's (a
 	# server IP read once at the start went stale when check 2 made the
-	# pod anew, C3).
-	check stage0-observations-stay-in-their-check eq "$(awk '
+	# pod anew, C3). The assignments it knows: NAME=$(obs …),
+	# NAME="$(obs …)", with a space or a tab after obs; local NAME on its
+	# own line or with the assignment.
+	obs_outside() {
+		awk '
 		/^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/ { f = $1; sub(/\(\)$/, "", f); split("", loc); next }
 		/^\}/ { f = ""; next }
-		f != "" && match($0, /^[ \t]*local /) { n = split(substr($0, RSTART + RLENGTH), a, /[ =]/); for (i = 1; i <= n; i++) loc[a[i]] = 1 }
-		{ s = $0; while (match(s, /[A-Za-z_][A-Za-z0-9_]*=\$\(obs /)) { v = substr(s, RSTART, RLENGTH); sub(/=.*/, "", v); if (f == "" || !(v in loc)) print (f == "" ? "top" : f) ": " v; s = substr(s, RSTART + RLENGTH) } }' "$here/stage0")" ""
+		f != "" && match($0, /^[ \t]*local[ \t]/) { n = split(substr($0, RSTART + RLENGTH), a, /[ \t=]/); for (i = 1; i <= n; i++) loc[a[i]] = 1 }
+		{ s = $0; while (match(s, /[A-Za-z_][A-Za-z0-9_]*="?\$\(obs[ \t]/)) { v = substr(s, RSTART, RLENGTH); sub(/=.*/, "", v); if (f == "" || !(v in loc)) print (f == "" ? "top" : f) ": " v; s = substr(s, RSTART + RLENGTH) } }' "$1"
+	}
+	check stage0-observations-stay-in-their-check eq "$(obs_outside "$here/stage0")" ""
+	printf '%s\n' 'a() {' '	x=$(obs k get a)' '	y="$(obs k get b)"' "	z=\$(obs${tab:-	}k get c)" '	local w' '	w=$(obs k get d)' '	local v=$(obs k get e)' '}' 'u=$(obs k get f)' >"$s0/obs-sample"
+	check stage0-observations-lint-forms eq "$(obs_outside "$s0/obs-sample" | tr '\n' ' ')" "a: x a: y a: z top: u "
 	out=$(st0 -- cluster 3)
 	check stage0-cluster-usage has "$out" 'exit 2$'
 	out=$(st0 -- render "$s0/none")
