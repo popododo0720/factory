@@ -20,6 +20,10 @@ type Snapshot struct {
 	Pods      map[AgentID]PodInfo
 	Keepers   map[LoginID]bool // keeper pod is up
 	Limits    Limits
+	// Held: agents whose next pod start must wait (the control loop's
+	// back-off after runs that never connected). No pod is started for
+	// them and no room is made for them; their turns wait for their pod.
+	Held map[AgentID]bool
 }
 
 // Plan is what should change. The server applies it; applying twice is harmless.
@@ -58,6 +62,8 @@ const (
 //  2. Every Standing{AlwaysOn} agent without a pod -> StartPods, when there is
 //     room (evicting the longest-idle OnDemand pod if needed); else it waits
 //     for the next tick. Always-on agents are started before queued turns.
+//     A Held agent is neither started nor made room for, here or in 3: its
+//     turns wait for its pod (WaitPod), and it takes no room from others.
 //  3. A queued turn whose agent needs a login with none of its group ready
 //     waits or fails with WaitLogin first, whatever its pod is doing, and no
 //     pod is started for it; if one of the group ends cooling in this plan,
@@ -271,7 +277,7 @@ func Schedule(s Snapshot) Plan {
 
 	// 2. Always-on pods.
 	for _, id := range ids {
-		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] && !doomed[id] && room() {
+		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] && !doomed[id] && !s.Held[id] && room() {
 			start(id)
 		}
 	}
@@ -315,7 +321,9 @@ func Schedule(s Snapshot) Plan {
 			continue
 		}
 		if !hasPod[t.Agent] {
-			if room() {
+			if s.Held[t.Agent] {
+				wait(t, WaitPod)
+			} else if room() {
 				start(t.Agent)
 				wait(t, WaitPod)
 			} else if heldBySettling() {

@@ -297,11 +297,15 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"the CLI imports only proto/api, proto/adapter, internal/jsonin"},
 		{"the runner mints a pod run", map[string]string{
 			runner: "package runner\n\ntype S interface{ NewPodRun(string) }\n\nfunc F(s S) { s.NewPodRun(\"a\") }\n", "cmd/factoryd/main.go": useRunner},
-			"calls NewPodRun, but only internal/control, internal/api may"},
+			"uses NewPodRun, but only internal/control, internal/api may"},
 		{"the gateway writes a pod run to the store", map[string]string{
 			"internal/gateway/g.go": "package gateway\n\ntype S interface{ StartPodRun() }\n\nfunc F(s S) { s.StartPodRun() }\n",
 			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n"},
-			"calls StartPodRun, but only internal/api may"},
+			"uses StartPodRun, but only internal/api may"},
+		{"the gateway hands on a method value that mints", map[string]string{
+			"internal/gateway/g.go": "package gateway\n\ntype S interface{ ReplacePodRun() }\n\nfunc F(s S) func() { return s.ReplacePodRun }\n",
+			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/gateway\"\n\nfunc main() {}\n"},
+			"uses ReplacePodRun, but only"},
 		// allowed
 		{"the loop mints a pod run, factoryd replaces one", map[string]string{
 			"internal/control/c.go": "package control\n\ntype P interface{ NewPodRun() }\n\nfunc F(p P) { p.NewPodRun() }\n",

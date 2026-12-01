@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -449,6 +450,35 @@ func TestScheduleStopReasons(t *testing.T) {
 			c.set(&s)
 			if got := schedule(t, s); !reflect.DeepEqual(got.StopPods, c.want) {
 				t.Errorf("StopPods %v, want %v (plan %+v)", got.StopPods, c.want, got)
+			}
+		})
+	}
+}
+
+// A Held agent (the loop backs off its pod starts) gets no pod and takes no
+// room: the always agent waits, and the turn of another starts without an
+// eviction (review #102 r1: it took a slot, and a healthy idle pod went).
+func TestHeldAgentsTakeNoRoom(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("held %v", held), func(t *testing.T) {
+			s := snap()
+			s.Limits.MaxRunningPods = 2
+			delete(s.Pods, "lead") // always, no pod
+			s.Pods["oc"] = PodInfo{Run: "pr_oc", Connected: true, LastBusy: s.Now.Add(-time.Minute)}
+			s.Turns = []Turn{queued("tu_1", "bot", human, 1, ""), queued("tu_2", "lead", human, 2, "")}
+			if held {
+				s.Held = map[AgentID]bool{"lead": true}
+			}
+			got := schedule(t, s)
+			wantStart, wantStop := []AgentID{"lead", "bot"}, map[AgentID]StopReason{"oc": "evicted"}
+			if held {
+				wantStart, wantStop = []AgentID{"bot"}, map[AgentID]StopReason{}
+			}
+			if !reflect.DeepEqual(got.StartPods, wantStart) || !reflect.DeepEqual(got.StopPods, wantStop) {
+				t.Errorf("StartPods %v StopPods %v, want %v %v", got.StartPods, got.StopPods, wantStart, wantStop)
+			}
+			if r := got.Requeue["tu_2"]; r != WaitPod {
+				t.Errorf("lead's turn: requeue %q, want %q", r, WaitPod)
 			}
 		})
 	}

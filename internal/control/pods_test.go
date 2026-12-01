@@ -78,6 +78,11 @@ func (c *cluster) Sync(_ context.Context, keep map[domain.PodRunID]domain.AgentI
 	return gone, nil
 }
 
+// lastRun: the run minted last.
+func (c *cluster) lastRun(f *podFixture) domain.PodRunID {
+	return domain.PodRunID(fmt.Sprintf("pr_s%d", f.pods.minted))
+}
+
 // once: an error the first time, then none.
 func once(msg string) func() error {
 	done := false
@@ -639,5 +644,146 @@ func TestARunEndsOnce(t *testing.T) {
 	f.tick()
 	if want := []string{string(run) + " pod_gone"}; !slices.Equal(f.pods.ended, want) || f.loop.retry["ag_a"].n != 1 {
 		t.Errorf("ended %q, want %q; retry %+v", f.pods.ended, want, f.loop.retry["ag_a"])
+	}
+}
+
+// review #102 r1: the plan counted the room of an eviction that failed to
+// commit; the start that needed it waits for the next pass's plan, so the
+// limit holds.
+func TestAFailedEvictionStartsNothing(t *testing.T) {
+	lim := podLimits
+	lim.MaxRunningPods, lim.MaxAlwaysOnPods = 1, 1
+	f := newPodFixture(t, lim, agent("ag_oc", domain.OnDemand), agent("ag_bot", domain.OnDemand))
+	f.turn("tu_1", "ag_oc")
+	f.tick()
+	f.connect("ag_oc")
+	f.tick() // tu_1 runs
+	f.turnEnd("tu_1", "ag_oc")
+	f.now = f.now.Add(time.Minute)
+	f.tick()
+	oc := f.live()["ag_oc"]
+	f.turn("tu_2", "ag_bot")
+	f.pods.failEnd = func(run domain.PodRunID, reason string) error {
+		if reason == "evicted" {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	f.loop.Tick(ctx) // the failed end is the case's own
+	if live := f.live(); live["ag_bot"] != "" || len(f.cl.pods) != 1 || f.cl.pods[oc] != "running" {
+		t.Fatalf("after the failed eviction: live %v, cluster %v", live, f.cl.pods)
+	}
+	f.pods.failEnd = nil
+	f.tick()
+	if live := f.live(); live["ag_bot"] == "" || live["ag_oc"] != "" || len(f.cl.pods) != 1 {
+		t.Fatalf("next pass: live %v, cluster %v", live, f.cl.pods)
+	}
+}
+
+// review #102 r1: an agent whose next start waits takes no room, so another
+// agent's turn gets a pod at once.
+func TestARetryingAgentHoldsNoRoom(t *testing.T) {
+	lim := podLimits
+	lim.MaxRunningPods, lim.MaxAlwaysOnPods = 1, 1
+	f := newPodFixture(t, lim, agent("ag_lead", domain.AlwaysOn), agent("ag_oc", domain.OnDemand))
+	fails := 2
+	f.cl.failStart = func(domain.PodRunID) error {
+		if fails > 0 {
+			fails--
+			return errors.New("no image")
+		}
+		return nil
+	}
+	f.loop.Tick(ctx)
+	f.loop.Tick(ctx) // two failures: lead waits 10s
+	if r := f.loop.retry["ag_lead"]; r.n != 2 || !r.at.After(f.now) {
+		t.Fatalf("retry %+v, want n 2 and a wait", r)
+	}
+	f.turn("tu_1", "ag_oc")
+	f.tick()
+	if live := f.live(); live["ag_oc"] == "" || live["ag_lead"] != "" {
+		t.Fatalf("live %v: ag_oc should have the room while ag_lead waits", live)
+	}
+}
+
+// review #102 r1: a connection the gateway still lists for an ended run
+// does not reset the agent's retry; one seen right before the lost check
+// does, as at the start of a pass.
+func TestOnlyTheLiveRunsConnectionCounts(t *testing.T) {
+	t.Run("an ended run still listed", func(t *testing.T) {
+		f := newPodFixture(t, podLimits, agent("ag_lead", domain.AlwaysOn))
+		f.cl.failStart = func(domain.PodRunID) error { return errors.New("no image") }
+		f.loop.Tick(ctx)
+		f.rn.conn[f.cl.lastRun(f)] = "ag_lead" // the run that just ended
+		for i := 0; i < 5; i++ {
+			f.loop.Tick(ctx) // no time passes
+		}
+		if n := f.pods.minted; n != 2 {
+			t.Errorf("%d starts with no time passing, want 2 (0, then a wait of %v)", n, backoff(2))
+		}
+	})
+	t.Run("seen at the lost check", func(t *testing.T) {
+		f := newPodFixture(t, podLimits, agent("ag_lead", domain.AlwaysOn))
+		fails := 2
+		f.cl.failStart = func(domain.PodRunID) error {
+			if fails > 0 {
+				fails--
+				return errors.New("no room")
+			}
+			return nil
+		}
+		for len(f.cl.started) == 0 {
+			f.loop.Tick(ctx)
+			f.now = f.now.Add(time.Minute)
+		}
+		run := f.live()["ag_lead"]
+		f.now = f.now.Add(DefaultLostAfter)
+		f.rn.then = map[domain.PodRunID]domain.AgentID{run: "ag_lead"} // not at the start of the pass, then yes
+		f.tick()
+		if f.live()["ag_lead"] != run {
+			t.Fatalf("run %s ended though its runner was there at the check: live %v", run, f.live())
+		}
+		f.rn.conn = map[domain.PodRunID]domain.AgentID{}
+		delete(f.cl.pods, run)
+		f.now = f.now.Add(DefaultSyncEvery)
+		f.tick() // pod_gone
+		f.tick() // no time passes
+		if again := f.live()["ag_lead"]; again == "" || again == run {
+			t.Fatalf("not started again at once: live %v, retry %+v", f.live(), f.loop.retry["ag_lead"])
+		}
+	})
+}
+
+// review #102 r1: each run's LostAfter counts from its own mint, also when
+// starting the ones before it took time.
+func TestLostAfterCountsFromEachMint(t *testing.T) {
+	f := newPodFixture(t, podLimits, agent("ag_a", domain.AlwaysOn), agent("ag_b", domain.AlwaysOn))
+	first := true
+	f.cl.failStart = func(domain.PodRunID) error {
+		if first {
+			first = false
+			f.now = f.now.Add(DefaultLostAfter) // the first Start takes that long
+		}
+		return nil
+	}
+	f.tick()
+	second := f.cl.started[1]
+	f.loop.Tick(ctx) // no time passes; the first is lost by now
+	if slices.Contains(f.pods.ended, string(second)+" crashed") {
+		t.Errorf("%s, minted %v after the pass began, ended as crashed: %q", second, DefaultLostAfter, f.pods.ended)
+	}
+}
+
+// review #102 r1: what the loop knows of a run goes with the run, also of
+// one minted and ended in the same pass.
+func TestNothingIsKeptOfEndedRuns(t *testing.T) {
+	f := newPodFixture(t, podLimits, agent("ag_lead", domain.AlwaysOn))
+	f.cl.failStart = func(domain.PodRunID) error { return errors.New("no image") }
+	for i := 0; i < 5; i++ {
+		f.loop.Tick(ctx)
+		f.now = f.now.Add(retryMost)
+	}
+	if f.pods.minted != 5 || len(f.loop.agentOf) != 0 || len(f.loop.lastSeen) != 0 {
+		t.Errorf("after %d failed starts: agentOf %v, lastSeen %v", f.pods.minted, f.loop.agentOf, f.loop.lastSeen)
 	}
 }

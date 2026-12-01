@@ -322,19 +322,24 @@ func (l *Loop) Tick(ctx context.Context) error {
 			s.Pods[a] = p
 		}
 		s.Limits = l.cfg.Limits
+		s.Held = map[domain.AgentID]bool{}
+		for a, r := range l.retry {
+			if now.Before(r.at) {
+				s.Held[a] = true // the schedule makes no room for it (review #102 r1)
+			}
+		}
 		return domain.Schedule(s)
 	})
 	if schedErr != nil {
 		schedErr = fmt.Errorf("control: schedule: %w", schedErr)
 	}
 	errs := []error{schedErr}
-	for run, a := range conn {
-		l.connected[run] = true
-		delete(l.retry, a)
-	}
 	if read {
 		for a, run := range runOf {
 			l.agentOf[run] = a
+		}
+		for run, a := range conn {
+			l.seenConnected(run, a, runOf[a])
 		}
 	}
 	if l.cfg.Cluster != nil && read && schedErr == nil {
@@ -381,8 +386,9 @@ func (l *Loop) Tick(ctx context.Context) error {
 			// time too: its runner may have come back since. So ask again,
 			// right before ending each one. A runner that comes back after
 			// this check finds its token dead (401) and stops.
-			if _, ok := l.rn.Connected()[run]; ok {
+			if a, ok := l.rn.Connected()[run]; ok {
 				l.lastSeen[run] = now
+				l.seenConnected(run, a, run)
 				continue
 			}
 		case ReasonAbortGrace:
@@ -419,15 +425,18 @@ func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, ag
 		return true
 	}
 	// 2. Stop.
+	stopFailed := false
 	for _, a := range slices.Sorted(maps.Keys(plan.StopPods)) {
-		if run, ok := runOf[a]; ok {
-			end(run, string(plan.StopPods[a]))
+		if run, ok := runOf[a]; ok && !end(run, string(plan.StopPods[a])) {
+			stopFailed = true
 		}
 	}
-	// 3. Start.
+	// 3. Start. The plan counted the room of every stop: when one failed,
+	// no start this pass; the next pass plans with what is there (review
+	// #102 r1: two pods ran with a limit of one).
 	for _, a := range plan.StartPods {
-		if now.Before(l.retry[a].at) {
-			continue
+		if stopFailed {
+			break
 		}
 		ag, ok := agents[a]
 		if !ok {
@@ -445,6 +454,9 @@ func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, ag
 		}
 		minted[run] = a
 		l.agentOf[run] = a
+		// LostAfter counts from its own mint, and what is kept of the run
+		// goes with it, also when it ends in this pass (review #102 r1).
+		l.lastSeen[run] = l.cfg.Now()
 		if err := cl.Start(ctx, ag, run, token); err != nil {
 			errs = append(errs, fmt.Errorf("control: start the pod of run %s: %w", run, err))
 			if end(run, ReasonStartFailed) { // else it is kept, has no pod, and step 5 ends it
@@ -478,6 +490,17 @@ func (l *Loop) podSteps(ctx context.Context, now time.Time, plan domain.Plan, ag
 		}
 	}
 	return ended, minted, errors.Join(errs...)
+}
+
+// seenConnected: the runner of run is connected as agent a. It counts (its
+// run was connected, its agent's retry is forgotten) only when run is a's
+// live run: the gateway may still list a run that has ended (review #102 r1).
+func (l *Loop) seenConnected(run domain.PodRunID, a domain.AgentID, liveRun domain.PodRunID) {
+	if run != liveRun || l.agentOf[run] != a {
+		return
+	}
+	l.connected[run] = true
+	delete(l.retry, a)
 }
 
 // failed: run ended without a pod to work in. If its runner was never seen

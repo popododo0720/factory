@@ -841,8 +841,8 @@ func everyBuildRule(dir, path string, standard bool) string {
 	return ""
 }
 
-// checkMinters: no call named as a minters key in the package's files
-// outside its directories. By name, not by type: a method of that name on
+// checkMinters: no use (a call or a method value) named as a minters key
+// in the package's files outside its directories. By name, not by type: a method of that name on
 // another type is a second minter all the same.
 func checkMinters(p listedPackage, dir string) ([]string, error) {
 	var out []string
@@ -853,16 +853,14 @@ func checkMinters(p listedPackage, dir string) ([]string, error) {
 			return nil, err
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
+			// Any use, not only a call: a method value handed on mints as
+			// well (review #102 r1).
+			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
 			if may, ok := minters[sel.Sel.Name]; ok && !slices.ContainsFunc(may, func(m string) bool { return under(dir, m) }) {
-				out = append(out, fmt.Sprintf("%s/%s calls %s, but only %s may (stage 3 module-map rule 5): the control loop mints the agents' pod runs. Leave it to the loop, or to `factoryd pod-run` by hand.", dir, name, sel.Sel.Name, strings.Join(may, ", ")))
+				out = append(out, fmt.Sprintf("%s/%s uses %s, but only %s may (stage 3 module-map rule 5): the control loop mints the agents' pod runs. Leave it to the loop, or to `factoryd pod-run` by hand.", dir, name, sel.Sel.Name, strings.Join(may, ", ")))
 			}
 			return true
 		})
