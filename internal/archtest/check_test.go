@@ -178,7 +178,27 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/fvrun/x/x.go": "package x\n",
 			"cmd/factoryd/main.go":  "package main\n\nimport _ \"" + module + "/internal/fvrun/x\"\n\nfunc main() {}\n"},
 			"but nothing imports internal/fvrun"},
+		// review #95 r1: fvrun's own subtree, and test files, both ways
+		{"fvrun imports a package below it", map[string]string{
+			"internal/fvrun/x/x.go":  "package x\n",
+			"internal/fvrun/main.go": "package main\n\nimport _ \"" + module + "/internal/fvrun/x\"\n\nfunc main() {}\n"},
+			"but nothing imports internal/fvrun"},
+		{"a test of fvrun imports a package of the module", map[string]string{
+			"internal/fvrun/main.go":      "package main\n\nfunc main() {}\n",
+			"internal/fvrun/main_test.go": "package main\n\nimport _ \"" + module + "/internal/domain\"\n"},
+			"internal/fvrun may import only the standard library"},
+		{"a tagged test of fvrun imports a package of the module", map[string]string{
+			"internal/fvrun/main.go":   "package main\n\nfunc main() {}\n",
+			"internal/fvrun/x_test.go": "//go:build reviewonly\n\npackage main\n\nimport _ \"" + module + "/internal/domain\"\n"},
+			"internal/fvrun may import only the standard library"},
+		{"a test elsewhere imports a package below fvrun", map[string]string{
+			"internal/fvrun/x/x.go":     "package x\n",
+			"cmd/factoryd/main_test.go": "package main\n\nimport _ \"" + module + "/internal/fvrun/x\"\n"},
+			"but nothing imports internal/fvrun"},
 		// allowed
+		{"a test of fvrun with the standard library", map[string]string{
+			"internal/fvrun/main.go":      "//go:build linux\n\npackage main\n\nfunc main() {}\n",
+			"internal/fvrun/main_test.go": "//go:build linux\n\npackage main\n\nimport (\n\t_ \"go/parser\"\n\t_ \"testing\"\n)\n"}, ""},
 		{"fvrun, linux only, with the standard library", map[string]string{
 			"internal/fvrun/main.go": "//go:build linux\n\npackage main\n\nimport _ \"syscall\"\n\nfunc main() {}\n"}, ""},
 		{"the CLI imports the public packages and jsonin", map[string]string{

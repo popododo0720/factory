@@ -15,7 +15,7 @@ factory: 에이전트 서버(factoryd), CLI, 러너, 헬름 차트.
 - `harness/` 에는 Go 코드를 두지 않는다. 플러그인은 `proto/adapter/SPEC.md` 와 `schema/` 만 보고 만든다.
 - `cmd/factory` (CLI) 는 `internal/*` 를 import 하지 않는다. 공개 패키지(`proto/api`, `proto/adapter`)와, 답을 읽는 표준 라이브러리 잎 `internal/jsonin` 만 쓴다.
 - 하네스 이름으로 분기하지 않는다 (`if harness == "pi"` 금지).
-- `internal/fvrun` (검증 스킬 `fv` 의 전경 도우미, Linux 전용 명령) 은 표준 라이브러리만 import 하고, 아무도 그것을 import 하지 않는다.
+- `internal/fvrun` (검증 스킬 `fv` 의 전경 도우미, Linux 전용 명령) 은 표준 라이브러리만 import 하고 (제 아래 패키지도 안 된다), 아무도 그것이나 그 아래를 import 하지 않는다. 테스트 파일도 같다.
 
 여섯 줄 모두 `internal/archtest` 테스트가 검사한다.
 
@@ -63,3 +63,6 @@ go test -count=1 ./...
 | `selftest` 의 `stage0` 경우는 호출 셸의 stage0 설정을 물려받지 않는다(`st0` 이 `STAGE0_*`·`TALOSCONFIG`·`KUBECONFIG`·`FACTORY_HELM` 을 지우고 경우가 준 것만 넘김): 실제 클러스터용으로 설정된 셸에서 돌리면 대역 밖의 `talosctl` 을 불렀다 (#90 r2) | `selftest stage0` 의 `stage0-pod-anew-no-caller-talos`·`-no-caller-settings`, `stage0-render-no-caller-helm` (설정과 `talosctl` 이 있는 셸에서 `cluster 2 4`: 지우지 않는 `st0` 은 `talosctl` 을 부르고 `-only-skips`·`-exit` 도 실패) |
 | Go 테스트는 시간이 아니라 일어난 일(채널, 카운터, 관찰된 상태)을 기다린다. 시간은 실패의 상한으로만 쓴다(`eventually`). "200ms 면 핑 열 번", "답하는 러너의 pong 은 20ms 안" 같은 가정은 CI 가 바쁠 때 깨졌다(#91 CI run 46614695741: `TestUnansweredPingDropsTheConnection`) | `internal/gateway` 의 `TestUnansweredPingDropsTheConnection` (러너가 받은 핑을 `OnPingReceived` 로 셈, 끊김을 wake 로 봄; 옛 테스트는 늦은 pong 주입에서 실패) |
 | 기록이 "턴 도중에 스트리밍된다"는 것은 두 기록의 도착 시각 차이가 아니라, 멈춘 턴의 기록이 스트림으로 오는지로 본다. 기록마다 걸리는 시간은 내구성 경로(러너 spool fsync, blob 업로드, SQLite FULL commit)를 줄줄이 지나서 묶음마다 100–400ms 달라, "step 사이 1s 면 700ms 차이" 가정이 깨졌다(#91 CI run 46615888500, 계측은 #93 본문) | `e2e` 의 `TestE1AskStreams`: 가짜 어댑터 `-hold FILE` 로 step 1 뒤 턴을 멈추고, 스트림에서 그 step_end 를 받아야 풂. 기록을 끝에 몰아 보내면 `no record` 로 실패. 옛 테스트는 첫 step_end 를 500ms 늦추면 실패 |
+| `fvrun` 은 잠금을 시도할 때마다 그 전에, 그리고 CMD 를 띄우기 직전에 기한과 신호를 본다. CMD 의 끝과 기한·신호가 함께 보이면 신호가, 그다음 기한이 CMD 의 코드를 이긴다 (기한은 fvrun 이 끝을 본 때로 판단한다). 멈췄다 풀린 도우미가 기한 뒤에 CMD 를 띄웠고, 기한 뒤에 끝난 CMD 를 0 으로 냈다 (리뷰 #86 split r2, #95 r1) | `TestALockGotLateRunsNothing`, `TestALateEndIsTheLimit` (`go test ./internal/fvrun`: 도우미를 STOP 한 채 기한을 넘긴 뒤 잠금을 풀거나 CMD 를 끝내고 CONT. r1 의 fvrun 은 16 번 중 16 번, 3 번 실패) |
+| 테스트는 보고된 번호만으로 프로세스에 신호를 보내지 않는다. 그 프로세스가 이 테스트의 것임(보고 파이프를 쥠)을 확인하면서 연 핸들로만 정리하고 신호한다: 번호는 그새 남의 것이 될 수 있다 (리뷰 #86 r3, #95 r1) | `fv.own` (`internal/fvrun/main_test.go`), `TestTheTestsSignalWhatTheyOwn` (번호로 여는 `pidfd_open`·`kill`·`FindProcess` 를 `own` 밖에서 막음) |
+| 의존 규칙은 테스트 파일의 import 에도 적용한다: `go list` 의 목록은 패키지 자신의 파일만 본다. `internal/fvrun` 에는 제 아래 패키지 예외도 없다 (리뷰 #94 r2, #95 r1) | `fvrunSources`·`fvrunImport` (`internal/archtest`), `TestCheckCatchesEachRule` 의 fvrun 네 경우 (제 아래 패키지, fvrun 테스트 → domain, 태그 붙은 테스트, 다른 테스트 → fvrun 아래): r1 의 검사로는 넷 다 통과 |

@@ -19,7 +19,8 @@
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
 //   - no code branches on a harness name (`if harness == "pi"`);
 //   - internal/fvrun (fv's foreground helper, a command) imports only the
-//     standard library, and nothing imports it.
+//     standard library, not even a package below it, and nothing imports
+//     it or a package below it; test files included (fvrunSources).
 //
 // What is checked: every package of this module that `go list -deps ./...`
 // reaches, with the files the go tool compiles for it (so "_x.go" and test
@@ -60,10 +61,12 @@ const module = "github.com/popododo0720/factory"
 
 // stdlibOnly: packages under these directories import only the standard
 // library and their own subtree.
-var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin", "internal/blobfile", fvrunIn}
+var stdlibOnly = []string{"internal/domain", "proto/adapter", "proto/api", "internal/runnerwire", "internal/jsonin", "internal/blobfile"}
 
 // fvrunIn is the verify skill's foreground helper: only `fv up` builds it,
-// and no package imports it (Shared 2026-12-01-fv-foreground module-map.md).
+// it imports only the standard library, and no package imports it or
+// anything below it (Shared 2026-12-01-fv-foreground module-map.md). Not in
+// stdlibOnly: that list lets a package import its own subtree.
 const fvrunIn = "internal/fvrun"
 
 // leaves: packages under these directories import only the standard
@@ -222,7 +225,97 @@ func check(root string) ([]string, error) {
 			out = append(out, fmt.Sprintf("%s: built under none of the settings archtest checks (the caller's, and %s with every set of the tags %v), so its rules were not checked. Add the GOOS/GOARCH it needs to platforms in internal/archtest/deps_test.go, or change its build constraint.", f.path, platformList(), tags))
 		}
 	}
+	// fvrun's rule holds for test files too, which no listing above compiles.
+	msgs, err := fvrunSources(root, built)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, msgs...)
 	sort.Strings(out)
+	return out, nil
+}
+
+// fvrunSources applies fvrunImport to the imports, as written, of every Go
+// file of the module that no listing compiled (built): test files, whatever
+// their tags, and files of packages only tests import. A test of fvrun that
+// imports a package of the module, or a test anywhere that imports fvrun or
+// a package below it, builds all the same (review #95 r1). Whether an
+// import is standard is go list's answer. Skipped as the go tool skips
+// them: nested modules, testdata, names starting with "_" or ".", and
+// //go:build ignore files.
+func fvrunSources(root string, built map[string]bool) ([]string, error) {
+	type use struct{ file, dir, path string }
+	var uses []use
+	var out []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if p == root {
+				return nil
+			}
+			if d.Name() == ".git" || d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(p, "go.mod")); err == nil {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := path.Base(rel)
+		if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || built[rel] {
+			return nil
+		}
+		src, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if expr := fileConstraint(src); expr != nil && !satisfiable(expr, "ignore") {
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), p, src, parser.ImportsOnly)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: cannot read its imports, so fvrun's rule was not checked: %v", rel, err))
+			return nil
+		}
+		for _, im := range f.Imports {
+			if u := (use{rel, path.Dir(rel), strings.Trim(im.Path.Value, "`\"")}); under(u.dir, fvrunIn) || under(u.path, module+"/"+fvrunIn) {
+				uses = append(uses, u)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	standard := map[string]bool{}
+	var ask []string
+	for _, u := range uses {
+		if !slices.Contains(ask, u.path) {
+			ask = append(ask, u.path)
+		}
+	}
+	if len(ask) > 0 {
+		cmd := exec.Command("go", append([]string{"list", "-e", "-f", "{{.ImportPath}} {{.Standard}}"}, ask...)...)
+		cmd.Dir = root
+		raw, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("go list %v: %v", ask, err)
+		}
+		for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if p, std, ok := strings.Cut(l, " "); ok {
+				standard[p] = std == "true"
+			}
+		}
+	}
+	for _, u := range uses {
+		if v := fvrunImport(u.dir, u.path, standard[u.path]); v != "" {
+			out = append(out, v+" ("+u.file+")")
+		}
+	}
 	return out, nil
 }
 
@@ -575,6 +668,9 @@ func goList(root string, cfg buildConfig) ([]listedPackage, error) {
 // checkImport: standard is what `go list` says about the imported package,
 // not a guess from its path.
 func checkImport(dir, path string, standard bool) string {
+	if v := fvrunImport(dir, path, standard); v != "" {
+		return v
+	}
 	for _, p := range stdlibOnly {
 		if !under(dir, p) || standard || under(path, module+"/"+p) {
 			continue
@@ -611,13 +707,23 @@ func checkImport(dir, path string, standard bool) string {
 	if under(dir, cliIn) && under(path, module) && !slices.ContainsFunc(cliMay, func(m string) bool { return under(path, module+"/"+m) }) {
 		return fmt.Sprintf("%s imports %s, but the CLI imports only %s of this module (module-map.md): it goes into every pod, and a server package would bring the store and SQLite with it. Call the server over the API instead.", dir, path, strings.Join(cliMay, ", "))
 	}
-	if under(path, module+"/"+fvrunIn) && !under(dir, fvrunIn) {
-		return fmt.Sprintf("%s imports %s, but nothing imports %s: it is fv's foreground helper, built by `fv up` alone (module-map.md). Copy what you need instead.", dir, path, fvrunIn)
-	}
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
 			return fmt.Sprintf("%s imports %s, but %s imports neither %s (module-map.md). Add the method to an interface in %s and pass the value in from cmd/factoryd.", dir, path, controlIn, strings.Join(controlNot, " nor "), controlIn)
 		}
+	}
+	return ""
+}
+
+// fvrunImport: fvrun's rule, for its files and test files alike: nothing
+// imports it or a package below it (not even fvrun itself), and it imports
+// only the standard library.
+func fvrunImport(dir, path string, standard bool) string {
+	if under(path, module+"/"+fvrunIn) {
+		return fmt.Sprintf("%s imports %s, but nothing imports %s or a package below it: it is fv's foreground helper, one file built by `fv up` alone (module-map.md). Copy what you need instead.", dir, path, fvrunIn)
+	}
+	if under(dir, fvrunIn) && !standard {
+		return fmt.Sprintf("%s imports %s, but %s may import only the standard library (module-map.md), in its tests too. Copy what you need instead.", dir, path, fvrunIn)
 	}
 	return ""
 }

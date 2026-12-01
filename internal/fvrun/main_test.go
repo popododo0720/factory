@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !mips && !mipsle && !mips64 && !mips64le
 
 // The test binary plays fvrun and every fixture (rationale 11절 U1): run
 // with "fvrun" first it is fvrun, with the knobs below from FVRUN_TEST_*;
@@ -9,7 +9,9 @@
 // N", "sig terminated", ...). When fvrun has exited, the report is at its
 // end exactly when no process CMD started runs any more: that is how a test
 // sees "nothing left", with no pid, no name and no wait on a time. Fixtures
-// are known by what they report, never by name.
+// are known by what they report, never by name. A test signals a fixture
+// only through a handle it got while making sure the process holds that
+// pipe (own), never by a number alone.
 package main
 
 import (
@@ -59,6 +61,24 @@ func TestMain(m *testing.M) {
 			}
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		case "pid1":
+			// Process 1 of a pid namespace of its own, with that namespace's
+			// /proc: fvrun runs as 1.
+			if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+				fmt.Fprintln(os.Stderr, "pid1:", err)
+				os.Exit(99)
+			}
+			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
+			os.Exit(98)
+		}
+	}
+	// A signal ignored here is ignored in every fvrun the tests start, until
+	// its Notify: under nohup, a HUP sent in fvrun's first milliseconds was
+	// lost and the run never ended. Caught instead of ignored, it comes to the
+	// tests' processes with the default, as it does from a shell.
+	for _, s := range []os.Signal{syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT} {
+		if signal.Ignored(s) {
+			signal.Notify(make(chan os.Signal, 1), s)
 		}
 	}
 	os.Exit(m.Run())
@@ -129,7 +149,9 @@ func playFvrun(args []string) {
 //	fd3                 report "fd3 " and what descriptor 3 is
 //	stdio               report "stdio" and device:inode of descriptors 0, 1, 2
 //	needbin DIR         report "nobin" if DIR/bin is not there
-//	catch               from now on report "sig NAME" for each INT, TERM, HUP, QUIT, and go on
+//	catch               from now on report "sig NAME N" (N its pid) for each INT, TERM, HUP, QUIT, and go on
+//	catchleave          the same, and after each, leave its group for one of its own
+//	waitfile PATH       wait until the file PATH is there
 //	termexit            on TERM: report "sig terminated" and exit 0
 //	ignterm             ignore TERM
 //	out TEXT, err TEXT  a line to stdout or stderr
@@ -140,7 +162,7 @@ func playFvrun(args []string) {
 //	hang                sleep 2 minutes
 //	mainexit            only the main thread exits; another lives 2 minutes, then exits 0
 //	exit N              exit with N
-//	forkchain STOP N    fork and exit at once, the child the same, N generations (then report "done") or until the file STOP exists
+//	forkchain STOP N    fork and exit at once, the child the same, N generations (then report "done") or until the file STOP exists; the first child reports "chain", a failed fork "clonefail"
 func fixture(steps []string) {
 	rep := os.NewFile(reportFD, "report")
 	report := func(format string, a ...any) { fmt.Fprintf(rep, format+"\n", a...) }
@@ -165,7 +187,7 @@ func fixture(steps []string) {
 	for len(steps) > 0 {
 		op := arg()
 		switch op {
-		case "many", "stopkid", "sleep", "hang", "mainexit", "exit", "forkchain":
+		case "many", "stopkid", "sleep", "hang", "mainexit", "exit", "forkchain", "waitfile":
 			release()
 		}
 		switch op {
@@ -191,14 +213,24 @@ func fixture(steps []string) {
 			if _, err := os.Stat(arg() + "/bin"); err != nil {
 				report("nobin")
 			}
-		case "catch":
+		case "catch", "catchleave":
+			leave := op == "catchleave"
 			c := make(chan os.Signal, 16)
 			signal.Notify(c, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 			go func() {
 				for s := range c {
-					report("sig %v", s)
+					report("sig %v %d", s, os.Getpid())
+					if leave {
+						syscall.Setpgid(0, 0)
+					}
 				}
 			}()
+		case "waitfile":
+			for name := arg(); ; time.Sleep(2 * time.Millisecond) {
+				if _, err := os.Stat(name); err == nil {
+					break
+				}
+			}
 		case "termexit":
 			c := make(chan os.Signal, 1)
 			signal.Notify(c, syscall.SIGTERM)
@@ -298,11 +330,13 @@ func fixture(steps []string) {
 }
 
 // forkChain: this process forks and exits at once, its child the same, n
-// generations, or until the file stop exists; the last reports "done". Each
-// generation lives for a fork. In raw system calls only: a forked copy of a
-// Go process has one thread and must run no Go code that allocates or
+// generations, or until the file stop exists; the first child reports
+// "chain", the last "done", a fork that fails "clonefail" (and exits 1).
+// Each generation lives for a fork. In raw system calls only: a forked copy
+// of a Go process has one thread and must run no Go code that allocates or
 // takes a signal, so every signal goes back to the default first (TERM to
-// ignored, if it was).
+// ignored, if it was). clone's first two arguments are the other way round
+// on s390x.
 //
 //go:nosplit
 //go:norace
@@ -317,12 +351,26 @@ func forkChain(stop *byte, n int, ignoreTERM bool) {
 	}
 	fdcwd := -100
 	done := [5]byte{'d', 'o', 'n', 'e', '\n'}
+	started := [6]byte{'c', 'h', 'a', 'i', 'n', '\n'}
+	failed := [10]byte{'c', 'l', 'o', 'n', 'e', 'f', 'a', 'i', 'l', '\n'}
+	a0, a1 := uintptr(syscall.SIGCHLD), uintptr(0)
+	if runtime.GOARCH == "s390x" {
+		a0, a1 = 0, uintptr(syscall.SIGCHLD)
+	}
 	for i := 0; i < n; i++ {
 		if _, _, e := syscall.RawSyscall6(syscall.SYS_FACCESSAT, uintptr(fdcwd), uintptr(unsafe.Pointer(stop)), 0, 0, 0, 0); e == 0 {
 			syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
 		}
-		if pid, _, e := syscall.RawSyscall6(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0); e != 0 || pid != 0 {
+		pid, _, e := syscall.RawSyscall6(syscall.SYS_CLONE, a0, a1, 0, 0, 0, 0)
+		if e != 0 {
+			syscall.RawSyscall(syscall.SYS_WRITE, reportFD, uintptr(unsafe.Pointer(&failed)), uintptr(len(failed)))
+			syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 1, 0, 0)
+		}
+		if pid != 0 {
 			syscall.RawSyscall(syscall.SYS_EXIT_GROUP, 0, 0, 0)
+		}
+		if i == 0 {
+			syscall.RawSyscall(syscall.SYS_WRITE, reportFD, uintptr(unsafe.Pointer(&started)), uintptr(len(started)))
 		}
 	}
 	syscall.RawSyscall(syscall.SYS_WRITE, reportFD, uintptr(unsafe.Pointer(&done)), uintptr(len(done)))
@@ -337,11 +385,13 @@ var fd3 *os.File
 type fv struct {
 	t       *testing.T
 	cmd     *exec.Cmd
-	rep     int      // the report's read end, non-blocking
-	buf     []byte   // read, not yet a whole line
-	lines   []string // read, not yet taken by next
-	all     []string // every line read
-	out     *os.File // fvrun's stdout and stderr, files: a leftover holding them must not hold the test up
+	rep     int         // the report's read end, non-blocking
+	pipe    string      // the report as /proc names it: pipe:[INODE]
+	owned   map[int]int // pid -> a handle to it, got by own
+	buf     []byte      // read, not yet a whole line
+	lines   []string    // read, not yet taken by next
+	all     []string    // every line read
+	out     *os.File    // fvrun's stdout and stderr, files: a leftover holding them must not hold the test up
 	errf    *os.File
 	began   time.Time
 	exited  bool
@@ -380,7 +430,11 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		t.Fatal(err)
 	}
 	w := os.NewFile(uintptr(p[1]), "report")
-	f := &fv{t: t, rep: p[0]}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(p[0], &st); err != nil {
+		t.Fatal(err)
+	}
+	f := &fv{t: t, rep: p[0], pipe: fmt.Sprintf("pipe:[%d]", st.Ino), owned: map[int]int{}}
 	t.Cleanup(func() { f.cleanup() })
 	f.out, f.errf = s.stdout, s.stderr
 	if f.out == nil {
@@ -476,9 +530,13 @@ func (f *fv) read() (atEnd bool) {
 			if i < 0 {
 				break
 			}
-			f.lines = append(f.lines, string(f.buf[:i]))
-			f.all = append(f.all, string(f.buf[:i]))
+			l := string(f.buf[:i])
+			f.lines = append(f.lines, l)
+			f.all = append(f.all, l)
 			f.buf = f.buf[i+1:]
+			if pid, err := strconv.Atoi(l[strings.LastIndexByte(l, ' ')+1:]); err == nil {
+				f.own(pid)
+			}
 		}
 	}
 }
@@ -561,7 +619,7 @@ func fileText(t *testing.T, f *os.File) string {
 	return string(b)
 }
 
-// cleanup ends what a failed test left, by the pids reported, and fvrun.
+// cleanup ends fvrun and what a failed test left of what it owns.
 func (f *fv) cleanup() {
 	if !f.exited {
 		f.cmd.Process.Kill()
@@ -571,12 +629,64 @@ func (f *fv) cleanup() {
 		return
 	}
 	f.read()
-	for _, l := range f.all {
-		if p, err := strconv.Atoi(l[strings.LastIndexByte(l, ' ')+1:]); err == nil {
-			signalPid(p, syscall.SIGKILL)
-		}
+	for _, fd := range f.owned {
+		syscall.RawSyscall6(sysPidfdSendSignal, uintptr(fd), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
+		syscall.Close(fd)
 	}
 	syscall.Close(f.rep)
+}
+
+// own keeps a handle to pid when pid is one of this fvrun's fixtures: it
+// holds the write end of the report (descriptor 9). The handle is opened
+// FIRST and the descriptor read after: the handle still reaching a running
+// process then means the number was that process's through the read
+// (review #95 r1: a number read from the report may since be another's).
+// Every line whose last word is a number is tried; the fixtures put their
+// pid last. A number that is not owned is never signaled.
+func (f *fv) own(pid int) {
+	if fd, ok := f.owned[pid]; ok {
+		if !readable(fd, 0) {
+			return // the same one, still running
+		}
+		syscall.Close(fd)
+		delete(f.owned, pid)
+	}
+	fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
+	if e != 0 {
+		return
+	}
+	if l, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, reportFD)); err != nil || l != f.pipe || readable(int(fd), 0) {
+		syscall.Close(int(fd))
+		return
+	}
+	f.owned[pid] = int(fd)
+}
+
+// gone: pid, a fixture this test owns, has ended. One it never owned ended
+// before its line was read (or is not this test's).
+func (f *fv) gone(pid int) bool {
+	fd, ok := f.owned[pid]
+	return !ok || readable(fd, 0)
+}
+
+// waitGone waits for pid to end (bound is the failure).
+func (f *fv) waitGone(pid int) {
+	f.t.Helper()
+	if fd, ok := f.owned[pid]; ok && !readable(fd, bound) {
+		f.t.Fatalf("%d still runs after %v", pid, bound)
+	}
+}
+
+// signal sends sig to pid, a running fixture this test owns (else a failure).
+func (f *fv) signal(pid int, sig syscall.Signal) {
+	f.t.Helper()
+	fd, ok := f.owned[pid]
+	if !ok {
+		f.t.Fatalf("pid %d is not a fixture this test owns", pid)
+	}
+	if _, _, e := syscall.RawSyscall6(sysPidfdSendSignal, uintptr(fd), uintptr(sig), 0, 0, 0, 0); e != 0 {
+		f.t.Fatalf("signal %v to %d: %v", sig, pid, e)
+	}
 }
 
 func (f *fv) wantCode(code int) {
@@ -603,44 +713,6 @@ func readable(fd int, d time.Duration) bool {
 			continue
 		}
 		return e == 0 && n == 1
-	}
-}
-
-// gone: pid has ended. Opened by number: only for pids a fixture reported
-// that are still in the test's sight.
-func gone(t *testing.T, pid int) bool {
-	fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
-	if e == syscall.ESRCH {
-		return true
-	}
-	if e != 0 {
-		t.Fatalf("pidfd_open %d: %v", pid, e)
-	}
-	defer syscall.Close(int(fd))
-	return readable(int(fd), 0)
-}
-
-// waitGone waits for pid to end (bound is the failure).
-func waitGone(t *testing.T, pid int) {
-	t.Helper()
-	fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
-	if e == syscall.ESRCH {
-		return
-	}
-	if e != 0 {
-		t.Fatalf("pidfd_open %d: %v", pid, e)
-	}
-	defer syscall.Close(int(fd))
-	if !readable(int(fd), bound) {
-		t.Fatalf("%d still runs after %v", pid, bound)
-	}
-}
-
-func signalPid(pid int, sig syscall.Signal) {
-	fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
-	if e == 0 {
-		syscall.RawSyscall6(sysPidfdSendSignal, fd, uintptr(sig), 0, 0, 0, 0)
-		syscall.Close(int(fd))
 	}
 }
 
@@ -696,6 +768,27 @@ func lockAlone(t *testing.T, dir, name string, block bool) (*os.File, error) {
 	return f, nil
 }
 
+// lockFreed: down takes the run's lock alone within bound. Waited for, not
+// tried once: an exiting process lets its descriptors go one by one, so the
+// report's end can come before the lock's.
+func lockFreed(dir string) error {
+	got := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(filepath.Join(dir, ".fg.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+		if err == nil {
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+			f.Close()
+		}
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		return err
+	case <-time.After(bound):
+		return fmt.Errorf("still held after %v", bound)
+	}
+}
+
 // parallelRuns runs n cases, eight at a time.
 func parallelRuns(t *testing.T, n int, one func(t *testing.T, k int)) {
 	sem := make(chan struct{}, 8)
@@ -740,7 +833,7 @@ func TestLimit(t *testing.T) { // rows 2, 3, 7, 8
 			f := startFv(t, setup{env: c.env}, fvrunArgs([]string{"-max", "0.5"}, fixtureArgv(c.steps...)...))
 			p := f.pid()
 			if c.stop {
-				signalPid(p, syscall.SIGSTOP)
+				f.signal(p, syscall.SIGSTOP)
 			}
 			f.wait()
 			f.wantCode(exitLimit)
@@ -753,7 +846,7 @@ func TestLimit(t *testing.T) { // rows 2, 3, 7, 8
 // limit, long before KILL.
 func TestStoppedCMDGetsTERM(t *testing.T) {
 	f := startFv(t, setup{env: []string{"FVRUN_TEST_GRACE=1m,5s"}}, fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("termexit", "pid", "hang")...))
-	signalPid(f.pid(), syscall.SIGSTOP)
+	f.signal(f.pid(), syscall.SIGSTOP)
 	f.wait()
 	f.wantCode(exitLimit)
 	if f.next("sig ") != "terminated" {
@@ -809,7 +902,7 @@ func TestSignalToFvrun(t *testing.T) { // rows 5, 27
 // one TERM, however long the grace.
 func TestCtrlCReachesFvrunAndCMDGetsOneTERM(t *testing.T) {
 	f := startFv(t, setup{env: []string{"FVRUN_TEST_GRACE=500ms,5s"}}, fvrunArgs(nil, fixtureArgv("catch", "pid", "hang")...))
-	f.pid()
+	p := f.pid()
 	if err := syscall.Kill(-f.cmd.Process.Pid, syscall.SIGINT); err != nil { // fvrun's group, as a terminal does
 		t.Fatal(err)
 	}
@@ -822,7 +915,7 @@ func TestCtrlCReachesFvrunAndCMDGetsOneTERM(t *testing.T) {
 			sigs = append(sigs, s)
 		}
 	}
-	if !slices.Equal(sigs, []string{"terminated"}) {
+	if !slices.Equal(sigs, []string{fmt.Sprintf("terminated %d", p)}) {
 		t.Errorf("CMD got %q, want one TERM", sigs)
 	}
 }
@@ -837,10 +930,8 @@ func TestKillToFvrun(t *testing.T) { // rows 6, 6b, 11
 		if !f.endsWithin(bound) {
 			t.Fatalf("CMD %d still runs %v after fvrun was killed", p, bound)
 		}
-		if l, err := lockAlone(t, dir, ".fg.lock", false); err != nil {
+		if err := lockFreed(dir); err != nil {
 			t.Errorf("down cannot take the lock after fvrun and CMD died: %v", err)
-		} else {
-			l.Close()
 		}
 	})
 	// The case fvrun cannot cover (rationale 6절 1): CMD dies, its child in a
@@ -852,22 +943,20 @@ func TestKillToFvrun(t *testing.T) { // rows 6, 6b, 11
 		cmd, _ := strconv.Atoi(f.next("cmd "))
 		f.cmd.Process.Kill()
 		f.wait()
-		waitGone(t, cmd)
-		if gone(t, child) {
+		f.waitGone(cmd)
+		if f.gone(child) {
 			t.Fatal("the child ended: the case is not what this test is about")
 		}
 		if l, err := lockAlone(t, dir, ".fg.lock", false); err == nil {
 			l.Close()
 			t.Error("down took the lock while CMD's child holds it")
 		}
-		signalPid(child, syscall.SIGKILL)
+		f.signal(child, syscall.SIGKILL)
 		if !f.endsWithin(bound) {
 			t.Fatal("the child did not end")
 		}
-		if l, err := lockAlone(t, dir, ".fg.lock", false); err != nil {
+		if err := lockFreed(dir); err != nil {
 			t.Errorf("the lock is not free once the child ended: %v", err)
-		} else {
-			l.Close()
 		}
 	})
 }
@@ -1108,7 +1197,7 @@ func TestDownRacingAStart(t *testing.T) { // second table H5
 		lock, _ := lockAlone(t, dir, ".fg.lock", true)
 		f.read()
 		for _, l := range f.lines {
-			if p, err := strconv.Atoi(strings.TrimPrefix(l, "pid ")); err == nil && !gone(t, p) {
+			if p, err := strconv.Atoi(strings.TrimPrefix(l, "pid ")); err == nil && !f.gone(p) {
 				t.Errorf("CMD %d runs while down holds the lock", p)
 			}
 		}
@@ -1234,6 +1323,11 @@ func TestTranscript(t *testing.T) { // rows 19, 19b
 		f := runFv(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli g: long", "-tail", "stderr"}, "/bin/sh", "-c", "echo first >&2; echo "+long+" >&2"))
 		f.wantCode(0)
 		want = append(want, `cli g: long -> exit 0: `+long[:400])
+	})
+	t.Run("5017 empty lines after the last", func(t *testing.T) {
+		f := runFv(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli g: blank", "-tail", "stderr"}, "/bin/sh", "-c", `echo last >&2; head -c 5017 /dev/zero | tr '\0' '\n' >&2`))
+		f.wantCode(0)
+		want = append(want, `cli g: blank -> exit 0: last`)
 	})
 	t.Run("CMD cannot start", func(t *testing.T) {
 		f := runFv(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli g: never ran", "-tail", "stderr"}, "/nonexistent/x"))
@@ -1437,6 +1531,14 @@ func chain(t *testing.T) (steps []string, stop string) {
 	return []string{"forkchain", stop, "100000"}, stop
 }
 
+// chainRan: the chain forked (its first child reported), and no fork failed.
+func chainRan(t *testing.T, f *fv) {
+	t.Helper()
+	if f.lineCount("chain") != 1 || f.lineCount("clonefail") != 0 {
+		t.Errorf("the chain did not run as a chain: report %q", f.lines)
+	}
+}
+
 func groupSignalWorks() bool {
 	fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(os.Getpid()), 0, 0)
 	if e != 0 {
@@ -1480,9 +1582,29 @@ func TestForkChain(t *testing.T) {
 				if f.lineCount("done") != 0 {
 					t.Error("the chain was not ended: it ran out by itself")
 				}
+				chainRan(t, f)
 			}
 		})
 	}
+}
+
+// A chain in the group of a leader that is not CMD, the leader alive: the
+// leader's TERM goes to its whole group, so the chain ends at TERM, long
+// before KILL (the sketch's step 2: "a process that leads a group gets the
+// signal for its whole group").
+func TestALeadersGroupGetsTERM(t *testing.T) {
+	if !groupSignalWorks() {
+		t.Skip("this kernel cannot signal a group through a handle (Linux 6.9): not checked")
+	}
+	steps, _ := chain(t)
+	steps = append(append([]string{"spawn", "group", "{", "spawn", "same", "{"}, steps...), "}", "hang", "}", "hang")
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_GRACE=1m,5s"}}, fvrunArgs([]string{"-max", "0.3"}, fixtureArgv(steps...)...))
+	f.wantCode(exitLimit)
+	f.nothingLeft()
+	if f.lineCount("done") != 0 {
+		t.Error("the chain was not ended: it ran out by itself")
+	}
+	chainRan(t, f)
 }
 
 // As on a kernel before 6.9 (no group signal): the chain may be missed, and
@@ -1502,6 +1624,7 @@ func TestForkChainWithoutGroupSignal(t *testing.T) {
 		default:
 			t.Errorf("fvrun exit %d: %s", f.code, f.stderr())
 		}
+		chainRan(t, f)
 		t.Logf("run %d: exit %d", k, f.code)
 	}
 }
@@ -1643,6 +1766,132 @@ func TestManyLeft(t *testing.T) {
 	}
 }
 
+// --- review #95 r1 ---
+
+// CMD ends while fvrun is held up (stopped) past its limit; let go, fvrun
+// sees CMD's end and the limit at once: 124, every time. The limit is judged
+// when fvrun sees the end.
+func TestALateEndIsTheLimit(t *testing.T) {
+	parallelRuns(t, 16, func(t *testing.T, k int) {
+		goOn := filepath.Join(t.TempDir(), "go")
+		f := startFv(t, setup{}, fvrunArgs([]string{"-max", "0.5"}, fixtureArgv("pid", "waitfile", goOn, "exit", "0")...))
+		p := f.pid()
+		if err := f.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(f.began.Add(700 * time.Millisecond)))
+		os.WriteFile(goOn, nil, 0o600)
+		f.waitGone(p) // CMD has ended (fvrun, stopped, has not seen it)
+		f.cmd.Process.Signal(syscall.SIGCONT)
+		f.wait()
+		f.wantCode(exitLimit)
+		f.nothingLeft()
+	})
+}
+
+// fvrun waits for the lock, is held up (stopped) past its limit, and the
+// lock is let go meanwhile: CMD does not run, 125.
+func TestALockGotLateRunsNothing(t *testing.T) {
+	parallelRuns(t, 16, func(t *testing.T, k int) {
+		dir := runDir(t)
+		down, _ := lockAlone(t, dir, ".fg.lock", true)
+		f := startFv(t, setup{}, fvrunArgs([]string{"-run", dir, "-max", "0.5"}, fixtureArgv("pid", "hang")...))
+		waitOpened(t, f.cmd.Process.Pid, filepath.Join(dir, ".fg.lock"))
+		time.Sleep(time.Duration(k%5) * 5 * time.Millisecond) // a spread of moments in its 20ms round
+		if err := f.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(f.began.Add(700 * time.Millisecond)))
+		down.Close()
+		f.cmd.Process.Signal(syscall.SIGCONT)
+		f.wait()
+		f.wantCode(exitNotRun)
+		f.nothingLeft()
+		if len(f.all) != 0 {
+			t.Errorf("CMD ran: %q", f.all)
+		}
+	})
+}
+
+// Each process gets TERM once, before KILL: one in CMD's group, one that
+// leaves its group when it gets TERM, a leader of a group of its own and a
+// child in that group; with the group signal and without it (a kernel
+// before 6.9).
+func TestEachGetsOneTERM(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		steps []string
+	}{
+		{"a child in CMD's group", []string{"spawn", "same", "{", "catch", "me", "kid", "hang", "}"}},
+		{"a child that leaves CMD's group", []string{"spawn", "same", "{", "catchleave", "me", "kid", "hang", "}"}},
+		{"a leader and its child", []string{"spawn", "group", "{", "catch", "me", "lead", "spawn", "same", "{", "catch", "me", "kid", "hang", "}", "hang", "}"}},
+		{"a leader and its child that leaves", []string{"spawn", "group", "{", "catch", "me", "lead", "spawn", "same", "{", "catchleave", "me", "kid", "hang", "}", "hang", "}"}},
+	} {
+		for _, noGroup := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, no group signal %v", c.name, noGroup), func(t *testing.T) {
+				t.Parallel()
+				env := []string{"FVRUN_TEST_GRACE=500ms,5s"}
+				if noGroup {
+					env = append(env, "FVRUN_TEST_NO_GROUP=1")
+				}
+				for k := 0; k < 4; k++ {
+					steps := append(append([]string{"catch", "me", "cmd"}, c.steps...), "hang")
+					f := runFv(t, setup{env: env}, fvrunArgs([]string{"-max", "0.2"}, fixtureArgv(steps...)...))
+					f.wantCode(exitLimit)
+					f.nothingLeft()
+					terms := map[string]int{}
+					var pids []string
+					for _, l := range f.all {
+						if p, ok := strings.CutPrefix(l, "sig terminated "); ok {
+							terms[p]++
+						} else if w := strings.Fields(l); len(w) == 2 && (w[0] == "cmd" || w[0] == "lead" || w[0] == "kid") {
+							pids = append(pids, w[1])
+						}
+					}
+					for _, p := range pids {
+						if terms[p] != 1 {
+							t.Errorf("run %d: %s got TERM %d times, want once (report %q)", k, p, terms[p], f.all)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// No KILL grace at all: the end that the KILL brings is waited for (20ms)
+// before anything is called left, so it is an end, not 123 (review #95 r1:
+// an end during the last read of the table was 123).
+func TestAnEndAtTheLastKILL(t *testing.T) {
+	for k := 0; k < 5; k++ {
+		f := runFv(t, setup{env: []string{"FVRUN_TEST_GRACE=100ms,0s"}}, fvrunArgs([]string{"-max", "0.2"}, fixtureArgv("ignterm", "pid", "hang")...))
+		f.wantCode(exitLimit)
+		f.nothingLeft()
+	}
+}
+
+// fvrun is process 1 (of a pid namespace of its own): what left CMD's
+// session is found below it all the same, gets TERM, and is ended.
+func TestFvrunIsOne(t *testing.T) {
+	uid := []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}}
+	gid := []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}}
+	sys := &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS, UidMappings: uid, GidMappings: gid, Setpgid: true}
+	f := startFvOrSkip(t, setup{role: "pid1", sys: sys, env: []string{"FVRUN_TEST_GRACE=300ms,300ms"}},
+		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("spawn", "session", "{", "catch", "me", "kid", "hang", "}", "hang")...))
+	f.wait()
+	f.wantCode(exitLimit)
+	f.nothingLeft()
+	n := 0
+	for _, l := range f.all {
+		if strings.HasPrefix(l, "sig terminated ") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the child in a session of its own got TERM %d times, want once (report %q)", n, f.all)
+	}
+}
+
 // --- module-map.md rule 4, rationale 9절: read from the source ---
 
 // One wait (Wait4) and no other; signals only through handles; one
@@ -1695,5 +1944,47 @@ func TestTheSourceKeepsItsRules(t *testing.T) {
 	}
 	if wait4 != 1 {
 		t.Errorf("%d calls of syscall.Wait4, want 1 (reap)", wait4)
+	}
+}
+
+// The tests reach a process by a number only through own, which makes sure
+// it is a fixture of theirs first (review #95 r1; #86 r3: a cleanup by
+// number reached another run's process). Allowed: pidfd_open in own and in
+// groupSignalWorks (on the test itself), kill(2) in the Ctrl-C test (to the
+// group of fvrun, a child not yet waited for). Processes the tests started
+// themselves (exec.Cmd) are signaled through os.Process.
+func TestTheTestsSignalWhatTheyOwn(t *testing.T) {
+	allowed := map[string][]string{
+		"sysPidfdOpen": {"own", "groupSignalWorks"},
+		"Kill":         {"TestCtrlCReachesFvrunAndCMDGetsOneTERM"},
+		"FindProcess":  nil,
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main_test.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range file.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			var name string
+			switch x := n.(type) {
+			case *ast.Ident:
+				if x.Name == "sysPidfdOpen" {
+					name = x.Name
+				}
+			case *ast.SelectorExpr:
+				if pkg, ok := x.X.(*ast.Ident); ok && (pkg.Name == "syscall" || pkg.Name == "os") {
+					name = x.Sel.Name
+				}
+			}
+			if in, ok := allowed[name]; ok && !slices.Contains(in, fn.Name.Name) {
+				t.Errorf("%v: %s in %s: reach a fixture through f.own's handles (f.signal, f.gone, f.waitGone)", fset.Position(n.Pos()), name, fn.Name.Name)
+			}
+			return true
+		})
 	}
 }
