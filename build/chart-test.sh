@@ -10,13 +10,19 @@
 #     anyone, so only a real cluster proves fsGroup matters)
 #   - `kubectl exec … factoryd pair` gives a code; the CLI (FACTORY, a
 #     built cmd/factory) connects with it through a port-forward of the
-#     factory-api Service, makes an agent and lists it
-#   - the pod is deleted; once Ready again, the same connection lists the
-#     same agent (the database is on the volume)
+#     factory-api Service, makes an agent and lists it. The port is the one
+#     kubectl says it bound, and kubectl is still running after the check:
+#     nothing else on the machine answers in its place
+#   - the pod is deleted; once Ready again, the same connection (saved file,
+#     same local port, a new port-forward) lists the same agent (the
+#     database is on the volume)
 #
 # Needs helm, kubectl, curl. Run from the repository root. The pairing code
 # never goes on a command line or into the output.
 set -euo pipefail
+# The CLI takes these over its saved file: the check is of the connection it
+# makes here, not one from the caller's shell.
+unset FACTORY_SERVER_URL FACTORY_TOKEN
 
 image=${1:?usage: chart-test.sh IMAGE FACTORY}
 factory=${2:?usage: chart-test.sh IMAGE FACTORY}
@@ -24,6 +30,7 @@ ns=factory
 tmp=$(mktemp -d)
 pf=
 trap '[ -z "$pf" ] || kill "$pf" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+lport=
 fail() {
 	echo "chart-test: FAIL: $*" >&2
 	kubectl get pods -A -o wide >&2 || true
@@ -64,22 +71,36 @@ sed -n 's/^code: *//p' "$tmp/pair" >"$tmp/code"
 grep -qE '^[0-9A-Z]{4}-[0-9A-Z]{4}$' "$tmp/code" || fail "pair printed no code"
 ok "kubectl exec … factoryd pair printed a code"
 
-port() {
-	[ -z "$pf" ] || kill "$pf" 2>/dev/null || true
-	kubectl -n "$ns" port-forward svc/factory-api 18080:8080 >"$tmp/pf" 2>&1 &
+# forward [PORT]: a port-forward of the factory-api Service on 127.0.0.1,
+# on PORT or one kubectl picks; sets lport once kubectl says it listens
+# there, and checks the API answers through it with kubectl still running.
+# The one before is gone first.
+forward() {
+	if [ -n "$pf" ]; then
+		kill "$pf" 2>/dev/null || true
+		wait "$pf" 2>/dev/null || true
+		pf=
+	fi
+	kubectl -n "$ns" port-forward --address 127.0.0.1 svc/factory-api "${1:-}:8080" >"$tmp/pf" 2>&1 &
 	pf=$!
-	for _ in $(seq 50); do
-		[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/v1/agents)" = 401 ] && return 0
-		sleep 0.2
+	lport=
+	for _ in $(seq 100); do
+		lport=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 8080$/\1/p' "$tmp/pf" | head -1)
+		[ -n "$lport" ] && break
+		kill -0 "$pf" 2>/dev/null || break
+		sleep 0.1
 	done
-	cat "$tmp/pf" >&2
-	fail "the factory-api Service does not answer 401 through a port-forward"
+	[ -n "$lport" ] || { cat "$tmp/pf" >&2; fail "kubectl port-forward did not say it listens"; }
+	[ -z "${1:-}" ] || [ "$lport" = "$1" ] || fail "kubectl port-forward listens on $lport, want $1"
+	[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$lport/api/v1/agents")" = 401 ] ||
+		fail "GET /api/v1/agents without a token through the port-forward is not 401"
+	kill -0 "$pf" 2>/dev/null || fail "kubectl port-forward exited"
 }
-port
-ok "factory-api through a port-forward: GET /api/v1/agents without a token is 401"
+forward
+ok "factory-api through kubectl port-forward on its port $lport: GET /api/v1/agents without a token is 401"
 
 export FACTORY_CONFIG="$tmp/config.json"
-"$factory" connect http://127.0.0.1:18080 --name chart-test <"$tmp/code" >/dev/null || fail "factory connect"
+"$factory" connect "http://127.0.0.1:$lport" --name chart-test <"$tmp/code" >/dev/null || fail "factory connect"
 "$factory" agent create chart-test --harness pi --model m >/dev/null || fail "factory agent create"
 "$factory" agent ls >"$tmp/ls" || fail "factory agent ls"
 grep -q chart-test "$tmp/ls" || fail "agent ls does not list the agent it made: $(cat "$tmp/ls")"
@@ -94,7 +115,7 @@ for _ in $(seq 120); do
 	sleep 1
 done
 [ "${now%% *}" != "${old%% *}" ] && [ "${now##* }" = True ] || fail "no new server pod Ready in 120s"
-port
+forward "$lport"
 "$factory" agent ls >"$tmp/ls" || fail "factory agent ls after the pod came back"
 grep -q chart-test "$tmp/ls" || fail "after the pod came back, agent ls lost the agent: $(cat "$tmp/ls")"
 ok "the pod deleted and Ready again: the same connection lists the same agent"

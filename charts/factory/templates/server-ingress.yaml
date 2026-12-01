@@ -1,3 +1,6 @@
+{{- if not (kindIs "bool" .Values.server.ingress.enabled) }}
+{{- fail "server.ingress.enabled must be true or false, not a string" }}
+{{- end }}
 {{- if .Values.server.ingress.enabled }}
 {{- if not (trim .Values.server.ingress.tlsSecretName) }}
 {{- fail "server.ingress.enabled needs server.ingress.tlsSecretName: the API is not served without TLS" }}
@@ -11,11 +14,11 @@ metadata:
   name: factory-api
 spec:
   {{- with .Values.server.ingress.className }}
-  ingressClassName: {{ . }}
+  ingressClassName: {{ . | quote }}
   {{- end }}
   tls:
     - hosts: [{{ .Values.server.ingress.host | quote }}]
-      secretName: {{ .Values.server.ingress.tlsSecretName }}
+      secretName: {{ .Values.server.ingress.tlsSecretName | quote }}
   rules:
     - host: {{ .Values.server.ingress.host | quote }}
       http:

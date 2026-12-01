@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: {{ .Values.agents.namespace }}
+  name: {{ .Values.agents.namespace | quote }}
 ---
 # Default deny, both ways. What an agent pod may reach is added per pod by the
 # server (stage 6); nothing is open before that.
@@ -9,7 +9,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: default-deny
-  namespace: {{ .Values.agents.namespace }}
+  namespace: {{ .Values.agents.namespace | quote }}
 spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]

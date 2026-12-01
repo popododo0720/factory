@@ -15,6 +15,6 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.agents.namespace }}
+              kubernetes.io/metadata.name: {{ .Values.agents.namespace | quote }}
       ports:
         - port: runner
