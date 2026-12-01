@@ -540,16 +540,32 @@ func (p *pod) gate(srv *fakeServer) {
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	p.t.Cleanup(func() { ln.Close() })
+	var (
+		mu   sync.Mutex // c and done, between the hook and the cleanup
+		c    net.Conn
+		done bool
+	)
+	p.t.Cleanup(func() {
+		ln.Close() // first: a hook in Accept returns, and lets go of mu
+		mu.Lock()
+		defer mu.Unlock()
+		done = true
+		if c != nil {
+			c.Close() // the adapter reads EOF, not a hang
+		}
+	})
 	if err := os.WriteFile(p.cmdLog+".gate", []byte(ln.Addr().String()), 0o600); err != nil {
 		p.t.Fatal(err)
 	}
-	var c net.Conn
-	done := false
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	srv.seen = func(seq int64) { // one connection, one reader: c and done are its own
-		if seq != 2 && seq != 0 || done {
+	srv.seen = func(seq int64) {
+		if seq != 2 && seq != 0 {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
 			return
 		}
 		if c == nil {
