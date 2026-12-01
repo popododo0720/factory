@@ -158,12 +158,42 @@ if on stage0; then
 	# FAKE_FULL every other call succeeds: a pod IP for "get pod", for exec
 	# "BLOCKED" with exit $FAKE_EXEC_RC, nothing for the rest. Without it
 	# every other call fails. Every call goes to the log with its
-	# KUBECONFIG.
+	# KUBECONFIG. With FAKE_STATE (a directory) it is a cluster that
+	# changes: deleting factory-server-0 makes it anew with another IP and
+	# uid (Ready), a runner probe reaches only the server pod's IP of now,
+	# from the agent namespace and only while the run's policy is in, and
+	# the API answers.
 	cat >"$s0/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "${KUBECONFIG:-}|$*" >>"$FAKE_LOG"
 case " $* " in *" get nodes "*) echo "$FAKE_NODES"; exit "${FAKE_RC:-0}" ;; esac
 [ -n "${FAKE_FULL:-}" ] || exit 1
+if [ -n "${FAKE_STATE:-}" ]; then
+	n=1
+	[ ! -e "$FAKE_STATE/anew" ] || n=2
+	case " $* " in
+	*" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit 0 ;;
+	*" exec "*)
+		t=${!#}
+		case $t in
+		*:8080/*) echo REACHED ;;
+		*:8081/*)
+			ip=${t#http://} ip=${ip%%:*}
+			if [ -e "$FAKE_STATE/policy" ] && [ "$ip" = "198.51.100.$((6 + n))" ] && [[ " $* " == *" factory-agents "* ]]; then echo REACHED; else echo BLOCKED; fi ;;
+		*) echo BLOCKED ;;
+		esac
+		exit 0 ;;
+	*" get pod factory-server-0 "*podIP*) echo "198.51.100.$((6 + n))" ;;
+	*" get pod factory-server-0 "*Ready*) echo "uid-$n True" ;;
+	*" get pod factory-server-0 "*metadata.uid*) echo "uid-$n" ;;
+	*" get statefulset factory-server "*readyReplicas*) echo 1 ;;
+	*" get networkpolicy default-deny "*) echo networkpolicy.networking.k8s.io/default-deny ;;
+	*" delete pod factory-server-0 "*) : >"$FAKE_STATE/anew" ;;
+	*" apply "*) cat >/dev/null; : >"$FAKE_STATE/policy" ;;
+	*" delete networkpolicy stage0-runner-"*) rm -f "$FAKE_STATE/policy" ;;
+	esac
+	exit 0
+fi
 case " $* " in
 *" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit "${FAKE_PAIR_RC:-0}" ;;
 *" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
@@ -228,11 +258,14 @@ EOF
 	# env's: options, then assignments); the output (both streams) and
 	# "exit N" last.
 	st0() {
-		local e=() rc=0
+		local e=() rc=0 u=() v
 		while [ "$1" != -- ]; do e+=("$1"); shift; done
 		shift
 		: >"$s0/log"
-		out=$(env "${e[@]}" PATH="${FAKE_PATH:-}$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
+		# The calling shell may be set up for a real cluster: none of
+		# stage0's settings reach it unless the case gives them (#90 r2).
+		for v in $(compgen -e | grep -E '^(STAGE0_.*|TALOSCONFIG|KUBECONFIG|FACTORY_HELM)$'); do u+=(-u "$v"); done
+		out=$(env "${u[@]}" "${e[@]}" PATH="${FAKE_PATH:-}$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
 	out=$(st0 -u KUBECONFIG HOME="$s0/home" "${envs[@]}" -- cluster)
@@ -286,14 +319,65 @@ EOF
 		check "stage0-check2-failed-step-exit ($1)" has "$out" 'exit 1$'
 		check "stage0-check2-no-ok-after ($1)" eq "$(grep -c "^ok   $3\|^ok   2-data-on-volume" <<<"$out")" 0
 	done
+	# Checks 2 and 4 in one run (C3): check 2 makes the server pod anew,
+	# with another IP; 4(나)'s route and 4(다) go to the new one (they went
+	# to the old IP read at the start, and the contrast failed). Every
+	# host-facing tool is a stand-in here: curl (the API's 401), id (root,
+	# so 4(나)'s route branch runs), ip (logs the route, touches no host
+	# network), python3 (the port scan: only the pod IP's 8080, once routed).
+	# The calling shell is set up for a real cluster, with a talosctl on its
+	# PATH: the case gets none of it (#90 r2).
+	mkdir "$s0/state" "$s0/py"
+	printf '#!/bin/sh\necho "$*" >>"%s/talos.log"\nexit 0\n' "$s0/state" >"$s0/py/talosctl"
+	printf '#!/bin/sh\necho 401\n' >"$s0/py/curl"
+	printf '#!/bin/sh\necho 0\n' >"$s0/py/id"
+	printf '#!/bin/sh\necho "$*" >>"%s/ip.log"\nexit 0\n' "$s0/state" >"$s0/py/ip"
+	printf '#!/bin/sh\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" "%s/ip.log" 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state" >"$s0/py/python3"
+	chmod +x "$s0/py/"*
+	out=$(export STAGE0_PV=caller-pv STAGE0_PV_SIZE=1Gi STAGE0_TALOS_VOLUME=caller-volume TALOSCONFIG="$s0/talosconfig" STAGE0_NAMESPACE=caller-ns; FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
+	check stage0-pod-anew-no-caller-talos eq "$(cat "$s0/state/talos.log" 2>/dev/null)" ""
+	check stage0-pod-anew-no-caller-settings lacks "$(cat "$s0/log")" caller-
+	check stage0-pod-anew-data has "$out" '^ok   2-data-on-volume'
+	check stage0-pod-anew-pod-ip has "$out" '^ok   4na-pod-ip'
+	check stage0-pod-anew-route eq "$(cat "$s0/state/ip.log" 2>/dev/null | grep route)" "route add 198.51.100.8/32 via 192.0.2.10
+route del 198.51.100.8/32 via 192.0.2.10"
+	check stage0-pod-anew-runner-pod-blocked has "$out" '^ok   4da-runner-pod-blocked'
+	check stage0-pod-anew-contrast-agents has "$out" '^ok   4da-contrast-agents'
+	check stage0-pod-anew-closed-again has "$out" '^ok   4da-closed-again'
+	# Nothing else failed; the skips are the two the stand-ins do not give
+	# (the PV and the Talos volume).
+	check stage0-pod-anew-only-skips has "$out" '(FAIL 0, 못함 2)'
+	check stage0-pod-anew-exit has "$out" 'exit 3$'
+	rm -rf "$s0/state" "$s0/py"
+	# An observation stays in the check that made it: every variable set
+	# from obs is local to its function, so no check reads another's (a
+	# server IP read once at the start went stale when check 2 made the
+	# pod anew, C3). The assignments it knows: NAME=$(obs …),
+	# NAME="$(obs …)", with a space or a tab after obs; local NAME on its
+	# own line or with the assignment.
+	obs_outside() {
+		awk '
+		/^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/ { f = $1; sub(/\(\)$/, "", f); split("", loc); next }
+		/^\}/ { f = ""; next }
+		f != "" && match($0, /^[ \t]*local[ \t]/) { n = split(substr($0, RSTART + RLENGTH), a, /[ \t=]/); for (i = 1; i <= n; i++) loc[a[i]] = 1 }
+		{ s = $0; while (match(s, /[A-Za-z_][A-Za-z0-9_]*="?\$\(obs[ \t]/)) { v = substr(s, RSTART, RLENGTH); sub(/=.*/, "", v); if (f == "" || !(v in loc)) print (f == "" ? "top" : f) ": " v; s = substr(s, RSTART + RLENGTH) } }' "$1"
+	}
+	check stage0-observations-stay-in-their-check eq "$(obs_outside "$here/stage0")" ""
+	printf '%s\n' 'a() {' '	x=$(obs k get a)' '	y="$(obs k get b)"' "	z=\$(obs${tab:-	}k get c)" '	local w' '	w=$(obs k get d)' '	local v=$(obs k get e)' '}' 'u=$(obs k get f)' >"$s0/obs-sample"
+	check stage0-observations-lint-forms eq "$(obs_outside "$s0/obs-sample" | tr '\n' ' ')" "a: x a: y a: z top: u "
 	out=$(st0 -- cluster 3)
 	check stage0-cluster-usage has "$out" 'exit 2$'
 	out=$(st0 -- render "$s0/none")
 	check stage0-render-no-chart has "$out" '차트 없음'
 	out=$(st0 FACTORY_HELM="$s0/none" -- render "$s0/chart")
 	check stage0-render-no-helm has "$out" 'helm 없음'
-	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
+	# The calling shell names its own helm: the case uses the stand-in
+	# (#90 r3).
+	printf '#!/bin/sh\necho "$*" >>"%s/caller-helm.log"\nexit 1\n' "$s0" >"$s0/caller-helm"
+	chmod +x "$s0/caller-helm"
+	out=$(export FACTORY_HELM="$s0/caller-helm"; st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-ok has "$out" 'ok   3-and-4ga-render'
+	check stage0-render-no-caller-helm eq "$(cat "$s0/caller-helm.log" 2>/dev/null)" ""
 	check stage0-render-ok-exit has "$out" 'exit 0$'
 	out=$(st0 FAKE_BAD=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-hostport has "$out" 'hostPort'
