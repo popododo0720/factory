@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -225,5 +226,81 @@ func TestCtrlCWithOutputBlocked(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Ctrl-C (and SIGTERM) while ask follows its turn, on the real binary: 130,
+// no answer on stdout, stderr names the turn's log and abort commands, and
+// nothing asks the server to stop the turn: it goes on. Here rather than in
+// verify-factory's selftest, whose shell ran the CLI in the background
+// (#76–#79, nine review rounds of races in that shell code); TestAskInterrupted
+// is the same in process.
+func TestCtrlCWhileAskFollows(t *testing.T) {
+	factory := build(t, ".")
+	var aborts atomic.Int32
+	hold := make(chan struct{})
+	streamed := make(chan struct{}, 1) // the stream's first record was sent
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/turns/tu_1/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "event: record\nid: 1\ndata: %s\n\n", aTurn("")[0])
+			w.(http.Flusher).Flush()
+			select {
+			case streamed <- struct{}{}:
+			default:
+			}
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+			}
+			return
+		case strings.HasSuffix(r.URL.Path, "/abort"):
+			aborts.Add(1)
+		}
+		a := askRoutes[r.Method+" "+r.URL.Path]
+		w.WriteHeader(a.status)
+		io.WriteString(w, a.body)
+	}))
+	defer hs.Close()
+	defer close(hold)
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		cmd := exec.Command(factory, "ask", "ag_1", "hi")
+		cmd.Env = []string{"FACTORY_SERVER_URL=" + hs.URL, "FACTORY_TOKEN=tok", "FACTORY_CONFIG=" + filepath.Join(t.TempDir(), "c.json")}
+		var out, errs strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &errs
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		// The signal only once ask follows the stream (review #80 r1).
+		select {
+		case <-streamed:
+		case err := <-done:
+			t.Fatalf("%v: ended before it followed the stream: %v; stderr:\n%s", sig, err, errs.String())
+		case <-time.After(10 * time.Second):
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%v: no stream in 10 s", sig)
+		}
+		time.Sleep(100 * time.Millisecond) // its first record printed
+		syscall.Kill(-cmd.Process.Pid, sig)
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%v: still running 10 s after it", sig)
+		}
+		wantInterrupted(t, sig.String(), err)
+		if out.String() != "" || !strings.Contains(errs.String(), "factory log tu_1") || !strings.Contains(errs.String(), "factory abort tu_1") {
+			t.Errorf("%v: stdout %q; stderr:\n%s", sig, out.String(), errs.String())
+		}
+	}
+	if n := aborts.Load(); n != 0 {
+		t.Errorf("%d abort requests, want none", n)
 	}
 }

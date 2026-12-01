@@ -4,7 +4,7 @@
 # evidence stays. Exit 0 only if every check held.
 #
 #   .claude/skills/verify-factory/selftest            all features
-#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change records cli adapter guards restarts stage0)
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change records cli stage2 adapter guards restarts stage0)
 #
 # guards checks fv itself (the run directory, process records, secrets in
 # the transcript, concurrent calls, failed streams); stage0 checks the
@@ -60,7 +60,7 @@ eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="pairing ask follow abort change records cli adapter guards restarts stage0"
+all="pairing ask follow abort change records cli stage2 adapter guards restarts stage0"
 want=${*:-$all}
 for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
@@ -92,6 +92,59 @@ try: sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncod
 except subprocess.TimeoutExpired: sys.exit(1)' "$@"
 }
 waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+# cli_runs FV: the functions of fv FV that run the factory binary (continued
+# lines joined, its build not counted; "top" outside any function).
+cli_runs() {
+	awk '{ while (/\\$/ && (getline n) > 0) { sub(/\\$/, ""); $0 = $0 n } }
+	/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { f = $1; sub(/\(\)$/, "", f) }
+	/^\}/ { f = "" }
+	/bin\/factory"/ && !/go build -o/ { print (f == "" ? "top" : f) }' "$1" | sort -u | paste -sd ' '
+}
+# srv_lines: a turn's records (fv record TURN) as "MS KEY" lines, cli_lines:
+# the record lines of factory ask (stderr) or log the same way. MS is the
+# time since the turn's first record, KEY what the line says the record
+# is: same_lines compares the two, record by record.
+srv_lines() {
+	jq -r '[.at, (if .type == "turn_input" then "input"
+		elif .type == "turn_state" then .payload.state.type + (if .payload.state.type == "done" then " " + .payload.state.outcome else "" end)
+		elif .type == "context" then "context " + .payload.model
+		elif .type == "step_start" then "step \(.payload.step)"
+		elif .type == "step_end" then "step \(.payload.step) end"
+		elif .type == "tool_start" then "tool " + .payload.call_id
+		elif .type == "tool_end" then "tool " + .payload.call_id + " end"
+		elif .type == "turn_end" then "turn_end " + .payload.outcome
+		else .type end)] | @tsv' | awk -F'\t' '
+		{ split($1, d, "T"); split(d[2], c, ":"); sub(/(Z|[+-][0-9][0-9]:[0-9][0-9])$/, "", c[3]); s = c[1] * 3600 + c[2] * 60 + c[3]
+		  if (NR == 1) s0 = s; t = s - s0; if (t < 0) t += 86400; printf "%d %s\n", int(t * 1000 + 0.5), $2 }'
+}
+cli_lines() { # a time that is not +S.mmm (another unit, no ms) is a line no record has; log's records end at its totals line
+	awk '/^steps [0-9]/ { exit }
+	/^\+/ && $1 !~ /^\+[0-9]+\.[0-9][0-9][0-9]$/ { print "bad " $0; next }
+	/^\+/ { k = $2
+		if (k == "done" || k == "turn_end" || k == "context") k = k " " $3
+		else if (k == "step" || k == "tool") k = k " " $3 ($4 == "end" ? " end" : "")
+		printf "%d %s\n", int(substr($1, 2) * 1000 + 0.5), k }'
+}
+# same_lines SERVER CLI: as many lines, the same keys in order, each time
+# within 1ms (the CLI prints ms).
+same_lines() {
+	[ -n "$1" ] && [ "$(wc -l <<<"$1")" = "$(wc -l <<<"$2")" ] || return 1
+	paste -d '|' <(printf '%s\n' "$1") <(printf '%s\n' "$2") | awk -F'|' '
+		{ a = $1; b = $2; d = (a + 0) - (b + 0); sub(/^[0-9]+ /, "", a); sub(/^[0-9]+ /, "", b); if (a != b || d > 1 || d < -1) bad = 1 }
+		END { exit bad }'
+}
+# same_total SERVER LOG: log's total is the time of the turn's done, within
+# 1ms: on the totals line, the one right after the record lines (before the
+# answer), with one total, at its end: "total S.mmms".
+same_total() {
+	local want got
+	want=$(awk '$2 == "done" { print $1 }' <<<"$1" | tail -n 1)
+	got=$(awk '/^\+/ { r = 1; next }
+		r { n = 0; for (i = 1; i <= NF; i++) if ($i == "total") n++
+		    if ($1 == "steps" && n == 1 && $(NF - 1) == "total" && $NF ~ /^[0-9]+\.[0-9][0-9][0-9]s$/) print substr($NF, 1, length($NF) - 1)
+		    exit }' <<<"$2")
+	[ -n "$want" ] && [ -n "$got" ] && awk -v w="$want" -v g="$got" 'BEGIN { d = int(g * 1000 + 0.5) - w; exit !(d >= -1 && d <= 1) }'
+}
 
 if on stage0; then
 	echo "== stage0 (클러스터 없이)"
@@ -554,6 +607,37 @@ exit 0"
 	check guard-session-differ two_sessions se_a se_b
 	check guard-session-same not two_sessions se_a se_a
 	rm -rf "$fake"
+	# The record checks (stage2-log-*): the server's records against
+	# what ask or log printed, each way a printed log was wrong once.
+	srv=$(printf '%s\n' '{"at":"2026-12-01T23:59:59.5Z","type":"turn_input"}' \
+		'{"at":"2026-12-02T00:00:00.1004Z","type":"step_start","payload":{"step":1}}' \
+		'{"at":"2026-12-02T00:00:00.2Z","type":"tool_start","payload":{"call_id":"c1"}}' \
+		'{"at":"2026-12-02T00:00:02.2Z","type":"turn_state","payload":{"state":{"type":"done","outcome":"completed"}}}' | srv_lines)
+	check guard-srv-lines eq "$srv" "0 input
+600 step 1
+700 tool c1
+2700 done completed"
+	log=$(printf '%s\n' 'tu_x  s2 (ag_x)  se_x' '+0.000  input     device:desk' '+0.600  step 1' '+0.700    tool c1  read' '+2.700  done      completed' 'steps 1  tool calls 1  in 0  out 0  waited 0.600s  total 2.700s')
+	check guard-lines-same same_lines "$srv" "$(cli_lines <<<"$log")"
+	check guard-lines-total same_total "$srv" "$log"
+	check guard-lines-one-missing not same_lines "$srv" "$(grep -v 'step 1' <<<"$log" | cli_lines)"
+	check guard-lines-other-record not same_lines "$srv" "$(sed 's/  tool c1  read/step 1/' <<<"$log" | cli_lines)"
+	check guard-lines-other-time not same_lines "$srv" "$(sed 's/^+2.700/+2.702/' <<<"$log" | cli_lines)"
+	check guard-lines-none not same_lines "" ""
+	check guard-lines-total-zero not same_total "$srv" "${log/total 2.700s/total 0.000s}"
+	check guard-lines-total-twice not same_total "$srv" "${log/total 2.700s/total 0.500s  total 2.700s}"
+	check guard-lines-total-word-twice not same_total "$srv" "${log/total 2.700s/total total 2.700s}"
+	tab=$'\t'
+	check guard-lines-total-tab not same_total "$srv" "${log/  total 2.700s/${tab}total 0.500s  total 2.700s}"
+	check guard-lines-total-whole not same_total "$srv" "${log/total 2.700s/total 2.700.999s}"
+	check guard-lines-total-in-the-answer not same_total "$srv" "$(printf '%s\n\n%s\n' "$(grep -v '^steps' <<<"$log")" 'steps 1  tool calls 1  in 0  out 0  waited 0.600s  total 2.700s')"
+	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
+	check guard-lines-answer-not-a-record same_lines "$srv" "$(printf '%s\n\n%s\n' "$log" '+ an answer that starts with a plus' | cli_lines)"
+	# fv runs the factory binary only in fv cli and adapter-test, each of
+	# which waits for it with a limit: fv keeps no CLI running in the
+	# background (cli-start, cli-wait took nine review rounds of races,
+	# #76–#79, and were taken out: AGENTS.md).
+	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
 	d=$(mktemp -d)
 	mkdir "$d/data" && echo keep >"$d/data/mine"
 	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
@@ -972,6 +1056,99 @@ if on cli; then
 	tok=$(jq -r .token "$FV_DIR/cli/laptop.json")
 	check cli-token-saved has "$tok" .
 	check cli-token-not-in-evidence eq "$(grep -rlF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs" | wc -l | tr -d ' ')" 0
+fi
+
+if on stage2; then
+	# §10 단계 2, line by line with the factory binary (rationale §9 E6).
+	echo "== stage2"
+	api="http://$(. "$FV_DIR/state.env" && echo "$FV_API")"
+	out=$("$fv" code | "$fv" cli desk connect "$api" --name desk 2>/dev/null)
+	check stage2-connect-0 eq "$?" 0
+	check stage2-connect has "$out" "^connected to $api as dv_.* (desk)$"
+	code=$(must "$fv" cli desk device pair | sed -n 's/^code: *//p')
+	out=$(printf '%s\n' "$code" | "$fv" cli pad connect "$api" --name pad 2>/dev/null)
+	check stage2-second-device-0 eq "$?" 0
+	check stage2-second-device has "$out" "^connected to $api as dv_.* (pad)$"
+	pad=$(awk '{print $5}' <<<"$out")
+	ag=$(must "$fv" cli desk agent create s2 --harness pi --model m1 | awk 'NR == 1 {print $1}')
+	check stage2-agent has "$ag" '^ag_'
+	"$fv" runner "$ag" -step-wait 2s >/dev/null
+	# s2ask JOB ARGS...: factory ask s2 ARGS... as desk; stdout and stderr
+	# in tmp/JOB.out and tmp/JOB.err; turn_of JOB: its turn.
+	s2ask() { local o=$1; shift; "$fv" cli desk ask s2 "$@" >"$FV_DIR/tmp/$o.out" 2>"$FV_DIR/tmp/$o.err"; }
+	turn_of() { head -n 1 "$FV_DIR/tmp/$1.err" | awk '{print $1}'; }
+	# The second device asks; then the first revokes it: its log and ask
+	# end 3, the first device still reads the turn. (Revoked while its
+	# ask follows the turn: the next PR, with the operator trigger.)
+	"$fv" cli pad ask s2 "pad asks" >"$FV_DIR/tmp/pad.out" 2>"$FV_DIR/tmp/pad.err"
+	check stage2-pad-ask-0 eq "$?" 0
+	check stage2-revoke eq "$(must "$fv" cli desk device revoke "$pad")" "revoked $pad"
+	t=$(turn_of pad)
+	check stage2-revoked-turn has "$t" '^tu_'
+	"$fv" cli pad log "$t" >/dev/null 2>&1
+	check stage2-revoked-log-3 eq "$?" 3
+	"$fv" cli pad ask s2 hi >/dev/null 2>&1
+	check stage2-revoked-ask-again-3 eq "$?" 3
+	log=$(must "$fv" cli desk log "$t")
+	check stage2-other-device-log has "$(tail -n 1 <<<"$log")" '^Seen in this session: .*pad asks'
+	# Ask twice: the conversation goes on, in one session; --new starts
+	# another, which sees neither input.
+	s2ask first first
+	check stage2-ask-first-0 eq "$?" 0
+	s2ask second second
+	check stage2-ask-second-0 eq "$?" 0
+	out=$(cat "$FV_DIR/tmp/second.out")
+	# the session of the agent's turns so far: pad's, then these two
+	check stage2-conversation-goes-on eq "$out" "Seen in this session: pad asks | first | second"
+	se1=$(session_of "$fv" "$(turn_of first)")
+	se2=$(session_of "$fv" "$(turn_of second)")
+	check stage2-conversation-one-session eq "$([ -n "$se1" ] && [ "$se1" = "$se2" ] && echo yes)" yes
+	s2ask third third --new
+	check stage2-new-0 eq "$?" 0
+	out=$(cat "$FV_DIR/tmp/third.out")
+	check stage2-new-sees-only-third eq "$out" "Seen in this session: third"
+	check stage2-new-session two_sessions "$se2" "$(session_of "$fv" "$(turn_of third)")"
+	# ask and log have a line a record, as the server has them, at the
+	# runner's times. (With the server killed and started again mid-turn:
+	# the next PR, with the operator trigger.)
+	t=$(turn_of second)
+	srv=$(must "$fv" record "$t" | srv_lines)
+	log=$(must "$fv" cli desk log "$t")
+	check stage2-log-ask-records same_lines "$srv" "$(cli_lines <"$FV_DIR/tmp/second.err")"
+	check stage2-log-records same_lines "$srv" "$(cli_lines <<<"$log")"
+	check stage2-log-total same_total "$srv" "$log"
+	check stage2-log-json-ids eq "$(must "$fv" cli desk log "$t" --json | jq -r .id | paste -sd ' ')" "$(must "$fv" record "$t" | jq -r .id | paste -sd ' ')"
+	# step 1 end to step 2: the fake adapter's 2s wait, as the runner
+	# stamped it (1.5-3).
+	gap=$(awk '$2 == "step" && $3 == 1 && $4 == "end" { a = $1 } $2 == "step" && $3 == 2 && NF == 3 { b = $1 } END { if (a != "" && b != "") print (b - a) / 1000 }' <<<"$srv")
+	check "stage2-log-times (${gap}s)" eq "$(awk -v g="$gap" 'BEGIN { print (g != "" && g >= 1.5 && g <= 3) ? "ok" : "no" }')" ok
+	check stage2-model-before eq "$(must "$fv" record "$t" context | jq -r .payload.model)" m1
+	# The model changed with the runner up: the next turn runs on it.
+	check stage2-set-model has "$(must "$fv" cli desk agent set s2 --model m2)" '^model m2$'
+	s2ask model "new model"
+	check stage2-model-ask-0 eq "$?" 0
+	t=$(turn_of model)
+	check stage2-model-after eq "$(must "$fv" record "$t" context | jq -r .payload.model)" m2
+	check stage2-model-ask-records same_lines "$(must "$fv" record "$t" | srv_lines)" "$(cli_lines <"$FV_DIR/tmp/model.err")"
+	check stage2-model-old-instructions eq "$(must "$fv" record "$t" context | jq -r '.payload.system_prompt | test("be brief")')" false
+	# The instructions changed, asked again: the turn runs on them, and
+	# audit has both changes.
+	must "$fv" cli desk agent set s2 --instructions "be brief" >/dev/null
+	s2ask rules "new rules"
+	check stage2-instructions-ask-0 eq "$?" 0
+	t=$(turn_of rules)
+	check stage2-instructions-in-context eq "$(must "$fv" record "$t" context | jq -r '.payload.system_prompt | endswith("\n\nbe brief")')" true
+	out=$(must "$fv" cli desk audit s2)
+	check stage2-audit-model has "$out" "  $ag  -  agent_changed  model m1 → m2$"
+	check stage2-audit-instructions has "$out" "  $ag  -  agent_changed  instructions changed (0 → 8 chars)$"
+	check stage2-audit-context-change has "$out" "  $ag  $t  context_change  system prompt changed$"
+	for d in desk pad; do
+		tok=$(jq -r '.token // empty' "$FV_DIR/cli/$d.json")
+		check "stage2-$d-token-saved" has "$tok" .
+		# 1: read everything, found nothing (2 is a read that failed)
+		grep -rqF -- "$tok" "$FV_DIR/evidence" "$FV_DIR/logs"
+		check "stage2-$d-token-not-in-evidence" eq "$?" 1
+	done
 fi
 
 if on adapter; then

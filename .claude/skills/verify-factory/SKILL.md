@@ -51,7 +51,7 @@ $fv doctor
 | 파드 띄우기 | `$fv runner $ag [-step-wait 2s] [-break MODE]` | 새 pod run `pr_…` 출력, 러너가 백그라운드로 돎. 뒤 인자는 fakeadapter 플래그 |
 | 메시지 보내기 | `t=$($fv ask $ag "hi" [--key K] [--new] \| jq -r .id)` | 201 새 턴, 같은 key 다시면 200 같은 턴 |
 | 턴 스트림 | `$fv stream $t [LAST_ID]` | 기록 한 줄씩 (`id type source seq 상태 turn`). 서버가 닫아야 exit 0 |
-| 턴의 기록 전체 | `$fv record $t context` | 그 type 의 기록마다 JSON 한 줄 (payload, `pod_run` 포함). 서버가 닫아야 exit 0 |
+| 턴의 기록 전체 | `$fv record $t context` (type 없으면 전부) | 그 type 의 기록마다 JSON 한 줄 (payload, `pod_run` 포함). 서버가 닫아야 exit 0 |
 | 턴 중간까지 | `$fv stream-until $t step_start [초]` | 그 type 의 기록이 보일 때까지 |
 | 끝날 때까지 | `$fv wait $t [초]` | `{"type":"done","outcome":…}` |
 | 턴 보기 | `$fv turn $t` | 턴 JSON |
@@ -114,11 +114,11 @@ $fv down
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
 - `stage0` (실행 파일): 단계 0 의 확인 4개. `stage0 render` 는 클러스터 없이 차트와 환경이 옆에 넣는 매니페스트(확인 3, 4(가)), `stage0 cluster` 는 서버를 설치한 클러스터에서(확인 1, 2, 4(나)·(다)). 환경 값(값 파일, 노드·API 주소)은 레포 밖에서 인자와 환경 변수로 받는다. `fv` 의 run 과 상관없다. [features/stage0.md](features/stage0.md).
-- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob·record 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패). `stage0` 은 클러스터 없이 `stage0` 스크립트를 본다(가짜 `kubectl`·`helm`·`go`, 예시 주소): `KUBECONFIG` 가 없거나 파일이 아니거나 환경 값이 없으면 `kubectl` 을 안 부르고 실패, 다른 노드면 읽기 하나 뒤 `다른 클러스터`, 맞는 노드면 가드 뒤 모든 호출이 kubeconfig 복사본으로 가고 만든 것만(실행 id 를 단 것만) 지움, 실패한 `exec` 는 "막힘" 이 아님, `render` 의 통과·`hostPort`·runner 로 가는 NodePort·`go test` 실패·값 파일 없음·차트·helm 없음. run 을 안 띄운다. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob·record 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패; 서버 기록과 CLI 줄의 대조가 빠진 줄·바뀐 기록·어긋난 시각·`total 0.000s` 를 잡음), fv 에서 바이너리를 돌리는 곳은 `cmd_cli`·`cmd_adapter_test` 뿐(둘 다 앞에서 기다림). `stage0` 은 클러스터 없이 `stage0` 스크립트를 본다(가짜 `kubectl`·`helm`·`go`, 예시 주소): `KUBECONFIG` 가 없거나 파일이 아니거나 환경 값이 없으면 `kubectl` 을 안 부르고 실패, 다른 노드면 읽기 하나 뒤 `다른 클러스터`, 맞는 노드면 가드 뒤 모든 호출이 kubeconfig 복사본으로 가고 만든 것만(실행 id 를 단 것만) 지움, 실패한 `exec` 는 "막힘" 이 아님, `render` 의 통과·`hostPort`·runner 로 가는 NodePort·`go test` 실패·값 파일 없음·차트·helm 없음. run 을 안 띄운다. 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
 .claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2, 시간 제한도 python3 로 해서 `timeout` 은 안 씀)
-.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort change records cli adapter guards restarts stage0
+.claude/skills/verify-factory/selftest abort ask      # 고른 것만: pairing ask follow abort change records cli stage2 adapter guards restarts stage0
 ```
 
 지도나 `fv` 를 고쳤으면 `selftest` 를 돌려 지도가 아직 참인지 본다. 코드를 고쳤으면 그 기능의 이름으로 돌린다. `selftest` 의 확인은 지도 문장과 하나씩 맞는다: 지도를 고치면 같은 PR 에서 `selftest` 도 고친다.
