@@ -6,10 +6,11 @@
 //
 // serve runs the api port, the runner port and the control loop. pair is run
 // inside the server pod (kubectl exec) and prints the code for the first
-// device: whoever can run it already has the database. pod-run starts an
-// agent's pod run by hand (step 2: no pods are started for you yet) and
-// prints the runner's settings; the agent's live run, if any, is ended
-// first. Both are other processes on the same database: the serve process
+// device: whoever can run it already has the database. With "cluster" in
+// its config, serve starts and deletes the agent pods itself, through the
+// pod's service account (internal/compute). Without it, pod-run starts an
+// agent's pod run by hand and prints the runner's settings; the agent's live
+// run, if any, is ended first. Both are other processes on the same database: the serve process
 // sees what they did at its next timed pass.
 package main
 
@@ -30,6 +31,7 @@ import (
 
 	"github.com/popododo0720/factory/internal/api"
 	"github.com/popododo0720/factory/internal/blobfile"
+	"github.com/popododo0720/factory/internal/compute"
 	"github.com/popododo0720/factory/internal/control"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/gateway"
@@ -43,7 +45,8 @@ commands:
       run the server: the HTTP API on --api-addr, the runner port (agent
       pods only, cluster-internal: the runners' WebSocket and their blob
       uploads, kept in DIR) on --runner-addr, and the control loop; FILE
-      holds the harnesses and limits (JSON, rendered by the chart). An
+      holds the harnesses and limits, and the cluster to start agent pods
+      in (JSON, rendered by the chart). An
       ADDR fd:N is a listening socket the server was started with, as file
       descriptor N
   pair --db PATH [--public-url URL]
@@ -101,13 +104,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var rules api.Rules
+	var cluster control.Cluster // nil: no "cluster" in the config
 	if config != nil {
+		var cl *compute.Config
 		var err error
-		// The cluster part is checked here, so a bad one stops the start; the
-		// server makes pods with it from stage 3 S4 on.
-		if rules, _, err = loadConfig(*config); err != nil {
+		if rules, cl, err = loadConfig(*config); err != nil {
 			fmt.Fprintf(stderr, "factoryd: --config: %v\n", err)
 			return 2
+		}
+		// Before the database: a pod with no usable service account does not
+		// start at all.
+		if cluster, err = clusterOf(cl, serviceAccountDir); err != nil {
+			fmt.Fprintf(stderr, "factoryd: cluster: %v\n", err)
+			return 1
 		}
 	}
 	st, err := store.Open(ctx, *db)
@@ -119,7 +128,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	svc := api.New(st, rules, nil, nil)
 	switch {
 	case addr != nil:
-		err = serve(ctx, st, svc, rules.Limits, *addr, *runnerAddr, *blobDir, *publicURL, stderr)
+		err = serve(ctx, st, svc, rules.Limits, cluster, *addr, *runnerAddr, *blobDir, *publicURL, stderr)
 	case agent != nil:
 		err = podRun(ctx, svc, domain.AgentID(*agent), stdout)
 	default:
@@ -130,6 +139,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// serviceAccountDir is where serve reads its pod's service account; a test
+// points it at its own.
+var serviceAccountDir = compute.ServiceAccountDir
+
+// clusterOf is the loop's Cluster: with the config's "cluster", a
+// compute.Kube on the pod's service account in dir; without, nil, and the
+// loop starts no pods (`factoryd pod-run` does). Never a nil *Kube in the
+// interface: the loop would take that for a cluster.
+func clusterOf(cl *compute.Config, dir string) (control.Cluster, error) {
+	if cl == nil {
+		return nil, nil
+	}
+	k, err := compute.New(*cl, dir)
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
 }
 
 func pair(ctx context.Context, svc *api.Service, publicURL string, stdout io.Writer) error {
@@ -172,7 +200,7 @@ func podRun(ctx context.Context, svc *api.Service, agent domain.AgentID, stdout 
 // serve runs until ctx ends, then lets running calls finish for a few seconds.
 // Every commit of this process wakes the streams and the loop; a runner that
 // connects or goes wakes the loop.
-func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, addr, runnerAddr, blobDir, publicURL string, stderr io.Writer) error {
+func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain.Limits, cluster control.Cluster, addr, runnerAddr, blobDir, publicURL string, stderr io.Writer) error {
 	// Checked now, so that a wrong path stops the server instead of failing
 	// every upload, and uploads go to the directory that was checked.
 	blobDir, err := blobfile.Prepare(blobDir)
@@ -195,7 +223,7 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	}
 	var loop *control.Loop
 	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
-	loop = control.New(st, gw, svc, control.Config{Limits: limits, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
+	loop = control.New(st, gw, svc, control.Config{Limits: limits, Cluster: cluster, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
 	st.AfterCommit(func() { svc.Wake(); loop.Wake() })
 	// The runner port: the runners' WebSocket and their blob uploads. Its
 	// WebSocket connections are hijacked, and Close waits for no handler:

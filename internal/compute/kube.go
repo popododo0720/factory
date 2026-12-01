@@ -1,9 +1,14 @@
 package compute
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -38,18 +43,47 @@ type Kube struct {
 	cfg  Config
 }
 
-// New is the Kube of the server's own pod: its service account
-// (rest.InClusterConfig). cfg is checked first, as factoryd's config reading
-// did.
-func New(cfg Config) (*Kube, error) {
+// ServiceAccountDir is where Kubernetes mounts a pod's service account: its
+// token and the API server's CA (the chart mounts the server's).
+const ServiceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// New is the Kube of the server's own pod: the service account in dir
+// (ServiceAccountDir; a test's elsewhere) and the API server at
+// KUBERNETES_SERVICE_HOST:KUBERNETES_SERVICE_PORT, what rest.InClusterConfig
+// reads. cfg is checked first, as factoryd's config reading did. Unlike
+// InClusterConfig, a CA that is missing or holds no certificate is an error
+// (InClusterConfig logs it and goes on, and every call fails later), and so
+// is an empty token. The token is read again as it rotates (BearerTokenFile).
+// No call is made here.
+func New(cfg Config, dir string) (*Kube, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	rc, err := rest.InClusterConfig()
+	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
+	if host == "" || port == "" {
+		return nil, errors.New("compute: not in a pod: KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are not set")
+	}
+	tokenFile, caFile := filepath.Join(dir, "token"), filepath.Join(dir, "ca.crt")
+	token, err := os.ReadFile(tokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("compute: the pod's service account: %w", err)
 	}
-	return newKube(rc, cfg)
+	if len(bytes.TrimSpace(token)) == 0 {
+		return nil, fmt.Errorf("compute: the pod's service account: %s is empty", tokenFile)
+	}
+	ca, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("compute: the pod's service account: %w", err)
+	}
+	if !x509.NewCertPool().AppendCertsFromPEM(ca) {
+		return nil, fmt.Errorf("compute: the pod's service account: %s holds no PEM certificate", caFile)
+	}
+	return newKube(&rest.Config{
+		Host:            "https://" + net.JoinHostPort(host, port),
+		BearerToken:     string(token),
+		BearerTokenFile: tokenFile,
+		TLSClientConfig: rest.TLSClientConfig{CAFile: caFile},
+	}, cfg)
 }
 
 // newKube: the Kube of a REST config, a test server's in the tests.

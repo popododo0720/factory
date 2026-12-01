@@ -3,12 +3,16 @@ package compute
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -498,15 +502,74 @@ func TestImage(t *testing.T) {
 func TestNewChecksTheConfigFirst(t *testing.T) {
 	cfg := goodConfig()
 	cfg.RuntimeClass = ""
-	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "runtimeClass") {
+	if _, err := New(cfg, t.TempDir()); err == nil || !strings.Contains(err.Error(), "runtimeClass") {
 		t.Errorf("New with a config Validate refuses: %v", err)
 	}
-	// Outside a pod there is no service account: an error, not a client of
-	// some other cluster (the kubeconfig of whoever runs the server).
-	t.Setenv("KUBERNETES_SERVICE_HOST", "")
-	t.Setenv("KUBERNETES_SERVICE_PORT", "")
-	if _, err := New(goodConfig()); err == nil {
-		t.Error("New outside a pod succeeded")
+}
+
+// account is a service account directory as Kubernetes mounts one: token,
+// and ca.crt holding the CA of srv (a TLS test server).
+func account(t *testing.T, srv *httptest.Server, token string) string {
+	t.Helper()
+	dir := t.TempDir()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if os.WriteFile(filepath.Join(dir, "token"), []byte(token), 0o600) != nil || os.WriteFile(filepath.Join(dir, "ca.crt"), ca, 0o600) != nil {
+		t.Fatal("writing the service account")
+	}
+	host, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	t.Setenv("KUBERNETES_SERVICE_HOST", host)
+	t.Setenv("KUBERNETES_SERVICE_PORT", port)
+	return dir
+}
+
+// New reads the pod's service account: the API server from the environment,
+// over TLS on the mounted CA, with the mounted token. Each part that is
+// missing or unusable stops New, before any call: outside a pod there is no
+// service account, and New is not a client of some other cluster (the
+// kubeconfig of whoever runs the server).
+func TestNewReadsTheServiceAccount(t *testing.T) {
+	var auth []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = append(auth, r.Header.Get("Authorization"))
+		kind := map[string]string{"pods": "PodList", "secrets": "SecretList"}[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]
+		answer(w, http.StatusOK, map[string]any{"kind": kind, "apiVersion": "v1", "metadata": map[string]any{}, "items": []any{}})
+	}))
+	defer srv.Close()
+	dir := account(t, srv, "sa-token\n")
+	k, err := New(goodConfig(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gone, err := k.Sync(context.Background(), nil); err != nil || len(gone) != 0 {
+		t.Fatalf("Sync over TLS: %v, %v", gone, err)
+	}
+	if !slices.Equal(auth, []string{"Bearer sa-token", "Bearer sa-token"}) {
+		t.Errorf("the calls carried %q, want the account's token", auth)
+	}
+	for _, c := range []struct {
+		name, want string
+		breakIt    func(t *testing.T, dir string)
+	}{
+		{"no host", "not in a pod", func(t *testing.T, _ string) { t.Setenv("KUBERNETES_SERVICE_HOST", "") }},
+		{"no port", "not in a pod", func(t *testing.T, _ string) { t.Setenv("KUBERNETES_SERVICE_PORT", "") }},
+		{"no token", "token", func(_ *testing.T, d string) { os.Remove(filepath.Join(d, "token")) }},
+		{"an empty token", "is empty", func(_ *testing.T, d string) { os.WriteFile(filepath.Join(d, "token"), []byte(" \n"), 0o600) }},
+		{"no CA", "ca.crt", func(_ *testing.T, d string) { os.Remove(filepath.Join(d, "ca.crt")) }},
+		{"a CA with no certificate", "holds no PEM certificate", func(_ *testing.T, d string) {
+			os.WriteFile(filepath.Join(d, "ca.crt"), []byte("not a certificate"), 0o600)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := account(t, srv, "sa-token")
+			c.breakIt(t, dir)
+			n := len(auth)
+			if _, err := New(goodConfig(), dir); err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "sa-token") {
+				t.Errorf("New: %v, want an error naming %q (and no token)", err, c.want)
+			}
+			if len(auth) != n {
+				t.Error("New made a call")
+			}
+		})
 	}
 }
 
