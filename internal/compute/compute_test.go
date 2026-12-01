@@ -3,6 +3,7 @@ package compute
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math/big"
 	"os"
@@ -676,6 +677,82 @@ func ceilNano(r *big.Rat) *big.Rat {
 		q.Add(q, big.NewInt(1))
 	}
 	return new(big.Rat).SetFrac(q, big.NewInt(1e9))
+}
+
+// TestTheChartSaysTheSizeLimits: the chart's description of
+// agents.workspace.size (values.yaml) names the limits size holds, so a user
+// reads them before helm or factoryd refuses (review #111 r1: 5Ei, taken
+// before, was refused with no word of it there).
+func TestTheChartSaysTheSizeLimits(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "charts", "factory", "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	say, err := sizeComment(string(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		re   string
+		want []string
+	}{
+		{`0 < size <= (\S+) `, []string{maxSize.String()}},
+		{`at most (\d+) characters`, []string{strconv.Itoa(maxSizeLen)}},
+		{`exponent within -(\d+)\.\.(\d+)\.`, []string{strconv.Itoa(maxSizeExponent), strconv.Itoa(maxSizeExponent)}},
+	} {
+		m := regexp.MustCompile(c.re).FindStringSubmatch(say)
+		if m == nil || !slices.Equal(m[1:], c.want) {
+			t.Errorf("values.yaml agents.workspace.size says %q: want %s with %q", say, c.re, c.want)
+		}
+	}
+}
+
+// sizeComment is the comment right above agents.workspace.size in a values
+// file (two-space indents): the key is found by its path, not by its words.
+func sizeComment(values string) (string, error) {
+	var path []string
+	var comment []string
+	for _, line := range strings.Split(values, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			comment = append(comment, strings.TrimSpace(strings.TrimPrefix(trimmed, "#")))
+			continue
+		}
+		key, _, ok := strings.Cut(trimmed, ":")
+		if trimmed == "" || !ok {
+			comment = nil
+			continue
+		}
+		depth := (len(line) - len(strings.TrimLeft(line, " "))) / 2
+		path = append(path[:min(depth, len(path))], key)
+		if slices.Equal(path, []string{"agents", "workspace", "size"}) {
+			if len(comment) == 0 {
+				return "", errors.New("values.yaml: no comment right above agents.workspace.size")
+			}
+			return strings.Join(comment, " "), nil
+		}
+		comment = nil
+	}
+	return "", errors.New("values.yaml: no agents.workspace.size")
+}
+
+// TestSizeCommentIsFoundByItsPath: the comment of another size, or none,
+// is not taken for agents.workspace.size's (review #112 r1).
+func TestSizeCommentIsFoundByItsPath(t *testing.T) {
+	const good = "agents:\n  workspace:\n    # 0 < size <= 4Ei here\n    size: 20Gi\n"
+	if say, err := sizeComment(good); err != nil || say != "0 < size <= 4Ei here" {
+		t.Errorf("sizeComment(good) = %q, %v", say, err)
+	}
+	for _, bad := range []string{
+		"server:\n  storage:\n    # 0 < size <= 4Ei\n    size: 20Gi\nagents:\n  workspace:\n    size: 20Gi\n",
+		"agents:\n  workspace:\n    size: 20Gi\n",
+		"agents:\n  # 0 < size <= 4Ei\n  size: 20Gi\n",
+		"# 0 < size <= 4Ei\nagents.workspace.size: 8Ei\nagents:\n  workspace:\n    size: 20Gi\n",
+	} {
+		if say, err := sizeComment(bad); err == nil {
+			t.Errorf("sizeComment(%q) = %q: want an error", bad, say)
+		}
+	}
 }
 
 // TestWorkspaceSizesEndSoon: size answers at once on what the parser reads

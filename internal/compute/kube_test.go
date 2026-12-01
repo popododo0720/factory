@@ -160,8 +160,8 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if verb == "list" {
-		// Only the label, and no resourceVersion: a read of the API server's
-		// store, not of its cache, which may be behind what was just made.
+		// Only the label, and no resourceVersion: the most recent state, a
+		// consistent read (as Sync's comment says).
 		if q := r.URL.Query(); !reflect.DeepEqual(map[string][]string(q), map[string][]string{"labelSelector": {LabelManagedBy + "=" + ManagedBy}}) {
 			t.Errorf("list %s with %v: want only the label %s=%s", res, q, LabelManagedBy, ManagedBy)
 		}
