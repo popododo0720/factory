@@ -98,8 +98,9 @@ func runnerURL(s string) bool {
 		return false
 	}
 	if h := u.Hostname(); strings.Contains(h, ":") {
-		a, err := netip.ParseAddr(h) // a zone too: [fe80::1%25eth0] (review #94 r3)
-		if err != nil || !a.Is6() || !strings.HasPrefix(u.Host, "[") {
+		// netip takes a zone too: [fe80::1%25eth0] (review #94 r3). url.Parse
+		// already refuses an IPv4 address in brackets.
+		if _, err := netip.ParseAddr(h); err != nil || !strings.HasPrefix(u.Host, "[") {
 			return false
 		}
 	}
