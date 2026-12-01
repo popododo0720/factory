@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -635,40 +637,116 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 // A gate's cleanup ends while its hook waits in Accept, holding the gate's
 // lock, with no adapter dialed: the cleanup closes the listener first, which
 // lets the hook go, and only then takes the lock (review #119 r1). The other
-// order waits for the lock forever.
+// order waits for the lock forever. What the test waits for is gateWaits'.
 func TestGateCleanupWhileAccepting(t *testing.T) {
 	srv := newFakeServer(t)
+	w := newGateWaits()
 	accepting := make(chan struct{}, 1)
-	pods := make(chan *pod, 1)
-	hookDone := make(chan struct{})
-	ended := make(chan bool, 1)
 	go func() {
-		ended <- t.Run("ends while the hook waits", func(st *testing.T) {
+		w.ended <- t.Run("ends while the hook waits", func(st *testing.T) {
 			p := newPod(st, srv.url())
 			p.accepting = accepting
 			p.gate(srv)
-			pods <- p
+			w.made <- p
 			srv.mu.Lock()
 			seen := srv.seen
 			srv.mu.Unlock()
-			go func() { seen(2); close(hookDone) }() // step_start, and no adapter dials
-			<-accepting                              // the hook holds the lock, in Accept
+			close(w.started)
+			go func() { seen(2); close(w.hookDone) }() // step_start, and no adapter dials
+			<-accepting                                // the hook holds the lock, in Accept
+			if os.Getenv(gateBreakEnv) == "after-start" {
+				st.Fatal("failed on purpose, the hook in Accept (under test)")
+			}
 		}) // its cleanup runs here
 	}()
-	if !soon(func() bool { return len(ended) == 1 }) {
-		// Stuck. Dial, so that Accept returns and the hook lets go of the
-		// lock; then the cleanup and the subtest end, and nothing of this
-		// test is left running when it fails.
-		if _, err := dialGate(t, <-pods); err != nil {
-			t.Errorf("dialing the gate to let it go: %v", err)
-		}
-		<-hookDone
-		<-ended
-		t.Fatal("the gate's cleanup did not end while its hook waited in Accept: it must close the listener before it takes the lock")
+	if why := w.wait(); why != "" {
+		t.Fatal(why)
 	}
-	<-hookDone // the listener is closed: Accept has returned
-	if !<-ended {
-		t.Error("the subtest failed")
+}
+
+// gateWaits is what TestGateCleanupWhileAccepting's parent waits for, and
+// the one way it waits: twice a failure path waited for something that
+// never started, until the package's timeout (review #119 r1, #121 r2).
+// The subtest sends or closes each as it gets there.
+type gateWaits struct {
+	ended    chan bool     // the subtest's result, as it returns
+	made     chan *pod     // the gate is made: its listener can be closed
+	started  chan struct{} // closed as the hook's goroutine starts
+	hookDone chan struct{} // closed as the hook returns
+}
+
+func newGateWaits() *gateWaits {
+	return &gateWaits{ended: make(chan bool, 1), made: make(chan *pod, 1), started: make(chan struct{}), hookDone: make(chan struct{})}
+}
+
+// wait takes the subtest's result first and waits for the hook only once it
+// has started. When the subtest does not end within eventually's bound, it
+// closes the gate's listener, which lets a hook in Accept go and with it a
+// cleanup waiting for the hook's lock, then waits for both. So it returns
+// only once nothing the subtest started still runs, with why the run
+// failed, or "".
+func (w *gateWaits) wait() string {
+	var passed bool
+	ended := soon(func() bool {
+		select {
+		case passed = <-w.ended:
+			return true
+		default:
+			return false
+		}
+	})
+	var p *pod
+	select {
+	case p = <-w.made: // sent before the subtest ends, if at all
+	default:
+	}
+	if !ended {
+		if p == nil {
+			return "the subtest did not end and made no gate" // nothing here to let go
+		}
+		p.gateLn.Close()
+		<-w.ended
+	}
+	hookStarted := false
+	select {
+	case <-w.started:
+		hookStarted = true
+	default:
+	}
+	if hookStarted {
+		<-w.hookDone // its listener is closed: Accept has returned
+	}
+	switch {
+	case !ended:
+		return "the gate's cleanup did not end while its hook waited in Accept: it must close the listener before it takes the lock"
+	case !passed && !hookStarted:
+		return "the subtest failed before its hook started"
+	case !passed:
+		return "the subtest failed"
+	}
+	return ""
+}
+
+// Each way TestGateCleanupWhileAccepting can fail ends at once with its own
+// diagnosis, not at the package's timeout (review #121 r2): the test binary
+// runs it again with one path broken (gateBreakEnv). Its -test.timeout only
+// judges a hang.
+func TestGateWaitsEndWithTheirDiagnosis(t *testing.T) {
+	for _, c := range []struct{ brk, want string }{
+		{"setup", "the subtest failed before its hook started"},
+		{"after-start", "the subtest failed\n"},
+		{"cleanup-order", "the gate's cleanup did not end while its hook waited in Accept"},
+	} {
+		t.Run(c.brk, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestGateCleanupWhileAccepting$", "-test.count=1", "-test.timeout=1m")
+			cmd.Env = append(os.Environ(), gateBreakEnv+"="+c.brk)
+			out, err := cmd.CombinedOutput()
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 1 || !strings.Contains(string(out), c.want) ||
+				strings.Contains(string(out), "test timed out") || strings.Contains(string(out), "panic:") {
+				t.Errorf("broken at %s: %v, want exit 1 and %q:\n%s", c.brk, err, c.want, out)
+			}
+		})
 	}
 }
 
@@ -701,24 +779,70 @@ func TestDialGateClosesAtItsOwnersEnd(t *testing.T) {
 // read in three places only: gate writes it, dialGate dials it, and
 // testAdapter, the adapter process, whose connection ends with it.
 func TestGateConnectionsAreMadeByDialGate(t *testing.T) {
-	allowed := map[string]bool{"gate": true, "dialGate": true, "testAdapter": true,
-		"TestGateConnectionsAreMadeByDialGate": true} // names it to find it
 	files, _ := filepath.Glob("*_test.go")
-	fset := token.NewFileSet()
+	src := map[string]string{}
 	for _, name := range files {
-		f, err := parser.ParseFile(fset, name, nil, 0)
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src[name] = string(b)
+	}
+	for _, at := range gateAddressReads(t, src) {
+		t.Errorf("%s: a gate's address is read here: connect with dialGate(owner, p), which closes the connection as owner ends", at)
+	}
+}
+
+// gateAddressReads is where src (file name: Go source) has a string whose
+// value, as the compiler reads it (strconv.Unquote: escapes and raw strings
+// too), names the gate's address file, outside the functions that may.
+// The value, not the spelling: "\x2egate" is ".gate" (review #121 r2).
+func gateAddressReads(t *testing.T, src map[string]string) []string {
+	allowed := map[string]bool{"gate": true, "dialGate": true, "testAdapter": true,
+		"gateAddressReads": true, "TestGateAddressReadsAreFoundByValue": true} // they name it to find it
+	fset := token.NewFileSet()
+	var at []string
+	for _, name := range slices.Sorted(maps.Keys(src)) {
+		f, err := parser.ParseFile(fset, name, src[name], 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, d := range f.Decls {
 			fn, _ := d.(*ast.FuncDecl)
 			ast.Inspect(d, func(n ast.Node) bool {
-				if l, ok := n.(*ast.BasicLit); ok && l.Kind == token.STRING && strings.Contains(l.Value, ".gate") && (fn == nil || !allowed[fn.Name.Name]) {
-					t.Errorf("%s: a gate's address is read here: connect with dialGate(owner, p), which closes the connection as owner ends", fset.Position(l.Pos()))
+				l, ok := n.(*ast.BasicLit)
+				if !ok || l.Kind != token.STRING {
+					return true
+				}
+				v, err := strconv.Unquote(l.Value)
+				if err != nil {
+					t.Fatalf("%s: %v", fset.Position(l.Pos()), err)
+				}
+				if strings.Contains(v, ".gate") && (fn == nil || !allowed[fn.Name.Name]) {
+					at = append(at, fset.Position(l.Pos()).String())
 				}
 				return true
 			})
 		}
+	}
+	return at
+}
+
+// gateAddressReads sees a string's value however it is spelled, and lets
+// the functions that may read the address.
+func TestGateAddressReadsAreFoundByValue(t *testing.T) {
+	src := map[string]string{"x_test.go": "package x\n" +
+		"func a(p *pod) { os.ReadFile(p.cmdLog + \".gate\") }\n" +
+		"func b(p *pod) { os.ReadFile(p.cmdLog + \"\\x2egate\") }\n" +
+		"func c(p *pod) { os.ReadFile(p.cmdLog + `.gate`) }\n" +
+		"func d(p *pod) { os.ReadFile(p.cmdLog + \"\\u002egate\") }\n" +
+		"var e = \".gate\"\n" +
+		"func dialGate(p *pod) { os.ReadFile(p.cmdLog + \".gate\") }\n" +
+		"func f(p *pod) { os.ReadFile(p.cmdLog + \".log\") }\n"}
+	got := gateAddressReads(t, src)
+	want := []string{"x_test.go:2:41", "x_test.go:3:41", "x_test.go:4:41", "x_test.go:5:41", "x_test.go:6:9"}
+	if !slices.Equal(got, want) {
+		t.Errorf("found %q, want %q", got, want)
 	}
 }
 

@@ -477,7 +477,13 @@ type pod struct {
 	// accepting, when set, is told each time a gate's hook, holding the
 	// gate's lock, is about to wait in Accept (TestGateCleanupWhileAccepting).
 	accepting chan<- struct{}
+	gateLn    net.Listener // the gate's, for a test that has to let its hook go
 }
+
+// gateBreakEnv, set in a test binary's environment, breaks one path of the
+// gate test on purpose: TestGateWaitsEndWithTheirDiagnosis runs
+// TestGateCleanupWhileAccepting so, once per path.
+const gateBreakEnv = "FACTORY_TEST_GATE_BREAK"
 
 type syncBuf struct {
 	mu sync.Mutex
@@ -551,20 +557,27 @@ func (p *pod) gate(srv *fakeServer) {
 	if err != nil {
 		p.t.Fatal(err)
 	}
+	p.gateLn = ln
 	var (
 		mu   sync.Mutex // c and done, between the hook and the cleanup
 		c    net.Conn
 		done bool
 	)
 	p.t.Cleanup(func() {
-		ln.Close() // first: a hook in Accept returns, and lets go of mu
+		if os.Getenv(gateBreakEnv) != "cleanup-order" { // the wrong order, on purpose
+			ln.Close() // first: a hook in Accept returns, and lets go of mu
+		}
 		mu.Lock()
 		defer mu.Unlock()
+		ln.Close()
 		done = true
 		if c != nil {
 			c.Close() // the adapter reads EOF, not a hang
 		}
 	})
+	if os.Getenv(gateBreakEnv) == "setup" { // the address file cannot be written
+		os.Mkdir(p.cmdLog+".gate", 0o700)
+	}
 	if err := os.WriteFile(p.cmdLog+".gate", []byte(ln.Addr().String()), 0o600); err != nil {
 		p.t.Fatal(err)
 	}
