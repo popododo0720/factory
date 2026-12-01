@@ -23,7 +23,7 @@ import (
 //
 // It asks the API server for what the chart's Role gives the server's
 // account, in cfg.Namespace only (charts/factory/templates/server-rbac.yaml):
-// pods and secrets create, list, delete (kind); persistentvolumeclaims
+// pods and secrets create, list, delete (Kube.pods, Kube.secrets); persistentvolumeclaims
 // create (createClaim, the one place that names them; internal/archtest
 // holds it to that). Nothing deletes a claim here: a workspace goes only
 // with an agent the database knows is deleted (a later stage), never
@@ -68,15 +68,6 @@ func newKube(rc *rest.Config, cfg Config) (*Kube, error) {
 	return &Kube{core: core, cfg: cfg}, nil
 }
 
-// kind is what Kube creates, lists and deletes (claims are only
-// created, by createClaim).
-type kind string
-
-const (
-	pods    kind = "pods"
-	secrets kind = "secrets"
-)
-
 // Image is the image of a registered harness, for the pod_started record.
 func (k *Kube) Image(h domain.HarnessName) (string, bool) {
 	hs, ok := k.cfg.Harnesses[h]
@@ -102,10 +93,10 @@ func (k *Kube) Start(ctx context.Context, a domain.Agent, run domain.PodRunID, t
 	if err := k.createClaim(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("compute: the workspace claim: %w", err)
 	}
-	if err := k.create(ctx, secrets, BuildToken(run, token, k.cfg)); err != nil {
+	if err := k.secrets(k.core.Post).Body(BuildToken(run, token, k.cfg)).Do(ctx).Error(); err != nil {
 		return fmt.Errorf("compute: the token secret: %w", err)
 	}
-	if err := k.create(ctx, pods, pod); err != nil {
+	if err := k.pods(k.core.Post).Body(pod).Do(ctx).Error(); err != nil {
 		return fmt.Errorf("compute: the pod: %w", err)
 	}
 	return nil
@@ -121,40 +112,43 @@ func (k *Kube) Start(ctx context.Context, a domain.Agent, run domain.PodRunID, t
 //  2. judge.
 //  3. Delete what judge says, each on the condition that it is still the
 //     object listed (its UID): a pod or secret made since under the same
-//     name is not what judge saw, and stays. NotFound and a failed
-//     condition (Conflict) are success: what was listed is gone. Other
-//     errors are joined into err, and gone is still returned: it was judged
-//     from a complete listing.
+//     name is not what judge saw, and stays. NotFound is success (it is
+//     gone). Any other error, a Conflict too (a failed UID condition and a
+//     refusal by admission look alike, and a refused delete leaves the
+//     object there), is joined into err; the next Sync lists again. gone is
+//     still returned: it was judged from a complete listing.
 //
 // keep must hold every run the caller minted before this call, the ones of
 // this pass too: a run left out has its new pod deleted (Shared
 // stage3-pods proof/model_main.go, variant forget-new-runs).
 func (k *Kube) Sync(ctx context.Context, keep map[domain.PodRunID]domain.AgentID) (gone map[domain.PodRunID]string, err error) {
 	var ps corev1.PodList
-	if err := k.list(ctx, pods, &ps); err != nil {
+	if err := k.list(ctx, k.pods(k.core.Get), &ps); err != nil {
 		return nil, fmt.Errorf("compute: listing the pods: %w", err)
 	}
 	var ss corev1.SecretList
-	if err := k.list(ctx, secrets, &ss); err != nil {
+	if err := k.list(ctx, k.secrets(k.core.Get), &ss); err != nil {
 		return nil, fmt.Errorf("compute: listing the secrets: %w", err)
 	}
 	delPods, delSecrets, gone := judge(keep, ps.Items, ss.Items)
-	uid := map[kind]map[string]types.UID{pods: {}, secrets: {}}
+	podUID := make(map[string]types.UID, len(ps.Items))
 	for _, p := range ps.Items {
-		uid[pods][p.Name] = p.UID
+		podUID[p.Name] = p.UID
 	}
+	secretUID := make(map[string]types.UID, len(ss.Items))
 	for _, s := range ss.Items {
-		uid[secrets][s.Name] = s.UID
+		secretUID[s.Name] = s.UID
 	}
 	var errs []error
 	for _, d := range []struct {
-		r     kind
+		what  string
+		on    func(func() *rest.Request) *rest.Request
 		names []string
-	}{{pods, delPods}, {secrets, delSecrets}} {
+		uid   map[string]types.UID
+	}{{"pods", k.pods, delPods, podUID}, {"secrets", k.secrets, delSecrets, secretUID}} {
 		for _, name := range d.names {
-			err := k.delete(ctx, d.r, name, uid[d.r][name])
-			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-				errs = append(errs, fmt.Errorf("compute: deleting %s %s: %w", d.r, name, err))
+			if err := k.delete(ctx, d.on(k.core.Delete), name, d.uid[name]); err != nil && !apierrors.IsNotFound(err) {
+				errs = append(errs, fmt.Errorf("compute: deleting %s %s: %w", d.what, name, err))
 			}
 		}
 	}
@@ -168,18 +162,24 @@ func (k *Kube) createClaim(ctx context.Context, c *corev1.PersistentVolumeClaim)
 	return k.core.Post().Namespace(k.cfg.Namespace).Resource("persistentvolumeclaims").Body(c).Do(ctx).Error()
 }
 
-func (k *Kube) create(ctx context.Context, r kind, o runtime.Object) error {
-	return k.core.Post().Namespace(k.cfg.Namespace).Resource(string(r)).Body(o).Do(ctx).Error()
+// pods and secrets are a request (verb: k.core.Post, Get or Delete) on the
+// two resources Kube creates, lists and deletes, in cfg.Namespace. Each
+// resource is named once, as a constant (internal/archtest).
+func (k *Kube) pods(verb func() *rest.Request) *rest.Request {
+	return verb().Namespace(k.cfg.Namespace).Resource("pods")
 }
 
-func (k *Kube) list(ctx context.Context, r kind, into runtime.Object) error {
+func (k *Kube) secrets(verb func() *rest.Request) *rest.Request {
+	return verb().Namespace(k.cfg.Namespace).Resource("secrets")
+}
+
+func (k *Kube) list(ctx context.Context, r *rest.Request, into runtime.Object) error {
 	opts := metav1.ListOptions{LabelSelector: LabelManagedBy + "=" + ManagedBy}
-	return k.core.Get().Namespace(k.cfg.Namespace).Resource(string(r)).
-		VersionedParams(&opts, scheme.ParameterCodec).Do(ctx).Into(into)
+	return r.VersionedParams(&opts, scheme.ParameterCodec).Do(ctx).Into(into)
 }
 
 // delete deletes name if it is still the object of uid.
-func (k *Kube) delete(ctx context.Context, r kind, name string, uid types.UID) error {
+func (k *Kube) delete(ctx context.Context, r *rest.Request, name string, uid types.UID) error {
 	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
-	return k.core.Delete().Namespace(k.cfg.Namespace).Resource(string(r)).Name(name).Body(&opts).Do(ctx).Error()
+	return r.Name(name).Body(&opts).Do(ctx).Error()
 }

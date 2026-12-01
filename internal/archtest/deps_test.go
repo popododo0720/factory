@@ -1047,17 +1047,17 @@ func repoRoot(t *testing.T) string {
 // by its value, not by how the source spells it (an escape, a sum of
 // constants: review #108 r1):
 //
+//   - Resource is only called, never taken as a value, and only with a
+//     constant naming one of kubeResources (review #108 r2: a method value,
+//     a sum of variables);
 //   - a constant whose value names "persistentvolumeclaims" stands only as
 //     the argument of Resource in one chain Post()….Do(ctx).Error() whose
 //     calls are all in claimCreate (claimCreated);
-//   - Resource takes a constant, or string(x) of a string type of the
-//     package, which every conversion to it makes from a constant: so every
-//     resource the package asks for is a constant seen here;
-//   - no path is built by hand (AbsPath, RequestURI, Suffix);
+//   - no path is built by hand (AbsPath, RequestURI, Suffix, Prefix);
 //   - no typed claim client (PersistentVolumeClaims): the generated clients
 //     link the YAML parser, and their calls are not seen here.
 func claimUses(files map[string][]byte) []string {
-	const fix = "a claim is only created here (stage 3 module-map rule 4: the Role gives the server create on claims, nothing else). Make it as compute.Kube.createClaim does, in one expression: Post().Namespace(ns).Resource(\"persistentvolumeclaims\").Body(claim).Do(ctx).Error(); name other resources by constants (a string type of the package made only from constants); a folder is deleted only for an agent the database knows is deleted, a later stage's work."
+	const fix = "a claim is only created here (stage 3 module-map rule 4: the Role gives the server create on claims, nothing else). Make it as compute.Kube.createClaim does, in one expression: Post().Namespace(ns).Resource(\"persistentvolumeclaims\").Body(claim).Do(ctx).Error(); name pods and secrets as compute.Kube.pods and .secrets do, Resource with a constant; a folder is deleted only for an agent the database knows is deleted, a later stage's work."
 	fset := token.NewFileSet()
 	var parsed []*ast.File
 	names := map[*ast.File]string{}
@@ -1074,16 +1074,7 @@ func claimUses(files map[string][]byte) []string {
 		Importer: noImports{},
 		Error:    func(error) {}, // the imports are not read: their errors are expected
 	}
-	pkg, _ := conf.Check("p", fset, parsed, info)
-	ownString := func(t types.Type) bool {
-		n, ok := t.(*types.Named)
-		if !ok || n.Obj().Pkg() != pkg {
-			return false
-		}
-		b, ok := n.Underlying().(*types.Basic)
-		return ok && b.Info()&types.IsString != 0
-	}
-	isConst := func(e ast.Expr) bool { return info.Types[e].Value != nil }
+	_, _ = conf.Check("p", fset, parsed, info)
 	var out []string
 	for _, f := range parsed {
 		file := names[f]
@@ -1102,24 +1093,19 @@ func claimUses(files map[string][]byte) []string {
 					return false // its parts are this name
 				}
 			}
-			switch n := n.(type) {
-			case *ast.SelectorExpr:
-				switch n.Sel.Name {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				switch sel.Sel.Name {
 				case "PersistentVolumeClaims":
 					out = append(out, fmt.Sprintf("%s: uses a typed claim client: %s", file, fix))
-				case "AbsPath", "RequestURI", "Suffix":
-					out = append(out, fmt.Sprintf("%s: builds a request path by hand (%s): %s", file, n.Sel.Name, fix))
-				}
-			case *ast.CallExpr:
-				if tv := info.Types[n.Fun]; tv.IsType() && ownString(tv.Type) && len(n.Args) == 1 && !isConst(n.Args[0]) {
-					out = append(out, fmt.Sprintf("%s: makes a %s from a value that is not a constant: %s", file, tv.Type, fix))
-				}
-				if s, ok := n.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "Resource" && len(n.Args) == 1 {
-					arg := n.Args[0]
-					conv, ok := arg.(*ast.CallExpr)
-					fromOwn := ok && len(conv.Args) == 1 && info.Types[conv.Fun].IsType() && ownString(info.Types[conv.Args[0]].Type)
-					if !isConst(arg) && !fromOwn {
-						out = append(out, fmt.Sprintf("%s: asks for a resource that is not a constant: %s", file, fix))
+				case "AbsPath", "RequestURI", "Suffix", "Prefix":
+					out = append(out, fmt.Sprintf("%s: builds a request path by hand (%s): %s", file, sel.Sel.Name, fix))
+				case "Resource":
+					call, ok := stack[len(stack)-1].(*ast.CallExpr)
+					switch {
+					case !ok || call.Fun != sel || len(call.Args) != 1:
+						out = append(out, fmt.Sprintf("%s: takes Resource other than to call it with one resource: %s", file, fix))
+					case !slices.Contains(kubeResources, constString(info.Types[call.Args[0]].Value)):
+						out = append(out, fmt.Sprintf("%s: asks for a resource that is not a constant of %v: %s", file, kubeResources, fix))
 					}
 				}
 			}
@@ -1128,6 +1114,18 @@ func claimUses(files map[string][]byte) []string {
 		})
 	}
 	return out
+}
+
+// kubeResources are the resources kubernetesOnlyIn's code may name: those the
+// chart's Role gives the server (charts/factory/templates/server-rbac.yaml).
+var kubeResources = []string{"pods", "secrets", "persistentvolumeclaims"}
+
+// constString is v's string, or "" for a value that is not a constant string.
+func constString(v constant.Value) string {
+	if v == nil || v.Kind() != constant.String {
+		return ""
+	}
+	return constant.StringVal(v)
 }
 
 // noImports: claimUses reads a package's own constants and types only.

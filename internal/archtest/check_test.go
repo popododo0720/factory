@@ -197,14 +197,23 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"compute asks for a resource by a variable", map[string]string{
 			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R }\n\nfunc F(c R, r string) error { return c.Delete().Namespace(\"ns\").Resource(r).Name(\"x\").Do().Error() }\n"},
 			"internal/compute/c.go: asks for a resource that is not a constant"},
-		{"compute makes a kind of a variable", map[string]string{
-			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R }\n\ntype kind string\n\nfunc F(c R, r string) error { k := kind(r); return c.Delete().Namespace(\"ns\").Resource(string(k)).Name(\"x\").Do().Error() }\n"},
-			"internal/compute/c.go: makes a p.kind from a value that is not a constant"},
 		{"compute builds a path", map[string]string{
 			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R }\n\nfunc F(c R, r string) error { return c.Delete().AbsPath(\"/api/v1/namespaces/ns/\", r).Do().Error() }\n"},
 			"internal/compute/c.go: builds a request path by hand (AbsPath)"},
-		{"compute deletes pods by a kind of constants", map[string]string{
-			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R }\n\ntype kind string\n\nconst pods kind = \"pods\"\n\nfunc F(c R, k kind) error { return c.Delete().Namespace(\"ns\").Resource(string(k)).Name(\"x\").Do().Error() }\n\nfunc G(c R) error { return F(c, pods) }\n"}, ""},
+		{"compute deletes pods named by a constant", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R; Prefix(...string) R }\n\nfunc F(c R) error { return c.Delete().Namespace(\"ns\").Resource(\"pods\").Name(\"x\").Do().Error() }\n"}, ""},
+		{"compute takes Resource as a value", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R; Prefix(...string) R }\n\nfunc F(c R, r string) error { res := c.Delete().Namespace(\"ns\").Resource; return res(r).Name(\"x\").Do().Error() }\n"},
+			"internal/compute/c.go: takes Resource other than to call it with one resource"},
+		{"compute asks for a resource made of variables", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R; Prefix(...string) R }\n\ntype kind string\n\nvar a, b kind = \"persistent\", \"volumeclaims\"\n\nfunc F(c R) error { return c.Delete().Namespace(\"ns\").Resource(string(a + b)).Name(\"x\").Do().Error() }\n"},
+			"internal/compute/c.go: asks for a resource that is not a constant of [pods secrets persistentvolumeclaims]"},
+		{"compute asks for a resource the Role does not give", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R; Prefix(...string) R }\n\nfunc F(c R) error { return c.Delete().Namespace(\"ns\").Resource(\"configmaps\").Name(\"x\").Do().Error() }\n"},
+			"internal/compute/c.go: asks for a resource that is not a constant of"},
+		{"compute builds a path by a prefix", map[string]string{
+			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R; Prefix(...string) R }\n\nfunc F(c R) error { return c.Delete().Prefix(\"namespaces\", \"ns\").Do().Error() }\n"},
+			"internal/compute/c.go: builds a request path by hand (Prefix)"},
 		{"compute uses a typed claim client", map[string]string{
 			"internal/compute/c.go": "package compute\n\ntype C interface{ PersistentVolumeClaims(string) P }\ntype P interface{ Create() error }\n\nfunc F(c C) error { return c.PersistentVolumeClaims(\"ns\").Create() }\n"},
 			"internal/compute/c.go: uses a typed claim client"},

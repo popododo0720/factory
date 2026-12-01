@@ -390,16 +390,18 @@ func TestSyncDeletesWhatNoRunKeepsAndSaysWhatIsGone(t *testing.T) {
 }
 
 // A pod made under a listed name after the listing (another object, another
-// UID, not ours) is not what judge saw: the delete is refused by its
-// condition, the new pod stays, and Sync succeeds (review #108 r1).
+// UID, not ours) is not what judge saw: the delete's UID condition keeps it.
+// The refusal (409) is an error, as any refused delete: Sync cannot tell it
+// from an admission refusal, and the next Sync lists again (review #108 r1,
+// r2). The rest is still deleted.
 func TestSyncLeavesWhatWasMadeSinceUnderTheSameName(t *testing.T) {
 	cfg := goodConfig()
 	stray, strayS := objects(t, cfg, "pr_stray", corev1.PodRunning, false)
 	a := newAPI(t, cfg.Namespace, stray, strayS)
 	later := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: stray.Name, Namespace: cfg.Namespace, UID: "uid-made-since"}}
 	a.then["list secrets"] = func() { a.put("pods", later.Name, json.RawMessage(mustJSON(t, later))) }
-	if _, err := a.kube(cfg).Sync(context.Background(), map[domain.PodRunID]domain.AgentID{}); err != nil {
-		t.Fatalf("Sync: %v, want success", err)
+	if _, err := a.kube(cfg).Sync(context.Background(), map[domain.PodRunID]domain.AgentID{}); !apierrors.IsConflict(err) {
+		t.Fatalf("Sync: %v, want the refused delete's Conflict", err)
 	}
 	if got, want := a.calls(), []string{"list pods", "list secrets", "delete pods " + stray.Name, "delete secrets " + strayS.Name}; !reflect.DeepEqual(got, want) {
 		t.Errorf("calls %q, want %q", got, want)
@@ -409,6 +411,21 @@ func TestSyncLeavesWhatWasMadeSinceUnderTheSameName(t *testing.T) {
 	}
 	if _, ok := a.objs["secrets"][strayS.Name]; ok {
 		t.Error("the stray secret is still there")
+	}
+}
+
+// A delete refused with 409 while the object is still the one listed (an
+// admission webhook's answer) is an error, not success (review #108 r2).
+func TestSyncReportsARefusedDelete(t *testing.T) {
+	cfg := goodConfig()
+	stray, strayS := objects(t, cfg, "pr_stray", corev1.PodRunning, false)
+	a := newAPI(t, cfg.Namespace, stray, strayS)
+	a.fail("delete", "pods", apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, stray.Name, errors.New("refused by a webhook (under test)")))
+	if _, err := a.kube(cfg).Sync(context.Background(), map[domain.PodRunID]domain.AgentID{}); !apierrors.IsConflict(err) {
+		t.Errorf("Sync: %v, want the refused delete's error", err)
+	}
+	if a.uid("pods", stray.Name) != stray.UID {
+		t.Error("the pod is gone")
 	}
 }
 
