@@ -19,6 +19,10 @@
 //   - harness/ holds no Go at all, not even as a module of its own: a harness
 //     plugin is built from proto/adapter/SPEC.md and the JSON Schema alone;
 //   - no code branches on a harness name (`if harness == "pi"`);
+//   - only internal/store imports database/sql (and below it), tests too,
+//     but for the tests of sqlTestsIn: the store's tests check who writes
+//     the start history, and a connection opened elsewhere has no such
+//     check (stage 3 module-map rule 11);
 //   - a pod run is minted only by the control loop and `factoryd pod-run`,
 //     through internal/api, and recorded as connected only by the gateway
 //     (onlyBy; stage 3 module-map rules 5 and 12).
@@ -27,7 +31,7 @@
 // reaches, with the files the go tool compiles for it (so "_x.go" files are
 // out, and an "_dir" package is in as soon as something imports it). Then
 // what go test builds, from `go list -test -deps ./...`: the tests get the
-// rules of everyBuildRule (Kubernetes, compute, control, fvrun), and a
+// rules of everyBuildRule (Kubernetes, compute, control, fvrun, database/sql), and a
 // package of this module only a test imports (testdata, "_dir") gets every
 // rule. The go tool reads the constraints and import paths, never this code.
 // This runs once under the caller's build settings and once per platform and
@@ -109,6 +113,23 @@ var kubernetesClients = []string{
 var websocketOnlyIn = []string{"internal/gateway", "internal/runner"}
 
 const websocketLib = "github.com/coder/websocket"
+
+// sqlOnlyIn is the one directory that may import sqlLib (and everything
+// below it). The store's tests ask SQLite and the Go stack who writes the
+// start history and the schema (writers_test.go, stage 3 module-map rule 11,
+// rationale 12-14); a package that opened the database itself would write
+// past that check (rationale 12-15, limit 4). Tests too: everyBuildRule.
+const (
+	sqlOnlyIn = "internal/store"
+	sqlLib    = "database/sql"
+)
+
+// sqlTestsIn: the tests of these packages (exactly these, not those below
+// them) open the server's database file to look at or change what the API
+// does not show. They did when the rule came in (S3b2), and moving them is
+// not its work; their other files follow sqlOnlyIn. Do not add to it: go
+// through the store, or a server the test runs.
+var sqlTestsIn = []string{"cmd/factory", "internal/api", "internal/gateway"}
 
 // yamlOnlyIn is the one directory that may import yamlLib, and that no
 // package imports: tests read openapi.yaml through it (Shared
@@ -824,6 +845,9 @@ func checkImport(dir, path string, standard bool) string {
 	if v := everyBuildRule(dir, path, standard); v != "" {
 		return v
 	}
+	if under(path, sqlLib) && !under(dir, sqlOnlyIn) {
+		return fmt.Sprintf("%s imports %s, but only %s may import %s (stage 3 module-map rule 11): its tests check who writes the start history, and a connection opened elsewhere has none. Call a method of the store.", dir, path, sqlOnlyIn, sqlLib)
+	}
 	if under(path, websocketLib) && !slices.ContainsFunc(websocketOnlyIn, func(d string) bool { return under(dir, d) }) {
 		return fmt.Sprintf("%s imports %s, but only %s may import the WebSocket library (module-map.md).", dir, path, strings.Join(websocketOnlyIn, " and "))
 	}
@@ -867,6 +891,9 @@ func everyBuildRule(dir, path string, standard bool) string {
 		if under(path, k) && !under(dir, kubernetesOnlyIn) {
 			return fmt.Sprintf("%s imports %s, but only %s may import a Kubernetes client (module-map.md). Put the call behind a function in %s and call that.", dir, path, kubernetesOnlyIn, kubernetesOnlyIn)
 		}
+	}
+	if under(path, sqlLib) && !under(dir, sqlOnlyIn) && !slices.Contains(sqlTestsIn, dir) {
+		return fmt.Sprintf("%s imports %s, but only %s may import %s, tests too (stage 3 module-map rule 11): its tests check who writes the start history, and a connection opened elsewhere has none. Call a method of the store, or of a server the test runs.", dir, path, sqlOnlyIn, sqlLib)
 	}
 	for _, n := range controlNot {
 		if under(dir, controlIn) && under(path, module+"/"+n) {
