@@ -591,6 +591,45 @@ func TestStaleDeltasAreDropped(t *testing.T) {
 	}
 }
 
+// A gate whose test ends before the delta (here: right after step_start)
+// closes the socket it accepted: the adapter reads EOF, not a wait with no
+// end (review #118 r1).
+func TestGateLeftEarlyCloses(t *testing.T) {
+	srv := newFakeServer(t)
+	var g net.Conn
+	t.Run("ends before the delta", func(t *testing.T) {
+		p := newPod(t, srv.url())
+		p.gate(srv)
+		addr, err := os.ReadFile(p.cmdLog + ".gate")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g, err = net.Dial("tcp", string(addr)); err != nil { // as the adapter does
+			t.Fatal(err)
+		}
+		srv.mu.Lock()
+		seen := srv.seen
+		srv.mu.Unlock()
+		seen(2) // step_start reached the server
+		b := make([]byte, 1)
+		if _, err := io.ReadFull(g, b); err != nil || b[0] != '\n' {
+			t.Fatalf("the gate's first line: %q, %v", b, err)
+		}
+	}) // its cleanup ran
+	defer g.Close()
+	b := make([]byte, 1)
+	var err error
+	eventually(t, "EOF at the gate", func() bool {
+		g.SetReadDeadline(time.Now().Add(time.Millisecond)) // a look, not a wait
+		_, err = g.Read(b)
+		var ne net.Error
+		return !errors.As(err, &ne) || !ne.Timeout()
+	})
+	if err != io.EOF {
+		t.Fatalf("after the cleanup the gate read %q, %v; want EOF", b, err)
+	}
+}
+
 // A link that is stopped while its reader applies an ack is done only once
 // that ack is applied: no runner touches a spool after it gave up the lock.
 func TestLinkWaitsForItsAck(t *testing.T) {
