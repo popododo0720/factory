@@ -8,7 +8,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"maps"
 	"math/rand/v2"
 	"path/filepath"
 	"regexp"
@@ -177,69 +176,113 @@ func TestAnEndCountsOnce(t *testing.T) {
 	}
 }
 
-// historySQL: where the package's (non-test) source names the start
-// history (the table unstarted, the column connected_at) in a string, by
-// owner: a function's name, or "var migrations" and the like outside
-// functions. Each literal is read as SQL tokens (case, spaces, line breaks,
-// quotes and brackets around names do not matter), so the name is found
-// wherever it stands: after UPDATE on another line, as the second item of a
-// SET, in a piece of a concatenation or a Sprintf argument (review #107 r1).
-// writes: the owner's literals that name it also have a verb that writes.
-func historySQL(fset *token.FileSet, files []*ast.File) (named, writes map[string]bool) {
+// sqlUnit is a piece of the package's source that SQL is read from as a
+// whole: a function or method (its body, with every string in it), one
+// declared constant or variable, or one element of migrations.
+type sqlUnit struct {
+	owner string // "endRun", "Store.RunConnected", "var q", "migrations[8]"
+	words map[string]bool
+}
+
+// sqlUnits: the units of files and the SQL words (lower case; spaces, line
+// breaks, quotes and brackets do not matter) of all the strings in each.
+// A unit is read whole, not string by string: the name of a table in one
+// string and the verb in another are one statement once concatenated
+// (review #107 r1, r2).
+func sqlUnits(files []*ast.File) []sqlUnit {
 	word := regexp.MustCompile(`[a-z_][a-z0-9_]*`)
-	named, writes = map[string]bool{}, map[string]bool{}
-	for _, f := range files {
-		for _, d := range f.Decls {
-			owner := ""
-			switch d := d.(type) {
-			case *ast.FuncDecl:
-				owner = d.Name.Name
-			case *ast.GenDecl:
-				for _, sp := range d.Specs {
-					if v, ok := sp.(*ast.ValueSpec); ok && len(v.Names) > 0 {
-						owner = d.Tok.String() + " " + v.Names[0].Name
-					}
-				}
-			}
-			ast.Inspect(d, func(n ast.Node) bool {
-				lit, ok := n.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					return true
-				}
+	read := func(owner string, n ast.Node) sqlUnit {
+		u := sqlUnit{owner, map[string]bool{}}
+		ast.Inspect(n, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
 				text, err := strconv.Unquote(lit.Value)
 				if err != nil {
 					text = lit.Value
 				}
-				toks := word.FindAllString(strings.ToLower(text), -1)
-				if !slices.Contains(toks, "unstarted") && !slices.Contains(toks, "connected_at") {
-					return true
+				for _, w := range word.FindAllString(strings.ToLower(text), -1) {
+					u.words[w] = true
 				}
-				named[owner] = true
-				if slices.ContainsFunc(toks, func(w string) bool { return slices.Contains([]string{"insert", "update", "delete", "replace"}, w) }) {
-					writes[owner] = true
+			}
+			return true
+		})
+		return u
+	}
+	var out []sqlUnit
+	for _, f := range files {
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				out = append(out, read(funcOwner(d), d))
+			case *ast.GenDecl:
+				for _, sp := range d.Specs {
+					v, ok := sp.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for k, name := range v.Names {
+						if k >= len(v.Values) {
+							continue
+						}
+						owner := d.Tok.String() + " " + name.Name
+						if c, ok := v.Values[k].(*ast.CompositeLit); ok && d.Tok == token.VAR && name.Name == "migrations" {
+							for e, el := range c.Elts {
+								out = append(out, read(fmt.Sprintf("migrations[%d]", e), el))
+							}
+							continue
+						}
+						out = append(out, read(owner, v.Values[k]))
+					}
 				}
-				return true
-			})
+			}
 		}
 	}
-	return named, writes
+	return out
 }
 
-// historyRule: what in named and writes breaks module-map rule 11: only
-// endRun and RunConnected write the start history; snapshot reads it; the
-// migrations make it.
-func historyRule(named, writes map[string]bool) []string {
+// funcOwner: "endRun", or "Store.RunConnected" for a method.
+func funcOwner(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return fn.Name.Name
+	}
+	typ := fn.Recv.List[0].Type
+	if s, ok := typ.(*ast.StarExpr); ok {
+		typ = s.X
+	}
+	if id, ok := typ.(*ast.Ident); ok {
+		return id.Name + "." + fn.Name.Name
+	}
+	return "?." + fn.Name.Name
+}
+
+// historyRule: what in units breaks module-map rule 11. The start history
+// (unstarted, connected_at) is written by endRun and Store.RunConnected,
+// read by snapshot, which has no writing verb at all, and made by the
+// migrations' schema: an element that names it has no writing verb. No
+// other unit names it.
+func historyRule(units []sqlUnit) []string {
+	writing := []string{"insert", "update", "delete", "replace"}
 	var out []string
-	for _, o := range slices.Sorted(maps.Keys(named)) {
+	wrote := map[string]bool{}
+	for _, u := range units {
+		names := u.words["unstarted"] || u.words["connected_at"]
+		writes := slices.ContainsFunc(writing, func(w string) bool { return u.words[w] })
 		switch {
-		case o == "endRun" || o == "RunConnected" || o == "var migrations":
-		case o == "snapshot" && !writes[o]:
-		default:
-			out = append(out, fmt.Sprintf("%s names unstarted or connected_at in its SQL (writes: %v): only endRun and RunConnected write the start history, snapshot reads it (stage 3 module-map rule 11)", o, writes[o]))
+		case u.owner == "endRun" || u.owner == "Store.RunConnected":
+			wrote[u.owner] = names && writes
+		case u.owner == "snapshot":
+			if writes {
+				out = append(out, "snapshot has a writing verb in its SQL: it reads the start history and writes nothing (stage 3 module-map rule 11)")
+			}
+		case strings.HasPrefix(u.owner, "migrations["):
+			if names && writes {
+				out = append(out, fmt.Sprintf("%s names the start history and writes rows: a migration only makes its schema (stage 3 module-map rule 11)", u.owner))
+			}
+		case names:
+			out = append(out, fmt.Sprintf("%s names unstarted or connected_at in its SQL: only endRun and Store.RunConnected write the start history, snapshot reads it (stage 3 module-map rule 11)", u.owner))
 		}
 	}
-	if !writes["endRun"] || !writes["RunConnected"] {
-		out = append(out, fmt.Sprintf("endRun writes the history: %v, RunConnected: %v; want both", writes["endRun"], writes["RunConnected"]))
+	if !wrote["endRun"] || !wrote["Store.RunConnected"] {
+		out = append(out, fmt.Sprintf("endRun writes the history: %v, Store.RunConnected: %v; want both", wrote["endRun"], wrote["Store.RunConnected"]))
 	}
 	return out
 }
@@ -267,7 +310,7 @@ func TestOnlyTwoFunctionsWriteStartHistory(t *testing.T) {
 			files = append(files, parseGo(t, fset, n, nil))
 		}
 	}
-	for _, p := range historyRule(historySQL(fset, files)) {
+	for _, p := range historyRule(sqlUnits(files)) {
 		t.Error(p)
 	}
 }
@@ -277,9 +320,10 @@ func TestOnlyTwoFunctionsWriteStartHistory(t *testing.T) {
 func TestTheStartHistoryRuleCatches(t *testing.T) {
 	const good = "package store\n\n" +
 		"func endRun() { exec(`UPDATE pod_runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL RETURNING connected_at`); exec(`INSERT INTO unstarted (agent) VALUES (?)`) }\n\n" +
-		"func RunConnected() { exec(`UPDATE pod_runs SET connected_at = ?`); exec(`DELETE FROM unstarted WHERE agent = ?`) }\n\n" +
+		"type Store struct{}\n\n" +
+		"func (s *Store) RunConnected() { exec(`UPDATE pod_runs SET connected_at = ?`); exec(`DELETE FROM unstarted WHERE agent = ?`) }\n\n" +
 		"func snapshot() { exec(`SELECT agent, n, last_end FROM unstarted`) }\n\n" +
-		"var migrations = []string{`CREATE TABLE unstarted (agent TEXT)`}\n\n" +
+		"var migrations = []string{`CREATE TABLE turns (id TEXT); UPDATE turns SET id = id`, `CREATE TABLE unstarted (agent TEXT)`}\n\n" +
 		"func exec(string, ...any) {}\n"
 	for _, c := range []struct{ name, add, want string }{
 		{"as it is", "", ""},
@@ -289,6 +333,9 @@ func TestTheStartHistoryRuleCatches(t *testing.T) {
 		{"in a piece of a concatenation", "func k() { exec(\"UPDATE pod_runs SET ended_at = ?, \" + \"connected_at = ?\") }", "k names"},
 		{"as a Sprintf argument", "func m() { exec(fmt.Sprintf(\"DELETE FROM %s\", \"unstarted\")) }", "m names"},
 		{"a constant outside functions", "const forget = `DELETE FROM unstarted`", "const forget names"},
+		{"a variable declared with migrations", "var (\n\tforget = `DELETE FROM unstarted`\n\tmigrations2 = 1\n)", "var forget names"},
+		{"a RunConnected of another type", "type T struct{}\n\nfunc (T) RunConnected() { exec(`DELETE FROM unstarted`) }", "T.RunConnected names"},
+		{"another list of SQL", "var more = []string{`INSERT INTO unstarted VALUES (1)`}", "var more names"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fset := token.NewFileSet()
@@ -296,7 +343,7 @@ func TestTheStartHistoryRuleCatches(t *testing.T) {
 			if c.add != "" {
 				files = append(files, parseGo(t, fset, "b.go", "package store\n\n"+c.add+"\n"))
 			}
-			got := historyRule(historySQL(fset, files))
+			got := historyRule(sqlUnits(files))
 			if c.want == "" {
 				if len(got) != 0 {
 					t.Errorf("the good source breaks the rule: %q", got)
@@ -308,11 +355,24 @@ func TestTheStartHistoryRuleCatches(t *testing.T) {
 			}
 		})
 	}
-	// The snapshot reads; a write there is caught too.
-	fset := token.NewFileSet()
-	f := parseGo(t, fset, "a.go", strings.Replace(good, "SELECT agent, n, last_end FROM unstarted", "DELETE FROM unstarted", 1))
-	if got := historyRule(historySQL(fset, []*ast.File{f})); len(got) == 0 {
-		t.Error("a write in snapshot passed")
+	// Changes to the good source itself: a write in snapshot, also split
+	// in two strings (review #107 r2), and a migration that writes rows.
+	for _, c := range []struct{ name, from, to, want string }{
+		{"snapshot writes", "SELECT agent, n, last_end FROM unstarted", "DELETE FROM unstarted", "snapshot has a writing verb"},
+		{"snapshot writes in two strings", "exec(`SELECT agent, n, last_end FROM unstarted`)", "exec(`SELECT agent, n, last_end FROM unstarted`); exec(\"DELETE \" + \"FROM unstarted\")", "snapshot has a writing verb"},
+		{"a migration writes the history", "`CREATE TABLE unstarted (agent TEXT)`", "`CREATE TABLE unstarted (agent TEXT); INSERT INTO unstarted VALUES (1)`", "migrations[1] names the start history and writes rows"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(good, c.from) {
+				t.Fatalf("%q is not in the good source", c.from)
+			}
+			fset := token.NewFileSet()
+			f := parseGo(t, fset, "a.go", strings.Replace(good, c.from, c.to, 1))
+			got := historyRule(sqlUnits([]*ast.File{f}))
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, c.want) }) {
+				t.Errorf("got %q, want one with %q", got, c.want)
+			}
+		})
 	}
 }
 
