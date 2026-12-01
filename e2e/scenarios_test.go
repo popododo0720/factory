@@ -165,8 +165,11 @@ func TestE3Follow(t *testing.T) {
 	a, b := w.pair("laptop"), w.pair("phone")
 	ag := a.spawn("lead")
 	w.runner(ag)
+	// The runner is connected once a turn of it is done. Before that, a turn
+	// waits for the pod (queued, pod_starting) however long the runner takes
+	// to start: under load longer than the 200 ms this test once slept.
+	a.waitDone(a.send(ag, "warm up", "").ID)
 	f := b.follow("turn_input,turn_state")
-	time.Sleep(200 * time.Millisecond) // the follow is open before the send
 	tu := a.send(ag, "hi", "")
 	recs := []wire.Record{f.next(), f.next(), f.next(), f.next()}
 	if types(recs) != "turn_input turn_state turn_state turn_state" {
@@ -196,7 +199,6 @@ func TestE4Key(t *testing.T) {
 	a, b := w.pair("laptop"), w.pair("phone")
 	ag := a.spawn("lead")
 	f := b.follow("turn_input")
-	time.Sleep(200 * time.Millisecond)
 	first, st := a.trySend(ag, "once", "k1")
 	again, st2 := a.trySend(ag, "once", "k1")
 	if st != http.StatusCreated || st2 != http.StatusOK || again.ID != first.ID {
@@ -249,7 +251,6 @@ func TestE5Resume(t *testing.T) {
 	ag := a.spawn("lead")
 	w.runner(ag, "-step-wait", "1s")
 	f := b.follow("turn_state")
-	time.Sleep(200 * time.Millisecond)
 	tu := a.send(ag, "hi", "")
 	s := a.stream(tu.ID)
 	head := []wire.Record{s.next(), s.next(), s.next(), s.next()}
@@ -306,7 +307,6 @@ func TestE6ServerRestart(t *testing.T) {
 	ag := a.spawn("lead")
 	w.runner(ag, "-step-wait", "2s")
 	f := b.follow("turn_state")
-	time.Sleep(200 * time.Millisecond)
 	tu := a.send(ag, "hi", "")
 	a.stream(tu.ID).until("tool_start")
 	lastSeen := f.next().ID
@@ -362,7 +362,6 @@ func TestE7Revoke(t *testing.T) {
 	w := start(t)
 	a, b := w.pair("laptop"), w.pair("phone")
 	fa, fb := a.follow("device_revoked"), b.follow("device_revoked")
-	time.Sleep(200 * time.Millisecond)
 	if st := a.call("DELETE", "/api/v1/devices/"+b.device, nil, nil); st/100 != 2 {
 		t.Fatalf("revoke: %d", st)
 	}
