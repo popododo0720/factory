@@ -76,7 +76,7 @@ func applied(s Snapshot, p Plan, cooled LoginState) Snapshot {
 	for id, pod := range s.Pods {
 		n.Pods[id] = pod
 	}
-	for _, id := range p.StopPods {
+	for id := range p.StopPods {
 		delete(n.Pods, id)
 	}
 	for id := range gone {
@@ -143,7 +143,7 @@ func TestScheduleDeletedPodFreesRoom(t *testing.T) {
 		}
 		s.Turns = append(s.Turns, queued("tu_next", "oc", AgentPrincipal("other"), 1, ""))
 		got := schedule(t, s)
-		if len(got.FailTurns) != 0 || got.Requeue["tu_next"] != WaitPod || fmt.Sprint(got.StopPods) != "[tmp_done]" || fmt.Sprint(got.StartPods) != "[oc]" {
+		if len(got.FailTurns) != 0 || got.Requeue["tu_next"] != WaitPod || fmt.Sprint(got.StopPods) != "map[tmp_done:agent_done]" || fmt.Sprint(got.StartPods) != "[oc]" {
 			t.Errorf("limit %d: %+v", limit, got)
 		}
 	}
@@ -248,7 +248,7 @@ func TestScheduleSettlingPodHoldsCapacityFailure(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	s.Logins[0].State = LoginNeedsHuman{Why: "logged out"}
-	if got := schedule(t, s); fmt.Sprint(got.StopPods) != "[bot]" || fmt.Sprint(got.StartPods) != "[oc]" {
+	if got := schedule(t, s); fmt.Sprint(got.StopPods) != "map[bot:evicted]" || fmt.Sprint(got.StartPods) != "[oc]" {
 		t.Fatalf("after NeedsHuman: %+v", got)
 	}
 }
