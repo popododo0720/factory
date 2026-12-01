@@ -3,7 +3,7 @@
 단계 0 의 확인 4개 (Shared `2026-12-01-stage0-omni/verify.md`): Kata 파드와 기본 차단, `helm install` 로 서버가 뜸, TLS 없는 인그레스는 차트 렌더 실패, 밖에서 runner 포트로 못 붙음. 확인마다 대조(같은 자리에서 "되는 것")가 있고, 대조가 빠진 통과는 통과가 아니다. 도구는 `fv` 가 아니라 이 디렉터리의 `stage0` 이다. 자리가 둘이다:
 
 - `stage0 render [--values FILE] [--expose PATH]... [CHART]`: 클러스터 없이. 확인 3 과 4(가). `helm` 과 `go` 로 `go test -run '^TestChart$' ./internal/deploycheck` 를 돈다. 기본 차트는 이 checkout 의 `charts/factory`.
-- `stage0 cluster [1] [2] [4]`: 서버를 설치한 클러스터에서. 확인 1, 2 의 클러스터 몫, 4(나), 4(다).
+- `stage0 cluster [1] [2] [4]`: 서버를 설치한 클러스터에서. 확인 1, 2 의 클러스터 몫, 4(나), 4(다). 에이전트 네임스페이스(아래의 `factory-agents`)는 배포된 서버 설정(`factory-config` 의 `config.json`)의 `cluster.namespace` 이고, 무엇을 쓰기 전에 `build/serverconfig` 가 factoryd 처럼 읽는다(객체 하나, 키 한 번, kubectl 에서 파이프로 받은 바이트 그대로). 확인 2 의 하네스(첫 하네스)도 기기를 만들기 전에 그렇게 읽어 이름 그대로 넘긴다. 없거나 네임스페이스 이름 하나가 아니거나 서버의 네임스페이스면 읽기만 하고 exit 2. 그래서 `go` 가 있어야 한다.
 
 이 환경의 값(노드 주소, API 주소, 값 파일, 차트 옆에 넣는 매니페스트)은 레포에 두지 않는다. 레포 밖의 파일에 두고 실행할 때 준다: `render` 는 인자로, `cluster` 는 환경 변수로 (`set -a; . <레포 밖의 파일>; set +a`). 아래의 주소는 예시(RFC 5737)다.
 
