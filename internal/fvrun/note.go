@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -18,22 +19,26 @@ import (
 // line, its end (fv's own lines are cut to 400 bytes too).
 const lastBytes = 400
 
-// keep makes the file for the -tail stream in DIR/tmp and removes its name
-// at once: nothing is left on disk however fvrun ends. No pipe and no
-// copying goroutine: nothing to drain, nothing that blocks while CMD runs.
+// oTmpfile: open(2)'s O_TMPFILE without its O_DIRECTORY (__O_TMPFILE, the
+// same on every Linux this builds for; O_DIRECTORY is not, so it is
+// syscall's). The syscall package does not name it for every GOARCH.
+const oTmpfile = 0o20000000
+
+// keep opens the file for the -tail stream in DIR/tmp with no name at all
+// (O_TMPFILE, Linux 3.11): there is never anything on disk to be left,
+// however fvrun ends (review #122 r1: a name made and then removed was left
+// by a KILL between the two). A filesystem that cannot (EOPNOTSUPP) is a
+// run CMD does not run in: 125. No pipe and no copying goroutine: nothing to
+// drain, nothing that blocks while CMD runs.
 func keep(dir string) (*os.File, error) {
 	if err := os.MkdirAll(dir+"/tmp", 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.CreateTemp(dir+"/tmp", "fg.")
+	fd, err := syscall.Open(dir+"/tmp", syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_DIRECTORY|oTmpfile, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("the kept stream's file in %s/tmp (O_TMPFILE): %v", dir, err)
 	}
-	if err := os.Remove(f.Name()); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return os.NewFile(uintptr(fd), "kept"), nil
 }
 
 // record: what fvrun does once everything of CMD has ended, with the code it
@@ -84,12 +89,19 @@ func show(kept, to *os.File) (lastLine string) {
 	return lastLine
 }
 
+// oneLine: a line break in the note or the last line is written as \n or
+// \r, so a command is one line of the transcript whatever its arguments
+// (review #122 r1: fv puts a command's arguments in its note, and a message
+// may have lines; a CR LF output leaves a \r on the last line).
+var oneLine = strings.NewReplacer("\n", `\n`, "\r", `\r`)
+
 // writeNote appends "- STAMP NOTE -> exit CODE[: LAST LINE]" and a newline
 // to DIR/evidence/transcript.md: the line fv's cmd_cli and cmd_adapter_test
-// write on main. One write of the whole line, O_APPEND.
+// write on main, one line (oneLine). One write of the whole line, O_APPEND.
 func writeNote(dir, note string, code int, lastLine string) {
+	note = oneLine.Replace(note)
 	if lastLine != "" {
-		lastLine = ": " + lastLine
+		lastLine = ": " + oneLine.Replace(lastLine)
 	}
 	line := fmt.Sprintf("- %s %s -> exit %d%s\n", time.Now().UTC().Format("2006-01-02T15:04:05Z"), note, code, lastLine)
 	err := os.MkdirAll(dir+"/evidence", 0o755)

@@ -98,6 +98,17 @@ func TestTranscript(t *testing.T) { // row 19
 			tmpEmpty(t, dir)
 		})
 	}
+	t.Run("a note of two lines is one line, CMD's arguments as they are (review #122 r1)", func(t *testing.T) {
+		dir := runDir(t)
+		msg := "first\nsecond"
+		f := runFv(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli g: factory ask s2 " + msg, "-tail", "stderr"},
+			"/bin/sh", "-c", `printf '%s\n' "$0" >&2; printf 'done\r\n' >&2`, msg))
+		f.wantCode(0)
+		if f.stderr() != msg+"\ndone\r\n" {
+			t.Errorf("CMD's stderr %q: its argument did not come through as it was", f.stderr())
+		}
+		transcript(t, dir, `cli g: factory ask s2 first\nsecond -> exit 0: done\r`)
+	})
 	t.Run("lines are appended", func(t *testing.T) {
 		dir := runDir(t)
 		for _, n := range []string{"one", "two"} {
