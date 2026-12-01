@@ -50,7 +50,7 @@ func live(s *Store, agent domain.AgentID, run domain.PodRunID, turns ...domain.T
 		spawn_disposable, spawn_standing, created_at) VALUES (?, ?, 'pi', 'm', '', 'standing', 'on_demand', '[]', '', 'no', 'no', 1)`, agent, agent); err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`INSERT INTO pod_runs (id, agent, token_hash, started_at) VALUES (?, ?, ?, 1)`, run, agent, hash(string(run))); err != nil {
+	if _, err := execByHand(s.db, `INSERT INTO pod_runs (id, agent, token_hash, started_at) VALUES (?, ?, ?, 1)`, run, agent, hash(string(run))); err != nil {
 		return err
 	}
 	for _, tu := range turns {
@@ -75,7 +75,7 @@ func mustLive(t *testing.T, s *Store, agent domain.AgentID, run domain.PodRunID,
 // end ends run as a plain row, so that the agent may have another.
 func end(t *testing.T, s *Store, run domain.PodRunID) {
 	t.Helper()
-	if _, err := s.db.Exec(`UPDATE pod_runs SET ended_at = 2 WHERE id = ?`, run); err != nil {
+	if _, err := execByHand(s.db, `UPDATE pod_runs SET ended_at = 2 WHERE id = ?`, run); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -228,7 +228,7 @@ func TestMain(m *testing.M) {
 			w.Flush()
 		}
 	}
-	os.Exit(m.Run())
+	os.Exit(writersKept(m))
 }
 
 // Kill the server process mid-write: every seq it acknowledged is on disk
@@ -423,7 +423,7 @@ func TestOpenPathWithURICharacters(t *testing.T) {
 	}
 	for pragma, want := range map[string]string{"journal_mode": "wal", "synchronous": "2"} {
 		var got string
-		if err := s.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
+		if err := queryRowByHand(s.db, "PRAGMA "+pragma).Scan(&got); err != nil || got != want {
 			t.Errorf("PRAGMA %s = %q, %v; want %q", pragma, got, err, want)
 		}
 	}

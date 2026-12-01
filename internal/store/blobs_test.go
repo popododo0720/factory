@@ -88,11 +88,11 @@ func TestAddBlobInAUTF16Database(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`PRAGMA encoding = 'UTF-16le'; CREATE TABLE x (y); DROP TABLE x`); err != nil {
+	if _, err := execByHand(raw, `PRAGMA encoding = 'UTF-16le'; CREATE TABLE x (y); DROP TABLE x`); err != nil {
 		t.Fatal(err)
 	}
 	var enc string
-	raw.QueryRow(`PRAGMA encoding`).Scan(&enc)
+	queryRowByHand(raw, `PRAGMA encoding`).Scan(&enc)
 	raw.Close()
 	if enc != "UTF-16le" {
 		t.Fatalf("encoding %q", enc)
