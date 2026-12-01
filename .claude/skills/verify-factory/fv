@@ -87,14 +87,36 @@ leader_is_ours() { # NAME: the recorded leader is alive and is the process we st
 	kill -0 "$pid" 2>/dev/null && [ "$(started_at "$pid")" = "$(cat "$f.start" 2>/dev/null)" ]
 }
 
-procs() { # NAME: the pids of what we started as NAME that still run
-	local f="$FV_DIR/pids/$1" pid table
+# ps_table: "pid ppid sid" for every process. Which column is the session
+# is decided by what ps supports (asked on this process), never by a read
+# that failed: a failed read is a failure (exit non-zero), not a reason to
+# read less. Where ps has no sid, the process group stands in for it: a
+# session leader's group has the leader's id; what moved to a group of its
+# own in that session is not seen there.
+ps_table() {
+	local col=sid
+	ps -o sid= -p $$ >/dev/null 2>&1 || col=pgid
+	ps -eo pid=,ppid=,"$col"= 2>/dev/null
+}
+
+# procs NAME: the pids of what we started as NAME that still run. Exit 2,
+# printing nothing, when ps could not tell (no process table, or no start
+# time for a leader that runs): a failed lookup, which is not "none".
+procs() {
+	local f="$FV_DIR/pids/$1" pid table st
 	[ -s "$f" ] || return 0
 	pid=$(cat "$f")
-	table=$(ps -eo pid=,ppid=,sid= 2>/dev/null || ps -eo pid=,ppid=)
-	if leader_is_ours "$1"; then
+	table=$(ps_table) && [ -n "$table" ] || return 2
+	if kill -0 "$pid" 2>/dev/null; then
+		st=$(started_at "$pid")
+		if [ -z "$st" ]; then
+			kill -0 "$pid" 2>/dev/null && return 2 # runs, start unread
+			st=- # ended meanwhile: as below
+		fi
+	fi
+	if [ -n "${st:-}" ] && [ "$st" = "$(cat "$f.start" 2>/dev/null)" ]; then
 		awk -v root="$pid" '
-			{ parent[$1] = $2; if (NF > 2) sess[$1] = $3 }
+			{ parent[$1] = $2; sess[$1] = $3 }
 			END {
 				mine[root] = 1
 				for (changed = 1; changed; ) {
@@ -104,11 +126,11 @@ procs() { # NAME: the pids of what we started as NAME that still run
 				for (p in sess) if (sess[p] == root) mine[p] = 1
 				for (p in mine) print p
 			}' <<<"$table"
-	elif ! kill -0 "$pid" 2>/dev/null; then
+	elif [ -z "${st:-}" ] || [ "$st" = - ]; then
 		# The leader is gone. While any process is in its session the
 		# kernel does not hand its number out again, so its session's
 		# members are still ours.
-		awk -v root="$pid" 'NF > 2 && $3 == root { print $1 }' <<<"$table"
+		awk -v root="$pid" '$3 == root { print $1 }' <<<"$table"
 	fi
 	# Alive under that number but started at another time: not ours; nothing.
 }
@@ -121,18 +143,19 @@ forget() { rm -f "$FV_DIR/pids/$1" "$FV_DIR/pids/$1.start"; }
 
 # stop NAME SIGNAL: signal every process of NAME, wait until none is left
 # (SIGKILL after 15s), and only then forget it. Fails, keeping the record,
-# if something of it still runs.
+# if something of it still runs, or if any lookup of its processes failed
+# (procs exit 2: not an end).
 stop() {
 	local name=$1 sig=${2:-TERM} left
 	[ -s "$FV_DIR/pids/$name" ] || return 0
-	left=$(procs "$name")
+	left=$(procs "$name") || { unread_kept "$name"; return 1; }
 	if [ -n "$left" ]; then
 		# shellcheck disable=SC2086
 		kill -"$sig" $left 2>/dev/null || true
 		# shellcheck disable=SC2086
 		kill -CONT $left 2>/dev/null || true # a paused process handles its signal only once it runs
 		for _ in $(seq 150); do
-			left=$(procs "$name")
+			left=$(procs "$name") || { unread_kept "$name"; return 1; }
 			[ -z "$left" ] && break
 			sleep 0.1
 		done
@@ -141,7 +164,7 @@ stop() {
 			# shellcheck disable=SC2086
 			kill -KILL $left 2>/dev/null || true
 			for _ in $(seq 20); do
-				left=$(procs "$name")
+				left=$(procs "$name") || { unread_kept "$name"; return 1; }
 				[ -z "$left" ] && break
 				sleep 0.1
 			done
@@ -150,6 +173,7 @@ stop() {
 	fi
 	forget "$name"
 }
+unread_kept() { echo "$me: $1: ps could not tell what of it runs (pid $(cat "$FV_DIR/pids/$1")): its record kept" >&2; }
 
 # launch NAME LOG CMD...: start CMD in a session of its own, detached from
 # this shell. NAME must not run already: stop it first.
@@ -157,7 +181,9 @@ launch() {
 	local name=$1 log=$2
 	shift 2
 	mkdir -p "$FV_DIR/pids"
-	[ -z "$(procs "$name")" ] || die "$name still runs: stop it first"
+	local running
+	running=$(procs "$name") || die "ps could not tell whether $name runs"
+	[ -z "$running" ] || die "$name still runs: stop it first"
 	forget "$name"
 	rm -f "$FV_DIR/pids/$name.exit"
 	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
@@ -734,16 +760,81 @@ cmd_adapter_test() { # [FLAGS] -- [FAKEADAPTER FLAGS]: factory adapter-test on t
 
 cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $FV_DIR/cli/NAME.json, no pod variables
 	need_run
-	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err
+	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err pid limit=${FV_CLI_MAX:-60} rec="fg.$$"
 	shift
 	case " $* " in *" --code "* | *" --code="*) die "cli: give the pairing code on stdin: a code on a command line is in ps" ;; esac
 	mkdir -p "$FV_DIR/tmp" # not cli/: the CLI makes it, 0700, as it would ~/.config/factory
 	err=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
-	out=$(env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" 2>"$err") || rc=$?
+	out=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
+	# With a limit (FV_CLI_MAX seconds): a CLI that waits for a server that
+	# does not come back (a failed restart) waits for ever. In a session of
+	# its own with a process record (pids/fg.PID), as launch does: stop
+	# then ends what it started too (adapter-test's adapter has a group of
+	# its own), and down ends it if this fv is killed.
+	# The record comes first: the process waits at a gate (a pipe only this
+	# fv writes) and runs factory only once it reads "go", which this fv
+	# writes after the pid and the start time are recorded. If this fv
+	# cannot record them, or ends before (killed too), the gate closes
+	# without "go" and the process ends, 125, having run nothing.
+	local -a sess=()
+	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then
+		sess=(setsid)
+	elif have python3; then
+		sess=(python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])')
+	fi
+	mkdir -p "$FV_DIR/pids"
+	local gate="$err.gate" st go=""
+	mkfifo "$gate" && exec 6<>"$gate" || die "cli: cannot make its gate $gate"
+	# Stopped: what may have passed the gate is what has a start record
+	# ("go" comes only after it), so that record, not whether "go" was
+	# written yet, decides. With it, stop ends the process first (or keeps
+	# the record for down); without, the process ends at the closed gate
+	# (wait for it) and its record goes.
+	# (|| true: set -e, and wait has the child's status.)
+	trap 'exec 6>&-; [ -s "$FV_DIR/pids/$rec.start" ] || [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; { stop "$rec" TERM && { [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; }; } || true; rm -f "$err" "$out" "$gate"; exit 130' INT TERM HUP
+	# 3< before 6>&-: the gate has a writer (this fv) when it opens, so it does not block.
+	${sess[@]+"${sess[@]}"} sh -c 'IFS= read -r g <&3; exec 3<&-; [ "$g" = go ] || exit 125; exec "$@"' sh \
+		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" \
+		3<"$gate" 6>&- <&0 >"$out" 2>"$err" 8>&- 9>&- &
+	pid=$!
+	echo "$pid" >"$FV_DIR/pids/$rec"
+	st=$(exec 6>&-; started_at "$pid") || true # set -e: no start time is handled below
+	[ -n "$st" ] && printf '%s\n' "$st" >"$FV_DIR/pids/$rec.start" && echo go >&6 && {
+		[ -z "${FV_CLI_TERM_AT_GO:-}" ] || kill -TERM $$ # selftest: stopped right after "go" (#80 r2)
+		go=1
+	}
+	exec 6>&-
+	if [ -z "$go" ]; then
+		wait "$pid" 2>/dev/null || true
+		forget "$rec"
+		trap - INT TERM HUP
+		cat "$err" >&2
+		rm -f "$err" "$out" "$gate"
+		note "- $(stamp) cli $name: factory $* -> not started (no start time recorded)"
+		echo "$me: cli $name: could not record factory's start; it ran nothing" >&2
+		return 125
+	fi
+	for _ in $(seq $((limit * 20))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+	if kill -0 "$pid" 2>/dev/null; then
+		rc=124
+		# Waited for only once stop has ended it: a stop that could not
+		# (no start time to tell it is ours) keeps the record for down,
+		# and this returns now.
+		if stop "$rec" TERM; then
+			wait "$pid" 2>/dev/null || true
+			echo "$me: cli $name: factory $1 still ran after ${limit}s; stopped it" >>"$err"
+		else
+			echo "$me: cli $name: factory $1 still ran after ${limit}s and could not be stopped: pids/$rec kept for down" >>"$err"
+		fi
+	else
+		wait "$pid" || rc=$?
+		stop "$rec" TERM || true # what it left in its session (a record it cannot clear is kept for down)
+	fi
+	trap - INT TERM HUP
 	cat "$err" >&2
-	[ -z "$out" ] || printf '%s\n' "$out"
+	cat "$out"
 	note "- $(stamp) cli $name: factory $* -> exit $rc$([ -s "$err" ] && echo ": $(tail -n 1 "$err")")"
-	rm -f "$err"
+	rm -f "$err" "$out" "$gate"
 	return $rc
 }
 

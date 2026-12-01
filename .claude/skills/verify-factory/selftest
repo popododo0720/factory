@@ -493,11 +493,107 @@ exit 0"
 	check guard-lines-total-in-the-answer not same_total "$srv" "$(printf '%s\n\n%s\n' "$(grep -v '^steps' <<<"$log")" 'steps 1  tool calls 1  in 0  out 0  waited 0.600s  total 2.700s')"
 	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
 	check guard-lines-answer-not-a-record same_lines "$srv" "$(printf '%s\n\n%s\n' "$log" '+ an answer that starts with a plus' | cli_lines)"
-	# fv runs the factory binary only in fv cli and adapter-test, each of
-	# which waits for it with a limit: fv keeps no CLI running in the
+	# The fv functions that name the factory binary (not its build) are
+	# cmd_cli and cmd_adapter_test only: fv keeps no CLI running in the
 	# background (cli-start, cli-wait took nine review rounds of races,
 	# #76–#79, and were taken out: AGENTS.md).
 	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
+	"$fv" code | "$fv" cli g connect "http://$(. "$FV_DIR/state.env" && echo "$FV_API")" --name g >/dev/null 2>&1
+	# fv cli records its process before factory runs (a gate): with no
+	# start time (ps fails) it runs nothing and returns 125 at once; an fv
+	# cli stopped (TERM, KILL) while it records leaves nothing running.
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) [ -n "${PS_SLEEP:-}" ] || exit 1; sleep "$PS_SLEEP" ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	running() { ps -eo args | awk -v n="$1" 'index($0, "sleep " n) && !/awk/' | wc -l | tr -d ' '; }
+	t0=$(date +%s)
+	within 20 env PATH="$shim:$PATH" FV_CLI_MAX=1 "$fv" cli g adapter-test -- sleep 3073 >/dev/null 2>&1
+	check guard-cli-no-start-time-125 eq "$?" 125
+	check guard-cli-no-start-time-at-once lt "$(($(date +%s) - t0))" 3
+	sleep 0.5
+	check guard-cli-no-start-time-ran-nothing eq "$(running 3073)" 0
+	for sig in TERM KILL; do
+		env PATH="$shim:$PATH" PS_SLEEP=2 "$fv" cli g adapter-test -- sleep 3074 >/dev/null 2>&1 &
+		cs=$!
+		sleep 0.7
+		kill -"$sig" "$cs"
+		r=0
+		wait "$cs" 2>/dev/null || r=$?
+		[ "$sig" = KILL ] || check guard-cli-TERM-while-recording-130 eq "$r" 130
+		sleep 3 # past the late start time
+		check "guard-cli-$sig-while-recording-ran-nothing" eq "$(running 3074)" 0
+	done
+	rm -rf "$shim"
+	# A start time that ps gives once (the record) and then not: stop
+	# cannot tell the CLI is ours, so it is not killed, but neither is it
+	# taken for ended: fv cli returns 124 at its limit, its record kept
+	# for down (#82 r1: the record went and fv cli waited for the CLI).
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) n=$(($(cat "%s/n" 2>/dev/null || echo 0) + 1)); echo $n >"%s/n"; [ $n -le 1 ] || exit 1 ;; esac\nexec %s "$@"\n' "$shim" "$shim" "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	ls "$FV_DIR"/pids/fg.* >"$shim/before" 2>/dev/null
+	t0=$(date +%s)
+	within 20 env PATH="$shim:$PATH" FV_CLI_MAX=1 "$fv" cli g adapter-test -- sleep 3080 >/dev/null 2>&1
+	check guard-cli-unread-124 eq "$?" 124
+	check guard-cli-unread-at-once lt "$(($(date +%s) - t0))" 5
+	kept=$(ls "$FV_DIR"/pids/fg.* 2>/dev/null | grep -vxFf "$shim/before" | grep -v '\.start$' | head -n 1)
+	check guard-cli-unread-record-kept test -n "$kept"
+	check guard-cli-unread-not-killed lt 0 "$(running 3080)"
+	# ended here, by its session (down would, with ps back)
+	[ -z "$kept" ] || { pkill -KILL -s "$(cat "$kept")"; rm -f "$kept" "$kept.start"; }
+	rm -rf "$shim"
+	# One lookup that fails, wherever it falls in stop (the 2nd, 3rd, 4th
+	# start-time read): never the record gone with the CLI still running,
+	# and fv cli back at once (#82 r2: one failed procs was taken for an
+	# end).
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) n=$(($(cat "%s/n" 2>/dev/null || echo 0) + 1)); echo $n >"%s/n"; [ $n != "$FAIL_AT" ] || exit 1 ;; esac\nexec %s "$@"\n' "$shim" "$shim" "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	for k in 2 3 4; do
+		rm -f "$shim/n"
+		ls "$FV_DIR"/pids/fg.* >"$shim/before" 2>/dev/null
+		t0=$(date +%s)
+		within 30 env PATH="$shim:$PATH" FAIL_AT=$k FV_CLI_MAX=1 "$fv" cli g adapter-test -- sleep 308$k >/dev/null 2>&1
+		check "guard-cli-one-unread-$k-124" eq "$?" 124
+		check "guard-cli-one-unread-$k-at-once" lt "$(($(date +%s) - t0))" 5
+		sleep 0.3
+		kept=$(ls "$FV_DIR"/pids/fg.* 2>/dev/null | grep -vxFf "$shim/before" | grep -v '\.start$' | head -n 1)
+		check "guard-cli-one-unread-$k-not-lost" test -n "$kept" -o "$(running 308$k)" = 0
+		[ -z "$kept" ] || { pkill -KILL -s "$(cat "$kept")"; rm -f "$kept" "$kept.start"; }
+	done
+	rm -rf "$shim"
+	# A process the CLI left in its session, in a group of its own, once
+	# the CLI ended: one failed read of the session table is not "none
+	# left" (#82 r3: it fell back to a table without sessions, the record
+	# went and the process ran on).
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *-eo*sid=*) n=$(($(cat "%s/n" 2>/dev/null || echo 0) + 1)); echo $n >"%s/n"; [ $n != 1 ] || exit 1 ;; esac\nexec %s "$@"\n' "$shim" "$shim" "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	ls "$FV_DIR"/pids/fg.* >"$shim/before" 2>/dev/null
+	within 30 env PATH="$shim:$PATH" "$fv" cli g adapter-test -- python3 -c 'import os, subprocess; subprocess.Popen(["sleep", "3093"], preexec_fn=os.setpgrp, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)' >/dev/null 2>&1
+	check guard-cli-session-unread-read-failed test -s "$shim/n" # the failure was there to meet
+	kept=$(ls "$FV_DIR"/pids/fg.* 2>/dev/null | grep -vxFf "$shim/before" | grep -v '\.start$' | head -n 1)
+	check guard-cli-session-unread-not-lost test -n "$kept" -o "$(running 3093)" = 0
+	[ -z "$kept" ] || { pkill -KILL -s "$(cat "$kept")"; rm -f "$kept" "$kept.start"; }
+	rm -rf "$shim"
+	# Stopped (TERM) right after "go", before it noted that: the gate may
+	# be open, so it stops the CLI first rather than wait for it (#80 r2).
+	t0=$(date +%s)
+	within 10 env FV_CLI_TERM_AT_GO=1 FV_CLI_MAX=1 "$fv" cli g adapter-test -- sleep 3075 >/dev/null 2>&1
+	check guard-cli-term-at-go-130 eq "$?" 130
+	check guard-cli-term-at-go-at-once lt "$(($(date +%s) - t0))" 5
+	sleep 0.5
+	check guard-cli-term-at-go-nothing-left eq "$(running 3075)" 0
+	# fv cli's own limit: an adapter-test whose adapter never answers is
+	# stopped with everything it started (the adapter's group too), 124.
+	FV_CLI_MAX=2 "$fv" cli g adapter-test -- sleep 3071 >/dev/null 2>&1
+	check guard-cli-limit-124 eq "$?" 124
+	sleep 0.3
+	check guard-cli-limit-nothing-left eq "$(ps -eo args | awk '$1 ~ /(^|\/)sleep$/ && $2 == "3071"' | wc -l | tr -d ' ')" 0
+	FV_NO_SETSID=1 FV_CLI_MAX=2 "$fv" cli g adapter-test -- sleep 3072 >/dev/null 2>&1 # the python3 session, as on macOS
+	check guard-cli-limit-124-python eq "$?" 124
+	sleep 0.3
+	check guard-cli-limit-nothing-left-python eq "$(ps -eo args | awk '$1 ~ /(^|\/)sleep$/ && $2 == "3072"' | wc -l | tr -d ' ')" 0
 	d=$(mktemp -d)
 	mkdir "$d/data" && echo keep >"$d/data/mine"
 	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
