@@ -52,6 +52,7 @@ import (
 	"go/types"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -85,6 +86,14 @@ const kubernetesOnlyIn = "internal/compute"
 var computeMay = []string{"internal/domain"}
 
 const noRuntimeWord = "kata"
+
+// claimCreate is the one request kubernetesOnlyIn's code may make on claims:
+// a create, written as one expression from the verb to the answer, with the
+// resource named in it. The chart's Role gives the server no other verb on
+// claims, and a claim (an agent's folder) is deleted only for an agent the
+// database knows is deleted, a later stage's work: never because a listing
+// lacks it (stage 3 module-map rule 4).
+var claimCreate = map[string]bool{"Post": true, "Namespace": true, "Resource": true, "Body": true, "Do": true, "Error": true}
 
 // kubernetesClients are the import paths (and everything below them) that
 // only kubernetesOnlyIn may import: all of k8s.io/ (stage 3 module-map rule
@@ -225,6 +234,7 @@ func check(root string) ([]string, error) {
 	// the code it checks look right only on that runtime.
 	cdir := filepath.Join(root, filepath.FromSlash(kubernetesOnlyIn))
 	if _, err := os.Stat(cdir); err == nil {
+		pkgs := map[string]map[string][]byte{} // directory: its non-test files
 		err := filepath.WalkDir(cdir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") {
 				return err
@@ -233,14 +243,24 @@ func check(root string) ([]string, error) {
 			if err != nil {
 				return err
 			}
+			rel, _ := filepath.Rel(root, p)
 			if strings.Contains(strings.ToLower(string(src)), noRuntimeWord) {
-				rel, _ := filepath.Rel(root, p)
 				out = append(out, fmt.Sprintf("%s: names %q. The server makes every pod with the RuntimeClass of its config and knows no runtime by name (stage 3 module-map rule 6); read it from compute.Config.", filepath.ToSlash(rel), noRuntimeWord))
+			}
+			if !strings.HasSuffix(p, "_test.go") {
+				dir := filepath.ToSlash(filepath.Dir(rel))
+				if pkgs[dir] == nil {
+					pkgs[dir] = map[string][]byte{}
+				}
+				pkgs[dir][filepath.ToSlash(rel)] = src
 			}
 			return nil
 		})
 		if err != nil {
 			return nil, err
+		}
+		for _, dir := range slices.Sorted(maps.Keys(pkgs)) {
+			out = append(out, claimUses(pkgs[dir])...)
 		}
 	}
 
@@ -1083,4 +1103,158 @@ func repoRoot(t *testing.T) string {
 		}
 		dir = parent
 	}
+}
+
+// claimUses: every request on claims in a package (files: its non-test
+// files) that is not a create. The server reaches the API through client-go's
+// REST client (compute.Kube), where a request names its resource as a string.
+// The package is type-checked without its imports, so each string is judged
+// by its value, not by how the source spells it (an escape, a sum of
+// constants: review #108 r1):
+//
+//   - Resource is only called, never taken as a value, and only with a
+//     constant naming one of kubeResources (review #108 r2: a method value,
+//     a sum of variables);
+//   - a constant whose value names "persistentvolumeclaims" stands only as
+//     the argument of Resource in one chain Post()….Do(ctx).Error() whose
+//     calls are all in claimCreate (claimCreated);
+//   - no path is built by hand (AbsPath, RequestURI, Suffix, Prefix);
+//   - no typed claim client (PersistentVolumeClaims): the generated clients
+//     link the YAML parser, and their calls are not seen here.
+func claimUses(files map[string][]byte) []string {
+	const fix = "a claim is only created here (stage 3 module-map rule 4: the Role gives the server create on claims, nothing else). Make it as compute.Kube.createClaim does, in one expression: Post().Namespace(ns).Resource(\"persistentvolumeclaims\").Body(claim).Do(ctx).Error(); name pods and secrets as compute.Kube.pods and .secrets do, Resource with a constant; a folder is deleted only for an agent the database knows is deleted, a later stage's work."
+	fset := token.NewFileSet()
+	var parsed []*ast.File
+	names := map[*ast.File]string{}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		f, err := parser.ParseFile(fset, name, files[name], 0)
+		if err != nil {
+			continue // the build reports it
+		}
+		parsed = append(parsed, f)
+		names[f] = name
+	}
+	info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+	conf := types.Config{
+		Importer: noImports{},
+		Error:    func(error) {}, // the imports are not read: their errors are expected
+	}
+	_, _ = conf.Check("p", fset, parsed, info)
+	var out []string
+	for _, f := range parsed {
+		file := names[f]
+		var stack []ast.Node
+		ast.Inspect(f, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			if e, ok := n.(ast.Expr); ok {
+				if v := info.Types[e].Value; v != nil && v.Kind() == constant.String &&
+					strings.Contains(strings.ToLower(constant.StringVal(v)), "persistentvolumeclaims") {
+					if !claimCreated(e, stack) {
+						out = append(out, fmt.Sprintf("%s: names the resource persistentvolumeclaims outside a create: %s", file, fix))
+					}
+					return false // its parts are this name
+				}
+			}
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				switch sel.Sel.Name {
+				case "PersistentVolumeClaims":
+					out = append(out, fmt.Sprintf("%s: uses a typed claim client: %s", file, fix))
+				case "AbsPath", "RequestURI", "Suffix", "Prefix":
+					out = append(out, fmt.Sprintf("%s: builds a request path by hand (%s): %s", file, sel.Sel.Name, fix))
+				case "Resource":
+					call, ok := stack[len(stack)-1].(*ast.CallExpr)
+					switch {
+					case !ok || call.Fun != sel || len(call.Args) != 1:
+						out = append(out, fmt.Sprintf("%s: takes Resource other than to call it with one resource: %s", file, fix))
+					case !slices.Contains(kubeResources, constString(info.Types[call.Args[0]].Value)):
+						out = append(out, fmt.Sprintf("%s: asks for a resource that is not a constant of %v: %s", file, kubeResources, fix))
+					}
+				}
+			}
+			stack = append(stack, n)
+			return true
+		})
+	}
+	return out
+}
+
+// kubeResources are the resources kubernetesOnlyIn's code may name: those the
+// chart's Role gives the server (charts/factory/templates/server-rbac.yaml).
+var kubeResources = []string{"pods", "secrets", "persistentvolumeclaims"}
+
+// constString is v's string, or "" for a value that is not a constant string.
+func constString(v constant.Value) string {
+	if v == nil || v.Kind() != constant.String {
+		return ""
+	}
+	return constant.StringVal(v)
+}
+
+// noImports: claimUses reads a package's own constants and types only.
+type noImports struct{}
+
+func (noImports) Import(path string) (*types.Package, error) {
+	return nil, fmt.Errorf("%s: not read", path)
+}
+
+// claimCreated: e (under the nodes of stack, outermost first) is the
+// argument of a Resource call in a chain of calls, all in claimCreate, that
+// starts with Post and ends with Error.
+func claimCreated(e ast.Expr, stack []ast.Node) bool {
+	i := len(stack) - 1
+	if i < 0 {
+		return false
+	}
+	call, ok := stack[i].(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || call.Args[0] != e {
+		return false
+	}
+	if s, ok := call.Fun.(*ast.SelectorExpr); !ok || s.Sel.Name != "Resource" {
+		return false
+	}
+	// Climb to the end of the chain: each parent selects on or calls it.
+	var top ast.Expr = call
+climb:
+	for i--; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.SelectorExpr:
+			if p.X != top {
+				break climb
+			}
+			top = p
+		case *ast.CallExpr:
+			if p.Fun != top {
+				break climb
+			}
+			top = p
+		default:
+			break climb
+		}
+	}
+	// Walk down the chain's calls, last first.
+	var calls []string
+	for e := top; ; {
+		c, ok := e.(*ast.CallExpr)
+		if !ok {
+			break
+		}
+		s, ok := c.Fun.(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		calls = append(calls, s.Sel.Name)
+		e = s.X
+	}
+	if len(calls) == 0 || calls[0] != "Error" || calls[len(calls)-1] != "Post" {
+		return false
+	}
+	for _, c := range calls {
+		if !claimCreate[c] {
+			return false
+		}
+	}
+	return true
 }
