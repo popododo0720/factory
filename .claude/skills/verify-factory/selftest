@@ -132,19 +132,20 @@ same_lines() {
 		{ a = $1; b = $2; d = (a + 0) - (b + 0); sub(/^[0-9]+ /, "", a); sub(/^[0-9]+ /, "", b); if (a != b || d > 1 || d < -1) bad = 1 }
 		END { exit bad }'
 }
-# same_total SERVER LOG: log's total is the time of the turn's done, within 1ms.
+# same_total SERVER LOG: log's total is the time of the turn's done, within
+# 1ms: on the totals line, the one right after the record lines (before the
+# answer), ending in "total S.mmms".
 same_total() {
 	local want got
 	want=$(awk '$2 == "done" { print $1 }' <<<"$1" | tail -n 1)
-	got=$(grep '^steps [0-9]' <<<"$2" | grep -o ' total [0-9.]*s' | tr -dc '0-9.')
+	got=$(awk '/^\+/ { r = 1; next }
+		r { if ($0 ~ /^steps [0-9]/ && match($0, / total [0-9]+\.[0-9][0-9][0-9]s$/)) print substr($0, RSTART + 7, RLENGTH - 8); exit }' <<<"$2")
 	[ -n "$want" ] && [ -n "$got" ] && awk -v w="$want" -v g="$got" 'BEGIN { d = int(g * 1000 + 0.5) - w; exit !(d >= -1 && d <= 1) }'
 }
 
 unset FV_DIR
 run=$("$fv" up) || { rm -f "$musts"; exit 1; } # a failed up cleans itself and prints nothing
 eval "$run"
-# On the way out, this shell's own background jobs end too (a stopped
-# one gets SIGCONT to see its SIGTERM); then down.
 trap 'rc=$?; rm -f "$musts"; "$fv" down || rc=1; exit $rc' EXIT
 
 if on pairing; then
@@ -482,6 +483,8 @@ exit 0"
 	check guard-lines-other-time not same_lines "$srv" "$(sed 's/^+2.700/+2.702/' <<<"$log" | cli_lines)"
 	check guard-lines-none not same_lines "" ""
 	check guard-lines-total-zero not same_total "$srv" "${log/total 2.700s/total 0.000s}"
+	check guard-lines-total-whole not same_total "$srv" "${log/total 2.700s/total 2.700.999s}"
+	check guard-lines-total-in-the-answer not same_total "$srv" "$(printf '%s\n\n%s\n' "$(grep -v '^steps' <<<"$log")" 'steps 1  tool calls 1  in 0  out 0  waited 0.600s  total 2.700s')"
 	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
 	check guard-lines-answer-not-a-record same_lines "$srv" "$(printf '%s\n\n%s\n' "$log" '+ an answer that starts with a plus' | cli_lines)"
 	# fv runs the factory binary only in fv cli and adapter-test, each of
@@ -514,6 +517,24 @@ exit 0"
 		sleep 3 # past the late start time
 		check "guard-cli-$sig-while-recording-ran-nothing" eq "$(running 3074)" 0
 	done
+	rm -rf "$shim"
+	# A start time that ps gives once (the record) and then not: stop
+	# cannot tell the CLI is ours, so it is not killed, but neither is it
+	# taken for ended: fv cli returns 124 at its limit, its record kept
+	# for down (#82 r1: the record went and fv cli waited for the CLI).
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) n=$(($(cat "%s/n" 2>/dev/null || echo 0) + 1)); echo $n >"%s/n"; [ $n -le 1 ] || exit 1 ;; esac\nexec %s "$@"\n' "$shim" "$shim" "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	ls "$FV_DIR"/pids/fg.* >"$shim/before" 2>/dev/null
+	t0=$(date +%s)
+	within 20 env PATH="$shim:$PATH" FV_CLI_MAX=1 "$fv" cli g adapter-test -- sleep 3080 >/dev/null 2>&1
+	check guard-cli-unread-124 eq "$?" 124
+	check guard-cli-unread-at-once lt "$(($(date +%s) - t0))" 5
+	kept=$(ls "$FV_DIR"/pids/fg.* 2>/dev/null | grep -vxFf "$shim/before" | grep -v '\.start$' | head -n 1)
+	check guard-cli-unread-record-kept test -n "$kept"
+	check guard-cli-unread-not-killed lt 0 "$(running 3080)"
+	# ended here, by its session (down would, with ps back)
+	[ -z "$kept" ] || { pkill -KILL -s "$(cat "$kept")"; rm -f "$kept" "$kept.start"; }
 	rm -rf "$shim"
 	# Stopped (TERM) right after "go", before it noted that: the gate may
 	# be open, so it stops the CLI first rather than wait for it (#80 r2).

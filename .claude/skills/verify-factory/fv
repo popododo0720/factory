@@ -119,12 +119,26 @@ alive() { # NAME: is what we launched as NAME still running?
 
 forget() { rm -f "$FV_DIR/pids/$1" "$FV_DIR/pids/$1.start"; }
 
+# unread NAME: NAME's leader runs, but ps gives no start time for it: a
+# failed lookup, not an end, and whether it is ours is not known.
+unread() {
+	local pid
+	pid=$(cat "$FV_DIR/pids/$1" 2>/dev/null) || return 1
+	kill -0 "$pid" 2>/dev/null && [ -z "$(started_at "$pid")" ]
+}
+
 # stop NAME SIGNAL: signal every process of NAME, wait until none is left
 # (SIGKILL after 15s), and only then forget it. Fails, keeping the record,
-# if something of it still runs.
+# if something of it still runs, or if its start time cannot be read
+# while its leader runs (unread: procs then lists nothing, which is not an
+# end).
 stop() {
 	local name=$1 sig=${2:-TERM} left
 	[ -s "$FV_DIR/pids/$name" ] || return 0
+	if unread "$name"; then
+		echo "$me: $name: ps gives no start time for pid $(cat "$FV_DIR/pids/$name"): not stopped, its record kept" >&2
+		return 1
+	fi
 	left=$(procs "$name")
 	if [ -n "$left" ]; then
 		# shellcheck disable=SC2086
@@ -147,6 +161,10 @@ stop() {
 			done
 		fi
 		[ -z "$left" ] || die "could not stop $name (pids $(echo $left) still run); its record is kept in $FV_DIR/pids"
+	fi
+	if unread "$name"; then
+		echo "$me: $name: ps gives no start time for pid $(cat "$FV_DIR/pids/$name"): its record kept" >&2
+		return 1
 	fi
 	forget "$name"
 }
@@ -765,7 +783,7 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	# the record for down); without, the process ends at the closed gate
 	# (wait for it) and its record goes.
 	# (|| true: set -e, and wait has the child's status.)
-	trap 'exec 6>&-; [ -s "$FV_DIR/pids/$rec.start" ] || [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; stop "$rec" TERM; [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; rm -f "$err" "$out" "$gate"; exit 130' INT TERM HUP
+	trap 'exec 6>&-; [ -s "$FV_DIR/pids/$rec.start" ] || [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; { stop "$rec" TERM && { [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; }; } || true; rm -f "$err" "$out" "$gate"; exit 130' INT TERM HUP
 	# 3< before 6>&-: the gate has a writer (this fv) when it opens, so it does not block.
 	${sess[@]+"${sess[@]}"} sh -c 'IFS= read -r g <&3; exec 3<&-; [ "$g" = go ] || exit 125; exec "$@"' sh \
 		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" \
@@ -790,13 +808,19 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	fi
 	for _ in $(seq $((limit * 20))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
 	if kill -0 "$pid" 2>/dev/null; then
-		stop "$rec" TERM
-		wait "$pid" 2>/dev/null || true
 		rc=124
-		echo "$me: cli $name: factory $1 still ran after ${limit}s; stopped it" >>"$err"
+		# Waited for only once stop has ended it: a stop that could not
+		# (no start time to tell it is ours) keeps the record for down,
+		# and this returns now.
+		if stop "$rec" TERM; then
+			wait "$pid" 2>/dev/null || true
+			echo "$me: cli $name: factory $1 still ran after ${limit}s; stopped it" >>"$err"
+		else
+			echo "$me: cli $name: factory $1 still ran after ${limit}s and could not be stopped: pids/$rec kept for down" >>"$err"
+		fi
 	else
 		wait "$pid" || rc=$?
-		stop "$rec" TERM # what it left in its session
+		stop "$rec" TERM || true # what it left in its session (a record it cannot clear is kept for down)
 	fi
 	trap - INT TERM HUP
 	cat "$err" >&2
