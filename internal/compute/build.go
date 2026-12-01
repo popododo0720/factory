@@ -104,14 +104,17 @@ func hash32(s string) string {
 //     command, the runner URL) is escaped (literal): Kubernetes expands
 //     $(…) in them;
 //   - pod securityContext: fsGroup folderGroup and fsGroupChangePolicy
-//     OnRootMismatch, so the pod's user, whoever the image says it is, can
-//     write the two folders on a storage whose root is root's: the kubelet
-//     makes a missing subPath directory with the mode of the volume's root
-//     and no chown, so the root decides. OnRootMismatch, not Always: a pod
-//     start does not walk the whole workspace. Whether it applies is the
-//     volume type's business (hostPath does not), never decided here. No
-//     runAsUser: which user an image runs as is the harness image
-//     contract's, decided with the pi image (stages 4, 6-1).
+//     OnRootMismatch, meant for a storage whose root is root's, where the
+//     pod's user, whoever the image says it is, could not write the two
+//     folders otherwise: the kubelet makes a missing subPath directory with
+//     the mode of the volume's root and no chown, so the root decides. On a
+//     volume whose ownership the kubelet changes, OnRootMismatch skips the
+//     recursive change only when the root already has the group, group rwx
+//     and setgid; a CSI driver that takes the change over decides it
+//     itself, and hostPath gets none. Which applies is the volume type's
+//     business, never decided here. No runAsUser: which user an image runs
+//     as is the harness image contract's, decided with the pi image
+//     (stages 4, 6-1).
 //
 // No resources yet: how much a pod gets is stage 6-1's measurement. Until
 // then Limits.MaxRunningPods bounds the node.

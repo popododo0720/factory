@@ -125,9 +125,9 @@ func TestBuildPodIsolation(t *testing.T) {
 	}
 }
 
-// The pod's user can write its folders on a storage whose root is root's:
-// the pod's fsGroup is 65532, changed only when the volume's root does not
-// have it. Nothing else at the pod's level and no user anywhere: which user
+// The pod asks for its folders' group: fsGroup 65532 with OnRootMismatch
+// (what the kubelet then does depends on the volume type: BuildPod's
+// comment). Nothing else at the pod's level and no user anywhere: which user
 // an image runs as is the harness image contract's (Shared stage3-pods
 // rationale 4 "폴더에 쓰기", module-map rule 8).
 func TestBuildPodFolderGroup(t *testing.T) {
