@@ -18,7 +18,7 @@
 #     database is on the volume)
 #   - stage 3 (S6): the server's service account may make and remove pods
 #     and secrets and make volume claims in the agents' namespace, and
-#     nothing more (kubectl auth can-i, both ways); its config.json, with
+#     nothing more (SelfSubjectAccessReviews as it, both ways); its config.json, with
 #     "cluster", was read at start (the pod is Ready)
 #   - a pod in the agents' namespace reaches the server's runner port and
 #     nothing else: not the API port, the Kubernetes API or the internet.
@@ -139,33 +139,25 @@ ok "the pod deleted and Ready again: the same connection lists the same agent"
 sa=system:serviceaccount:$ns:factory-server
 [ "$(kubectl -n "$ns" get pod factory-server-0 -o jsonpath='{.spec.serviceAccountName} {.spec.automountServiceAccountToken}')" = "factory-server true" ] ||
 	fail "the server pod does not run as factory-server with its token"
-# answer ARGS...: kubectl auth can-i's answer as the server, "yes" or "no"
-# on stdout, each with its exit status (0, 1); anything else (an error
-# reaching the API, a bad request) is "error …", which neither side takes
-# (review #101 r1). Warnings go to stderr ("nodes is not namespace
-# scoped") and are no answer.
-answer() {
-	local o rc=0
-	o=$(kubectl auth can-i --as="$sa" "$@" 2>"$tmp/can-i.err") || rc=$?
-	case "$rc ${o%%$'\n'*}" in
-	"0 yes") echo yes ;;
-	"1 no"*) echo no ;;
-	*) echo "error $rc: $o $(cat "$tmp/can-i.err")" ;;
-	esac
-}
+# What the server's account may do, by the API server's structured answer
+# (build/access.sh): an evaluation error is a failure, not a "no".
+# shellcheck source=build/access.sh
+. build/access.sh
+answer() { access "$sa" "$@"; }
 for v in "create pods" "list pods" "delete pods" "create secrets" "list secrets" "delete secrets" "create persistentvolumeclaims"; do
 	# shellcheck disable=SC2086 # verb and resource, two words
-	got=$(answer $v -n "$agents")
+	got=$(answer "$agents" $v)
 	[ "$got" = yes ] || fail "may the server $v in $agents: $got, want yes"
 done
-# kubectl reads pods/exec as the pod called exec: --subresource asks for exec.
-for v in "get pods -n $agents" "watch pods -n $agents" "patch pods -n $agents" "create pods --subresource=exec -n $agents" \
-	"delete persistentvolumeclaims -n $agents" "get secrets -n $agents" "create pods -n $ns" "list secrets -n $ns" \
-	"create pods -n default" "list nodes"; do
-	# shellcheck disable=SC2086
+for v in "$agents get pods" "$agents watch pods" "$agents patch pods" "$agents create pods exec" \
+	"$agents delete persistentvolumeclaims" "$agents get secrets" "$ns create pods" "$ns list secrets" \
+	"default create pods"; do
+	# shellcheck disable=SC2086 # namespace, verb, resource, subresource
 	got=$(answer $v)
-	[ "$got" = no ] || fail "may the server $v: $got, want no"
+	[ "$got" = no ] || fail "may the server ${v#* } in ${v%% *}: $got, want no"
 done
+got=$(answer "" list nodes)
+[ "$got" = no ] || fail "may the server list nodes: $got, want no"
 ok "the server's account: pods and secrets create/list/delete, claims create, in $agents; nothing else asked"
 
 # probe NAMESPACE: what a pod there reaches, one word each: the runner
