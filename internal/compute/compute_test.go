@@ -169,6 +169,18 @@ func TestBuildPodRunsTheAdapter(t *testing.T) {
 		mounts[sessionDir].Name != volAgent || mounts[sessionDir].SubPath != "sessions" || mounts[runnerDir].Name != volRunner {
 		t.Errorf("mounts %v", mounts)
 	}
+	// The directories the adapter is handed are there when it starts: each
+	// is a mount, and nobody in the pod makes them (review #97 r1: the blob
+	// directory was a path inside the runner's emptyDir, and the first blob
+	// turn failed). The blob directory is an emptyDir of its own.
+	for _, k := range []string{"FACTORY_WORKSPACE", "FACTORY_SESSION_DIR", "FACTORY_BLOB_DIR"} {
+		if _, ok := mounts[env[k]]; !ok {
+			t.Errorf("%s %q is not a mount of the container", k, env[k])
+		}
+	}
+	if i := slices.IndexFunc(p.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == mounts[blobDir].Name }); i < 0 || p.Spec.Volumes[i].EmptyDir == nil || mounts[blobDir].SubPath != "" {
+		t.Errorf("the blob directory is not an emptyDir of its own: %v", mounts[blobDir])
+	}
 	// The same agent gets the same claim on its next run: the same folder
 	// and conversation (rationale 7, on_demand row).
 	q, _ := BuildPod(agent, "pr_next", cfg)
@@ -240,6 +252,8 @@ func TestValidate(t *testing.T) {
 		{"runnerURL IPv6 without brackets, port-like tail", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://2001:db8::1:8081/X1" }},
 		{"runnerURL bracketed host that is no address", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://[h:x]:8081/X1" }},
 		{"runnerURL with an empty query", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h/X1?" }},
+		{"runnerURL with an empty fragment", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h/X1#" }},
+		{"runnerURL with a fragment", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h/X1#part" }},
 		{"runnerURL IPv4 in brackets", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://[127.0.0.1]:8081/X1" }},
 		{"size empty", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "" }},
 		{"size not a quantity", "cluster.workspace.size", func(c *Config) { c.Workspace.Size = "10X1" }},

@@ -67,7 +67,9 @@ var leaves = map[string][]string{
 }
 
 // kubernetesOnlyIn is the one directory that may import a Kubernetes client.
-// Of this module it imports computeMay only, and no file in it names the
+// It imports the standard library, kubernetesClients and, of this module,
+// computeMay only (stage 3 rationale 6; review #97 r1: another module's
+// package passed), and no file in it names the
 // runtime the cluster happens to use (noRuntimeWord): the RuntimeClass is a
 // value of the config (stage 3 module-map rules 2 and 6).
 const kubernetesOnlyIn = "internal/compute"
@@ -611,8 +613,10 @@ func checkImport(dir, path string, standard bool) string {
 		}
 		return fmt.Sprintf("%s imports %s, but %s may import only the standard library and %s (module-map.md). Pass the value in from the caller.", dir, path, leaf, strings.Join(may, ", "))
 	}
-	if under(dir, kubernetesOnlyIn) && under(path, module) && !under(path, module+"/"+kubernetesOnlyIn) && !slices.ContainsFunc(computeMay, func(m string) bool { return under(path, module+"/"+m) }) {
-		return fmt.Sprintf("%s imports %s, but %s imports only %s of this module (stage 3 module-map rule 2): it knows no database, turn or schedule. Pass what it needs in from cmd/factoryd.", dir, path, kubernetesOnlyIn, strings.Join(computeMay, ", "))
+	if under(dir, kubernetesOnlyIn) && !standard && !under(path, module+"/"+kubernetesOnlyIn) &&
+		!slices.ContainsFunc(computeMay, func(m string) bool { return under(path, module+"/"+m) }) &&
+		!slices.ContainsFunc(kubernetesClients, func(k string) bool { return under(path, k) }) {
+		return fmt.Sprintf("%s imports %s, but %s imports only the standard library, a Kubernetes client (%s) and %s of this module (stage 3 rationale 6, module-map rule 2): it knows no database, turn or schedule. Pass what it needs in from cmd/factoryd.", dir, path, kubernetesOnlyIn, strings.Join(kubernetesClients, ", "), strings.Join(computeMay, ", "))
 	}
 	for _, k := range kubernetesClients {
 		if under(path, k) && !under(dir, kubernetesOnlyIn) {

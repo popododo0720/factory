@@ -147,11 +147,14 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"compute imports the store", map[string]string{
 			"internal/store/s.go":   "package store\n",
 			"internal/compute/c.go": "package compute\n\nimport _ \"" + module + "/internal/store\"\n"},
-			"internal/compute imports only internal/domain of this module"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
 		{"compute imports the public api", map[string]string{
 			"proto/api/a.go":        "package api\n",
 			"internal/compute/c.go": "package compute\n\nimport _ \"" + module + "/proto/api\"\n"},
-			"internal/compute imports only internal/domain of this module"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
+		{"compute imports another module", map[string]string{
+			"internal/compute/c.go": "package compute\n\nimport _ \"github.com/google/uuid\"\n"},
+			"internal/compute imports only the standard library, a Kubernetes client"},
 		{"compute names the runtime", map[string]string{
 			"internal/compute/c.go": "package compute\n\nconst RuntimeClass = \"Kata\"\n"},
 			"internal/compute/c.go: names \"kata\""},

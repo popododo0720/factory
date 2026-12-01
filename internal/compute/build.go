@@ -33,15 +33,16 @@ const TokenKey = "token"
 // (cmd/factory-runner) and the adapter protocol's (proto/adapter/SPEC.md);
 // compute_test.go holds them to proto/adapter's constants.
 const (
-	runnerDir    = "/factory/runner" // emptyDir: the runner binary, its spool, the blobs
+	runnerDir    = "/factory/runner" // emptyDir: the runner binary and its spool (the runner makes it)
 	runnerBin    = runnerDir + "/factory-runner"
 	spoolDir     = runnerDir + "/spool"
-	blobDir      = runnerDir + "/blobs"
+	blobDir      = "/factory/blobs"     // emptyDir of its own: the directory is there when the adapter starts (review #97 r1)
 	workspaceDir = "/factory/workspace" // the agent's claim, subPath workspace
 	sessionDir   = "/factory/sessions"  // the agent's claim, subPath sessions
 
 	volRunner = "runner"
 	volAgent  = "agent"
+	volBlobs  = "blobs"
 )
 
 // Name is the name of the pod AND of the token secret of a pod run: "run-"
@@ -79,7 +80,9 @@ func hash32(s string) string {
 //   - the RuntimeClass of the config, on every pod;
 //   - restartPolicy Never: a pod is one run, and Kubernetes never starts a
 //     container the server did not mint a run for;
-//   - no service account token, no service environment variables, no host
+//   - no service account token, no environment variables of the
+//     namespace's services (enableServiceLinks: false; the kubelet still
+//     sets KUBERNETES_SERVICE_* of the API server, review #97 r1), no host
 //     namespace, no hostPath, not privileged, no privilege escalation, no
 //     capabilities;
 //   - an init container from the runner image copies the runner into an
@@ -158,12 +161,14 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 					{Name: volRunner, MountPath: runnerDir},
 					{Name: volAgent, MountPath: workspaceDir, SubPath: "workspace"},
 					{Name: volAgent, MountPath: sessionDir, SubPath: "sessions"},
+					{Name: volBlobs, MountPath: blobDir},
 				},
 				SecurityContext: sc,
 			}},
 			Volumes: []corev1.Volume{
 				{Name: volRunner, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 				{Name: volAgent, VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ClaimName(a.ID)}}},
+				{Name: volBlobs, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 			},
 			SecurityContext: &corev1.PodSecurityContext{SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
 		},
