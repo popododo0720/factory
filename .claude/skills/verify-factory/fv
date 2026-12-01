@@ -174,8 +174,10 @@ launch() {
 	rm -f "$FV_DIR/pids/$name.exit"
 	# The process records itself, start time first and then its pid (whole,
 	# by mv), before it runs anything: a pid record always has the start
-	# time that makes it ours, also if this fv is stopped half way.
-	local wrap='ps -o lstart= -p $$ | sed "s/^ *//" >"$FV_PIDF.start"; echo $$ >"$FV_PIDF.tmp" && mv "$FV_PIDF.tmp" "$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
+	# time that makes it ours, also if this fv is stopped half way. If it
+	# cannot (no start time, a write that fails), it removes what it wrote
+	# and runs nothing (125).
+	local wrap='st=$(ps -o lstart= -p $$ 2>/dev/null | sed "s/^ *//"); { [ -n "$st" ] && printf "%s\n" "$st" >"$FV_PIDF.start" && echo $$ >"$FV_PIDF.tmp" && mv "$FV_PIDF.tmp" "$FV_PIDF"; } || { rm -f "$FV_PIDF.start" "$FV_PIDF.tmp"; exit 125; }; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
 		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
 	elif have python3; then
@@ -184,9 +186,16 @@ launch() {
 	else
 		die "need setsid or python3 to give each process a session of its own"
 	fi
-	local pid=""
+	local pid="" spawned=$!
 	for _ in $(seq 50); do [ -s "$FV_DIR/pids/$name" ] && pid=$(cat "$FV_DIR/pids/$name") && break; sleep 0.1; done
-	[ -n "$pid" ] || die "$name did not start"
+	if [ -z "$pid" ]; then
+		# Not recorded in time: end what was spawned (its session is its
+		# group) so it cannot record itself and run later, then clear.
+		kill -KILL -- "-$spawned" 2>/dev/null || kill -KILL "$spawned" 2>/dev/null || true
+		wait "$spawned" 2>/dev/null || true
+		rm -f "$FV_DIR/pids/$name" "$FV_DIR/pids/$name.start" "$FV_DIR/pids/$name.tmp"
+		die "$name did not start"
+	fi
 	[ -z "${FV_LAUNCH_PAUSE:-}" ] || sleep "$FV_LAUNCH_PAUSE" # selftest: an fv stopped here
 	# Where ps gave the process no start time: ours from here.
 	[ -s "$FV_DIR/pids/$name.start" ] || started_at "$pid" >"$FV_DIR/pids/$name.start" || true

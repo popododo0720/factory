@@ -577,6 +577,25 @@ exit 0"
 	wait "$w1" || r=$?
 	check guard-cli-wait-job-cleared-1 eq "$r" 1
 	check guard-cli-wait-job-cleared-at-once lt "$(($(date +%s) - t0))" 5
+	# A process that cannot record itself runs nothing, and one not
+	# recorded in time is ended before cli-start fails: no start time
+	# (ps fails), a pid record it cannot write, a start time that comes
+	# after launch's 5s. Each time cli-start fails, nothing ran or runs
+	# on, and the name is free.
+	shim=$(mktemp -d)
+	printf '#!/bin/sh\ncase "$*" in *lstart*) [ -n "${PS_SLEEP:-}" ] || exit 1; sleep "$PS_SLEEP" ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$shim/ps"
+	chmod +x "$shim/ps"
+	started() { ps -eo args | awk -v a="$hang" -v m="$1" '$2 == "ask" && $3 == a && $4 == m' | wc -l | tr -d ' '; }
+	check guard-launch-no-start-time-fails not env PATH="$shim:$PATH" "$fv" cli-start g rec ask "$hang" norec3071
+	mkdir "$FV_DIR/pids/cli-rec.tmp"
+	check guard-launch-no-pid-record-fails not "$fv" cli-start g rec ask "$hang" norec3071
+	rmdir "$FV_DIR/pids/cli-rec.tmp"
+	check guard-launch-late-fails not env PATH="$shim:$PATH" PS_SLEEP=7 "$fv" cli-start g rec ask "$hang" norec3071
+	sleep 3 # past the late start time
+	check guard-launch-unrecorded-ran-nothing eq "$(started norec3071)" 0
+	check guard-launch-unrecorded-name-free "$fv" cli-start g rec device ls --json
+	check guard-launch-unrecorded-name-free-0 "$fv" cli-wait rec 20
+	rm -rf "$shim"
 	# A start that failed (its log cannot be opened) does not hold the name.
 	mkdir "$FV_DIR/logs/cli-retry.log"
 	check guard-cli-start-failed not "$fv" cli-start g retry device ls
