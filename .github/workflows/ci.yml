@@ -11,12 +11,44 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: helm, pinned (internal/deploycheck renders charts/factory with it)
+        run: |
+          scripts/ci-tools.sh "$RUNNER_TEMP/bin" helm
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
       - run: go vet ./...
       - run: scripts/check-fmt-test.sh
       - run: scripts/check-fmt.sh
       - run: scripts/check-no-env-test.sh
       - run: scripts/check-no-env.sh
       - run: go test -count=1 ./...
+      - name: TestChart ran on charts/factory (a skip is a failure)
+        shell: bash   # -eo pipefail: a failing go test fails the step through tee
+        run: |
+          go test -count=1 -v -run '^TestChart$' ./internal/deploycheck | tee "$RUNNER_TEMP/testchart"
+          grep -q '^--- PASS: TestChart ' "$RUNNER_TEMP/testchart"
+  chart:
+    # charts/factory installed on a kind cluster, as a person does with helm
+    # (stage 0 check 2, build/chart-test.sh). Its render rules are go test's
+    # (internal/deploycheck) in the test job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: helm, kind, kubectl, pinned
+        run: |
+          scripts/ci-tools.sh "$RUNNER_TEMP/bin" helm kind kubectl
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - run: helm lint --strict charts/factory --set server.image=x
+      - run: docker build -f build/factoryd.Dockerfile -t factoryd:ci .
+      - name: kind cluster with the image
+        run: |
+          kind create cluster --wait 120s \
+            --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          kind load docker-image factoryd:ci
+      - run: go build -o "$RUNNER_TEMP/factory" ./cmd/factory
+      - run: build/chart-test.sh factoryd:ci "$RUNNER_TEMP/factory"
   harness-pi:
     runs-on: ubuntu-latest
     defaults:

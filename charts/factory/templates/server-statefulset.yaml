@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: factory-server
+spec:
+  serviceName: factory-api
+  replicas: 1                    # one server, never more: SQLite
+  selector:
+    matchLabels: {{- include "factory.serverLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "factory.serverLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config-configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false   # until stage 3: the server does not call Kubernetes yet
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532                    # the image's user (build/factoryd.Dockerfile)
+        runAsGroup: 65532
+        # The data volume on a real cluster is a root-owned directory. Without
+        # this the server cannot create its database there. A test cluster's
+        # default volumes are world-writable and hide it.
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: factoryd
+          image: {{ required "server.image is required: ghcr.io/<owner>/factoryd:<git sha>" .Values.server.image | quote }}
+          args:
+            - serve
+            - --db=/data/factory.db
+            - --blob-dir=/data/blobs
+            - --api-addr=:8080
+            - --runner-addr=:8081
+            - --config=/etc/factory/config.json
+            {{- with .Values.server.publicURL }}
+            - {{ printf "--public-url=%s" . | quote }}
+            {{- end }}
+          ports:
+            - {name: api, containerPort: 8080}
+            - {name: runner, containerPort: 8081}
+          readinessProbe:
+            tcpSocket: {port: api}          # the server opens its ports after the database: the port is the signal
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: config, mountPath: /etc/factory, readOnly: true}
+            - {name: tmp, mountPath: /tmp}  # SQLite's temporary files; the root is read-only
+      volumes:
+        - name: config
+          configMap: {name: factory-config}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.server.storage.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.server.storage.size | quote }}
