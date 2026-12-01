@@ -9,6 +9,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 
@@ -112,14 +113,18 @@ func (k *Kube) Start(ctx context.Context, a domain.Agent, run domain.PodRunID, t
 
 // Sync makes the cluster follow keep, the live runs:
 //
-//  1. List the pods and the secrets labelled ManagedBy, from the API
-//     server's store (no resourceVersion: a read of now, not of a cache).
-//     If either fails, return the error before anything is judged or
-//     deleted: not known is not gone.
+//  1. List the pods and the secrets labelled ManagedBy, both before
+//     anything is deleted, with no resourceVersion: the API server answers
+//     with its most recent state (a consistent read), not an older one. If
+//     either fails, return the error before anything is judged or deleted:
+//     not known is not gone.
 //  2. judge.
-//  3. Delete what judge says. NotFound is success (it is gone already).
-//     Other errors are joined into err, and gone is still returned: it was
-//     judged from a complete listing.
+//  3. Delete what judge says, each on the condition that it is still the
+//     object listed (its UID): a pod or secret made since under the same
+//     name is not what judge saw, and stays. NotFound and a failed
+//     condition (Conflict) are success: what was listed is gone. Other
+//     errors are joined into err, and gone is still returned: it was judged
+//     from a complete listing.
 //
 // keep must hold every run the caller minted before this call, the ones of
 // this pass too: a run left out has its new pod deleted (Shared
@@ -134,13 +139,21 @@ func (k *Kube) Sync(ctx context.Context, keep map[domain.PodRunID]domain.AgentID
 		return nil, fmt.Errorf("compute: listing the secrets: %w", err)
 	}
 	delPods, delSecrets, gone := judge(keep, ps.Items, ss.Items)
+	uid := map[kind]map[string]types.UID{pods: {}, secrets: {}}
+	for _, p := range ps.Items {
+		uid[pods][p.Name] = p.UID
+	}
+	for _, s := range ss.Items {
+		uid[secrets][s.Name] = s.UID
+	}
 	var errs []error
 	for _, d := range []struct {
 		r     kind
 		names []string
 	}{{pods, delPods}, {secrets, delSecrets}} {
 		for _, name := range d.names {
-			if err := k.delete(ctx, d.r, name); err != nil && !apierrors.IsNotFound(err) {
+			err := k.delete(ctx, d.r, name, uid[d.r][name])
+			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 				errs = append(errs, fmt.Errorf("compute: deleting %s %s: %w", d.r, name, err))
 			}
 		}
@@ -165,6 +178,8 @@ func (k *Kube) list(ctx context.Context, r kind, into runtime.Object) error {
 		VersionedParams(&opts, scheme.ParameterCodec).Do(ctx).Into(into)
 }
 
-func (k *Kube) delete(ctx context.Context, r kind, name string) error {
-	return k.core.Delete().Namespace(k.cfg.Namespace).Resource(string(r)).Name(name).Do(ctx).Error()
+// delete deletes name if it is still the object of uid.
+func (k *Kube) delete(ctx context.Context, r kind, name string, uid types.UID) error {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+	return k.core.Delete().Namespace(k.cfg.Namespace).Resource(string(r)).Name(name).Body(&opts).Do(ctx).Error()
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 
 	"github.com/popododo0720/factory/internal/domain"
@@ -49,10 +51,11 @@ type api struct {
 	sent []json.RawMessage                     // the body of each create
 	seen []string                              // "verb resource [name]"
 	errs map[string]*apierrors.StatusError     // "verb resource": the answer
+	then map[string]func()                     // "verb resource": run after answering it
 }
 
 func newAPI(t *testing.T, ns string, objs ...runtime.Object) *api {
-	a := &api{t: t, ns: ns, objs: map[string]map[string]json.RawMessage{}, errs: map[string]*apierrors.StatusError{}}
+	a := &api{t: t, ns: ns, objs: map[string]map[string]json.RawMessage{}, errs: map[string]*apierrors.StatusError{}, then: map[string]func(){}}
 	for _, o := range objs {
 		r := map[string]string{"*v1.Pod": "pods", "*v1.Secret": "secrets", "*v1.PersistentVolumeClaim": "persistentvolumeclaims"}[reflect.TypeOf(o).String()]
 		b, err := json.Marshal(o)
@@ -97,6 +100,13 @@ func (a *api) calls() []string {
 	return slices.Clone(a.seen)
 }
 
+// uid is the UID of the object a keeps under resource and name.
+func (a *api) uid(resource, name string) types.UID {
+	var o metav1.PartialObjectMetadata
+	_ = json.Unmarshal(a.objs[resource][name], &o)
+	return o.UID
+}
+
 func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -125,15 +135,29 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 	if ns != a.ns {
 		t.Errorf("%s %s in %q: want the agents' namespace %q", verb, res, ns, a.ns)
 	}
-	var body []byte
+	body, _ := io.ReadAll(r.Body)
 	if verb == "create" {
-		body, _ = io.ReadAll(r.Body)
+		// What the API server reads a create by: the media type, then the
+		// object's apiVersion and kind.
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			t.Errorf("create %s sent as %q, want application/json", res, ct)
+		}
 		var o metav1.PartialObjectMetadata
 		if err := json.Unmarshal(body, &o); err != nil {
 			t.Errorf("create %s: %v", res, err)
 		}
+		if want := map[string]string{"pods": "Pod", "secrets": "Secret", "persistentvolumeclaims": "PersistentVolumeClaim"}[res]; o.APIVersion != "v1" || o.Kind != want {
+			t.Errorf("create %s sent apiVersion %q kind %q, want v1 %s", res, o.APIVersion, o.Kind, want)
+		}
 		name = o.Name
 		a.sent = append(a.sent, body)
+	}
+	var del metav1.DeleteOptions
+	if verb == "delete" {
+		// Every delete is of the object listed: its UID as the condition.
+		if err := json.Unmarshal(body, &del); err != nil || del.Preconditions == nil || del.Preconditions.UID == nil || *del.Preconditions.UID == "" {
+			t.Errorf("delete %s %s with %q: want the listed UID as a precondition", res, name, body)
+		}
 	}
 	if verb == "list" {
 		// Only the label, and no resourceVersion: a read of the API server's
@@ -143,6 +167,11 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	a.seen = append(a.seen, strings.TrimSpace(verb+" "+res+" "+name))
+	defer func() {
+		if f := a.then[verb+" "+res]; f != nil {
+			f()
+		}
+	}()
 	if err := a.errs[verb+" "+res]; err != nil {
 		answer(w, int(err.ErrStatus.Code), err.ErrStatus)
 		return
@@ -158,7 +187,8 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusCreated, json.RawMessage(body))
 	case "list":
 		kind := map[string]string{"pods": "PodList", "secrets": "SecretList"}[res]
-		// By name, as the API server lists from its store.
+		// By name: the fake's choice (the API server promises no order; the
+		// tests that read the order of deletes rely on this one).
 		items := []json.RawMessage{}
 		for _, n := range slices.Sorted(maps.Keys(a.objs[res])) {
 			var o metav1.PartialObjectMetadata
@@ -171,6 +201,10 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 	case "delete":
 		if _, ok := a.objs[res][name]; !ok {
 			answer(w, http.StatusNotFound, apierrors.NewNotFound(gr, name).ErrStatus)
+			return
+		}
+		if p := del.Preconditions; p != nil && p.UID != nil && *p.UID != a.uid(res, name) {
+			answer(w, http.StatusConflict, apierrors.NewConflict(gr, name, fmt.Errorf("the UID in the precondition %s does not match %s", *p.UID, a.uid(res, name))).ErrStatus)
 			return
 		}
 		delete(a.objs[res], name)
@@ -299,11 +333,14 @@ func objects(t *testing.T, cfg Config, r domain.PodRunID, phase corev1.PodPhase,
 		t.Fatal(err)
 	}
 	p.Status.Phase = phase
+	p.UID = types.UID("uid-pod-" + r)
 	if deleting {
 		now := metav1.Now()
 		p.DeletionTimestamp = &now
 	}
-	return p, BuildToken(r, "pt_"+string(r), cfg)
+	s := BuildToken(r, "pt_"+string(r), cfg)
+	s.UID = types.UID("uid-secret-" + r)
+	return p, s
 }
 
 func TestSyncDeletesWhatNoRunKeepsAndSaysWhatIsGone(t *testing.T) {
@@ -349,6 +386,29 @@ func TestSyncDeletesWhatNoRunKeepsAndSaysWhatIsGone(t *testing.T) {
 	}
 	if _, ok := a.objs["persistentvolumeclaims"][claim.Name]; !ok {
 		t.Error("the claim of an agent no run keeps is gone")
+	}
+}
+
+// A pod made under a listed name after the listing (another object, another
+// UID, not ours) is not what judge saw: the delete is refused by its
+// condition, the new pod stays, and Sync succeeds (review #108 r1).
+func TestSyncLeavesWhatWasMadeSinceUnderTheSameName(t *testing.T) {
+	cfg := goodConfig()
+	stray, strayS := objects(t, cfg, "pr_stray", corev1.PodRunning, false)
+	a := newAPI(t, cfg.Namespace, stray, strayS)
+	later := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: stray.Name, Namespace: cfg.Namespace, UID: "uid-made-since"}}
+	a.then["list secrets"] = func() { a.put("pods", later.Name, json.RawMessage(mustJSON(t, later))) }
+	if _, err := a.kube(cfg).Sync(context.Background(), map[domain.PodRunID]domain.AgentID{}); err != nil {
+		t.Fatalf("Sync: %v, want success", err)
+	}
+	if got, want := a.calls(), []string{"list pods", "list secrets", "delete pods " + stray.Name, "delete secrets " + strayS.Name}; !reflect.DeepEqual(got, want) {
+		t.Errorf("calls %q, want %q", got, want)
+	}
+	if a.uid("pods", stray.Name) != later.UID {
+		t.Error("the pod made since the listing was deleted")
+	}
+	if _, ok := a.objs["secrets"][strayS.Name]; ok {
+		t.Error("the stray secret is still there")
 	}
 }
 
