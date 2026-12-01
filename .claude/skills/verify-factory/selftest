@@ -4,10 +4,11 @@
 # evidence stays. Exit 0 only if every check held.
 #
 #   .claude/skills/verify-factory/selftest            all features
-#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change records cli stage2 adapter guards restarts)
+#   .claude/skills/verify-factory/selftest abort ask  only these (pairing ask follow abort change records cli stage2 adapter guards restarts stage0)
 #
 # guards checks fv itself (the run directory, process records, secrets in
-# the transcript, concurrent calls, failed streams); the others check the
+# the transcript, concurrent calls, failed streams); stage0 checks the
+# stage0 script without a cluster (it needs no run); the others check the
 # map.
 set -uo pipefail
 
@@ -59,7 +60,7 @@ eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="pairing ask follow abort change records cli stage2 adapter guards restarts"
+all="pairing ask follow abort change records cli stage2 adapter guards restarts stage0"
 want=${*:-$all}
 for w in $want; do
 	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
@@ -144,6 +145,118 @@ same_total() {
 		    exit }' <<<"$2")
 	[ -n "$want" ] && [ -n "$got" ] && awk -v w="$want" -v g="$got" 'BEGIN { d = int(g * 1000 + 0.5) - w; exit !(d >= -1 && d <= 1) }'
 }
+
+if on stage0; then
+	echo "== stage0 (클러스터 없이)"
+	# The addresses here are examples (RFC 5737), not a real network's.
+	s0=$(mktemp -d)
+	mkdir -p "$s0/bin" "$s0/home/.kube"
+	echo "apiVersion: v1" >"$s0/home/.kube/config" # a current context the script must not use
+	echo "apiVersion: v1" >"$s0/kubeconfig"
+	envs=(STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://192.0.2.10:30999)
+	# kubectl: answers the node list with $FAKE_NODES (exit $FAKE_RC). With
+	# FAKE_FULL every other call succeeds: a pod IP for "get pod", for exec
+	# "BLOCKED" with exit $FAKE_EXEC_RC, nothing for the rest. Without it
+	# every other call fails. Every call goes to the log with its
+	# KUBECONFIG.
+	cat >"$s0/bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+echo "${KUBECONFIG:-}|$*" >>"$FAKE_LOG"
+case " $* " in *" get nodes "*) echo "$FAKE_NODES"; exit "${FAKE_RC:-0}" ;; esac
+[ -n "${FAKE_FULL:-}" ] || exit 1
+case " $* " in
+*" exec "*" factoryd pair "*) echo "code: ABCD-EFGH"; exit "${FAKE_PAIR_RC:-0}" ;;
+*" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
+*" get pod "*podIP*) echo 198.51.100.7 ;;
+*" get pod "*metadata.uid*) echo uid-1 ;;
+*" delete pod factory-server-0 "*) exit "${FAKE_DELETE_RC:-0}" ;;
+esac
+exit 0
+EOF
+	# factory: answers like the CLI, with FAKE_CONNECT_RC for connect and
+	# FAKE_AGENT_RC for agent create and ls (the answer printed either way).
+	cat >"$s0/bin/factory" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+"connect "*) cat >/dev/null; echo '{"id":"dv_1"}'; exit "${FAKE_CONNECT_RC:-0}" ;;
+"agent create"|"agent ls") echo '{"id":"ag_1","name":"x"}'; exit "${FAKE_AGENT_RC:-0}" ;;
+esac
+exit 0
+EOF
+	chmod +x "$s0/bin/kubectl" "$s0/bin/factory"
+	# st0 ENV... -- ARGS: stage0 with the fake tools first on PATH (ENV is
+	# env's: options, then assignments); the output (both streams) and
+	# "exit N" last.
+	st0() {
+		local e=() rc=0
+		while [ "$1" != -- ]; do e+=("$1"); shift; done
+		shift
+		: >"$s0/log"
+		out=$(env "${e[@]}" PATH="$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
+		printf '%s\nexit %s\n' "$out" "$rc"
+	}
+	out=$(st0 -u KUBECONFIG HOME="$s0/home" "${envs[@]}" -- cluster)
+	check stage0-no-cluster has "$out" '클러스터 없음'
+	check stage0-no-cluster-exit has "$out" 'exit 2$'
+	check stage0-no-cluster-no-call eq "$(wc -c <"$s0/log")" 0
+	out=$(st0 KUBECONFIG="$s0" "${envs[@]}" -- cluster)
+	check stage0-kubeconfig-dir has "$out" '클러스터 없음'
+	check stage0-kubeconfig-dir-no-call eq "$(wc -c <"$s0/log")" 0
+	for missing in STAGE0_NODE_IP STAGE0_API; do
+		out=$(st0 -u "$missing" KUBECONFIG="$s0/kubeconfig" "${envs[@]/#$missing=*/X=}" -- cluster)
+		check "stage0-no-value ($missing)" has "$out" "환경 값 없음: $missing"
+		check "stage0-no-value-no-call ($missing)" eq "$(wc -c <"$s0/log")" 0
+	done
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_RC=1 -- cluster)
+	check stage0-unreachable has "$out" '클러스터 없음: 노드를 못 읽음'
+	for nodes in "192.0.2.11" "192.0.2.10 192.0.2.12" ""; do
+		out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES="$nodes" -- cluster)
+		check "stage0-other-cluster ($nodes)" has "$out" '다른 클러스터'
+		check "stage0-other-cluster-exit ($nodes)" has "$out" 'exit 2$'
+		check "stage0-other-cluster-reads-only ($nodes)" eq "$(cut -d'|' -f2- "$s0/log" | awk '{print $1, $2}' | sort -u)" "get nodes"
+	done
+	# The node: the guard passes, every call after it goes to the copy of the
+	# file the guard read (gone at the end), and nothing is deleted that this
+	# run did not make (review #84 r1).
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 -- cluster)
+	check stage0-node-proceeds has "$out" 'FAIL server-pod'
+	check stage0-node-exit has "$out" 'exit 1$'
+	check stage0-node-guard-first eq "$(head -n 1 "$s0/log" | cut -d'|' -f2 | awk '{print $1, $2}')" "get nodes"
+	check stage0-node-deletes-nothing lacks "$(cat "$s0/log")" ' delete '
+	kc=$(cut -d'|' -f1 "$s0/log" | sort -u)
+	check stage0-pinned-kubeconfig eq "$(wc -l <<<"$kc") $([ "$kc" != "$s0/kubeconfig" ] && [ ! -e "$kc" ] && echo copy)" "1 copy"
+	# A cluster that answers everything: an exec that fails is no "blocked",
+	# and the run deletes exactly what it made, all carrying its id.
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 FAKE_EXEC_RC=1 -- cluster 1)
+	check stage0-failed-exec-not-blocked eq "$(grep -c '^ok   1-egress-blocked' <<<"$out") $(grep -c '^FAIL 1-egress-blocked' <<<"$out")" "0 5"
+	run=$(sed -n 's/^stage0: 이번 실행의 이름: //p' <<<"$out")
+	# "NAMESPACE NAME" of every object made (create namespace, run) and
+	# deleted, "-" for a namespace itself.
+	made=$(cut -d'|' -f2- "$s0/log" | awk '$1 == "create" && $2 == "namespace" { print "-", $3 } $1 == "-n" && $3 == "run" { print $2, $4 }' | sort)
+	gone=$(cut -d'|' -f2- "$s0/log" | awk '$1 == "delete" && $2 == "namespace" { print "-", $3 } $1 == "-n" && $3 == "delete" { print $2, $5 }' | sort)
+	check "stage0-deletes-what-it-made ($run)" eq "$(wc -l <<<"$made") $gone" "5 $made"
+	check stage0-names-carry-the-run bash -c '[ -n "$1" ] && [ "$(grep -c "$1" <<<"$2")" = 2 ]' _ "$run" "$(cut -d'|' -f2- "$s0/log" | grep -E ' delete (namespace|pod kata-probe-)')"
+	# Check 2 reads what a step printed only once the step succeeded
+	# (review #84 r2): each failure stops the chain with its FAIL.
+	c2=(KUBECONFIG="$s0/kubeconfig" STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://127.0.0.1:9 FAKE_NODES=192.0.2.10 FAKE_FULL=1 STAGE0_FACTORY="$s0/bin/factory")
+	for c in "FAKE_PAIR_RC=1 FAIL 2-connect" "FAKE_CONNECT_RC=1 FAIL 2-connect" "FAKE_AGENT_RC=1 FAIL 2-agent-create" "FAKE_DELETE_RC=1 FAIL 2-data-on-volume"; do
+		set -- $c
+		out=$(st0 "${c2[@]}" "$1" -- cluster 2)
+		check "stage0-check2-failed-step ($1)" has "$out" "$2 $3: "
+		check "stage0-check2-failed-step-exit ($1)" has "$out" 'exit 1$'
+		check "stage0-check2-no-ok-after ($1)" eq "$(grep -c "^ok   $3\|^ok   2-data-on-volume" <<<"$out")" 0
+	done
+	out=$(st0 -- cluster 3)
+	check stage0-cluster-usage has "$out" 'exit 2$'
+	rm -rf "$s0"
+fi
+if [ "$want" = stage0 ]; then # no run to bring up
+	fails=$((fails + $(wc -l <"$musts")))
+	rm -f "$musts"
+	[ "$fails" = 0 ] && echo "selftest: all checks held" || echo "selftest: $fails check(s) failed"
+	[ "$fails" = 0 ]
+	exit
+fi
 
 unset FV_DIR
 run=$("$fv" up) || { rm -f "$musts"; exit 1; } # a failed up cleans itself and prints nothing
