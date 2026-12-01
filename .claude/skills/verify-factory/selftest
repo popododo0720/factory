@@ -95,17 +95,27 @@ waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sl
 
 if on stage0; then
 	echo "== stage0 (클러스터 없이)"
+	# The addresses here are examples (RFC 5737), not a real network's.
 	s0=$(mktemp -d)
-	mkdir -p "$s0/bin" "$s0/home/.kube" "$s0/chart" "$s0/flux"
+	mkdir -p "$s0/bin" "$s0/gobin" "$s0/home/.kube" "$s0/chart"
 	echo "apiVersion: v1" >"$s0/home/.kube/config" # a current context the script must not use
 	echo "apiVersion: v1" >"$s0/kubeconfig"
-	# kubectl: answers the node list with $FAKE_NODES (exit $FAKE_RC) and
-	# fails everything else; every call goes to the log with its KUBECONFIG.
+	envs=(STAGE0_NODE_IP=192.0.2.10 STAGE0_API=http://192.0.2.10:30999)
+	# kubectl: answers the node list with $FAKE_NODES (exit $FAKE_RC). With
+	# FAKE_FULL every other call succeeds: a pod IP for "get pod", for exec
+	# "BLOCKED" with exit $FAKE_EXEC_RC, nothing for the rest. Without it
+	# every other call fails. Every call goes to the log with its
+	# KUBECONFIG.
 	cat >"$s0/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "${KUBECONFIG:-}|$*" >>"$FAKE_LOG"
 case " $* " in *" get nodes "*) echo "$FAKE_NODES"; exit "${FAKE_RC:-0}" ;; esac
-exit 1
+[ -n "${FAKE_FULL:-}" ] || exit 1
+case " $* " in
+*" exec "*) echo BLOCKED; exit "${FAKE_EXEC_RC:-0}" ;;
+*" get pod "*podIP*) echo 198.51.100.7 ;;
+esac
+exit 0
 EOF
 	# helm: helm template as the chart's shape renders it; FAKE_BAD adds a
 	# hostPort.
@@ -114,7 +124,7 @@ EOF
 case " $* " in
 *" server.ingress.enabled=true "*)
 	case " $* " in *" server.ingress.tlsSecretName=factory-tls "*) ;; *) echo "Error: server.ingress.enabled needs server.ingress.tlsSecretName" >&2; exit 1 ;; esac
-	printf 'kind: Ingress\nmetadata: {name: factory-api}\nspec: {rules: [{http: {paths: [{backend: {service: {name: factory-api}}}]}}]}\n---\n' ;;
+	printf 'kind: Ingress\nmetadata: {name: factory-api}\nspec: {rules: [{http: {paths: [{backend: {service: {name: factory-api, port: {name: api}}}}]}}]}\n---\n' ;;
 esac
 cat <<'R'
 kind: Service
@@ -130,16 +140,16 @@ spec:
 R
 [ -z "${FAKE_BAD:-}" ] || printf -- '---\nkind: Pod\nmetadata: {name: p}\nspec: {containers: [{ports: [{containerPort: 8081, hostPort: 8081}]}]}\n'
 EOF
-	chmod +x "$s0/bin/kubectl" "$s0/bin/helm"
-	cat >"$s0/flux/release.yaml" <<'EOF'
-kind: HelmRelease
-metadata: {name: factory, namespace: factory}
-spec: {values: {server: {image: x}}}
----
+	# go: prints TestChart's PASS line and fails.
+	printf '#!/bin/sh\necho "--- PASS: TestChart (0.00s)"\nexit 1\n' >"$s0/gobin/go"
+	chmod +x "$s0/bin/kubectl" "$s0/bin/helm" "$s0/gobin/go"
+	echo "server: {image: x}" >"$s0/values.yaml"
+	cat >"$s0/lan.yaml" <<'EOF'
 kind: Service
-metadata: {name: factory-api-lan, namespace: factory}
-spec: {type: NodePort, selector: {app: f}, ports: [{name: api, port: 8080, targetPort: api, nodePort: 30080}]}
+metadata: {name: api-on-the-lan, namespace: factory}
+spec: {type: NodePort, selector: {app: f}, ports: [{name: api, port: 8080, targetPort: api, nodePort: 30999}]}
 EOF
+	sed 's/targetPort: api/targetPort: runner/' "$s0/lan.yaml" >"$s0/lan-runner.yaml"
 	# st0 ENV... -- ARGS: stage0 with the fake tools first on PATH (ENV is
 	# env's: options, then assignments); the output (both streams) and
 	# "exit N" last.
@@ -148,46 +158,70 @@ EOF
 		while [ "$1" != -- ]; do e+=("$1"); shift; done
 		shift
 		: >"$s0/log"
-		out=$(env "${e[@]}" PATH="$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
+		out=$(env "${e[@]}" PATH="${FAKE_PATH:-}$s0/bin:$PATH" FAKE_LOG="$s0/log" "$here/stage0" "$@" 2>&1) || rc=$?
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
-	out=$(st0 -u KUBECONFIG HOME="$s0/home" -- cluster)
+	out=$(st0 -u KUBECONFIG HOME="$s0/home" "${envs[@]}" -- cluster)
 	check stage0-no-cluster has "$out" '클러스터 없음'
 	check stage0-no-cluster-exit has "$out" 'exit 2$'
 	check stage0-no-cluster-no-call eq "$(wc -c <"$s0/log")" 0
-	out=$(st0 KUBECONFIG="$s0" -- cluster)
+	out=$(st0 KUBECONFIG="$s0" "${envs[@]}" -- cluster)
 	check stage0-kubeconfig-dir has "$out" '클러스터 없음'
 	check stage0-kubeconfig-dir-no-call eq "$(wc -c <"$s0/log")" 0
-	out=$(st0 KUBECONFIG="$s0/kubeconfig" FAKE_RC=1 -- cluster)
+	for missing in STAGE0_NODE_IP STAGE0_API; do
+		out=$(st0 -u "$missing" KUBECONFIG="$s0/kubeconfig" "${envs[@]/#$missing=*/X=}" -- cluster)
+		check "stage0-no-value ($missing)" has "$out" "환경 값 없음: $missing"
+		check "stage0-no-value-no-call ($missing)" eq "$(wc -c <"$s0/log")" 0
+	done
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_RC=1 -- cluster)
 	check stage0-unreachable has "$out" '클러스터 없음: 노드를 못 읽음'
-	for nodes in "10.1.1.1" "192.168.200.230 10.1.1.2" ""; do
-		out=$(st0 KUBECONFIG="$s0/kubeconfig" FAKE_NODES="$nodes" -- cluster)
+	for nodes in "192.0.2.11" "192.0.2.10 192.0.2.12" ""; do
+		out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES="$nodes" -- cluster)
 		check "stage0-other-cluster ($nodes)" has "$out" '다른 클러스터'
 		check "stage0-other-cluster-exit ($nodes)" has "$out" 'exit 2$'
 		check "stage0-other-cluster-reads-only ($nodes)" eq "$(cut -d'|' -f2- "$s0/log" | awk '{print $1, $2}' | sort -u)" "get nodes"
 	done
-	# The factory node: the guard passes, and every call after it goes to
-	# the copy of the file the guard read, gone at the end.
-	out=$(st0 KUBECONFIG="$s0/kubeconfig" FAKE_NODES=192.168.200.230 -- cluster)
-	check stage0-factory-node-proceeds has "$out" 'FAIL server-pod'
-	check stage0-factory-node-exit has "$out" 'exit 1$'
-	check stage0-factory-node-guard-first eq "$(head -n 1 "$s0/log" | cut -d'|' -f2 | awk '{print $1, $2}')" "get nodes"
+	# The node: the guard passes, every call after it goes to the copy of the
+	# file the guard read (gone at the end), and nothing is deleted that this
+	# run did not make (review #84 r1).
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 -- cluster)
+	check stage0-node-proceeds has "$out" 'FAIL server-pod'
+	check stage0-node-exit has "$out" 'exit 1$'
+	check stage0-node-guard-first eq "$(head -n 1 "$s0/log" | cut -d'|' -f2 | awk '{print $1, $2}')" "get nodes"
+	check stage0-node-deletes-nothing lacks "$(cat "$s0/log")" ' delete '
 	kc=$(cut -d'|' -f1 "$s0/log" | sort -u)
 	check stage0-pinned-kubeconfig eq "$(wc -l <<<"$kc") $([ "$kc" != "$s0/kubeconfig" ] && [ ! -e "$kc" ] && echo copy)" "1 copy"
+	# A cluster that answers everything: an exec that fails is no "blocked",
+	# and the run deletes exactly what it made, all carrying its id.
+	out=$(st0 KUBECONFIG="$s0/kubeconfig" "${envs[@]}" FAKE_NODES=192.0.2.10 FAKE_FULL=1 FAKE_EXEC_RC=1 -- cluster 1)
+	check stage0-failed-exec-not-blocked eq "$(grep -c '^ok   1-egress-blocked' <<<"$out") $(grep -c '^FAIL 1-egress-blocked' <<<"$out")" "0 5"
+	run=$(sed -n 's/^stage0: 이번 실행의 이름: //p' <<<"$out")
+	# "NAMESPACE NAME" of every object made (create namespace, run) and
+	# deleted, "-" for a namespace itself.
+	made=$(cut -d'|' -f2- "$s0/log" | awk '$1 == "create" && $2 == "namespace" { print "-", $3 } $1 == "-n" && $3 == "run" { print $2, $4 }' | sort)
+	gone=$(cut -d'|' -f2- "$s0/log" | awk '$1 == "delete" && $2 == "namespace" { print "-", $3 } $1 == "-n" && $3 == "delete" { print $2, $5 }' | sort)
+	check "stage0-deletes-what-it-made ($run)" eq "$(wc -l <<<"$made") $gone" "5 $made"
+	check stage0-names-carry-the-run bash -c '[ -n "$1" ] && [ "$(grep -c "$1" <<<"$2")" = 2 ]' _ "$run" "$(cut -d'|' -f2- "$s0/log" | grep -E ' delete (namespace|pod kata-probe-)')"
 	out=$(st0 -- cluster 3)
 	check stage0-cluster-usage has "$out" 'exit 2$'
 	out=$(st0 -- render "$s0/none")
 	check stage0-render-no-chart has "$out" '차트 없음'
 	out=$(st0 FACTORY_HELM="$s0/none" -- render "$s0/chart")
 	check stage0-render-no-helm has "$out" 'helm 없음'
-	out=$(st0 -- render "$s0/chart" "$s0/flux")
+	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-ok has "$out" 'ok   3-and-4ga-render'
 	check stage0-render-ok-exit has "$out" 'exit 0$'
-	out=$(st0 FAKE_BAD=1 -- render "$s0/chart" "$s0/flux")
+	out=$(st0 FAKE_BAD=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-hostport has "$out" 'hostPort'
 	check stage0-render-hostport-exit has "$out" 'exit 1$'
-	out=$(st0 -- render "$s0/chart" "$s0/none")
-	check stage0-render-no-flux has "$out" 'flux 디렉터리 없음'
+	out=$(st0 -- render --values "$s0/values.yaml" --expose "$s0/lan-runner.yaml" "$s0/chart")
+	check stage0-render-expose-runner has "$out" 'leads to port 8081'
+	check stage0-render-expose-runner-exit has "$out" 'exit 1$'
+	out=$(st0 -- render "$s0/chart")
+	check stage0-render-no-env-files has "$out" '못함 4ga-values'
+	check stage0-render-no-env-files-exit has "$out" 'exit 3$'
+	out=$(FAKE_PATH="$s0/gobin:" st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
+	check stage0-render-go-failed has "$out" 'FAIL 3-and-4ga-render'
 	rm -rf "$s0"
 fi
 if [ "$want" = stage0 ]; then # no run to bring up

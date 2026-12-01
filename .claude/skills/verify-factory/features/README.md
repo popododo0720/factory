@@ -31,7 +31,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `cmd/factory` audit (`audit.go`, `resolveAgent`) | `TestE16AuditThroughTheCLI` (+ `go test ./cmd/factory`) | `cli-audit` |
 | `cmd/factory adapter-test` | E13 (+ `go test ./cmd/factory`) | `adapter-test` |
 | `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
-| `charts/factory`, `clusters/factory/flux`, `internal/deploycheck` (단계 0) | 없음: `go test ./internal/deploycheck` 와 `stage0 render` (클러스터 없이), 클러스터에서 `stage0 cluster` | `stage0-render`, `stage0-kata`, `stage0-install`, `stage0-runner-closed`, `stage0-no-cluster` |
+| `charts/factory`, `internal/deploycheck` (단계 0) | 없음: `go test ./internal/deploycheck` 와 `stage0 render` (클러스터 없이, 환경 파일은 레포 밖), 클러스터에서 `stage0 cluster` | `stage0-render`, `stage0-kata`, `stage0-install`, `stage0-runner-closed`, `stage0-no-cluster` |
 
 - 표에 없는 곳(`internal/domain` 만의 계산, `towire`, `jsonin`)은 단위 테스트가 원본이다. 사용자에게 보이는 동작이 바뀌었으면 위 줄 중 그 동작의 줄을 따른다.
 - 이 지도에 없는 사용자 길: 진짜 pi 하네스(`harness/pi`, Node, `test/offline.sh`), 서버가 띄우는 에이전트 파드(단계 3), `-race`. 이 스킬로는 증명되지 않는다고 적어라. 클러스터 위의 서버(단계 0)는 `fv` 가 아니라 `stage0` 이 본다: [stage0.md](stage0.md).
