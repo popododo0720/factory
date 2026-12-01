@@ -30,6 +30,7 @@ import (
 func TestTurnIsRelayed(t *testing.T) {
 	srv := newFakeServer(t)
 	p := newPod(t, srv.url())
+	p.gate(srv)
 	p.start()
 	srv.tell(turn("tu_1", "pause <b>"))
 	end := srv.waitEnd("tu_1")
