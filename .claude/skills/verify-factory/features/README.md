@@ -24,6 +24,7 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | `internal/runner/*` (spool, link, 어댑터 프로세스, blob 올리기) | E6, E11, E12, E13, E14 | `server-restart`, `runner-restart`, `runner-other-spool`, `adapter-bad-line`, `turns-blob` |
 | `internal/store/*` | e2e 전부 (저장 없이 되는 시나리오 없음) | 바뀐 테이블을 쓰는 feature |
 | `cmd/factoryd` serve (`fd:N`, 종료, `--config`, `--blob-dir`) | E6 (재시작·SIGTERM) + 전부 (띄우기) | `server-restart`, `server-sigterm` |
+| 서버 이미지 (`build/factoryd.Dockerfile`, `.dockerignore`, `.github/workflows/image.yml`) | 없음: 이미지를 띄우는 것은 `build/image-test.sh IMAGE` (docker 필요; CI `image` 워크플로가 두 번 빌드해 digest 를 비교한 뒤 돈다). 안의 바이너리는 위 `serve`·`pair` 줄과 같다 | 없음 (`fv` 는 checkout 에서 빌드한 바이너리를 띄운다) |
 | `cmd/factoryd` pod-run | E8, E12, E14 + 전부, 옛 run 의 `pod_stopped/replaced` 는 `TestPodRun` | `runner-replace` |
 | `cmd/factory-runner` (환경, exit 코드) | E12, E14 | `runner-restart`, `runner-other-spool` |
 | `proto/adapter` 규격·적합성 검사, `fakeadapter`, 러너의 줄 거르기 | E13 (+ `go test ./proto/adapter`) | `adapter-test`, `adapter-bad-line` |
@@ -32,9 +33,10 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 | 단계 2 줄 전체를 CLI 로 (connect·기기·해지·대화·기록 대조·모델·지시문·audit 이 한 사람의 길로 이어지는지): `cmd/factory`, 서버의 기기 해지·대화·에이전트 바꾸기 중 어느 것을 바꿔도 | 각 줄의 시나리오 (E1, E2, E6, E7, E15, E16) + `TestE16AuditThroughTheCLI` | `stage2-connect`, `stage2-revoke`, `stage2-conversation`, `stage2-log`, `stage2-model`, `stage2-instructions-audit` |
 | `cmd/factory adapter-test` | E13 (+ `go test ./cmd/factory`) | `adapter-test` |
 | `proto/api` 타입·`openapi.yaml` | 쓰는 기능의 시나리오 | 그 기능 |
+| `charts/factory`, `internal/deploycheck` (단계 0) | 없음: `go test ./internal/deploycheck` 와 `stage0 render` (클러스터 없이, 환경 파일은 레포 밖), 클러스터에서 `stage0 cluster` | `stage0-render`, `stage0-kata`, `stage0-install`, `stage0-runner-closed`, `stage0-no-cluster` |
 
 - 표에 없는 곳(`internal/domain` 만의 계산, `towire`, `jsonin`)은 단위 테스트가 원본이다. 사용자에게 보이는 동작이 바뀌었으면 위 줄 중 그 동작의 줄을 따른다.
-- 이 지도에 없는 사용자 길: 진짜 pi 하네스(`harness/pi`, Node, `test/offline.sh`), k8s 위의 파드(아직 없음), `-race`. 이 스킬로는 증명되지 않는다고 적어라.
+- 이 지도에 없는 사용자 길: 진짜 pi 하네스(`harness/pi`, Node, `test/offline.sh`), 서버가 띄우는 에이전트 파드(단계 3), `-race`. 이 스킬로는 증명되지 않는다고 적어라. 클러스터 위의 서버(단계 0)는 `fv` 가 아니라 `stage0` 이 본다: [stage0.md](stage0.md).
 
 ## 기본 전제
 
@@ -68,3 +70,4 @@ e2e 는 `go test -count=1 -run 'TestE10|TestE11' ./e2e` 처럼 이름으로 고�
 - [factory CLI](cli.md): connect, device pair·ls·revoke, audit, 종료 코드.
 - [단계 2 줄을 CLI 로](stage2.md): 설계 §10 단계 2 의 확인 항목을 `factory` 바이너리로 한 여정에서 순서대로.
 - [어댑터 규격](adapter-protocol.md): `factory adapter-test`, 규격을 깬 어댑터.
+- [단계 0](stage0.md): 클러스터 위의 서버. 차트 렌더 규칙(클러스터 없이)과 클러스터의 확인 4개, `stage0` 로.

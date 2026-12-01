@@ -1,0 +1,18 @@
+{{- /*
+Names and addresses must be strings in the values. YAML reads an unquoted
+on, yes, no, true or 123 as a bool or a number, and quoting it on the way
+out cannot bring the word back: on became "true". So the render stops, and
+the message says to quote the value.
+*/ -}}
+{{- range $name, $v := dict
+  "server.image" .Values.server.image
+  "server.publicURL" .Values.server.publicURL
+  "server.storage.storageClass" .Values.server.storage.storageClass
+  "server.ingress.className" .Values.server.ingress.className
+  "server.ingress.host" .Values.server.ingress.host
+  "server.ingress.tlsSecretName" .Values.server.ingress.tlsSecretName
+  "agents.namespace" .Values.agents.namespace }}
+{{- if not (kindIs "string" $v) }}
+{{- fail (printf "%s must be a string: quote it in the values file (YAML reads an unquoted on, yes, no or 123 as something else)" $name) }}
+{{- end }}
+{{- end }}

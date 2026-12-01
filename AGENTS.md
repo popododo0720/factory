@@ -20,11 +20,12 @@ factory: 에이전트 서버(factoryd), CLI, 러너, 헬름 차트.
 
 ## 확인
 
-PR 마다 아래 셋이 통과해야 하고, 그 출력을 PR 본문에 붙인다 (CI 도 같은 것을 돈다).
+PR 마다 아래 넷이 통과해야 하고, 그 출력을 PR 본문에 붙인다 (CI 도 같은 것을 돈다).
 
 ```
 go vet ./...
 scripts/check-fmt.sh
+scripts/check-no-env.sh
 go test -count=1 ./...
 ```
 

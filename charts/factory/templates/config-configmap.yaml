@@ -1,0 +1,7 @@
+# The file factoryd reads with --config (cmd/factoryd/config.go).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: factory-config
+data:
+  config.json: {{ dict "harnesses" .Values.harnesses "limits" .Values.agents.limits | toJson | quote }}
