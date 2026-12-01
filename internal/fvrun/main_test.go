@@ -173,6 +173,7 @@ func playFvrun(args []string) {
 //	catchleave          the same, and after each, leave its group for one of its own
 //	termexit            on TERM: report "sig terminated N" and exit 0
 //	waitfile PATH       wait until the file PATH is there
+//	waitfor PATH D      wait until the file PATH is there, or for the duration D
 //	ignterm             ignore TERM
 //	out TEXT, err TEXT  a line to stdout or stderr
 //	spawn MODE { ... }  start a fixture with the steps in braces: MODE same, group (its own), session (its own), session-stderr (and our stderr)
@@ -211,7 +212,7 @@ func fixture(steps []string) {
 	for len(steps) > 0 {
 		op := arg()
 		switch op {
-		case "many", "stopkid", "sleep", "hang", "mainexit", "exit", "forkchain", "waitfile":
+		case "many", "stopkid", "sleep", "hang", "mainexit", "exit", "forkchain", "waitfile", "waitfor":
 			release()
 		}
 		switch op {
@@ -248,6 +249,14 @@ func fixture(steps []string) {
 			}()
 		case "waitfile":
 			for name := arg(); ; time.Sleep(2 * time.Millisecond) {
+				if _, err := os.Stat(name); err == nil {
+					break
+				}
+			}
+		case "waitfor":
+			name := arg()
+			d, _ := time.ParseDuration(arg())
+			for until := time.Now().Add(d); time.Now().Before(until); time.Sleep(2 * time.Millisecond) {
 				if _, err := os.Stat(name); err == nil {
 					break
 				}
@@ -824,8 +833,8 @@ func parallelRuns(t *testing.T, n int, one func(t *testing.T, k int)) {
 }
 
 // --- 8절 first table (proof/scen.sh): rows 1-8, 12, 16-18, 19b, 20, 22-29
-// and fvrun in fvrun are U1a's (rationale 13-5); 9-11, 19, 21 are U1b's and
-// U1c's; 13-15 (the real factory) are U2's and P1's ---
+// and fvrun in fvrun are U1a's (rationale 13-5); 9-11, 21 are U1b's
+// (run_test.go); 19 is U1c's; 13-15 (the real factory) are U2's and P1's ---
 
 func TestPassesStreamsAndCode(t *testing.T) { // row 1
 	f := runFv(t, setup{}, fvrunArgs(nil, "/bin/sh", "-c", "echo out; echo err >&2; exit 7"))
@@ -1062,7 +1071,8 @@ func TestNotRun(t *testing.T) { // rows 19b, 26; 3절 the exit codes
 		{"a directory", fvrunArgs(nil, os.TempDir()), exitNotRun, "ran nothing"},
 		{"the limit passes before CMD starts", fvrunArgs([]string{"-max", "1e-9"}, fixtureArgv("pid")...), exitNotRun, "the limit passed before CMD started: ran nothing"},
 		{"no command", nil, exitUsage, "no command"},
-		{"-run is U1b's", fvrunArgs([]string{"-run", "/"}, "/bin/true"), exitUsage, "flag provided but not defined: -run"},
+		{"-run to a directory that is not there", fvrunArgs([]string{"-run", "/nonexistent/run"}, fixtureArgv("pid")...), exitNotRun, "the run's lock /nonexistent/run/.fg.gate: no such file or directory: ran nothing"},
+		{"-run with no DIR is not -run left out (review #117 r1)", fvrunArgs([]string{"-run", ""}, fixtureArgv("pid")...), exitUsage, "invalid value \"\" for flag -run: no DIR"},
 		{"-note is U1c's", fvrunArgs([]string{"-note", "x"}, "/bin/true"), exitUsage, "flag provided but not defined: -note"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1100,6 +1110,13 @@ func TestParse(t *testing.T) {
 	o, err = parse([]string{"a"}, began)
 	if err != nil || !o.deadline.Equal(began.Add(time.Minute)) {
 		t.Errorf("the default limit: %+v, %v", o, err)
+	}
+	o, err = parse([]string{"-run", "d", "a"}, began)
+	if err != nil || o.runDir != "d" {
+		t.Errorf("-run: %+v, %v", o, err)
+	}
+	if o, err := parse([]string{"-run", "", "a"}, began); err == nil {
+		t.Errorf("-run \"\" was taken: %+v", o)
 	}
 	if _, err := parse([]string{"-max", fmt.Sprint(math.Inf(1)), "a"}, began); err == nil {
 		t.Error("-max inf was taken")
