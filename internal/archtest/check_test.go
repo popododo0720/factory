@@ -222,6 +222,7 @@ func TestCheckCatchesEachRule(t *testing.T) {
 		{"a helper go lists only rebuilt for a test", map[string]string{
 			"internal/control/c.go":                 "package control\n",
 			"internal/control/c_test.go":            "package control_test\n\nimport _ \"" + module + "/internal/control/testdata/helper\"\n",
+			"internal/control/in_test.go":           "package control\n", // so go rebuilds control, and the helper with it
 			"internal/control/testdata/helper/h.go": "package helper\n\nimport (\n\t_ \"" + module + "/internal/control\"\n\t_ \"k8s.io/utils/ptr\"\n)\n"},
 			"internal/control/testdata/helper imports k8s.io/utils/ptr, but only internal/compute may import a Kubernetes client"},
 		{"a package of ours whose path ends in .test", map[string]string{
