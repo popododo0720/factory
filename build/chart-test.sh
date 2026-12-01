@@ -139,17 +139,18 @@ ok "the pod deleted and Ready again: the same connection lists the same agent"
 sa=system:serviceaccount:$ns:factory-server
 [ "$(kubectl -n "$ns" get pod factory-server-0 -o jsonpath='{.spec.serviceAccountName} {.spec.automountServiceAccountToken}')" = "factory-server true" ] ||
 	fail "the server pod does not run as factory-server with its token"
-# answer ARGS...: kubectl auth can-i's answer as the server, "yes" or "no",
-# each with its exit status (0, 1); anything else (an error reaching the
-# API, a bad request) is "error …", which neither side takes (review #101
-# r1).
+# answer ARGS...: kubectl auth can-i's answer as the server, "yes" or "no"
+# on stdout, each with its exit status (0, 1); anything else (an error
+# reaching the API, a bad request) is "error …", which neither side takes
+# (review #101 r1). Warnings go to stderr ("nodes is not namespace
+# scoped") and are no answer.
 answer() {
 	local o rc=0
-	o=$(kubectl auth can-i --as="$sa" "$@" 2>&1) || rc=$?
+	o=$(kubectl auth can-i --as="$sa" "$@" 2>"$tmp/can-i.err") || rc=$?
 	case "$rc ${o%%$'\n'*}" in
 	"0 yes") echo yes ;;
 	"1 no"*) echo no ;;
-	*) echo "error $rc: $o" ;;
+	*) echo "error $rc: $o $(cat "$tmp/can-i.err")" ;;
 	esac
 }
 for v in "create pods" "list pods" "delete pods" "create secrets" "list secrets" "delete secrets" "create persistentvolumeclaims"; do
