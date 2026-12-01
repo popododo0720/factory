@@ -126,9 +126,10 @@ var decideUses = []string{
 var restUses = []string{
 	"(*flag.FlagSet).Args",
 	"(*flag.FlagSet).Float64",
+	"(*flag.FlagSet).Func",
 	"(*flag.FlagSet).NArg",
 	"(*flag.FlagSet).Parse",
-	"(*flag.FlagSet).String",
+	"(io/fs.FileInfo).IsDir",
 	"(syscall.Errno).Error",
 	"(time.Time).Add",
 	"decide:cause",

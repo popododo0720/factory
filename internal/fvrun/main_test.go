@@ -1072,6 +1072,7 @@ func TestNotRun(t *testing.T) { // rows 19b, 26; 3절 the exit codes
 		{"the limit passes before CMD starts", fvrunArgs([]string{"-max", "1e-9"}, fixtureArgv("pid")...), exitNotRun, "the limit passed before CMD started: ran nothing"},
 		{"no command", nil, exitUsage, "no command"},
 		{"-run to a directory that is not there", fvrunArgs([]string{"-run", "/nonexistent/run"}, fixtureArgv("pid")...), exitNotRun, "the run's lock /nonexistent/run/.fg.gate: no such file or directory: ran nothing"},
+		{"-run with no DIR is not -run left out (review #117 r1)", fvrunArgs([]string{"-run", ""}, fixtureArgv("pid")...), exitUsage, "invalid value \"\" for flag -run: no DIR"},
 		{"-note is U1c's", fvrunArgs([]string{"-note", "x"}, "/bin/true"), exitUsage, "flag provided but not defined: -note"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1113,6 +1114,9 @@ func TestParse(t *testing.T) {
 	o, err = parse([]string{"-run", "d", "a"}, began)
 	if err != nil || o.runDir != "d" {
 		t.Errorf("-run: %+v, %v", o, err)
+	}
+	if o, err := parse([]string{"-run", "", "a"}, began); err == nil {
+		t.Errorf("-run \"\" was taken: %+v", o)
 	}
 	if _, err := parse([]string{"-max", fmt.Sprint(math.Inf(1)), "a"}, began); err == nil {
 		t.Error("-max inf was taken")

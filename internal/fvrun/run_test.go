@@ -142,6 +142,16 @@ func TestDownFirst(t *testing.T) {
 	f.notRun("the run is down")
 }
 
+// bin/ that is not a directory is a run that is down too (review #117 r1).
+func TestBinThatIsNotADirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/bin", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := runFv(t, setup{}, fvrunArgs([]string{"-run", dir}, fixtureArgv("pid")...))
+	f.notRun("/bin is not a directory")
+}
+
 // Row 9b: the lock held past the limit: 125 at the limit, CMD not run.
 func TestTheLockHeldPastTheLimit(t *testing.T) {
 	dir := runDir(t)
@@ -240,9 +250,14 @@ func TestKillToFvrunFreesTheLock(t *testing.T) {
 func TestDownIsNotStarved(t *testing.T) {
 	dir := runDir(t)
 	const n = 40
-	begin, down := make(chan struct{}), make(chan error, 1)
+	begin, stop, down := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	defer close(stop) // a failure before begin: down does not wait for it (review #117 r1)
 	go func() {
-		<-begin
+		select {
+		case <-begin:
+		case <-stop:
+			return
+		}
 		until := time.Now().Add(bound)
 		gate, err := takeAlone(dir+"/.fg.gate", until)
 		if err != nil {
@@ -263,6 +278,9 @@ func TestDownIsNotStarved(t *testing.T) {
 		f := startFv(t, setup{}, fvrunArgs([]string{"-run", dir}, fixtureArgv("me", "started", "waitfor", fmt.Sprintf("%s/started.%d", dir, k+1), "2s")...))
 		if !f.reported("started ") {
 			f.wait()
+			if k <= 3 {
+				t.Fatalf("command %d did not start before down began: %s", k, f.stderr())
+			}
 			f.notRun("the run is down")
 			break
 		}

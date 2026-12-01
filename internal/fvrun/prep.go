@@ -72,7 +72,14 @@ const usage = "usage: fvrun [-run DIR] [-max SECONDS (over 0, up to 86400)] -- C
 func parse(args []string, began time.Time) (options, error) {
 	fs := flagSet()
 	secs := fs.Float64("max", 60, "")
-	runDir := fs.String("run", "", "")
+	var runDir string // "" only when -run is not given (review #117 r1)
+	fs.Func("run", "", func(dir string) error {
+		if dir == "" {
+			return errors.New("no DIR")
+		}
+		runDir = dir
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -82,7 +89,7 @@ func parse(args []string, began time.Time) (options, error) {
 	case !(*secs > 0 && *secs <= 86400): // NaN fails both
 		return options{}, fmt.Errorf("-max %v: not over 0 and up to 86400 seconds", *secs)
 	}
-	return options{deadline: began.Add(time.Duration(*secs * float64(time.Second))), runDir: *runDir, argv: fs.Args()}, nil
+	return options{deadline: began.Add(time.Duration(*secs * float64(time.Second))), runDir: runDir, argv: fs.Args()}, nil
 }
 
 // plan is everything the fork needs, made by prep. After the verdict
@@ -207,8 +214,11 @@ func holdRun(dir string, why func() cause) (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	if _, err := os.Stat(dir + "/bin"); err != nil {
+	if bin, err := os.Stat(dir + "/bin"); err != nil || !bin.IsDir() {
 		syscall.Close(lock)
+		if err == nil {
+			err = fmt.Errorf("%s/bin is not a directory", dir)
+		}
 		return -1, fmt.Errorf("the run is down (%v)", err)
 	}
 	return lock, nil
