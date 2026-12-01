@@ -22,6 +22,7 @@ jobs:
       - run: scripts/check-no-env.sh
       - run: go test -count=1 ./...
       - name: TestChart ran on charts/factory (a skip is a failure)
+        shell: bash   # -eo pipefail: a failing go test fails the step through tee
         run: |
           go test -count=1 -v -run '^TestChart$' ./internal/deploycheck | tee "$RUNNER_TEMP/testchart"
           grep -q '^--- PASS: TestChart ' "$RUNNER_TEMP/testchart"
