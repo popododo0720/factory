@@ -759,10 +759,13 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	mkdir -p "$FV_DIR/pids"
 	local gate="$err.gate" st go=""
 	mkfifo "$gate" && exec 6<>"$gate" || die "cli: cannot make its gate $gate"
-	# Stopped before "go": the process ends at the closed gate (wait for
-	# it), then its record goes. After: stop ends it (or keeps the record
-	# for down).
-	trap 'exec 6>&-; [ -n "$go" ] || [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null; stop "$rec" TERM; [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null; rm -f "$err" "$out" "$gate"; exit 130' INT TERM HUP
+	# Stopped: what may have passed the gate is what has a start record
+	# ("go" comes only after it), so that record, not whether "go" was
+	# written yet, decides. With it, stop ends the process first (or keeps
+	# the record for down); without, the process ends at the closed gate
+	# (wait for it) and its record goes.
+	# (|| true: set -e, and wait has the child's status.)
+	trap 'exec 6>&-; [ -s "$FV_DIR/pids/$rec.start" ] || [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; stop "$rec" TERM; [ -z "${pid:-}" ] || wait "$pid" 2>/dev/null || true; rm -f "$err" "$out" "$gate"; exit 130' INT TERM HUP
 	# 3< before 6>&-: the gate has a writer (this fv) when it opens, so it does not block.
 	${sess[@]+"${sess[@]}"} sh -c 'IFS= read -r g <&3; exec 3<&-; [ "$g" = go ] || exit 125; exec "$@"' sh \
 		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" \
@@ -770,7 +773,10 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	pid=$!
 	echo "$pid" >"$FV_DIR/pids/$rec"
 	st=$(exec 6>&-; started_at "$pid") || true # set -e: no start time is handled below
-	[ -n "$st" ] && printf '%s\n' "$st" >"$FV_DIR/pids/$rec.start" && echo go >&6 && go=1
+	[ -n "$st" ] && printf '%s\n' "$st" >"$FV_DIR/pids/$rec.start" && echo go >&6 && {
+		[ -z "${FV_CLI_TERM_AT_GO:-}" ] || kill -TERM $$ # selftest: stopped right after "go" (#80 r2)
+		go=1
+	}
 	exec 6>&-
 	if [ -z "$go" ]; then
 		wait "$pid" 2>/dev/null || true
