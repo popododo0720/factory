@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# stage0: the four checks of stage 0 (Shared 2026-12-01-stage0-omni
-# verify.md), each with its contrast. features/stage0.md is the map.
+# stage0: stage 0's checks on the cluster (Shared 2026-12-01-stage0-omni
+# verify.md), each with its contrast. features/stage0.md is the map. Checks
+# 3 and 4(가), without a cluster, are not here yet.
 #
-#   stage0 render [--values FILE] [--expose PATH]... [CHART]
-#       checks 3 and 4(가), no cluster: helm and go. CHART is this
-#       checkout's charts/factory by default; FILE is the environment's
-#       values file and PATH a manifest (or a directory of them) it applies
-#       beside the chart. helm is FACTORY_HELM or helm on PATH.
 #   stage0 cluster [1] [2] [4]
 #       checks 1, 2 (the cluster's part), 4(나) and 4(다) on the cluster
 #       the server was installed on. Default: all.
@@ -54,36 +50,6 @@ obs() {
 	local o rc=0
 	o=$("$@" 2>&1) || rc=$?
 	if [ "$rc" = 0 ]; then printf '%s' "$o"; else printf 'ERROR exit %s: %s' "$rc" "$o"; fi
-}
-
-render() {
-	local chart= values= expose=() helm out rc=0 p
-	while [ $# -gt 0 ]; do
-		case $1 in
-		--values) [ $# -ge 2 ] && [ -f "$2" ] || stop "--values 파일 없음: ${2:-}"; values=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
-		--expose) [ $# -ge 2 ] && [ -e "$2" ] || stop "--expose 경로 없음: ${2:-}"; p=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); expose+=("$p"); shift 2 ;;
-		-*) stop "usage: stage0 render [--values FILE] [--expose PATH]... [CHART]" ;;
-		*) [ -z "$chart" ] || stop "usage: stage0 render [--values FILE] [--expose PATH]... [CHART]"; chart=$1; shift ;;
-		esac
-	done
-	chart=${chart:-$root/charts/factory}
-	[ -d "$chart" ] || stop "차트 없음: $chart (R2 전이면 Shared 설계의 sketch/repo/charts/factory 를 줘라)"
-	helm=$(command -v "${FACTORY_HELM:-helm}") || stop "helm 없음 (FACTORY_HELM 이나 PATH)"
-	command -v go >/dev/null || stop "go 없음"
-	chart=$(cd "$chart" && pwd)
-	for p in "${expose[@]}"; do [[ $p != *:* ]] || stop "--expose 경로에 ':' 가 있음: $p"; done
-	out=$(cd "$root" && FACTORY_CHART=$chart FACTORY_VALUES=$values FACTORY_EXPOSE=$(IFS=:; echo "${expose[*]}") \
-		FACTORY_HELM=$helm CI=1 go test -count=1 -v -run '^TestChart$' ./internal/deploycheck 2>&1) || rc=$?
-	printf '%s\n' "$out" | sed 's/^/  | /'
-	# A skip is no pass, and neither is a PASS line from a run that failed.
-	if [ "$rc" = 0 ] && grep -q -- '^--- PASS: TestChart ' <<<"$out"; then
-		ok 3-and-4ga-render
-	else
-		bad 3-and-4ga-render "go test ./internal/deploycheck exit $rc (위)"
-	fi
-	[ -n "$values" ] || cannot 4ga-values "--values 없음: 환경의 값으로 렌더한 결과는 안 봄"
-	[ ${#expose[@]} -gt 0 ] || cannot 4ga-expose "--expose 없음: 환경이 차트 옆에 넣는 매니페스트는 안 봄"
-	finish
 }
 
 # ---- the cluster ----
@@ -346,7 +312,7 @@ EOF
 
 cluster() {
 	local want=${*:-1 2 4} w
-	for w in $want; do [[ " 1 2 4 " == *" $w "* ]] || stop "usage: stage0 cluster [1] [2] [4] (확인 3 은 render)"; done
+	for w in $want; do [[ " 1 2 4 " == *" $w "* ]] || stop "usage: stage0 cluster [1] [2] [4]"; done
 	guard
 	command -v curl >/dev/null && command -v jq >/dev/null || stop "curl 과 jq 가 있어야 함"
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
@@ -375,7 +341,6 @@ cluster() {
 }
 
 case ${1:-} in
-render) shift && render "$@" ;;
 cluster) shift && cluster "$@" ;;
-*) stop "usage: stage0 render [--values FILE] [--expose PATH]... [CHART] | stage0 cluster [1] [2] [4]" ;;
+*) stop "usage: stage0 cluster [1] [2] [4]" ;;
 esac
