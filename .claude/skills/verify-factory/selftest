@@ -110,8 +110,9 @@ srv_lines() {
 		{ split($1, d, "T"); split(d[2], c, ":"); sub(/(Z|[+-][0-9][0-9]:[0-9][0-9])$/, "", c[3]); s = c[1] * 3600 + c[2] * 60 + c[3]
 		  if (NR == 1) s0 = s; t = s - s0; if (t < 0) t += 86400; printf "%d %s\n", int(t * 1000 + 0.5), $2 }'
 }
-cli_lines() { # a time that is not +S.mmm (another unit, no ms) is a line no record has
-	awk '/^\+/ && $1 !~ /^\+[0-9]+\.[0-9][0-9][0-9]$/ { print "bad " $0; next }
+cli_lines() { # a time that is not +S.mmm (another unit, no ms) is a line no record has; log's records end at its totals line
+	awk '/^steps [0-9]/ { exit }
+	/^\+/ && $1 !~ /^\+[0-9]+\.[0-9][0-9][0-9]$/ { print "bad " $0; next }
 	/^\+/ { k = $2
 		if (k == "done" || k == "turn_end" || k == "context") k = k " " $3
 		else if (k == "step" || k == "tool") k = k " " $3 ($4 == "end" ? " end" : "")
@@ -476,6 +477,7 @@ exit 0"
 	check guard-lines-none not same_lines "" ""
 	check guard-lines-total-zero not same_total "$srv" "${log/total 2.700s/total 0.000s}"
 	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
+	check guard-lines-answer-not-a-record same_lines "$srv" "$(printf '%s\n\n%s\n' "$log" '+ an answer that starts with a plus' | cli_lines)"
 	# A CLI in the background is fv's (cli-start: down stops it, cli-wait
 	# has a limit), never this shell's own.
 	check guard-cli-only-through-fv eq "$(grep -c 'bin/fact''ory"' "$0")" 0
@@ -492,6 +494,24 @@ exit 0"
 	check guard-cli-wait-limit-stopped eq "$(ps -eo args | awk -v f="$FV_DIR/bin/" -v a="$hang" '$1 == f "factory" && $2 == "ask" && $3 == a' | wc -l | tr -d ' ')" 0
 	check guard-cli-start-name-free "$fv" cli-start g hang device ls --json
 	check guard-cli-start-name-free-0 "$fv" cli-wait hang 20
+	# Two cli-waits on one run: one takes its end and the name starts
+	# again; the other (paused meanwhile) neither takes the new run's end
+	# nor stops it.
+	"$fv" cli-start g two ask "$hang" "no runner either"
+	"$fv" cli-wait two 30 >/dev/null 2>&1 &
+	w1=$!
+	sleep 0.5
+	kill -STOP "$w1"
+	"$fv" cli-wait two 2 2>/dev/null
+	check guard-cli-wait-two-first-124 eq "$?" 124
+	"$fv" cli-start g two ask "$hang" "the next run"
+	kill -CONT "$w1"
+	r=0
+	wait "$w1" || r=$?
+	check guard-cli-wait-two-other-refused eq "$r" 1
+	check guard-cli-wait-two-next-runs eq "$(ps -eo args | awk -v f="$FV_DIR/bin/" -v a="$hang" '$1 == f "factory" && $2 == "ask" && $3 == a' | wc -l | tr -d ' ')" 1
+	"$fv" cli-wait two 2 2>/dev/null
+	check guard-cli-wait-two-next-own-124 eq "$?" 124
 	# A JOB is a name, never a path: nothing outside the run is touched.
 	d=$(mktemp -d)
 	echo keep >"$d/victim.out"
