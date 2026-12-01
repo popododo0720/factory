@@ -808,7 +808,18 @@ cmd_cli_start() { # NAME JOB ARGS...: cli NAME ARGS... in the background; stdout
 		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@"
 	[ -z "${FV_CLI_START_PAUSE:-}" ] || sleep "$FV_CLI_START_PAUSE" # selftest: a cli-start stopped here
 	for _ in $(seq 50); do { [ -e "$f.run" ] || [ -e "$f.exit" ]; } && break; sleep 0.1; done
+	# No id: it did not start (nothing ran); it is no run to wait for.
+	[ -e "$f.run" ] || { unclaim "$job"; die "cli-start: $job did not start (it could not write its run id)"; }
 	note "- $(stamp) cli $name: factory $* (in the background as $job)"
+}
+
+# unclaim JOB: a start of JOB that has no run id is no run: stop what of
+# it may be left and remove its records, so the name is free.
+unclaim() {
+	local f="$FV_DIR/pids/cli-$1"
+	stop "cli-$1" TERM
+	rm -f "$f.exit"
+	rm -f "$f.run.tmp" 2>/dev/null || true # a file it may have half written
 }
 
 cmd_cli_signal() { # JOB SIGNAL: send SIGNAL to the factory of cli-start JOB
@@ -830,9 +841,14 @@ cmd_cli_wait() { # JOB [SECONDS]: until cli-start JOB ends (60s); its exit code.
 	job "$job"
 	f="$FV_DIR/pids/cli-$job"
 	[ -e "$f" ] || [ -e "$f.exit" ] || [ -e "$f.run" ] || die "cli-wait: no $job (cli-start it)"
-	# A run that started has its id, or ended without one (125).
+	# A run that started has its id; one that ended without (125) never
+	# ran its command, and its end is nobody's: no wait takes it.
 	for _ in $(seq 50); do { [ -e "$f.run" ] || [ -e "$f.exit" ]; } && break; sleep 0.1; done
-	run=$(cat "$f.run" 2>/dev/null || true)
+	if ! run=$(cat "$f.run" 2>/dev/null) || [ -z "$run" ]; then
+		lock
+		[ -e "$f.run" ] || unclaim "$job"
+		die "cli-wait: $job did not start (no run id)"
+	fi
 	for _ in $(seq $((secs * 10))); do
 		[ -s "$f.exit" ] && break
 		[ "$(cat "$f.run" 2>/dev/null || true)" = "$run" ] || break
@@ -841,7 +857,7 @@ cmd_cli_wait() { # JOB [SECONDS]: until cli-start JOB ends (60s); its exit code.
 	lock # stop starts or stops processes, one at a time
 	# Under the lock, before taking an end or stopping anything: still the
 	# run this wait began with.
-	[ "$(cat "$f.run" 2>/dev/null || true)" = "$run" ] && { [ -e "$f" ] || [ -e "$f.exit" ]; } ||
+	[ "$(cat "$f.run" 2>/dev/null || true)" = "$run" ] ||
 		die "cli-wait: another cli-wait took the end of $job"
 	if [ ! -s "$f.exit" ]; then
 		stop "cli-$job" TERM
