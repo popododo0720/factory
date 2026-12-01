@@ -828,7 +828,12 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 		fi
 	else
 		wait "$pid" || rc=$?
-		stop "$rec" TERM || true # what it left in its session (a record it cannot clear is kept for down)
+		# What it left in its session. If that cannot be told, the record is
+		# kept for down and this fails: not knowing is not "nothing left".
+		if ! stop "$rec" TERM; then
+			echo "$me: cli $name: could not tell whether factory $1 left processes: pids/$rec kept for down" >>"$err"
+			[ "$rc" != 0 ] || rc=1
+		fi
 	fi
 	trap - INT TERM HUP
 	cat "$err" >&2
