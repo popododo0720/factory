@@ -21,6 +21,10 @@ jobs:
       - run: scripts/check-no-env-test.sh
       - run: scripts/check-no-env.sh
       - run: go test -count=1 ./...
+      - name: TestChart ran on charts/factory (a skip is a failure)
+        run: |
+          go test -count=1 -v -run '^TestChart$' ./internal/deploycheck | tee "$RUNNER_TEMP/testchart"
+          grep -q '^--- PASS: TestChart ' "$RUNNER_TEMP/testchart"
   chart:
     # charts/factory installed on a kind cluster, as a person does with helm
     # (stage 0 check 2, build/chart-test.sh). Its render rules are go test's
