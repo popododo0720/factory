@@ -1,0 +1,13 @@
+# Made-up values (.example registry, a made-up RuntimeClass name) that fill
+# in what the chart requires, for the render checks (internal/deploycheck)
+# and the kind install in CI (build/chart-test.sh). A cluster's own values
+# live in its environment's values file, outside this repository.
+server:
+  image: registry.example/factoryd:example
+agents:
+  runtimeClass: runtime-under-test
+  runnerImage: registry.example/factory-runner:example
+harnesses:
+  fake:
+    image: registry.example/factory-fakeadapter:example
+    adapter: [/usr/local/bin/fakeadapter]

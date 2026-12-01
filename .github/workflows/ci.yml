@@ -21,11 +21,12 @@ jobs:
       - run: scripts/check-no-env-test.sh
       - run: scripts/check-no-env.sh
       - run: go test -count=1 ./...
-      - name: TestChart ran on charts/factory (a skip is a failure)
+      - name: TestChart and TestChartAgents ran on charts/factory (a skip is a failure)
         shell: bash   # -eo pipefail: a failing go test fails the step through tee
         run: |
-          go test -count=1 -v -run '^TestChart$' ./internal/deploycheck | tee "$RUNNER_TEMP/testchart"
+          go test -count=1 -v -run '^(TestChart|TestChartAgents)$' ./internal/deploycheck | tee "$RUNNER_TEMP/testchart"
           grep -q '^--- PASS: TestChart ' "$RUNNER_TEMP/testchart"
+          grep -q '^--- PASS: TestChartAgents ' "$RUNNER_TEMP/testchart"
   chart:
     # charts/factory installed on a kind cluster, as a person does with helm
     # (stage 0 check 2, build/chart-test.sh). Its render rules are go test's
@@ -40,7 +41,7 @@ jobs:
         run: |
           scripts/ci-tools.sh "$RUNNER_TEMP/bin" helm kind kubectl
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
-      - run: helm lint --strict charts/factory --set server.image=x
+      - run: helm lint --strict charts/factory -f charts/factory/ci/example-values.yaml
       - run: docker build -f build/factoryd.Dockerfile -t factoryd:ci .
       - name: kind cluster with the image
         run: |

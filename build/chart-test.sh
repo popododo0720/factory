@@ -16,9 +16,20 @@
 #   - the pod is deleted; once Ready again, the same connection (saved file,
 #     same local port, a new port-forward) lists the same agent (the
 #     database is on the volume)
+#   - stage 3 (S6): the server's service account may make and remove pods
+#     and secrets and make volume claims in the agents' namespace, and
+#     nothing more (kubectl auth can-i, both ways); its config.json, with
+#     "cluster", was read at start (the pod is Ready)
+#   - a pod in the agents' namespace reaches the server's runner port and
+#     nothing else: not the API port, the Kubernetes API or the internet.
+#     The contrast, the same probe from another namespace, reaches the API
+#     port, the Kubernetes API and the internet, not the runner port
 #
-# Needs helm, kubectl, curl. Run from the repository root. The pairing code
-# never goes on a command line or into the output.
+# The release takes the chart's made-up stage 3 values
+# (charts/factory/ci/example-values.yaml) and IMAGE. Needs helm, kubectl,
+# curl and jq; the probe pods pull a pinned busybox. Run from the
+# repository root. The pairing code never goes on a command line or into
+# the output.
 set -euo pipefail
 # The CLI takes these over its saved file: the check is of the connection it
 # makes here, not one from the caller's shell.
@@ -27,6 +38,9 @@ unset FACTORY_SERVER_URL FACTORY_TOKEN
 image=${1:?usage: chart-test.sh IMAGE FACTORY}
 factory=${2:?usage: chart-test.sh IMAGE FACTORY}
 ns=factory
+agents=factory-agents
+example=charts/factory/ci/example-values.yaml
+busybox=busybox:1.37.0-musl@sha256:f6a95d611e0a8780fabdb2aec43e31275b2720dfefa3e41b16835bfc42454478
 tmp=$(mktemp -d)
 pf=
 trap '[ -z "$pf" ] || kill "$pf" 2>/dev/null || true; rm -rf "$tmp"' EXIT
@@ -43,7 +57,7 @@ ok() { echo "chart-test: ok: $*"; }
 # The contrast: a release whose image does not exist never gets Ready. Its
 # own namespaces, so nothing of it touches the real release.
 if helm install none charts/factory -n factory-none --create-namespace \
-	--set server.image=factoryd:none --set agents.namespace=factory-none-agents \
+	-f "$example" --set server.image=factoryd:none --set agents.namespace=factory-none-agents \
 	--wait --timeout 60s >"$tmp/none" 2>&1; then
 	cat "$tmp/none" >&2
 	fail "helm install --wait with an image that does not exist succeeded"
@@ -57,7 +71,7 @@ esac
 ok "contrast: helm install --wait with an image that does not exist fails ($why)"
 
 helm install factory charts/factory -n "$ns" --create-namespace \
-	--set server.image="$image" --wait --timeout 180s || fail "helm install --wait"
+	-f "$example" --set server.image="$image" --wait --timeout 180s || fail "helm install --wait"
 ok "helm install --wait: $(helm -n "$ns" status factory -o json | jq -r .info.status)"
 
 sc=$(kubectl -n "$ns" get pod factory-server-0 -o jsonpath='{.spec.securityContext.runAsNonRoot} {.spec.securityContext.runAsUser} {.spec.securityContext.fsGroup}')
@@ -101,7 +115,7 @@ ok "factory-api through kubectl port-forward on its port $lport: GET /api/v1/age
 
 export FACTORY_CONFIG="$tmp/config.json"
 "$factory" connect "http://127.0.0.1:$lport" --name chart-test <"$tmp/code" >/dev/null || fail "factory connect"
-"$factory" agent create chart-test --harness pi --model m >/dev/null || fail "factory agent create"
+"$factory" agent create chart-test --harness fake --model m >/dev/null || fail "factory agent create"
 "$factory" agent ls >"$tmp/ls" || fail "factory agent ls"
 grep -q chart-test "$tmp/ls" || fail "agent ls does not list the agent it made: $(cat "$tmp/ls")"
 ok "factory connect, agent create, agent ls: $(grep chart-test "$tmp/ls")"
@@ -119,3 +133,65 @@ forward "$lport"
 "$factory" agent ls >"$tmp/ls" || fail "factory agent ls after the pod came back"
 grep -q chart-test "$tmp/ls" || fail "after the pod came back, agent ls lost the agent: $(cat "$tmp/ls")"
 ok "the pod deleted and Ready again: the same connection lists the same agent"
+
+# --- stage 3: what the server may do, and where an agent pod may go -------
+
+sa=system:serviceaccount:$ns:factory-server
+[ "$(kubectl -n "$ns" get pod factory-server-0 -o jsonpath='{.spec.serviceAccountName} {.spec.automountServiceAccountToken}')" = "factory-server true" ] ||
+	fail "the server pod does not run as factory-server with its token"
+# answer ARGS...: kubectl auth can-i's answer as the server, "yes" or "no"
+# on stdout, each with its exit status (0, 1); anything else (an error
+# reaching the API, a bad request) is "error …", which neither side takes
+# (review #101 r1). Warnings go to stderr ("nodes is not namespace
+# scoped") and are no answer.
+answer() {
+	local o rc=0
+	o=$(kubectl auth can-i --as="$sa" "$@" 2>"$tmp/can-i.err") || rc=$?
+	case "$rc ${o%%$'\n'*}" in
+	"0 yes") echo yes ;;
+	"1 no"*) echo no ;;
+	*) echo "error $rc: $o $(cat "$tmp/can-i.err")" ;;
+	esac
+}
+for v in "create pods" "list pods" "delete pods" "create secrets" "list secrets" "delete secrets" "create persistentvolumeclaims"; do
+	# shellcheck disable=SC2086 # verb and resource, two words
+	got=$(answer $v -n "$agents")
+	[ "$got" = yes ] || fail "may the server $v in $agents: $got, want yes"
+done
+# kubectl reads pods/exec as the pod called exec: --subresource asks for exec.
+for v in "get pods -n $agents" "watch pods -n $agents" "patch pods -n $agents" "create pods --subresource=exec -n $agents" \
+	"delete persistentvolumeclaims -n $agents" "get secrets -n $agents" "create pods -n $ns" "list secrets -n $ns" \
+	"create pods -n default" "list nodes"; do
+	# shellcheck disable=SC2086
+	got=$(answer $v)
+	[ "$got" = no ] || fail "may the server $v: $got, want no"
+done
+ok "the server's account: pods and secrets create/list/delete, claims create, in $agents; nothing else asked"
+
+# probe NAMESPACE: what a pod there reaches, one word each: the runner
+# port, the API port, the Kubernetes API, the internet (an address, no
+# name: DNS is not what is asked). The pod ends by itself; kubectl waits
+# for that, its timeout only a failure bound. nc's -w bounds a connection
+# a policy drops.
+probe() {
+	local p=probe-$RANDOM
+	kubectl -n "$1" run "$p" --image="$busybox" --restart=Never --command -- sh -c '
+		r=""
+		nc -z -w 5 factory-runner.'"$ns"'.svc 8081 && r="$r runner"
+		nc -z -w 5 factory-api.'"$ns"'.svc 8080 && r="$r api"
+		nc -z -w 5 kubernetes.default.svc 443 && r="$r kubernetes"
+		nc -z -w 5 1.1.1.1 443 && r="$r internet"
+		echo "reaches:$r"' >/dev/null || fail "kubectl run in $1"
+	kubectl -n "$1" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$p" --timeout=120s >/dev/null ||
+		{ kubectl -n "$1" describe pod "$p" >&2; fail "the probe in $1 did not end"; }
+	kubectl -n "$1" logs "$p"
+	kubectl -n "$1" delete pod "$p" --wait=false >/dev/null
+}
+got=$(probe "$agents")
+[ "$got" = "reaches: runner" ] || fail "a pod in $agents: '$got', want 'reaches: runner'"
+ok "a pod in $agents reaches the runner port only: $got"
+kubectl create namespace factory-probe >/dev/null
+got=$(probe factory-probe)
+[ "$got" = "reaches: api kubernetes internet" ] ||
+	fail "the contrast, a pod in factory-probe: '$got', want 'reaches: api kubernetes internet'"
+ok "contrast: a pod in another namespace $got (not the runner port)"

@@ -186,12 +186,16 @@ check1() {
 	kn=$(obs k -n "$probe_ns" exec plain-probe -- uname -r)
 	if real "$nk" && real "$ka" && [ "$ka" != "$nk" ] && [ "$kp" = "$ka" ]; then ok 1-kata-vm; else bad 1-kata-vm "노드 '$nk', Kata 파드 '$ka'·'$kp' (노드와 달라야 함)"; fi
 	if real "$nk" && [ "$kn" = "$nk" ]; then ok 1-contrast-plain-pod; else bad 1-contrast-plain-pod "보통 파드 '$kn', 노드 '$nk' (같아야 함)"; fi
-	for t in "http http://1.1.1.1/" "dns kubernetes.default.svc.cluster.local" "http http://$node:6443/" \
+	# The chart lets an agent pod out to the server's runner port and the
+	# cluster DNS alone (stage 3 S6, agents-namespace.yaml): DNS answers,
+	# the rest is blocked. 4(다) checks the runner port.
+	for t in "http http://1.1.1.1/" "http http://$node:6443/" \
 		"http http://factory-api.$ns.svc:8080/api/v1/agents" "http http://$srv:8080/api/v1/agents"; do
 		set -- $t
 		expect "1-egress-blocked $2" "$(probe "$agents" "kata-probe-$run" "$1" "$2")" BLOCKED
 		expect "1-contrast-egress $2" "$(probe "$probe_ns" kata-probe "$1" "$2")" REACHED "정책 없는 곳에서는 닿아야 함"
 	done
+	expect 1-egress-dns "$(probe "$agents" "kata-probe-$run" dns kubernetes.default.svc.cluster.local)" REACHED "차트가 허용한 DNS"
 	ip1=$(obs ip_of "$agents" "kata-probe-$run")
 	ip2=$(obs ip_of "$probe_ns" kata-probe-2)
 	if ! real "$ip1" || ! real "$ip2"; then
@@ -208,7 +212,7 @@ ids() { jq -sce 'map(.id | strings) | sort' <<<"$1"; }
 
 check2() {
 	echo "== 2. 서버 (클러스터)"
-	local st code dev aid before after uid ready
+	local st code dev aid before after uid ready harness
 	expect 2-server-ready "$(obs k -n "$ns" get statefulset factory-server -o jsonpath='{.status.readyReplicas}')" 1
 	expect 2-contrast-api-401 "$(curl -q -s --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$api/api/v1/agents")" 401 "토큰 없는 호출"
 	# Every step below must succeed, and what it printed is read only then:
@@ -229,7 +233,11 @@ check2() {
 	code=
 	dev=$(jq -er '.id | select(type == "string" and startswith("dv_"))' <<<"$st") || { bad 2-connect "connect 의 답에 기기 id 없음"; return; }
 	ok 2-connect
-	st=$(cli agent create "stage0-$run" --harness pi --model stage0 --json 2>/dev/null) &&
+	# A harness the server has: the first of its config.json (the chart has
+	# no default one; the environment's values name them).
+	harness=$(k -n "$ns" get configmap factory-config -o jsonpath='{.data.config\.json}' 2>/dev/null | jq -er '.harnesses | keys | first | strings') ||
+		{ bad 2-agent-create "서버 설정(factory-config)에서 하네스를 못 읽음"; revoke "$dev"; return; }
+	st=$(cli agent create "stage0-$run" --harness "$harness" --model stage0 --json 2>/dev/null) &&
 		aid=$(jq -er '.id | select(type == "string" and startswith("ag_"))' <<<"$st") &&
 		st=$(cli agent ls --json 2>/dev/null) && before=$(ids "$st") &&
 		jq -e --arg id "$aid" 'index($id) != null' <<<"$before" >/dev/null ||
@@ -323,32 +331,11 @@ check4() {
 	expect 4da-runner-pod-blocked "$(probe "$probe_ns" kata-probe http "http://$srv:8081/")" BLOCKED
 	expect 4da-contrast-api "$(probe "$probe_ns" kata-probe http "http://factory-api.$ns.svc:8080/api/v1/agents")" REACHED
 	# The contrast that splits "open to no one" from "open to agents only":
-	# a policy that lets this run's probe in the agent namespace out to the
-	# runner port.
-	if k apply -f - >/dev/null <<EOF; then
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: stage0-runner-$run, namespace: $agents}
-spec:
-  podSelector: {matchLabels: {stage0-run: "$run"}}
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: $ns}}
-          podSelector: {matchLabels: {app.kubernetes.io/name: factory, app.kubernetes.io/component: server}}
-      ports: [{port: 8081, protocol: TCP}]
-EOF
-		made+=("$agents networkpolicy stage0-runner-$run")
-		expect 4da-contrast-agents "$(until_probe REACHED "$agents" "kata-probe-$run" http "http://$srv:8081/")" REACHED "임시 정책 아래 에이전트 네임스페이스에서"
-		if k -n "$agents" delete networkpolicy "stage0-runner-$run" --wait=true >/dev/null 2>&1; then
-			unset 'made[${#made[@]}-1]'
-			expect 4da-closed-again "$(until_probe BLOCKED "$agents" "kata-probe-$run" http "http://$srv:8081/")" BLOCKED "정책을 지운 뒤"
-		else
-			bad 4da-closed-again "임시 정책을 못 지움"
-		fi
-	else
-		bad 4da-contrast-agents "임시 정책을 못 넣음"
-	fi
+	# the chart lets every agent pod out to the runner port (stage 3 S6), so
+	# this run's probe in the agent namespace reaches it, by the Service and
+	# by the pod IP.
+	expect 4da-contrast-agents "$(until_probe REACHED "$agents" "kata-probe-$run" http "http://$srv:8081/")" REACHED "에이전트 네임스페이스에서 (차트의 정책)"
+	expect 4da-contrast-agents-svc "$(until_probe REACHED "$agents" "kata-probe-$run" http "http://factory-runner.$ns.svc:8081/")" REACHED "에이전트 네임스페이스에서, 서비스로"
 }
 
 cluster() {
@@ -379,7 +366,7 @@ cluster() {
 	[[ " $want " == *" 4 "* ]] && check4
 	echo "== 정리"
 	cleanup
-	expect cleanup-gone "$(obs k get namespace "$probe_ns" -o name --ignore-not-found)$(obs k -n "$agents" get pod,networkpolicy -l "stage0-run=$run" -o name)$(obs k -n "$agents" get networkpolicy "stage0-runner-$run" -o name --ignore-not-found)" ""
+	expect cleanup-gone "$(obs k get namespace "$probe_ns" -o name --ignore-not-found)$(obs k -n "$agents" get pod,networkpolicy -l "stage0-run=$run" -o name)" ""
 	expect cleanup-default-deny-kept "$(obs k -n "$agents" get networkpolicy default-deny -o name)" networkpolicy.networking.k8s.io/default-deny
 	finish
 }

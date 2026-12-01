@@ -30,7 +30,12 @@ server:
     tlsSecretName: ""            # required when enabled: the chart refuses to render without it
 
 agents:
-  namespace: factory-agents      # made by the chart, with default deny
+  namespace: factory-agents      # made by the chart, with default deny; the server's pods go here
+  runtimeClass: ""               # required: the RuntimeClass of every pod the server makes, e.g. kata
+  runnerImage: ""                # required: the runner image (build/runner.Dockerfile) by its commit
+  workspace:                     # each agent's own folder, a volume claim kept across its pods
+    size: 20Gi                   # whether the storage holds a claim to its size is the storage's business
+    storageClass: ""             # "" = the cluster default; it must make volumes itself. Another storage (Ceph, a NAS) is this value
   limits:                        # factoryd --config (cmd/factoryd/config.go): all five required
     maxRunningPods: 6            # example; measure on the real node first
     maxAlwaysOnPods: 3
@@ -38,5 +43,8 @@ agents:
     maxChildren: 8
     sleepAfterIdle: 10m
 
-harnesses:
-  pi: {}                         # the names are what the server reads
+# Required, at least one; the names are what agents are made with. Each:
+#   NAME:
+#     image: ""                  # required: the harness image
+#     adapter: []                # required: the command in it that speaks the adapter protocol
+harnesses: {}

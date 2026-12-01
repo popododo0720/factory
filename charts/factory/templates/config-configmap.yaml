@@ -1,7 +1,20 @@
-# The file factoryd reads with --config (cmd/factoryd/config.go).
+# The file factoryd reads with --config (cmd/factoryd/config.go). "cluster"
+# is always there: the server makes the agent pods. runnerURL is the
+# factory-runner Service of this release, as an agent pod reaches it; no one
+# types it.
+{{- $harnesses := dict }}
+{{- range $name, $h := .Values.harnesses }}
+{{- $_ := set $harnesses $name (dict "image" $h.image "adapter" $h.adapter) }}
+{{- end }}
+{{- $cluster := dict
+  "namespace" .Values.agents.namespace
+  "runtimeClass" .Values.agents.runtimeClass
+  "runnerImage" .Values.agents.runnerImage
+  "runnerURL" (printf "ws://factory-runner.%s.svc:8081" .Release.Namespace)
+  "workspace" (dict "size" .Values.agents.workspace.size "storageClass" .Values.agents.workspace.storageClass) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: factory-config
 data:
-  config.json: {{ dict "harnesses" .Values.harnesses "limits" .Values.agents.limits | toJson | quote }}
+  config.json: {{ dict "harnesses" $harnesses "limits" .Values.agents.limits "cluster" $cluster | toJson | quote }}

@@ -11,8 +11,84 @@ the message says to quote the value.
   "server.ingress.className" .Values.server.ingress.className
   "server.ingress.host" .Values.server.ingress.host
   "server.ingress.tlsSecretName" .Values.server.ingress.tlsSecretName
-  "agents.namespace" .Values.agents.namespace }}
+  "agents.namespace" .Values.agents.namespace
+  "agents.runtimeClass" .Values.agents.runtimeClass
+  "agents.runnerImage" .Values.agents.runnerImage
+  "agents.workspace.size" .Values.agents.workspace.size
+  "agents.workspace.storageClass" .Values.agents.workspace.storageClass }}
 {{- if not (kindIs "string" $v) }}
 {{- fail (printf "%s must be a string: quote it in the values file (YAML reads an unquoted on, yes, no or 123 as something else)" $name) }}
+{{- end }}
+{{- end }}
+
+{{- /*
+What the server needs to make an agent pod has no default here: the
+RuntimeClass, the runner image and each harness's image and adapter differ
+per cluster and come from its values file (Shared stage3-pods
+sketch/chart.md). A missing one stops the render, not the server's start.
+*/ -}}
+{{- range $name, $v := dict
+  "agents.runtimeClass" .Values.agents.runtimeClass
+  "agents.runnerImage" .Values.agents.runnerImage
+  "agents.workspace.size" .Values.agents.workspace.size }}
+{{- if not (trim $v) }}
+{{- fail (printf "%s is required (the environment's values file gives it)" $name) }}
+{{- end }}
+{{- end }}
+{{- /*
+The agents' namespace is the server's boundary: the Role, the default deny
+and the way out are all for it, so it is a namespace name and never the
+release's own (the server would get pod and secret rights over itself, and
+the deny would catch the server pod). A key the chart does not read under
+agents or agents.workspace is a typo, refused: a misspelt storageClass
+would leave the cluster default in its place.
+*/ -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" .Values.agents.namespace) }}
+{{- fail "agents.namespace must be a namespace name (lower case letters, digits, '-', at most 63)" }}
+{{- end }}
+{{- if eq .Values.agents.namespace .Release.Namespace }}
+{{- fail (printf "agents.namespace must not be the release's namespace (%s): the agents get a namespace of their own" .Release.Namespace) }}
+{{- end }}
+{{- if not (and (regexMatch "^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$" .Values.agents.workspace.size) (regexMatch "[1-9]" .Values.agents.workspace.size)) }}
+{{- fail "agents.workspace.size must be a size above zero such as 20Gi" }}
+{{- end }}
+{{- range $k, $_ := .Values.agents }}
+{{- if not (has $k (list "namespace" "runtimeClass" "runnerImage" "workspace" "limits")) }}
+{{- fail (printf "agents.%s: not a value of this chart (a typo?)" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k, $_ := .Values.agents.workspace }}
+{{- if not (has $k (list "size" "storageClass")) }}
+{{- fail (printf "agents.workspace.%s: not a value of this chart (a typo? size, storageClass)" $k) }}
+{{- end }}
+{{- end }}
+{{- if not (kindIs "map" .Values.harnesses) }}
+{{- fail "harnesses must be a map of NAME: {image, adapter}" }}
+{{- end }}
+{{- if not .Values.harnesses }}
+{{- fail "harnesses: at least one is required, each NAME: {image, adapter}" }}
+{{- end }}
+{{- range $name, $h := .Values.harnesses }}
+{{- if not (kindIs "map" $h) }}
+{{- fail (printf "harnesses.%s must be {image, adapter}" $name) }}
+{{- end }}
+{{- range $k, $_ := $h }}
+{{- if not (has $k (list "image" "adapter")) }}
+{{- fail (printf "harnesses.%s: only image and adapter, not %s" $name $k) }}
+{{- end }}
+{{- end }}
+{{- if not (and (kindIs "string" $h.image) (trim $h.image)) }}
+{{- fail (printf "harnesses.%s.image is required, a string" $name) }}
+{{- end }}
+{{- if not (and (kindIs "slice" $h.adapter) $h.adapter) }}
+{{- fail (printf "harnesses.%s.adapter is required: the command, a list of strings" $name) }}
+{{- end }}
+{{- range $h.adapter }}
+{{- if not (kindIs "string" .) }}
+{{- fail (printf "harnesses.%s.adapter must be a list of strings: quote each" $name) }}
+{{- end }}
+{{- end }}
+{{- if not (first $h.adapter) }}
+{{- fail (printf "harnesses.%s.adapter: the first word, the program, is empty" $name) }}
 {{- end }}
 {{- end }}
