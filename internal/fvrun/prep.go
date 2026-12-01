@@ -2,13 +2,13 @@
 
 // Command fvrun runs one command in the foreground for the verify skill's fv:
 //
-//	fvrun [-max SECONDS] -- CMD ARGS...
+//	fvrun [-run DIR] [-max SECONDS] -- CMD ARGS...
 //
 // It imports the standard library only, nothing imports it, and only
 // `fv up` builds it (into $FV_DIR/bin). The design is Shared
 // factory-arch/factory/2026-12-01-fv-foreground (rationale.md 13,
-// sketch/fvrun-split.go). This is U1a; -run (the run's locks) and -note,
-// -tail (the transcript line) come with U1b and U1c.
+// sketch/fvrun-split.go). This is U1a and U1b (-run, the run's locks);
+// -note and -tail (the transcript line) come with U1c.
 //
 // What a caller gets:
 //
@@ -24,6 +24,12 @@
 //     (wait says there is no child), never a reading of the process table.
 //  4. CMD ends with fvrun, however fvrun ends: a signal it can catch ends
 //     CMD first (130); one it cannot (KILL) makes the kernel kill CMD.
+//  5. With -run DIR, the run's lock: CMD starts only while DIR/.fg.lock is
+//     held, shared, and DIR/bin is there, and gets that lock as its
+//     descriptor 3. `fv down` takes DIR/.fg.gate, then DIR/.fg.lock, alone:
+//     it waits for every command that runs, and a command that comes after
+//     it does not run (125). Waiting for the lock ends at the limit or a
+//     signal like any wait before CMD starts.
 //
 // The shape: prep (all that can wait or fail) -> verdict (the one decision)
 // -> syscall.ForkExec (the one fork) -> wait -> end -> exitCode (the one
@@ -57,14 +63,16 @@ const (
 
 type options struct {
 	deadline time.Time // -max, counted from fvrun's start
+	runDir   string    // -run: the run's directory, "" for none
 	argv     []string  // CMD ARGS...
 }
 
-const usage = "usage: fvrun [-max SECONDS (over 0, up to 86400)] -- CMD ARGS..."
+const usage = "usage: fvrun [-run DIR] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS..."
 
 func parse(args []string, began time.Time) (options, error) {
 	fs := flagSet()
 	secs := fs.Float64("max", 60, "")
+	runDir := fs.String("run", "", "")
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -74,7 +82,7 @@ func parse(args []string, began time.Time) (options, error) {
 	case !(*secs > 0 && *secs <= 86400): // NaN fails both
 		return options{}, fmt.Errorf("-max %v: not over 0 and up to 86400 seconds", *secs)
 	}
-	return options{deadline: began.Add(time.Duration(*secs * float64(time.Second))), argv: fs.Args()}, nil
+	return options{deadline: began.Add(time.Duration(*secs * float64(time.Second))), runDir: *runDir, argv: fs.Args()}, nil
 }
 
 // plan is everything the fork needs, made by prep. After the verdict
@@ -82,7 +90,7 @@ func parse(args []string, began time.Time) (options, error) {
 type plan struct {
 	path  string
 	argv  []string
-	attr  *syscall.ProcAttr // Env, Files (0, 1, 2), Sys: Setsid, Pdeathsig KILL, PidFD &pidfd
+	attr  *syscall.ProcAttr // Env, Files (0, 1, 2; with -run the run's lock as 3), Sys: Setsid, Pdeathsig KILL, PidFD &pidfd
 	pidfd int               // CMD's handle, set by the fork
 	limit <-chan struct{}   // closed at the deadline
 }
@@ -102,7 +110,9 @@ type plan struct {
 //     becomes the reaper of what CMD leaves, process handles (Linux 5.3):
 //     every signal goes through one, there is no way by number to fall back
 //     to.
-//  3. (U1b: the run's locks. U1c: the kept stream's file.)
+//  3. With -run: the run's locks and bin/ (holdRun). It asks why before
+//     each try: a signal or the limit ends the wait. (U1c: the kept
+//     stream's file.)
 //  4. CMD's path (exec.LookPath: a lookup only, os/exec makes no process
 //     here), the environment, the descriptors: plan.attr, whole. CMD leads
 //     a session of its own: its own process group (KILL reaches the group in
@@ -110,7 +120,7 @@ type plan struct {
 //     in order). The kernel KILLs it when fvrun dies, and hands over its
 //     handle with the fork.
 //  5. room(spare): the descriptors the ending needs can be had now.
-func prep(o options, _ func() cause) (*plan, error) {
+func prep(o options, why func() cause) (*plan, error) {
 	if err := room(lazy); err != nil {
 		return nil, err
 	}
@@ -131,6 +141,15 @@ func prep(o options, _ func() cause) (*plan, error) {
 		return nil, errors.New("the kernel gives no process handle (pidfd_open: " + en.Error() + "; Linux 5.3 or later is needed)")
 	}
 
+	files := []uintptr{0, 1, 2}
+	if o.runDir != "" {
+		lock, err := holdRun(o.runDir, why)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, uintptr(lock))
+	}
+
 	path, err := exec.LookPath(o.argv[0])
 	if err != nil {
 		return nil, err
@@ -138,7 +157,7 @@ func prep(o options, _ func() cause) (*plan, error) {
 	p := &plan{path: path, argv: o.argv, pidfd: -1, limit: limit}
 	p.attr = &syscall.ProcAttr{
 		Env:   os.Environ(),
-		Files: []uintptr{0, 1, 2},
+		Files: files,
 		Sys:   &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL, PidFD: &p.pidfd},
 	}
 
@@ -165,4 +184,55 @@ func room(n int) error {
 		held = append(held, fd)
 	}
 	return nil
+}
+
+// holdRun takes the run's two locks (Shared fv-foreground rationale 5,
+// "잠금 둘"), each shared, the gate first: DIR/.fg.gate only while it waits
+// for DIR/.fg.lock, which it keeps. `fv down` takes the gate alone first,
+// then the lock alone: new commands queue at the gate, so a stream of them
+// cannot keep down waiting (flock gives no turn to the one that waits).
+// Under the lock it looks that DIR/bin is there: down deletes it while it
+// holds the lock, so a run that was taken down is not run in.
+//
+// It returns the lock's descriptor, which is never closed: CMD gets it as
+// its descriptor 3, and the kernel lets go of the lock when fvrun and CMD
+// (and what CMD left with it) are gone, however they end.
+func holdRun(dir string, why func() cause) (int, error) {
+	gate, err := shared(dir+"/.fg.gate", why)
+	if err != nil {
+		return -1, err
+	}
+	lock, err := shared(dir+"/.fg.lock", why)
+	syscall.Close(gate)
+	if err != nil {
+		return -1, err
+	}
+	if _, err := os.Stat(dir + "/bin"); err != nil {
+		syscall.Close(lock)
+		return -1, fmt.Errorf("the run is down (%v)", err)
+	}
+	return lock, nil
+}
+
+// shared opens name and takes a shared lock on it, trying every 20 ms until
+// it has it or why says the wait is over (a signal, the limit: what it was
+// is verdict's to say).
+func shared(name string, why func() cause) (int, error) {
+	fd, err := syscall.Open(name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return -1, fmt.Errorf("the run's lock %s: %v", name, err)
+	}
+	for why() == none {
+		err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB)
+		if err == nil {
+			return fd, nil
+		}
+		if err != syscall.EWOULDBLOCK {
+			syscall.Close(fd)
+			return -1, fmt.Errorf("the run's lock %s: %v", name, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	syscall.Close(fd)
+	return -1, fmt.Errorf("the run's lock %s is held (fv down)", name)
 }
