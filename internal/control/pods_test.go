@@ -1061,8 +1061,8 @@ func TestAFailedDeleteStillEndsWhatIsGone(t *testing.T) {
 	if err := f.loop.Tick(ctx); err == nil || !strings.Contains(err.Error(), "forbidden") {
 		t.Fatalf("the failed delete: %v", err)
 	}
-	if got := f.stopped(); got[len(got)-1] != "pod_gone" || f.live()["ag_a"] == run {
-		t.Fatalf("stopped %q, live %v: the gone pod's run did not end", got, f.live())
+	if got := f.stopped(); !slices.Equal(got, []string{"pod_gone"}) || f.live()["ag_a"] == run {
+		t.Fatalf("stopped %q, live %v: want the gone pod's run ended once, pod_gone", got, f.live())
 	}
 	f.loop.Tick(ctx) // the delete fails again; ag_a starts again
 	if f.cl.pods[f.live()["ag_a"]] != "running" || f.cl.pods["pr_orphan"] != "running" {
