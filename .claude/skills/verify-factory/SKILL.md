@@ -66,8 +66,7 @@ $fv doctor
 | 러너 죽이기 / 다시 | `$fv runner-kill $ag` / `$fv runner-again $ag [--spool DIR]` | `running` 또는 `exited N` |
 | 러너 멈춰 두기 / 풀기 | `$fv runner-pause $ag` / `$fv runner-resume $ag` | SIGSTOP / SIGCONT: 연결은 열린 채 아무것도 안 읽음 |
 | blob 확인 | `$fv blob $t` | 턴 기록이 가리키는 sha256 마다 서버가 가졌는지, 해시 맞는지 |
-| CLI 로 | `$fv code \| $fv cli laptop connect http://$FV_API`, `$fv cli laptop device ls`, `$fv cli laptop agent ls` | `factory` 바이너리의 출력과 exit 코드. 연결 파일은 `$FV_DIR/cli/laptop.json`. 코드는 표준 입력으로만. 기한 `FV_CLI_MAX` 초(60): 넘기면 그 CLI 가 띄운 것까지(자기 세션) 멈추고 124 |
-| CLI 를 백그라운드로 | `$fv cli-start laptop job ask $ag hi`, `$fv cli-signal job INT`, `$fv cli-wait job [초]` | 출력은 `$FV_DIR/tmp/job.out`·`.err`. `cli-wait` 는 그 exit 코드, 기한(60초)을 넘기면 멈추고 124. 러너처럼 fv 의 프로세스라 `down` 이 멈춘다. JOB 은 이름(글자·숫자·`-`·`_`)이지 경로가 아니고, `cli-wait` 가 끝을 가져가기 전에는 같은 이름으로 다시 못 띄운다. `cli-wait` 는 한 작업에 하나만 (`pids/cli-JOB.wait` 잠금): 둘째는 바로 1 이고 끝을 가져가거나 멈추지 않는다. 잠금을 잡은 때의 실행을 기다린다. `cli-start` 가 중간에 죽어도 시작된 실행은 기다릴 수 있다 |
+| CLI 로 | `$fv code \| $fv cli laptop connect http://$FV_API`, `$fv cli laptop device ls`, `$fv cli laptop agent ls` | `factory` 바이너리의 출력과 exit 코드. 연결 파일은 `$FV_DIR/cli/laptop.json`. 코드는 표준 입력으로만. 기한 `FV_CLI_MAX` 초(60): 넘기면 그 CLI 가 띄운 것까지(자기 세션) 멈추고 124. 백그라운드 CLI 는 없다: 턴 중간의 조작은 `features/stage2.md` 의 트리거 |
 | 어댑터 규격 | `$fv adapter-test [-- FAKEADAPTER 플래그]` | `PASS …` 또는 `N violation(s)` |
 | 로그 | `$fv log` / `$fv log runner-$ag` | factoryd / 러너 로그 |
 
@@ -114,7 +113,7 @@ $fv down
 ## Helpers
 
 - `fv` (실행 파일): 위 Launch·Doctor·Drive·Cleanup 의 모든 명령. 인자 없이 부르면 명령 목록.
-- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob·record 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패; 서버 기록과 CLI 줄의 대조가 빠진 줄·바뀐 기록·어긋난 시각·`total 0.000s` 를 잡음), selftest 가 바이너리를 직접 안 부름(백그라운드 CLI 는 `cli-start`), `cli-wait` 의 기한(124, 남는 프로세스 없음). 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
+- `selftest` (실행 파일): `features/` 의 여정을 적힌 그대로 한 run 에서 돌고, 각 파일이 말하는 끝 상태를 확인한다. `guards` 는 `fv` 자체를 본다: 쓰던 디렉터리 거절, 같은 이름 Follow 다시 열기와 동시에 열기, 페어링 코드(쿼리 붙은 경로 포함)·토큰이 증거에 없음, 명령행의 코드 거절, 동시 호출, 같은 턴의 스트림 둘을 동시에(커서 달리), 없는 턴의 스트림·blob·record 실패, 서버가 내려가고 포트를 남이 잡았을 때 아무것도 안 보냄, 공백이 든 run 경로, 환경 변수와 `.curlrc` 의 프록시를 안 탐, 못 만드는 캡처 파일은 오류, 재시작 중의 호출은 기다림, 열린 스트림이 멈춤을 안 붙잡음, `doctor` 가 아무 파일도 안 바꿈(인증 파일이 없을 때도), 오류 객체 안의 가림, 포트를 뺏긴 `up` 의 실패와 정리, 페어링 뒤 준비 확인이 실패한 `up` 의 즉시 정리, 같은 디렉터리의 `up` 둘, 레포 루트가 아닌 곳에서 상대 경로로 연 run, python3 세션 길(`FV_NO_SETSID=1`)의 `down`, 공백과 `&` 가 든 `runner-again --spool` 경로(줄바꿈이 든 경로는 아무것도 바꾸기 전에 거절), 여정 검사 자체(조회가 실패하면 실시간·새 세션 검사도 실패; 서버 기록과 CLI 줄의 대조가 빠진 줄·바뀐 기록·어긋난 시각·`total 0.000s` 를 잡음), selftest 가 바이너리를 직접 안 부름, fv 에서 바이너리를 돌리는 곳은 `cmd_cli`·`cmd_adapter_test` 뿐(둘 다 앞에서 기다림), `fv cli` 의 기한(124, 남는 프로세스 없음). 끝나면 `down`, 증거는 남김. 모두 맞으면 exit 0, 없는 이름이면 exit 2.
 
 ```
 .claude/skills/verify-factory/selftest                # 전부, 로컬에서 약 2분, python3 필요(없으면 exit 2, 시간 제한도 python3 로 해서 `timeout` 은 안 씀)

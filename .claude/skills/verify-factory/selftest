@@ -91,8 +91,33 @@ try: sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncod
 except subprocess.TimeoutExpired: sys.exit(1)' "$@"
 }
 waitfor() { for _ in $(seq 50); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
-# at_step1 JOB: the background CLI JOB (fv cli-start) printed its step 1.
-at_step1() { for _ in $(seq 50); do grep -q '^+.*step 1$' "$FV_DIR/tmp/$1.err" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+# A CLI runs in the foreground (fv cli: limit, a session of its own). What
+# must happen while it waits (a revoke, a server restart) is a trigger in
+# the background, made of fv commands only:
+# last_id: the newest record's id, taken before the CLI starts.
+last_id() { "$fv" call GET '/api/v1/records?before=0&limit=1' 2>/dev/null | jq -er '.records[0].id'; }
+# on_step AGENT AFTER CMD...: once AGENT has a step_start past record AFTER,
+# CMD (its exit code); 1 if there is none in 30s.
+on_step() {
+	local ag=$1 after=$2 page n
+	shift 2
+	for _ in $(seq 150); do
+		page=$("$fv" call GET "/api/v1/records?agent=$ag&types=step_start&after=$after" 2>/dev/null) || { sleep 0.2; continue; }
+		n=$(jq -r '.records | length' <<<"$page" 2>/dev/null)
+		[ "${n:-0}" -gt 0 ] && { "$@"; return; }
+		# an empty page that is not the end: read on from next
+		if [ "$(jq -r .end <<<"$page" 2>/dev/null)" = false ]; then after=$(jq -r .next <<<"$page"); else sleep 0.2; fi
+	done
+	return 1
+}
+# cli_runs FV: the functions of fv FV that run the factory binary (continued
+# lines joined, its build not counted; "top" outside any function).
+cli_runs() {
+	awk '{ while (/\\$/ && (getline n) > 0) { sub(/\\$/, ""); $0 = $0 n } }
+	/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { f = $1; sub(/\(\)$/, "", f) }
+	/^\}/ { f = "" }
+	/bin\/factory"/ && !/go build -o/ { print (f == "" ? "top" : f) }' "$1" | sort -u | paste -sd ' '
+}
 # srv_lines: a turn's records (fv record TURN) as "MS KEY" lines, cli_lines:
 # the record lines of factory ask (stderr) or log the same way. MS is the
 # time since the turn's first record, KEY what the line says the record
@@ -140,7 +165,7 @@ eval "$run"
 # On the way out, this shell's own background jobs end too (a stopped
 # one gets SIGCONT to see its SIGTERM); then down.
 trap 'rc=$?; rm -f "$musts"; bg=$(jobs -p); [ -z "$bg" ] || { kill -TERM $bg; kill -CONT $bg; wait; } 2>/dev/null; "$fv" down || rc=1; exit $rc' EXIT
-trap 'exit 130' INT # so the EXIT trap downs the run (and the CLIs started in the background)
+trap 'exit 130' INT # so the EXIT trap downs the run (and what the triggers started)
 trap 'exit 143' TERM HUP
 
 if on pairing; then
@@ -480,135 +505,14 @@ exit 0"
 	check guard-lines-total-zero not same_total "$srv" "${log/total 2.700s/total 0.000s}"
 	check guard-lines-other-unit not same_lines "$srv" "$(sed 's/^+2.700  done/+2.700ms  done/' <<<"$log" | cli_lines)"
 	check guard-lines-answer-not-a-record same_lines "$srv" "$(printf '%s\n\n%s\n' "$log" '+ an answer that starts with a plus' | cli_lines)"
-	# A CLI in the background is fv's (cli-start: down stops it, cli-wait
-	# has a limit), never this shell's own.
+	# The factory binary runs only in fv cli and adapter-test, each of
+	# which waits for it with a limit; never from this shell. A CLI that
+	# fv or this shell keeps running in the background (cli-start,
+	# cli-wait, ask in the background) took nine review rounds of races
+	# (#76–#79) and was taken out: AGENTS.md.
 	check guard-cli-only-through-fv eq "$(grep -c 'bin/fact''ory"' "$0")" 0
-	# A background ask that never ends (its agent has no runner) is
-	# stopped at cli-wait's limit: 124, and nothing of it runs on.
+	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
 	"$fv" code | "$fv" cli g connect "http://$(. "$FV_DIR/state.env" && echo "$FV_API")" --name g >/dev/null 2>&1
-	hang=$("$fv" spawn hang)
-	"$fv" cli-start g hang ask "$hang" "no runner"
-	# Its name is not used again until cli-wait has its end, so that wait
-	# gets this run's end, not a later one's.
-	check guard-cli-start-name-busy not "$fv" cli-start g hang device ls --json
-	"$fv" cli-wait hang 2 2>/dev/null
-	check guard-cli-wait-limit-124 eq "$?" 124
-	check guard-cli-wait-limit-stopped eq "$(ps -eo args | awk -v f="$FV_DIR/bin/" -v a="$hang" '$1 == f "factory" && $2 == "ask" && $3 == a' | wc -l | tr -d ' ')" 0
-	check guard-cli-start-name-free "$fv" cli-start g hang device ls --json
-	check guard-cli-start-name-free-0 "$fv" cli-wait hang 20
-	# One cli-wait per job: a second one fails at once (it neither takes
-	# the end nor stops the run), the name does not start again while the
-	# first waits, and its end is the first one's.
-	"$fv" cli-start g two ask "$hang" "no runner either"
-	"$fv" cli-wait two 8 >/dev/null 2>&1 &
-	w1=$!
-	sleep 0.5
-	"$fv" cli-wait two 2 2>/dev/null
-	check guard-cli-wait-two-second-refused eq "$?" 1
-	check guard-cli-wait-two-run-goes-on eq "$(ps -eo args | awk -v f="$FV_DIR/bin/" -v a="$hang" '$1 == f "factory" && $2 == "ask" && $3 == a' | wc -l | tr -d ' ')" 1
-	check guard-cli-wait-two-name-busy not "$fv" cli-start g two device ls
-	r=0
-	wait "$w1" || r=$?
-	check guard-cli-wait-two-first-124 eq "$r" 124
-	check guard-cli-wait-two-name-free "$fv" cli-start g two device ls --json
-	check guard-cli-wait-two-name-free-0 "$fv" cli-wait two 20
-	# A cli-wait that is killed lets the next one wait.
-	"$fv" cli-start g three ask "$hang" "its waiter is killed"
-	"$fv" cli-wait three 30 >/dev/null 2>&1 &
-	w1=$!
-	sleep 0.5
-	kill -KILL "$w1"
-	wait "$w1" 2>/dev/null
-	sleep 0.3 # its sleep, which shares the lock, ends
-	"$fv" cli-wait three 2 2>/dev/null
-	check guard-cli-wait-after-a-killed-one eq "$?" 124
-	# A cli-start stopped (SIGKILL) after its process started, before it
-	# returned: that run is still waited for, and then the name is free.
-	FV_CLI_START_PAUSE=30 "$fv" cli-start g halt device ls --json >/dev/null 2>&1 &
-	cs=$!
-	for _ in $(seq 100); do [ -s "$FV_DIR/pids/cli-halt.exit" ] && break; sleep 0.1; done
-	kill -STOP "$cs"
-	pkill -KILL -x sleep -P "$cs" # its sleep, which holds fv's lock too
-	kill -KILL "$cs"
-	wait "$cs" 2>/dev/null
-	check guard-cli-start-stopped-waitable "$fv" cli-wait halt 20
-	check guard-cli-start-stopped-name-free "$fv" cli-start g halt device ls --json
-	check guard-cli-start-stopped-name-free-0 "$fv" cli-wait halt 20
-	# fv stopped (SIGKILL) inside launch, after the process started: its
-	# record is whole (it writes its own start time), so cli-wait stops it
-	# and nothing of it is left.
-	FV_LAUNCH_PAUSE=30 "$fv" cli-start g lp ask "$hang" lp3071 >/dev/null 2>&1 &
-	cs=$!
-	for _ in $(seq 100); do [ -s "$FV_DIR/pids/cli-lp" ] && break; sleep 0.1; done
-	sleep 0.3
-	kill -STOP "$cs"
-	pkill -KILL -x sleep -P "$cs"
-	kill -KILL "$cs"
-	wait "$cs" 2>/dev/null
-	"$fv" cli-wait lp 1 2>/dev/null
-	check guard-launch-stopped-waited-124 eq "$?" 124
-	check guard-launch-stopped-nothing-left eq "$(ps -eo args | awk -v a="$hang" '$2 == "ask" && $3 == a && $4 == "lp3071"' | wc -l | tr -d ' ')" 0
-	# A cli-wait killed while it waits for fv's common lock: the helper
-	# still waiting for that lock does not hold the job's lock, so the next
-	# cli-wait gets the job and its end.
-	"$fv" cli-start g held device ls --json
-	for _ in $(seq 100); do [ -s "$FV_DIR/pids/cli-held.exit" ] && break; sleep 0.1; done
-	python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(3)' "$FV_DIR/.lock" >"$FV_DIR/.held" &
-	hp=$!
-	waitfor held "$FV_DIR/.held"
-	"$fv" cli-wait held 20 >/dev/null 2>&1 &
-	w1=$!
-	sleep 0.5
-	kill -KILL "$w1"
-	wait "$w1" 2>/dev/null
-	"$fv" cli-wait held 20 2>/dev/null
-	check guard-cli-wait-after-one-killed-at-the-lock eq "$?" 0
-	wait "$hp"
-	# A job stopped and cleared while it is waited for (as down does): the
-	# wait ends at once with 1, not at its limit with 124.
-	"$fv" cli-start g gone ask "$hang" gone3071
-	"$fv" cli-wait gone 20 >/dev/null 2>&1 &
-	w1=$!
-	sleep 0.5
-	t0=$(date +%s)
-	pkill -KILL -s "$(cat "$FV_DIR/pids/cli-gone")"
-	rm -f "$FV_DIR/pids/cli-gone" "$FV_DIR/pids/cli-gone.start" "$FV_DIR/pids/cli-gone.exit"
-	r=0
-	wait "$w1" || r=$?
-	check guard-cli-wait-job-cleared-1 eq "$r" 1
-	check guard-cli-wait-job-cleared-at-once lt "$(($(date +%s) - t0))" 5
-	# A process that cannot record itself runs nothing, and one not
-	# recorded in time is ended before cli-start fails: no start time
-	# (ps fails), a pid record it cannot write, a start time that comes
-	# after launch's 5s. Each time cli-start fails, nothing ran or runs
-	# on, and the name is free.
-	shim=$(mktemp -d)
-	printf '#!/bin/sh\ncase "$*" in *lstart*) [ -n "${PS_SLEEP:-}" ] || exit 1; sleep "$PS_SLEEP" ;; esac\nexec %s "$@"\n' "$(command -v ps)" >"$shim/ps"
-	chmod +x "$shim/ps"
-	started() { ps -eo args | awk -v a="$hang" -v m="$1" '$2 == "ask" && $3 == a && $4 == m' | wc -l | tr -d ' '; }
-	check guard-launch-no-start-time-fails not env PATH="$shim:$PATH" "$fv" cli-start g rec ask "$hang" norec3071
-	mkdir "$FV_DIR/pids/cli-rec.tmp"
-	check guard-launch-no-pid-record-fails not "$fv" cli-start g rec ask "$hang" norec3071
-	rmdir "$FV_DIR/pids/cli-rec.tmp"
-	check guard-launch-late-fails not env PATH="$shim:$PATH" PS_SLEEP=7 "$fv" cli-start g rec ask "$hang" norec3071
-	sleep 3 # past the late start time
-	check guard-launch-unrecorded-ran-nothing eq "$(started norec3071)" 0
-	check guard-launch-unrecorded-name-free "$fv" cli-start g rec device ls --json
-	check guard-launch-unrecorded-name-free-0 "$fv" cli-wait rec 20
-	rm -rf "$shim"
-	# A start that failed (its log cannot be opened) does not hold the name.
-	mkdir "$FV_DIR/logs/cli-retry.log"
-	check guard-cli-start-failed not "$fv" cli-start g retry device ls
-	rmdir "$FV_DIR/logs/cli-retry.log"
-	check guard-cli-start-again "$fv" cli-start g retry device ls
-	check guard-cli-start-again-0 "$fv" cli-wait retry 20
-	# A JOB is a name, never a path: nothing outside the run is touched.
-	d=$(mktemp -d)
-	echo keep >"$d/victim.out"
-	up=$(awk -F/ '{ for (i = 2; i <= NF; i++) printf "../" }' <<<"$FV_DIR/tmp") # from tmp/ to /
-	check guard-cli-job-path-refused not "$fv" cli-start g "$up${d#/}/victim" device ls
-	check guard-cli-job-path-kept eq "$(cat "$d/victim.out")" keep
-	rm -rf "$d"
 	# fv cli's own limit: an adapter-test whose adapter never answers is
 	# stopped with everything it started (the adapter's group too), 124.
 	FV_CLI_MAX=2 "$fv" cli g adapter-test -- sleep 3071 >/dev/null 2>&1
@@ -995,19 +899,17 @@ if on cli; then
 	check cli-log-a-line-a-record eq "$(grep -c '^+' <<<"$log")" "$nrec"
 	check cli-log-answer has "$(tail -n 1 <<<"$log")" '^Seen in this session: .*no wait'
 	check cli-log-json-lines eq "$(must "$fv" cli laptop log "$t" --json | jq -r .id | tr '\n' ' ')" "$(must "$fv" stream "$t" | awk '{print $1}' | tr '\n' ' ')"
-	"$fv" cli-start laptop ask ask cli-other interrupted
-	check cli-ask-sigint-step1 at_step1 ask
-	"$fv" cli-signal ask INT
-	"$fv" cli-wait ask 30
-	check cli-ask-sigint-130 eq "$?" 130
-	t=$(grep -o 'factory abort tu_[A-Za-z0-9_-]*' "$FV_DIR/tmp/ask.err" | awk '{print $3}')
-	check cli-ask-sigint-names-the-turn has "$t" '^tu_'
-	check cli-ask-sigint-turn-goes-on has "$(must "$fv" wait "$t" 30)" '"outcome":"completed"'
-	"$fv" cli-start laptop ask ask cli-other restarted
-	check cli-ask-restart-step1 at_step1 ask
-	check cli-ask-server-restart "$fv" server-restart KILL 3
-	"$fv" cli-wait ask 60
+	# The server killed and started again mid-turn (the trigger, once the
+	# turn has its step 1): ask waits and answers. SIGINT's 130 while ask
+	# follows is go test ./cmd/factory's TestCtrlCWhileAskFollows.
+	c=$(must last_id)
+	on_step "$other" "$c" "$fv" server-restart KILL 3 >/dev/null 2>&1 &
+	tr=$!
+	"$fv" cli laptop ask cli-other restarted >"$FV_DIR/tmp/ask.out" 2>"$FV_DIR/tmp/ask.err"
 	check cli-ask-restart-0 eq "$?" 0
+	r=0
+	wait "$tr" || r=$?
+	check cli-ask-server-restart eq "$r" 0
 	check cli-ask-restart-answer has "$(cat "$FV_DIR/tmp/ask.out")" '^Seen in this session: .*restarted'
 	check cli-ask-restart-waited has "$(cat "$FV_DIR/tmp/ask.err")" 'again in'
 	t=$(head -n 1 "$FV_DIR/tmp/ask.err" | awk '{print $1}')
@@ -1052,15 +954,19 @@ if on stage2; then
 	check stage2-agent has "$ag" '^ag_'
 	"$fv" runner "$ag" -step-wait 2s >/dev/null
 	# s2ask JOB ARGS...: factory ask s2 ARGS... as desk; stdout and stderr
-	# in tmp/JOB.out and tmp/JOB.err, as fv cli-start's; turn_of JOB: its turn.
+	# in tmp/JOB.out and tmp/JOB.err; turn_of JOB: its turn.
 	s2ask() { local o=$1; shift; "$fv" cli desk ask s2 "$@" >"$FV_DIR/tmp/$o.out" 2>"$FV_DIR/tmp/$o.err"; }
 	turn_of() { head -n 1 "$FV_DIR/tmp/$1.err" | awk '{print $1}'; }
-	# Revoke the device whose ask follows a turn: its ask ends 3, no answer.
-	"$fv" cli-start pad pad ask s2 "pad asks"
-	check stage2-pad-step1 at_step1 pad
-	check stage2-revoke eq "$(must "$fv" cli desk device revoke "$pad")" "revoked $pad"
-	"$fv" cli-wait pad 30
+	# Revoke the device whose ask follows a turn (the trigger, once the turn
+	# has its step 1): its ask ends 3, no answer.
+	c=$(must last_id)
+	on_step "$ag" "$c" "$fv" cli desk device revoke "$pad" >"$FV_DIR/tmp/revoke.out" 2>/dev/null &
+	tr=$!
+	"$fv" cli pad ask s2 "pad asks" >"$FV_DIR/tmp/pad.out" 2>"$FV_DIR/tmp/pad.err"
 	check stage2-revoked-ask-3 eq "$?" 3
+	r=0
+	wait "$tr" || r=$?
+	check stage2-revoke eq "$r $(cat "$FV_DIR/tmp/revoke.out")" "0 revoked $pad"
 	check stage2-revoked-ask-no-answer eq "$(cat "$FV_DIR/tmp/pad.out")" ""
 	check stage2-revoked-ask-word has "$(cat "$FV_DIR/tmp/pad.err")" 'unauthenticated'
 	t=$(turn_of pad)
@@ -1091,11 +997,14 @@ if on stage2; then
 	# The server killed and started again mid-turn: ask waits and answers;
 	# ask and log have a line a record, as the server has them, at the
 	# runner's times.
-	"$fv" cli-start desk restart ask s2 restarted
-	check stage2-restart-step1 at_step1 restart
-	check stage2-server-restart "$fv" server-restart KILL 3
-	"$fv" cli-wait restart 60
+	c=$(must last_id)
+	on_step "$ag" "$c" "$fv" server-restart KILL 3 >/dev/null 2>&1 &
+	tr=$!
+	s2ask restart restarted
 	check stage2-restart-ask-0 eq "$?" 0
+	r=0
+	wait "$tr" || r=$?
+	check stage2-server-restart eq "$r" 0
 	check stage2-restart-answer has "$(cat "$FV_DIR/tmp/restart.out")" 'restarted'
 	check stage2-restart-waited has "$(cat "$FV_DIR/tmp/restart.err")" 'again in'
 	t=$(turn_of restart)

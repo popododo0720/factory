@@ -42,26 +42,14 @@ lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
 # checks the old server and then connects to whatever took its port.
 serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.lock"; }
 serve_unlock() { exec 8>&-; }
-# try_lock FD FILE: FILE's lock on FD now, or fail (another holds it).
-try_lock() {
-	if have flock; then
-		flock -n "$1"
-	elif have python3; then
-		python3 -c "import fcntl; fcntl.flock($1, fcntl.LOCK_EX | fcntl.LOCK_NB)" 2>/dev/null
-	else
-		die "need flock or python3 to lock $2"
-	fi
-}
 
 flock_fd() { # FD sh|ex FILE
 	local how=-x py=LOCK_EX
 	[ "$2" = sh ] && how=-s py=LOCK_SH
 	if have flock; then
-		# 7>&-: not cli-wait's job lock; a helper left waiting here by a
-		# killed cli-wait must not hold it.
-		flock "$how" -w 120 "$1" 7>&- || die "another $me command held $3 for 120s"
+		flock "$how" -w 120 "$1" || die "another $me command held $3 for 120s"
 	elif have python3; then
-		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" 7>&- ||
+		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" ||
 			die "another $me command held $3 for 120s"
 	else
 		die "need flock or python3 to lock $3"
@@ -172,12 +160,7 @@ launch() {
 	[ -z "$(procs "$name")" ] || die "$name still runs: stop it first"
 	forget "$name"
 	rm -f "$FV_DIR/pids/$name.exit"
-	# The process records itself, start time first and then its pid (whole,
-	# by mv), before it runs anything: a pid record always has the start
-	# time that makes it ours, also if this fv is stopped half way. If it
-	# cannot (no start time, a write that fails), it removes what it wrote
-	# and runs nothing (125).
-	local wrap='st=$(ps -o lstart= -p $$ 2>/dev/null | sed "s/^ *//"); { [ -n "$st" ] && printf "%s\n" "$st" >"$FV_PIDF.start" && echo $$ >"$FV_PIDF.tmp" && mv "$FV_PIDF.tmp" "$FV_PIDF"; } || { rm -f "$FV_PIDF.start" "$FV_PIDF.tmp"; exit 125; }; "$@"; echo $? >"$FV_PIDF.exit"'
+	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
 		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
 	elif have python3; then
@@ -186,19 +169,12 @@ launch() {
 	else
 		die "need setsid or python3 to give each process a session of its own"
 	fi
-	local pid="" spawned=$!
+	local pid=""
 	for _ in $(seq 50); do [ -s "$FV_DIR/pids/$name" ] && pid=$(cat "$FV_DIR/pids/$name") && break; sleep 0.1; done
-	if [ -z "$pid" ]; then
-		# Not recorded in time: end what was spawned (its session is its
-		# group) so it cannot record itself and run later, then clear.
-		kill -KILL -- "-$spawned" 2>/dev/null || kill -KILL "$spawned" 2>/dev/null || true
-		wait "$spawned" 2>/dev/null || true
-		rm -f "$FV_DIR/pids/$name" "$FV_DIR/pids/$name.start" "$FV_DIR/pids/$name.tmp"
-		die "$name did not start"
-	fi
-	[ -z "${FV_LAUNCH_PAUSE:-}" ] || sleep "$FV_LAUNCH_PAUSE" # selftest: an fv stopped here
-	# Where ps gave the process no start time: ours from here.
-	[ -s "$FV_DIR/pids/$name.start" ] || started_at "$pid" >"$FV_DIR/pids/$name.start" || true
+	[ -n "$pid" ] || die "$name did not start"
+	# A command that ends at once (a runner on a wrong spool) may be gone
+	# already: then there is no start time, and nothing of it to stop.
+	started_at "$pid" >"$FV_DIR/pids/$name.start" || true
 }
 
 # ---- factoryd serve ----------------------------------------------------------
@@ -473,7 +449,7 @@ cmd_doctor() {
 	rm -f "$st"
 	for f in "$FV_DIR"/pids/runner-*; do
 		[ -e "$f" ] || continue
-		case $f in *.exit | *.start | *.wait | *.tmp) continue ;; esac
+		case $f in *.exit | *.start) continue ;; esac
 		local n=${f##*/}
 		if alive "$n"; then echo "$n: running"; else echo "$n: exited $(cat "$f.exit" 2>/dev/null || echo '?')"; fi
 	done
@@ -799,80 +775,6 @@ cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $
 	return $rc
 }
 
-# A CLI in the background is a process of this run like a runner: launched
-# with a record, so down stops it whatever became of who started it, and
-# waited for with a limit.
-# job NAME: NAME is a job name (letters, digits, - and _): it names files
-# under tmp/ and pids/, so never a path.
-job() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || die "a JOB is letters, digits, - and _ (not: $1)"; }
-
-cmd_cli_start() { # NAME JOB ARGS...: cli NAME ARGS... in the background; stdout in tmp/JOB.out, stderr in tmp/JOB.err
-	need_run
-	local name=${1:?usage: $me cli-start NAME JOB ARGS...} job=${2:?JOB}
-	job "$job"
-	shift 2
-	case " $* " in *" --code "* | *" --code="*) die "cli-start: give the pairing code on stdin: a code on a command line is in ps" ;; esac
-	# A name is used again only once cli-wait has its end: else a cli-wait
-	# still waiting would take the new run's.
-	[ ! -e "$FV_DIR/pids/cli-$job" ] && [ ! -e "$FV_DIR/pids/cli-$job.exit" ] ||
-		die "cli-start: $job runs, or its end is not taken yet (cli-wait $job)"
-	mkdir -p "$FV_DIR/tmp"
-	rm -f "$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err"
-	launch "cli-$job" "$FV_DIR/logs/cli-$job.log" sh -c 'o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e"' sh \
-		"$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" \
-		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@"
-	[ -z "${FV_CLI_START_PAUSE:-}" ] || sleep "$FV_CLI_START_PAUSE" # selftest: a cli-start stopped here
-	note "- $(stamp) cli $name: factory $* (in the background as $job)"
-}
-
-cmd_cli_signal() { # JOB SIGNAL: send SIGNAL to the factory of cli-start JOB
-	need_run
-	local job=${1:?usage: $me cli-signal JOB SIGNAL} sig=${2:?SIGNAL} leader pids
-	job "$job"
-	alive "cli-$job" || die "cli-signal: $job does not run"
-	leader=$(cat "$FV_DIR/pids/cli-$job")
-	pids=$(procs "cli-$job" | grep -vx "$leader" || true)
-	[ -n "$pids" ] || die "cli-signal: $job has no factory"
-	# shellcheck disable=SC2086
-	kill -"$sig" $pids
-	note "- $(stamp) cli $job: SIG$sig"
-}
-
-cmd_cli_wait() { # JOB [SECONDS]: until JOB's run ends (60s); its exit code. Still running then: stopped, 124
-	need_run
-	local job=${1:?usage: $me cli-wait JOB [SECONDS]} secs=${2:-60} f rc
-	job "$job"
-	f="$FV_DIR/pids/cli-$job"
-	mkdir -p "$FV_DIR/pids"
-	# One cli-wait per job at a time (pids/cli-JOB.wait, held until this
-	# fv exits): only it takes the end, and the name does not start again
-	# until it has, so the run it waits for is the run whose end it takes.
-	# It waits for the run JOB has once it holds that; another cli-wait
-	# meanwhile fails at once.
-	exec 7>>"$f.wait"
-	try_lock 7 "$f.wait" || die "cli-wait: another cli-wait waits for $job"
-	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: no $job (cli-start it)"
-	for _ in $(seq $((secs * 10))); do
-		[ -s "$f.exit" ] && break
-		[ -e "$f" ] || [ -e "$f.exit" ] || break # stopped and cleared meanwhile (down)
-		sleep 0.1
-	done
-	lock # stop starts or stops processes, one at a time
-	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: $job was stopped and cleared meanwhile (down?)"
-	if [ ! -s "$f.exit" ]; then
-		stop "cli-$job" TERM
-		rm -f "$f.exit"
-		note "- $(stamp) cli $job: still running after ${secs}s; stopped"
-		echo "$me: cli $job still ran after ${secs}s; stopped it" >&2
-		return 124
-	fi
-	rc=$(cat "$f.exit")
-	stop "cli-$job" TERM
-	rm -f "$f.exit"
-	note "- $(stamp) cli $job -> exit $rc$([ -s "$FV_DIR/tmp/$job.err" ] && echo ": $(tail -n 1 "$FV_DIR/tmp/$job.err")")"
-	return "$rc"
-}
-
 cmd_blob() { # TURN: the blobs the turn's records name, and whether the server holds each, hash checked
 	need_run
 	local id=${1:?usage: $me blob TURN} out sha f got rc=0
@@ -927,7 +829,7 @@ cmd_down() { # stop what this run started; keep logs/ and evidence/
 	local -a waits=()
 	for f in "$FV_DIR"/pids/*; do
 		[ -e "$f" ] || continue
-		case $f in *.exit | *.start | *.wait | *.tmp) continue ;; esac
+		case $f in *.exit | *.start) continue ;; esac
 		(stop "${f##*/}" TERM) &
 		waits+=($!)
 	done
@@ -958,7 +860,7 @@ c=${1//-/_}
 shift
 declare -F "cmd_$c" >/dev/null || usage
 case $c in # the commands that start or stop processes, one at a time (lock)
-follow | follow_stop | runner | runner_kill | runner_again | runner_pause | runner_resume | server_restart | server_stop | cli_start | down)
+follow | follow_stop | runner | runner_kill | runner_again | runner_pause | runner_resume | server_restart | server_stop | down)
 	need_marker
 	lock
 	;;
