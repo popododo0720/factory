@@ -83,6 +83,12 @@ func TestTranscript(t *testing.T) { // row 19
 			`echo last >&2; head -c 5017 /dev/zero | tr '\0' '\n' >&2`, nil, 0, "cli g: blank -> exit 0: last", "", ""},
 		{"FV_NOTE=0 is fv's: fvrun writes the line it is told to", []string{"-note", "cli g: told"}, `exit 0`, []string{"FV_NOTE=0"},
 			0, "cli g: told -> exit 0", "", ""},
+		// Whatever the value and however fvrun could come to read it (a copy of
+		// the plan's type, /proc/self/environ: review #122 r2), the line does
+		// not depend on it. This is what keeps FV_NOTE fv's; the zone rule
+		// on os.Environ only catches its plain shapes.
+		{"FV_NOTE empty, or false, is fv's too", []string{"-note", "cli g: told"}, `exit 0`, []string{"FV_NOTE=", "FV_NOTE=false"},
+			0, "cli g: told -> exit 0", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := runDir(t)

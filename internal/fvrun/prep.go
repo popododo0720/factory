@@ -34,8 +34,8 @@
 //     "- STAMP TEXT -> exit CODE[: LAST LINE]" appended to
 //     DIR/evidence/transcript.md, the line fv writes for its commands,
 //     while the run's lock is held. With -tail stderr or -tail stdout, that
-//     stream of CMD goes to a file with no name (DIR/tmp, removed at once:
-//     nothing is left there however fvrun ends), is shown on fvrun's own
+//     stream of CMD goes to a file that never has a name (O_TMPFILE in
+//     DIR/tmp: nothing is left there however fvrun ends), is shown on fvrun's own
 //     when everything of CMD has ended, and its last line that is not empty
 //     (its last 400 bytes) is the LAST LINE. fvrun reads no environment
 //     variable: whether a command is noted at all is fv's (FV_NOTE).
