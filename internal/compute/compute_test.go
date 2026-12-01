@@ -237,6 +237,7 @@ func TestValidate(t *testing.T) {
 		{"runnerURL port zero", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:0/X1" }},
 		{"runnerURL colon and no port", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h:/X1" }},
 		{"runnerURL IPv6 without brackets", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://2001:db8::1/X1" }},
+		{"runnerURL IPv6 without brackets, port-like tail", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://2001:db8::1:8081/X1" }},
 		{"runnerURL bracketed host that is no address", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://[h:x]:8081/X1" }},
 		{"runnerURL with an empty query", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://h/X1?" }},
 		{"runnerURL IPv4 in brackets", "cluster.runnerURL", func(c *Config) { c.RunnerURL = "ws://[127.0.0.1]:8081/X1" }},
