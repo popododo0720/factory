@@ -3,8 +3,7 @@ kind: Namespace
 metadata:
   name: {{ .Values.agents.namespace | quote }}
 ---
-# Default deny, both ways. What an agent pod may reach is added per pod by the
-# server (stage 6); nothing is open before that.
+# Default deny, both ways.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -13,3 +12,34 @@ metadata:
 spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
+---
+# The one way out of an agent pod in stage 3: the server pod's runner port,
+# and the cluster DNS to find it (runnerURL names the Service). Not the API
+# server, not the internet (stage 6 opens what a pod may reach).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: to-the-runner-port
+  namespace: {{ .Values.agents.namespace | quote }}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels: {{- include "factory.serverLabels" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8081}       # the server container's runner port
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}

@@ -740,9 +740,10 @@ func TestChart(t *testing.T) {
 	}
 	t.Logf("chart %s, namespace %s", chart, ns)
 
-	// The chart's defaults need an image; the environment's values are
+	// The chart's defaults need an image and stage 3's values: the made-up
+	// ones of charts/factory/ci give them. The environment's values are
 	// rendered as they are installed, nothing set over them (review #88 r1).
-	image := []string{"--set", "server.image=x"}
+	image := []string{"-f", filepath.Join("..", "..", "charts", "factory", "ci", "example-values.yaml")}
 	renders := [][]string{image}
 	if v := os.Getenv("FACTORY_VALUES"); v != "" {
 		renders = append(renders, []string{"-f", v})

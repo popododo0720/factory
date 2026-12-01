@@ -13,7 +13,8 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/config-configmap.yaml") . | sha256sum }}
     spec:
-      automountServiceAccountToken: false   # until stage 3: the server does not call Kubernetes yet
+      serviceAccountName: factory-server    # makes the agent pods (server-rbac.yaml)
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532                    # the image's user (build/factoryd.Dockerfile)

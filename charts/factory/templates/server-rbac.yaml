@@ -1,0 +1,42 @@
+# What the server may do in the cluster: make and remove the agent pods and
+# their token secrets, and make each agent's volume claim, in the agents'
+# namespace only (Shared stage3-pods sketch/chart.md). No ClusterRole, no
+# get, watch, update or patch, no pods/exec, no deleting a volume claim (an
+# agent's folder outlives its pods), nothing in the server's own namespace.
+# list on secrets reads their values: the only secrets there are the pod
+# tokens the server made (stage 5 looks again when users' secrets come).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: factory-server
+automountServiceAccountToken: false   # the pod asks for its token itself
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: factory-server
+  namespace: {{ .Values.agents.namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, list, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, list, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: factory-server
+  namespace: {{ .Values.agents.namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: factory-server
+subjects:
+  - kind: ServiceAccount
+    name: factory-server
+    namespace: {{ .Release.Namespace | quote }}
