@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# stage3: the stage 3 row's checks (Shared 2026-12-01-stage3-pods
+# rationale.md §7), the kind column and, later, the real cluster's.
+# features/stage3.md is the map.
+#
+#   stage3 kind
+#       on a kind cluster: installs charts/factory of this checkout in its
+#       own namespaces, the images given, then checks the kind column's
+#       items one by one, and removes what it made. Needs kubectl, helm,
+#       curl, jq, sha256sum and go (or STAGE3_FACTORY).
+#   stage3 cluster
+#       the real cluster's column (Kata, a real StorageClass): not written
+#       yet (unit E). Prints 못함 for each item and touches nothing.
+#
+# The environment's values never live in this repository: kind reads them
+# from the environment (CI's job sets them; a person sources a file kept
+# outside the repository):
+#   KUBECONFIG            the kind cluster's kubeconfig file (required).
+#                         Every node's providerID must start with kind://:
+#                         any other cluster is refused before anything is
+#                         written
+#   STAGE3_SERVER_IMAGE   factoryd's image, in the cluster (required)
+#   STAGE3_RUNNER_IMAGE   the runner's image (required)
+#   STAGE3_HARNESS_IMAGE  the fake harness's image (fakeadapter) (required)
+#   STAGE3_RUNTIME_CLASS  a RuntimeClass of that cluster (required)
+#   STAGE3_FACTORY        a factory CLI binary (default: built from here)
+#   FACTORY_HELM          helm (default: helm on PATH)
+#
+# A line per check: "ok   NAME", "FAIL NAME: …", "못함 NAME: …" (could not
+# run here, which is no pass). Exit 0 only if every check ran and held;
+# 1 a check failed; 3 none failed but some could not run; 2 nothing ran
+# (not kind, a value or a tool missing, usage). Every wait is for an event
+# (a record on the server's Follow, a pod's condition); its time is only
+# the bound past which it is a failure. The pairing code and the device
+# token never go on a command line or into the output.
+set -uo pipefail
+unset FACTORY_SERVER_URL FACTORY_TOKEN # the CLI's connection is the one made here
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+
+fails=0 skips=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+cannot() { echo "못함 $1: $2"; skips=$((skips + 1)); }
+stop() { echo "stage3: $*" >&2; exit 2; }
+finish() {
+	echo "stage3: ok 아닌 것 $((fails + skips)) (FAIL $fails, 못함 $skips)"
+	[ "$fails" = 0 ] || exit 1
+	[ "$skips" = 0 ] || exit 3
+	exit 0
+}
+usage="usage: stage3 kind | stage3 cluster"
+
+# The kind column's items, in order: each has a NAME (its output line) and
+# a function. A step that fails ends its item with FAIL; the next one runs.
+items="1-always-up 2-pod-deleted-comes-back 3-always-past-limit"
+
+run_cluster() {
+	[ $# = 0 ] || stop "$usage"
+	for i in 1-always-own-kernel 2-pod-deleted-comes-back 6-on-demand-same-folder 7-folder-writes 9-isolation; do
+		cannot "$i" "실제 클러스터 열은 아직 없음 (단위 E)"
+	done
+	finish
+}
+
+# ---- kind ----
+
+work= ns= agents= helm= factory= base= pf= fol= release_made= ns_made=
+k() { kubectl "$@"; }
+
+# guard: nothing is written before this holds. KUBECONFIG is a file (never
+# the current context of ~/.kube/config), copied first, so the cluster the
+# guard saw is the one every later call goes to; every node is kind's; the
+# values are given and the RuntimeClass is there.
+guard() {
+	local v ids
+	[ -n "${KUBECONFIG:-}" ] && [ -f "$KUBECONFIG" ] ||
+		stop "클러스터 없음: KUBECONFIG 가 kind 클러스터의 kubeconfig 파일이어야 한다 (지금: '${KUBECONFIG:-}'). 현재 컨텍스트에는 기대지 않는다"
+	for v in STAGE3_SERVER_IMAGE STAGE3_RUNNER_IMAGE STAGE3_HARNESS_IMAGE STAGE3_RUNTIME_CLASS; do
+		[ -n "${!v:-}" ] || stop "환경 값 없음: $v"
+	done
+	for v in kubectl curl jq sha256sum; do command -v "$v" >/dev/null || stop "$v 없음"; done
+	helm=$(command -v "${FACTORY_HELM:-helm}") || stop "helm 없음 (FACTORY_HELM 이나 PATH)"
+	work=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/stage3.XXXXXX") || stop "임시 디렉터리를 못 만듦"
+	trap 'cleanup; rm -rf "$work"' EXIT
+	(umask 077 && cp "$KUBECONFIG" "$work/kubeconfig") || stop "KUBECONFIG 를 못 읽음"
+	export KUBECONFIG=$work/kubeconfig
+	ids=$(k get nodes --request-timeout=20s -o jsonpath='{range .items[*]}{.spec.providerID}{"\n"}{end}' 2>&1) ||
+		stop "클러스터 없음: 노드를 못 읽음 ($ids)"
+	# No node is no kind node either: the here-string's one empty line.
+	! grep -qv '^kind://' <<<"$ids" ||
+		stop "kind 가 아님: 노드의 providerID '$(tr '\n' ' ' <<<"$ids")'. 아무것도 안 씀"
+	k get runtimeclass "$STAGE3_RUNTIME_CLASS" --request-timeout=20s -o name >/dev/null 2>&1 ||
+		stop "RuntimeClass $STAGE3_RUNTIME_CLASS 가 없음"
+	if [ -n "${STAGE3_FACTORY:-}" ]; then
+		[ -x "$STAGE3_FACTORY" ] || stop "STAGE3_FACTORY 가 실행 파일이 아님: $STAGE3_FACTORY"
+		factory=$STAGE3_FACTORY
+	else
+		command -v go >/dev/null || stop "go 없음 (STAGE3_FACTORY 를 주거나)"
+		(cd "$root" && go build -o "$work/factory" ./cmd/factory) || stop "factory CLI 를 못 빌드함"
+		factory=$work/factory
+	fi
+}
+
+# cleanup: only what this run made, the release and its two namespaces
+# (the server's pods and claims are in the agents' one).
+cleanup() {
+	[ -z "$fol" ] || kill "$fol" 2>/dev/null
+	[ -z "$pf" ] || kill "$pf" 2>/dev/null
+	[ -z "$release_made" ] || "$helm" uninstall factory -n "$ns" --wait --timeout 120s >/dev/null 2>&1
+	[ -z "$ns_made" ] || k delete namespace "$agents" "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
+}
+
+# install: the chart in namespaces of this run, the images and RuntimeClass
+# given, the chart's made-up values for the rest, and limits small enough
+# to reach. Ready (--wait) or a stop: no item can run without it.
+install() {
+	local run
+	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+	ns=stage3-$run agents=stage3-$run-agents
+	ns_made=1 release_made=1
+	"$helm" install factory "$root/charts/factory" -n "$ns" --create-namespace \
+		-f "$root/charts/factory/ci/example-values.yaml" \
+		--set server.image="$STAGE3_SERVER_IMAGE" --set agents.runnerImage="$STAGE3_RUNNER_IMAGE" \
+		--set harnesses.fake.image="$STAGE3_HARNESS_IMAGE" --set agents.runtimeClass="$STAGE3_RUNTIME_CLASS" \
+		--set agents.namespace="$agents" --set agents.limits.maxAlwaysOnPods=2 \
+		--wait --timeout 180s >"$work/helm" 2>&1 || {
+		sed 's/^/  | /' "$work/helm"
+		bad install "helm install --wait (위)"
+		finish
+	}
+	ok "install: release factory in $ns, agents in $agents"
+}
+
+# connect: a port-forward of the API, a pairing code from the server pod
+# into a file, the CLI connected with it, and the Follow of every pod
+# record from the first (Last-Event-ID 0: the database is new, so nothing
+# is missed however late it opens). Its records come in on fd 3.
+connect() {
+	local port=
+	k -n "$ns" port-forward --address 127.0.0.1 svc/factory-api :8080 >"$work/pf" 2>&1 &
+	pf=$!
+	# kubectl says where it listens once it does; its output is the event.
+	exec 4< <(tail -n +1 -f "$work/pf" --pid "$pf")
+	while IFS= read -r -t 30 line <&4; do
+		port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) -> 8080$/\1/p' <<<"$line")
+		[ -z "$port" ] || break
+	done
+	exec 4<&-
+	[ -n "$port" ] || { sed 's/^/  | /' "$work/pf"; bad connect "kubectl port-forward 가 듣는다고 안 함"; finish; }
+	base=http://127.0.0.1:$port
+	k -n "$ns" exec factory-server-0 -- factoryd pair --db /data/factory.db 2>/dev/null |
+		sed -n 's/^code: *//p' >"$work/code"
+	grep -qE '^[0-9A-Z]{4}-[0-9A-Z]{4}$' "$work/code" || { bad connect "factoryd pair 가 코드를 안 줌 (출력은 안 보임: 코드가 있을 수 있다)"; finish; }
+	export FACTORY_CONFIG=$work/config.json
+	"$factory" connect "$base" --name stage3 <"$work/code" >/dev/null 2>"$work/err" ||
+		{ bad connect "factory connect: $(cat "$work/err")"; finish; }
+	(umask 077 && jq -r '"Authorization: Bearer " + .token' "$FACTORY_CONFIG" >"$work/auth")
+	mkfifo "$work/ev"
+	curl -sN -H @"$work/auth" -H 'Last-Event-ID: 0' "$base/api/v1/follow?types=pod_started,pod_stopped" |
+		sed -un 's/^data: //p' | tee "$work/records" >"$work/ev" &
+	fol=$!
+	exec 3<"$work/ev"
+	ok "connect: factory connect through a port-forward, Follow of pod records open"
+}
+
+# await BOUND JQ: the next record on the Follow for which JQ holds,
+# printed; fails if none comes within BOUND seconds or the Follow ends.
+# Records before it are passed over.
+await() {
+	local end=$((SECONDS + $1)) left line
+	while left=$((end - SECONDS)) && [ "$left" -gt 0 ] && IFS= read -r -t "$left" line <&3; do
+		jq -e "$2" <<<"$line" >/dev/null 2>&1 && { printf '%s\n' "$line"; return 0; }
+	done
+	return 1
+}
+
+# pod RUN: the pod's name, as compute.Name makes it.
+pod() { printf 'run-%s' "$(printf '%s' "$1" | sha256sum | cut -c1-32)"; }
+
+# up AGENT RUN: the run's pod is made and Ready, and the agent answers a
+# turn through it. Its status (idle) is not in the API yet: a Ready pod
+# whose runner takes a turn is what idle means here.
+up() {
+	local p ans
+	p=$(pod "$2")
+	k -n "$agents" wait --for=create "pod/$p" --timeout=60s >/dev/null 2>&1 || { echo "파드 $p 가 안 생김"; return 1; }
+	k -n "$agents" wait --for=condition=Ready "pod/$p" --timeout=120s >/dev/null 2>&1 ||
+		{ echo "파드 $p 가 Ready 가 안 됨: $(k -n "$agents" get pod "$p" -o jsonpath='{.status.phase} {.status.containerStatuses[*].state}' 2>&1)"; return 1; }
+	ans=$(timeout 120 "$factory" ask "$1" "hello from stage3" 2>&1) || { echo "factory ask (120초 한도): $ans"; return 1; }
+	[ "$ans" = "Seen in this session: hello from stage3" ] || { echo "답이 다름: $ans"; return 1; }
+}
+
+a1= a1run=
+
+# 1: an always agent's pod starts as it is made, and works.
+item_1-always-up() {
+	local rec run why
+	a1=$("$factory" agent create s3-always --harness fake --model m --pod always --json 2>"$work/err" | jq -er .id) ||
+		{ bad 1-always-up "factory agent create --pod always: $(cat "$work/err")"; return; }
+	rec=$(await 60 "select(.type == \"pod_started\" and .agent == \"$a1\")") ||
+		{ bad 1-always-up "60초 안에 $a1 의 pod_started 가 없음"; return; }
+	run=$(jq -r .payload.pod_run <<<"$rec")
+	why=$(up s3-always "$run") || { bad 1-always-up "$why"; return; }
+	a1run=$run
+	ok "1-always-up: pod_started $run, 파드 $(pod "$run") Ready, 턴에 답함"
+}
+
+# 2: a deleted pod: its run ends pod_gone, a new run starts, under a new
+# pod name, and works.
+item_2-pod-deleted-comes-back() {
+	local rec run why p
+	[ -n "$a1run" ] || { cannot 2-pod-deleted-comes-back "1 이 파드를 못 띄움"; return; }
+	p=$(pod "$a1run")
+	k -n "$agents" delete pod "$p" --wait=false >/dev/null 2>&1 || { bad 2-pod-deleted-comes-back "kubectl delete pod $p"; return; }
+	await 120 "select(.type == \"pod_stopped\" and .agent == \"$a1\" and .payload.pod_run == \"$a1run\" and .payload.reason == \"pod_gone\")" >/dev/null ||
+		{ bad 2-pod-deleted-comes-back "120초 안에 $a1run 의 pod_stopped pod_gone 이 없음"; return; }
+	rec=$(await 120 "select(.type == \"pod_started\" and .agent == \"$a1\")") ||
+		{ bad 2-pod-deleted-comes-back "pod_gone 뒤 120초 안에 pod_started 가 없음"; return; }
+	run=$(jq -r .payload.pod_run <<<"$rec")
+	[ "$run" != "$a1run" ] && [ "$(pod "$run")" != "$p" ] || { bad 2-pod-deleted-comes-back "새 run 이 아님: $run"; return; }
+	why=$(up s3-always "$run") || { bad 2-pod-deleted-comes-back "$why"; return; }
+	ok "2-pod-deleted-comes-back: pod_stopped pod_gone $a1run, pod_started $run, 새 파드 $(pod "$run") Ready, 턴에 답함"
+}
+
+# 3: past maxAlwaysOnPods (2: s3-always and one more) an always agent is
+# refused, by the server (exit 1, always_on_limit); an on_demand one at the
+# same time is made (the contrast: the refusal is the limit's).
+item_3-always-past-limit() {
+	local out rc=0
+	"$factory" agent create s3-always-2 --harness fake --model m --pod always >/dev/null 2>"$work/err" ||
+		{ bad 3-always-past-limit "둘째 always 가 거절됨: $(cat "$work/err")"; return; }
+	out=$("$factory" agent create s3-always-3 --harness fake --model m --pod always 2>&1) || rc=$?
+	[ "$rc" = 1 ] && grep -q always_on_limit <<<"$out" ||
+		{ bad 3-always-past-limit "셋째 always: exit $rc, '$out' (exit 1 과 always_on_limit 이어야)"; return; }
+	"$factory" agent create s3-on-demand --harness fake --model m --pod on-demand >/dev/null 2>"$work/err" ||
+		{ bad 3-always-past-limit "대조: on-demand 가 거절됨: $(cat "$work/err")"; return; }
+	"$factory" agent ls >"$work/ls" 2>&1
+	! grep -q s3-always-3 "$work/ls" || { bad 3-always-past-limit "거절된 s3-always-3 이 agent ls 에 있음"; return; }
+	ok "3-always-past-limit: 셋째 always 는 exit 1 always_on_limit, 같은 때 on-demand 는 만들어짐"
+}
+
+run_kind() {
+	[ $# = 0 ] || stop "$usage"
+	guard
+	install
+	connect
+	for i in $items; do "item_$i"; done
+	finish
+}
+
+case ${1:-} in
+kind | cluster)
+	m=$1
+	shift
+	"run_$m" "$@"
+	;;
+*) stop "$usage" ;;
+esac
