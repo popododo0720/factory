@@ -71,6 +71,7 @@ var (
 	killGrace = 5 * time.Second // after KILL, before exitLeft
 	groupFlag = uintptr(4)      // PIDFD_SIGNAL_PROCESS_GROUP; 0 in the "kernel before 6.9" test
 	readTable = descendants     // the tests fail its Nth call
+	lookPath  = exec.LookPath   // the tests slow it down
 )
 
 type options struct {
@@ -166,6 +167,7 @@ func ready() string {
 //
 //	holdRun (with -run)                     -> exitNotRun, or exitStopped
 //	the kept stream's file (with -tail)     -> exitNotRun
+//	command (the PATH lookup)               -> exitNotRun
 //	start                                   -> exitNotRun
 //	reap (a goroutine, from here on)
 //	wait for: CMD's status | the limit | a signal
@@ -199,6 +201,13 @@ func run(o options, sigs <-chan os.Signal) int {
 			return exitNotRun
 		}
 	}
+	cmd, pidfd, err := command(o, lock, kept)
+	if err != nil {
+		say("%v: ran nothing", err)
+		return exitNotRun
+	}
+	// After the command is made (the PATH lookup can take any time), before
+	// it starts: nothing between this and the start waits (review #95 r2).
 	if why, stop := late(o.deadline, sigs); stop {
 		if why == "" {
 			return exitStopped
@@ -206,7 +215,7 @@ func run(o options, sigs <-chan os.Signal) int {
 		say("%s: ran nothing", why)
 		return exitNotRun
 	}
-	pid, pidfd, err := start(o, lock, kept)
+	pid, err := start(cmd, pidfd)
 	if err != nil {
 		say("%v: ran nothing", err)
 		return exitNotRun
@@ -234,7 +243,7 @@ func run(o options, sigs <-chan os.Signal) int {
 			code = exitStopped
 		}
 	}
-	if left := end(os.Getpid(), pid, pidfd, done); left != "" {
+	if left := end(os.Getpid(), pid, *pidfd, done); left != "" {
 		say("something of %s still runs after KILL (%s)", o.argv[0], left)
 		code = exitLeft
 	}
@@ -303,8 +312,8 @@ func holdRun(dir string, deadline time.Time, sigs <-chan os.Signal) (lock *os.Fi
 }
 
 // late: a signal has come (stop, ""), or the limit has passed (stop, why).
-// Looked at before each try for a lock, right before CMD starts, and when
-// CMD's end and the limit or a signal are both there.
+// Looked at before each try for a lock, right before CMD starts (after its
+// PATH lookup), and when CMD's end and the limit or a signal are both there.
 func late(deadline time.Time, sigs <-chan os.Signal) (why string, stop bool) {
 	select {
 	case <-sigs:
@@ -317,19 +326,24 @@ func late(deadline time.Time, sigs <-chan os.Signal) (why string, stop bool) {
 	return "", false
 }
 
-// start starts CMD with SysProcAttr{Setsid, Pdeathsig: SIGKILL, PidFD}:
+// command makes CMD's process, not yet started: its path (looked up in PATH
+// here), its streams, the lock as descriptor 3, and SysProcAttr{Setsid,
+// Pdeathsig: SIGKILL, PidFD}:
 //
 //   - a session of its own: it leads its own process group (so the group can
 //     be signaled as one) and has no terminal (a Ctrl-C reaches fvrun only,
 //     which ends CMD in order);
 //   - the kernel's KILL when fvrun dies;
-//   - a handle (pidfd) that the kernel made together with the process.
-//
-// Never cmd.Wait and never cmd.Process.Wait: reap is the only one that
-// waits.
-func start(o options, lock, kept *os.File) (pid, pidfd int, err error) {
-	pidfd = -1
-	cmd := exec.Command(o.argv[0], o.argv[1:]...)
+//   - a handle (pidfd) that the kernel makes together with the process, into
+//     *pidfd.
+func command(o options, lock, kept *os.File) (cmd *exec.Cmd, pidfd *int, err error) {
+	path, err := lookPath(o.argv[0])
+	if err != nil {
+		return nil, nil, err
+	}
+	pidfd = new(int)
+	*pidfd = -1
+	cmd = &exec.Cmd{Path: path, Args: o.argv}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	switch o.tail {
 	case "stdout":
@@ -340,21 +354,28 @@ func start(o options, lock, kept *os.File) (pid, pidfd int, err error) {
 	if lock != nil {
 		cmd.ExtraFiles = []*os.File{lock}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL, PidFD: &pidfd}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL, PidFD: pidfd}
+	return cmd, pidfd, nil
+}
+
+// start starts what command made and returns CMD's pid; *pidfd is its
+// handle then. Never cmd.Wait and never cmd.Process.Wait: reap is the only
+// one that waits.
+func start(cmd *exec.Cmd, pidfd *int) (pid int, err error) {
 	if err := cmd.Start(); err != nil {
-		return 0, -1, err
+		return 0, err
 	}
 	pid = cmd.Process.Pid
-	if pidfd < 0 {
+	if *pidfd < 0 {
 		// Not handed over with the process. CMD is not reaped yet (reap
 		// starts after this), so its number cannot belong to another.
 		fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
 		if e != 0 {
 			panic("fvrun: no handle to the command it started: " + e.Error()) // ready() saw pidfd_open work
 		}
-		pidfd = int(fd)
+		*pidfd = int(fd)
 	}
-	return pid, pidfd, nil
+	return pid, nil
 }
 
 // reap is the only wait in the process: Wait4(-1) in a loop. It sends CMD's
@@ -405,22 +426,30 @@ func reap(cmd int) <-chan syscall.WaitStatus {
 //     (pidfd_open), and only after its parents are read AGAIN and still lead
 //     to fvrun: a signal never goes to a number that may have changed hands.
 //     First each leader of a group that has not had TERM, for its whole
-//     group; then, alone, each process whose group has not had it.
+//     group, unless the table shows one in the group that had TERM already
+//     (then its leader goes alone; review #95 r2); then, alone, each process
+//     whose group has not had it.
 //
 // Who had TERM is kept by a handle to it, not by its number, so a process
-// that leaves its group after its TERM gets no second one. Not promised
-// (review #95 r1): a process that joins a group after that group's TERM, or
-// leaves its group between the read of the table and the group's TERM, gets
-// none, only KILL; one that got its group's TERM and left the group before
-// the next read gets a second.
+// that leaves its group after its TERM gets no second one. When this
+// process has no descriptor left for a new handle, the kept ones go and
+// those processes are kept by number from then on (spill): a number taken
+// over by another process of CMD's then gets no TERM, only KILL, and no
+// signal ever goes by number. Not promised (review #95 r1): a process that
+// joins a group after that group's TERM, or leaves its group between the
+// read of the table and the group's TERM, gets none, only KILL; one that got
+// its group's TERM and left the group before the next read gets a second; a
+// process the table did not show, in a group whose leader goes alone, gets
+// TERM only when a later read shows it.
 //
 // KILL (killRound) goes every round, the same way, to everything: none is
 // skipped. A failed readTable loses nothing but time: 1 does not need it,
 // and whether anything is left is never decided from it.
 func end(self, cmd, pidfd int, done <-chan syscall.WaitStatus) (left string) {
-	t := termed{self: self, cmd: cmd, pidfd: pidfd, procs: map[int]int{}, groups: map[int]bool{}}
+	t := termed{self: self, cmd: cmd, pidfd: pidfd, procs: map[int]int{}, spilled: map[int]bool{}, groups: map[int]bool{}}
 	defer t.close()
 	for since := time.Now(); time.Since(since) <= termGrace; {
+		t.room(2) // the listing of /proc and one stat file at a time
 		ds, _ := readTable(self)
 		t.round(ds)
 		if over(done, 20*time.Millisecond) {
@@ -461,14 +490,18 @@ func over(done <-chan syscall.WaitStatus, d time.Duration) bool {
 }
 
 // termed is who has had TERM: procs, a process by a handle to it kept open
-// (while it lives, its number is its own); groups, a group that had it as a
-// whole. CMD is in procs by its own handle, pidfd, when it had TERM alone.
+// (while it lives, its number is its own); spilled, a process by its number
+// once handles ran out (spill); groups, a group that had it as a whole. CMD
+// is in procs by its own handle, pidfd, when it had TERM alone.
 type termed struct {
 	self, cmd, pidfd int
 	procs            map[int]int
+	spilled          map[int]bool
 	groups           map[int]bool
 }
 
+// round: one handle at a time is open besides the kept ones, so a table of
+// any size needs one descriptor more than those.
 func (t *termed) round(ds []proc) {
 	for pid := range t.procs {
 		t.had(pid) // lets go of the handles of those that are gone
@@ -480,41 +513,63 @@ func (t *termed) round(ds []proc) {
 			t.procs[t.cmd] = t.pidfd
 		}
 	}
-	type target struct {
-		proc
-		fd int
-	}
-	var ts []target
+	mixed := map[int]bool{} // a group with one in it that had TERM
 	for _, d := range ds {
-		fd, ok := open(d.pid)
-		if !ok {
-			continue // it ended
+		if t.had(d.pid) {
+			mixed[d.pgrp] = true
 		}
-		if !descends(d.pid, t.self) || t.had(d.pid) {
-			syscall.Close(fd)
+	}
+	for _, d := range ds { // the leaders, for their groups
+		if d.pid != d.pgrp || t.groups[d.pgrp] || mixed[d.pgrp] {
 			continue
 		}
-		ts = append(ts, target{d, fd})
-	}
-	for _, x := range ts {
-		if x.pid == x.pgrp && !t.groups[x.pgrp] && send(x.fd, syscall.SIGTERM, true) {
-			t.groups[x.pgrp] = true
+		if fd, ok := t.target(d.pid); ok {
+			if send(fd, syscall.SIGTERM, true) {
+				t.groups[d.pgrp] = true
+				t.procs[d.pid] = fd
+			} else {
+				syscall.Close(fd)
+			}
 		}
 	}
-	for _, x := range ts {
-		if t.groups[x.pgrp] || send(x.fd, syscall.SIGTERM, false) {
-			t.procs[x.pid] = x.fd
-		} else {
-			syscall.Close(x.fd)
+	for _, d := range ds { // alone: each whose group did not have it
+		if fd, ok := t.target(d.pid); ok {
+			if t.groups[d.pgrp] || send(fd, syscall.SIGTERM, false) {
+				t.procs[d.pid] = fd
+			} else {
+				syscall.Close(fd)
+			}
 		}
 	}
+}
+
+// target: a handle to pid if it is still below fvrun and has not had TERM.
+func (t *termed) target(pid int) (int, bool) {
+	fd, e := pidfdOpen(pid)
+	if e == syscall.EMFILE || e == syscall.ENFILE {
+		t.spill()
+		fd, e = pidfdOpen(pid)
+	}
+	if e != 0 {
+		return 0, false // it ended, or there is no descriptor for it
+	}
+	t.room(1) // descends reads stat files
+	if !descends(pid, t.self) || t.had(pid) {
+		syscall.Close(fd)
+		return 0, false
+	}
+	return fd, true
 }
 
 // had: pid had TERM and is still that process. Asked after the caller
 // opened its own handle to pid: if the kept handle still reaches a process,
 // that process has held the number all along, so the caller's handle is to
 // it too. If not, the number is free or another's, and the kept handle goes.
+// A spilled pid is taken to be the same process.
 func (t *termed) had(pid int) bool {
+	if t.spilled[pid] {
+		return true
+	}
 	fd, ok := t.procs[pid]
 	if !ok {
 		return false
@@ -529,6 +584,36 @@ func (t *termed) had(pid int) bool {
 	return false
 }
 
+// room: n more descriptors can be had now; if not, the kept handles go
+// (spill). A read of /proc that fails for want of a descriptor would look
+// like a process that ended.
+func (t *termed) room(n int) {
+	var fds []int
+	for i := 0; i < n; i++ {
+		fd, err := syscall.Dup(t.pidfd)
+		if err != nil {
+			t.spill()
+			break
+		}
+		fds = append(fds, fd)
+	}
+	for _, fd := range fds {
+		syscall.Close(fd)
+	}
+}
+
+// spill: the kept handles go (but CMD's own), their processes are kept by
+// number.
+func (t *termed) spill() {
+	for pid, fd := range t.procs {
+		if fd != t.pidfd {
+			syscall.Close(fd)
+			delete(t.procs, pid)
+			t.spilled[pid] = true
+		}
+	}
+}
+
 func (t *termed) close() {
 	for pid, fd := range t.procs {
 		if fd != t.pidfd {
@@ -536,6 +621,7 @@ func (t *termed) close() {
 		}
 		delete(t.procs, pid)
 	}
+	clear(t.spilled)
 }
 
 // killRound: KILL to CMD's group (CMD alone without groupFlag), and to each
@@ -545,8 +631,8 @@ func killRound(self, pidfd int, ds []proc) {
 		send(pidfd, syscall.SIGKILL, false)
 	}
 	for _, d := range ds {
-		fd, ok := open(d.pid)
-		if !ok {
+		fd, e := pidfdOpen(d.pid)
+		if e != 0 {
 			continue
 		}
 		if descends(d.pid, self) && !(d.pid == d.pgrp && send(fd, syscall.SIGKILL, true)) {
@@ -577,10 +663,11 @@ func send(pidfd int, sig syscall.Signal, group bool) bool {
 	return true
 }
 
-// open: a handle to pid (pidfd_open); false when it has ended.
-func open(pid int) (int, bool) {
+// pidfdOpen: a handle to pid. ESRCH when it has ended; EMFILE or ENFILE
+// when this process or the system has no descriptor for it.
+func pidfdOpen(pid int) (int, syscall.Errno) {
 	fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
-	return int(fd), e == 0
+	return int(fd), e
 }
 
 type proc struct{ pid, ppid, pgrp int }

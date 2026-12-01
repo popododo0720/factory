@@ -110,6 +110,34 @@ func playFvrun(args []string) {
 			return descendants(root)
 		}
 	}
+	if d, err := time.ParseDuration(os.Getenv("FVRUN_TEST_SLOW_LOOKUP")); err == nil {
+		lookPath = func(file string) (string, error) {
+			time.Sleep(d)
+			return exec.LookPath(file)
+		}
+	}
+	if os.Getenv("FVRUN_TEST_HIDE_LEADERS") == "1" {
+		// The first read shows no leader of a group, the next ones all.
+		read, first := readTable, true
+		readTable = func(root int) ([]proc, error) {
+			ds, err := read(root)
+			if first {
+				first = false
+				ds = slices.DeleteFunc(ds, func(d proc) bool { return d.pid == d.pgrp })
+			}
+			return ds, err
+		}
+	}
+	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
+		// fvrun's own descriptors only: the hard limit stays, and the
+		// fixtures (Go) raise theirs to it as they start.
+		var l syscall.Rlimit
+		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &l)
+		l.Cur = uint64(n)
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &l); err != nil {
+			panic(err)
+		}
+	}
 	if os.Getenv("FVRUN_TEST_MISS_TABLE") == "1" {
 		readTable = func(int) ([]proc, error) { return nil, nil }
 	}
@@ -156,13 +184,19 @@ func playFvrun(args []string) {
 //	ignterm             ignore TERM
 //	out TEXT, err TEXT  a line to stdout or stderr
 //	spawn MODE { ... }  start a fixture with the steps in braces: MODE same, group (its own), session (its own), session-stderr (and our stderr)
-//	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own
-//	stopkid             start a `sleep 60` and stop it
+//	leaders N           spawn group { catch me lead hang }, N times
+//	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own; report "kid N" for each
+//	stopkid             start a `sleep 60` and stop it; report "kid N"
 //	sleep D             sleep for the duration D
 //	hang                sleep 2 minutes
 //	mainexit            only the main thread exits; another lives 2 minutes, then exits 0
 //	exit N              exit with N
 //	forkchain STOP N    fork and exit at once, the child the same, N generations (then report "done") or until the file STOP exists; the first child reports "chain", a failed fork "clonefail"
+//
+// Every process a fixture starts reports its pid ("kid N", or the steps of
+// a spawned fixture), but forkchain's, which end by themselves: the test
+// owns, and cleans up, only what is reported, and its cleanup fails when
+// something still holds the report after that (review #95 r2).
 func fixture(steps []string) {
 	rep := os.NewFile(reportFD, "report")
 	report := func(format string, a ...any) { fmt.Fprintf(rep, format+"\n", a...) }
@@ -263,35 +297,12 @@ func fixture(steps []string) {
 				}
 				body = append(body, s)
 			}
-			c := exec.Command(exe, append([]string{"fixture"}, body...)...)
-			switch mode {
-			case "group":
-				c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			case "session":
-				c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			case "session-stderr":
-				c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-				c.Stderr = os.Stderr
+			spawn(rep, mode, body)
+		case "leaders":
+			n, _ := strconv.Atoi(arg())
+			for i := 0; i < n; i++ {
+				spawn(rep, "group", []string{"catch", "me", "lead", "hang"})
 			}
-			// The child gets 3 (the run's lock, when there is one) and 9 as
-			// they are, and 10, whose end says the child runs.
-			r, w, err := os.Pipe()
-			if err != nil {
-				panic(err)
-			}
-			c.ExtraFiles = make([]*os.File, 8)
-			if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, 3, syscall.F_GETFD, 0); e == 0 {
-				c.ExtraFiles[0] = fd3
-			}
-			c.ExtraFiles[reportFD-3], c.ExtraFiles[7] = rep, w
-			c.Env = append(os.Environ(), "FVRUN_FIXTURE_READY=1")
-			err = c.Start()
-			w.Close()
-			if err != nil {
-				report("spawn: %v", err)
-			}
-			io.ReadAll(r)
-			r.Close()
 		case "many":
 			n, _ := strconv.Atoi(arg())
 			for i := 0; i < n; i++ {
@@ -299,6 +310,8 @@ func fixture(steps []string) {
 				c.SysProcAttr = &syscall.SysProcAttr{Setpgid: i%2 == 1}
 				if err := c.Start(); err != nil {
 					report("many: %v", err)
+				} else {
+					report("kid %d", c.Process.Pid)
 				}
 			}
 		case "stopkid":
@@ -306,6 +319,7 @@ func fixture(steps []string) {
 			if err := c.Start(); err != nil {
 				report("stopkid: %v", err)
 			} else {
+				report("kid %d", c.Process.Pid)
 				c.Process.Signal(syscall.SIGSTOP)
 			}
 		case "sleep":
@@ -327,6 +341,40 @@ func fixture(steps []string) {
 			panic("fixture: no step " + op)
 		}
 	}
+}
+
+// spawn starts a fixture with the steps body (mode: same, group, session,
+// session-stderr) and returns once it runs its first step that blocks.
+func spawn(rep *os.File, mode string, body []string) {
+	c := exec.Command(exe, append([]string{"fixture"}, body...)...)
+	switch mode {
+	case "group":
+		c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	case "session":
+		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	case "session-stderr":
+		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		c.Stderr = os.Stderr
+	}
+	// The child gets 3 (the run's lock, when there is one) and 9 as
+	// they are, and 10, whose end says the child runs.
+	r, w, err := os.Pipe()
+	if err != nil {
+		panic(err)
+	}
+	c.ExtraFiles = make([]*os.File, 8)
+	if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, 3, syscall.F_GETFD, 0); e == 0 {
+		c.ExtraFiles[0] = fd3
+	}
+	c.ExtraFiles[reportFD-3], c.ExtraFiles[7] = rep, w
+	c.Env = append(os.Environ(), "FVRUN_FIXTURE_READY=1")
+	err = c.Start()
+	w.Close()
+	if err != nil {
+		fmt.Fprintf(rep, "spawn: %v\n", err)
+	}
+	io.ReadAll(r)
+	r.Close()
 }
 
 // forkChain: this process forks and exits at once, its child the same, n
@@ -619,7 +667,9 @@ func fileText(t *testing.T, f *os.File) string {
 	return string(b)
 }
 
-// cleanup ends fvrun and what a failed test left of what it owns.
+// cleanup ends fvrun and what a failed test left of what it owns, until
+// the report ends: what still holds it after KILL to all it owns was never
+// reported, and that is an error of the test (review #95 r2).
 func (f *fv) cleanup() {
 	if !f.exited {
 		f.cmd.Process.Kill()
@@ -628,16 +678,43 @@ func (f *fv) cleanup() {
 	if f.rep < 0 {
 		return
 	}
-	f.read()
-	for _, fd := range f.owned {
-		syscall.RawSyscall6(sysPidfdSendSignal, uintptr(fd), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
-		syscall.Close(fd)
+	defer func() { syscall.Close(f.rep); f.rep = -1 }()
+	until := time.Now().Add(bound)
+	for {
+		atEnd := f.read()
+		for pid, fd := range f.owned {
+			syscall.RawSyscall6(sysPidfdSendSignal, uintptr(fd), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
+			syscall.Close(fd)
+			delete(f.owned, pid)
+		}
+		if atEnd {
+			return
+		}
+		if !readable(f.rep, time.Until(until)) {
+			f.t.Errorf("cleanup: the report is still held %v after KILL to every process it named: a fixture started a process and did not report its pid (report %q)", bound, f.all)
+			return
+		}
 	}
-	syscall.Close(f.rep)
+}
+
+// writeEnd: pid's descriptor 9 is open for writing only.
+func writeEnd(pid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/fdinfo/%d", pid, reportFD))
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "flags:"); ok {
+			flags, err := strconv.ParseUint(strings.TrimSpace(v), 8, 64)
+			return err == nil && flags&syscall.O_ACCMODE == syscall.O_WRONLY
+		}
+	}
+	return false
 }
 
 // own keeps a handle to pid when pid is one of this fvrun's fixtures: it
-// holds the write end of the report (descriptor 9). The handle is opened
+// holds the write end of the report (descriptor 9; the read end there is
+// not enough, review #95 r2). The handle is opened
 // FIRST and the descriptor read after: the handle still reaching a running
 // process then means the number was that process's through the read
 // (review #95 r1: a number read from the report may since be another's).
@@ -655,7 +732,7 @@ func (f *fv) own(pid int) {
 	if e != 0 {
 		return
 	}
-	if l, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, reportFD)); err != nil || l != f.pipe || readable(int(fd), 0) {
+	if l, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, reportFD)); err != nil || l != f.pipe || !writeEnd(pid) || readable(int(fd), 0) {
 		syscall.Close(int(fd))
 		return
 	}
@@ -1818,19 +1895,24 @@ func TestALockGotLateRunsNothing(t *testing.T) {
 // child in that group; with the group signal and without it (a kernel
 // before 6.9).
 func TestEachGetsOneTERM(t *testing.T) {
+	leadAndKid := []string{"spawn", "group", "{", "catch", "me", "lead", "spawn", "same", "{", "catch", "me", "kid", "hang", "}", "hang", "}"}
 	for _, c := range []struct {
 		name  string
 		steps []string
+		env   []string
 	}{
-		{"a child in CMD's group", []string{"spawn", "same", "{", "catch", "me", "kid", "hang", "}"}},
-		{"a child that leaves CMD's group", []string{"spawn", "same", "{", "catchleave", "me", "kid", "hang", "}"}},
-		{"a leader and its child", []string{"spawn", "group", "{", "catch", "me", "lead", "spawn", "same", "{", "catch", "me", "kid", "hang", "}", "hang", "}"}},
-		{"a leader and its child that leaves", []string{"spawn", "group", "{", "catch", "me", "lead", "spawn", "same", "{", "catchleave", "me", "kid", "hang", "}", "hang", "}"}},
+		{"a child in CMD's group", []string{"spawn", "same", "{", "catch", "me", "kid", "hang", "}"}, nil},
+		{"a child that leaves CMD's group", []string{"spawn", "same", "{", "catchleave", "me", "kid", "hang", "}"}, nil},
+		{"a leader and its child", leadAndKid, nil},
+		{"a leader and its child that leaves", []string{"spawn", "group", "{", "catch", "me", "lead", "spawn", "same", "{", "catchleave", "me", "kid", "hang", "}", "hang", "}"}, nil},
+		// review #95 r2: the child is in the first read, its leader only in
+		// the next; the child had its TERM alone, so the group gets none.
+		{"a leader the first read misses, and its child", leadAndKid, []string{"FVRUN_TEST_HIDE_LEADERS=1"}},
 	} {
 		for _, noGroup := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, no group signal %v", c.name, noGroup), func(t *testing.T) {
 				t.Parallel()
-				env := []string{"FVRUN_TEST_GRACE=500ms,5s"}
+				env := append([]string{"FVRUN_TEST_GRACE=500ms,5s"}, c.env...)
 				if noGroup {
 					env = append(env, "FVRUN_TEST_NO_GROUP=1")
 				}
@@ -1848,6 +1930,17 @@ func TestEachGetsOneTERM(t *testing.T) {
 							pids = append(pids, w[1])
 						}
 					}
+					// Every one of them reported, before anything is said of
+					// their TERMs (review #95 r2).
+					want := 1 // cmd
+					for _, st := range c.steps {
+						if st == "me" {
+							want++
+						}
+					}
+					if len(pids) != want {
+						t.Fatalf("run %d: %d of cmd, lead, kid reported, want %d (report %q)", k, len(pids), want, f.all)
+					}
 					for _, p := range pids {
 						if terms[p] != 1 {
 							t.Errorf("run %d: %s got TERM %d times, want once (report %q)", k, p, terms[p], f.all)
@@ -1856,6 +1949,58 @@ func TestEachGetsOneTERM(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// With few descriptors, every leader of its own group still gets one TERM:
+// the handles of those that had it go when a new one is needed (review #95
+// r2: with 24, 15 of 40 got TERM, the rest KILL only).
+func TestHandlesRunOut(t *testing.T) {
+	const n = 40
+	for _, nofile := range []string{"", "24"} {
+		t.Run("RLIMIT_NOFILE "+nofile, func(t *testing.T) {
+			env := []string{"FVRUN_TEST_GRACE=2s,5s"}
+			if nofile != "" {
+				env = append(env, "FVRUN_TEST_NOFILE="+nofile)
+			}
+			f := startFv(t, setup{env: env}, fvrunArgs(nil, fixtureArgv("catch", "leaders", strconv.Itoa(n), "me", "cmd", "hang")...))
+			f.next("cmd ")
+			f.cmd.Process.Signal(syscall.SIGTERM)
+			f.wait()
+			f.wantCode(exitStopped)
+			f.nothingLeft()
+			terms := map[string]int{}
+			var pids []string
+			for _, l := range f.all {
+				if p, ok := strings.CutPrefix(l, "sig terminated "); ok {
+					terms[p]++
+				} else if w := strings.Fields(l); len(w) == 2 && (w[0] == "cmd" || w[0] == "lead") {
+					pids = append(pids, w[1])
+				}
+			}
+			if len(pids) != n+1 {
+				t.Fatalf("%d reported, want %d (report %q)", len(pids), n+1, f.all)
+			}
+			for _, p := range pids {
+				if terms[p] != 1 {
+					t.Errorf("%s got TERM %d times, want once", p, terms[p])
+				}
+			}
+		})
+	}
+}
+
+// The PATH lookup comes before the last look at the limit: a lookup that
+// takes past the limit runs nothing (review #95 r2).
+func TestALookupGotLateRunsNothing(t *testing.T) {
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_SLOW_LOOKUP=600ms"}}, fvrunArgs([]string{"-max", "0.2"}, fixtureArgv("pid", "hang")...))
+	f.wantCode(exitNotRun)
+	f.nothingLeft()
+	if len(f.lines) != 0 {
+		t.Errorf("CMD ran: %q", f.lines)
+	}
+	if e := f.stderr(); !strings.Contains(e, "the limit passed before CMD started: ran nothing") {
+		t.Errorf("fvrun said %q", e)
 	}
 }
 
@@ -1947,6 +2092,60 @@ func TestTheSourceKeepsItsRules(t *testing.T) {
 	}
 }
 
+// When fvrun leaves something (123), the test's cleanup ends it: a stopped
+// child that CMD started is reported, owned, killed, and the report ends
+// (review #95 r2: it stayed stopped after the test).
+func TestCleanupEndsWhatFvrunLeft(t *testing.T) {
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms"}},
+		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("stopkid", "hang")...))
+	f.wantCode(exitLeft)
+	kid := f.next("kid ")
+	f.cleanup() // fails the test if the report does not end
+	if !t.Failed() && len(f.owned) != 0 {
+		t.Errorf("kid %s: still owned after cleanup", kid)
+	}
+}
+
+// own takes a process only when its descriptor 9 is the report's write
+// end: the read end of the same pipe is not enough (review #95 r2).
+func TestOwnNeedsTheWriteEnd(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(r.Fd()), &st); err != nil {
+		t.Fatal(err)
+	}
+	f := &fv{t: t, pipe: fmt.Sprintf("pipe:[%d]", st.Ino), owned: map[int]int{}}
+	defer func() {
+		for _, fd := range f.owned {
+			syscall.Close(fd)
+		}
+	}()
+	for _, c := range []struct {
+		name  string
+		end   *os.File
+		owned bool
+	}{{"the read end", r, false}, {"the write end", w, true}} {
+		cmd := exec.Command("sleep", "60")
+		cmd.ExtraFiles = make([]*os.File, reportFD-2)
+		cmd.ExtraFiles[reportFD-3] = c.end
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		f.own(cmd.Process.Pid)
+		_, got := f.owned[cmd.Process.Pid]
+		cmd.Process.Kill() // its own child, not reaped yet: the number is its
+		cmd.Wait()
+		if got != c.owned {
+			t.Errorf("%s at 9: owned %v, want %v", c.name, got, c.owned)
+		}
+	}
+}
+
 // The tests reach a process by a number only through own, which makes sure
 // it is a fixture of theirs first (review #95 r1; #86 r3: a cleanup by
 // number reached another run's process). Allowed: pidfd_open in own and in
@@ -1959,17 +2158,27 @@ func TestTheTestsSignalWhatTheyOwn(t *testing.T) {
 		"Kill":         {"TestCtrlCReachesFvrunAndCMDGetsOneTERM"},
 		"FindProcess":  nil,
 	}
+	// Every test file of the package, every declaration: a reference outside
+	// a function is outside every allowed one (review #95 r2).
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "main_test.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
+	names, err := filepath.Glob("*_test.go")
+	if err != nil || len(names) == 0 {
+		t.Fatalf("no test files: %v", err)
 	}
-	for _, d := range file.Decls {
-		fn, ok := d.(*ast.FuncDecl)
-		if !ok {
-			continue
+	var decls []ast.Decl
+	for _, name := range names {
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-		ast.Inspect(fn, func(n ast.Node) bool {
+		decls = append(decls, file.Decls...)
+	}
+	for _, d := range decls {
+		in := ""
+		if fn, ok := d.(*ast.FuncDecl); ok {
+			in = fn.Name.Name
+		}
+		ast.Inspect(d, func(n ast.Node) bool {
 			var name string
 			switch x := n.(type) {
 			case *ast.Ident:
@@ -1981,8 +2190,8 @@ func TestTheTestsSignalWhatTheyOwn(t *testing.T) {
 					name = x.Sel.Name
 				}
 			}
-			if in, ok := allowed[name]; ok && !slices.Contains(in, fn.Name.Name) {
-				t.Errorf("%v: %s in %s: reach a fixture through f.own's handles (f.signal, f.gone, f.waitGone)", fset.Position(n.Pos()), name, fn.Name.Name)
+			if may, ok := allowed[name]; ok && !slices.Contains(may, in) {
+				t.Errorf("%v: %s in %q: reach a fixture through f.own's handles (f.signal, f.gone, f.waitGone)", fset.Position(n.Pos()), name, in)
 			}
 			return true
 		})
