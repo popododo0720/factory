@@ -174,21 +174,56 @@ func renderOpens(render []map[string]any) []string {
 	return out
 }
 
-// podTemplates are the pod specs of the render in namespace ns, by object.
-func podTemplates(render []map[string]any, ns string) map[string]map[string]any {
+// podTemplates are the pod specs of the render in namespace ns, by object:
+// every pod a Service there could select. An object of another kind that
+// holds containers makes pods this does not know how to read, which is an
+// error, not a pod the less (review #88 r2).
+func podTemplates(render []map[string]any, ns string) (map[string]map[string]any, error) {
 	out := map[string]map[string]any{}
 	for _, o := range render {
 		if namespace(o) != ns {
 			continue
 		}
+		var pod any
 		switch str(o, "kind") {
-		case "StatefulSet", "Deployment", "DaemonSet", "ReplicaSet", "Job":
-			out[name(o)], _ = at(o, "spec", "template").(map[string]any)
+		case "StatefulSet", "Deployment", "DaemonSet", "ReplicaSet", "ReplicationController", "Job":
+			pod = at(o, "spec", "template")
+		case "CronJob":
+			pod = at(o, "spec", "jobTemplate", "spec", "template")
 		case "Pod":
-			out[name(o)] = o
+			pod = o
+		default:
+			if holdsContainers(o) {
+				return nil, fmt.Errorf("%s holds containers: a kind this check does not read", name(o))
+			}
+			continue
+		}
+		m, ok := pod.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s has no pod template", name(o))
+		}
+		out[name(o)] = m
+	}
+	return out, nil
+}
+
+// holdsContainers: a key containers at any depth of v.
+func holdsContainers(v any) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, e := range v {
+			if k == "containers" || holdsContainers(e) {
+				return true
+			}
+		}
+	case []any:
+		for _, e := range v {
+			if holdsContainers(e) {
+				return true
+			}
 		}
 	}
-	return out
+	return false
 }
 
 // selects: every key of the selector is a label of the pod, with that value.
@@ -236,9 +271,13 @@ func targetPort(pod map[string]any, port map[string]any) (int, error) {
 // at, not by its name: a port named api that leads to 8081 is 8081.
 func leadsTo(svc, port map[string]any, render []map[string]any) (int, error) {
 	sel, _ := at(svc, "spec", "selector").(map[string]any)
+	pods, err := podTemplates(render, namespace(svc))
+	if err != nil {
+		return 0, err
+	}
 	var to []string
-	got, err := 0, error(nil)
-	for n, pod := range podTemplates(render, namespace(svc)) {
+	got := 0
+	for n, pod := range pods {
 		labels, _ := at(pod, "metadata", "labels").(map[string]any)
 		if selects(sel, labels) {
 			to = append(to, n)
@@ -542,6 +581,10 @@ func TestIngressesLead(t *testing.T) {
 	}
 }
 
+// serverPod is a pod template with the server's labels whose port api is
+// 8081.
+const serverPod = "{metadata: {labels: {app.kubernetes.io/name: factory, app.kubernetes.io/component: server}}, spec: {containers: [{name: c, ports: [{name: api, containerPort: 8081}]}]}}"
+
 func TestExposeOpens(t *testing.T) {
 	r := rendered(t, render)
 	for _, good := range []string{
@@ -570,6 +613,12 @@ func TestExposeOpens(t *testing.T) {
 		// its port api on 8081, is selected too.
 		{fmt.Sprintf(lan, lanPort) + "---\nkind: Pod\nmetadata: {name: p, namespace: factory, labels: {app.kubernetes.io/name: factory, app.kubernetes.io/component: server}}\nspec: {containers: [{name: c, ports: [{name: api, containerPort: 8081}]}]}\n", "Pod factory/p"},
 		{"kind: ConfigMap\nmetadata: {name: c}\n", "ConfigMap /c: no namespace"},
+		// review #88 r2: the same pod template in a Job and in a CronJob
+		// is selected the same; a kind not read is an error.
+		{fmt.Sprintf(lan, lanPort) + "---\nkind: Job\nmetadata: {name: j, namespace: factory}\nspec: {template: " + serverPod + "}\n", "want the pods of one object"},
+		{fmt.Sprintf(lan, lanPort) + "---\nkind: CronJob\nmetadata: {name: j, namespace: factory}\nspec: {schedule: '* * * * *', jobTemplate: {spec: {template: " + serverPod + "}}}\n", "want the pods of one object"},
+		{fmt.Sprintf(lan, lanPort) + "---\nkind: Rollout\nmetadata: {name: r, namespace: factory}\nspec: {template: " + serverPod + "}\n", "Rollout factory/r holds containers"},
+		{fmt.Sprintf(lan, lanPort) + "---\nkind: CronJob\nmetadata: {name: j, namespace: factory}\nspec: {}\n", "CronJob factory/j has no pod template"},
 		{"kind: Deployment\nmetadata: {name: d}\nspec: {template: {spec: {hostNetwork: true}}}\n", "Deployment /d: .spec.template.spec.hostNetwork"},
 	} {
 		got := strings.Join(exposeOpens(mustObjects(t, c.expose), r), "; ")
