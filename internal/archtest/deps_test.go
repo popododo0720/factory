@@ -138,8 +138,9 @@ var (
 // code so it holds from the code's first commit, tests too.
 const fvrunIn = "internal/fvrun"
 
-// onlyBy: methods of the store's pod runs, the directories whose (non-test)
-// code may use them, and why.
+// onlyBy: methods of the store's pod runs, the packages (each a directory
+// itself, not the packages below it) whose non-test code may use them, and
+// why.
 //
 // A run is minted by the control loop (Pods.NewPodRun) and by `factoryd
 // pod-run` (ReplacePodRun), both through internal/api, which alone writes it
@@ -873,7 +874,9 @@ func checkOnlyBy(p listedPackage, dir string) ([]string, error) {
 			if !ok {
 				return true
 			}
-			if r, ok := onlyBy[sel.Sel.Name]; ok && !slices.ContainsFunc(r.may, func(m string) bool { return under(dir, m) }) {
+			// The package itself, not one below it: a package of its own
+			// under internal/gateway is another writer (review #106 r1).
+			if r, ok := onlyBy[sel.Sel.Name]; ok && !slices.Contains(r.may, dir) {
 				out = append(out, fmt.Sprintf("%s/%s uses %s, but only %s may (%s).", dir, name, sel.Sel.Name, strings.Join(r.may, ", "), r.why))
 			}
 			return true

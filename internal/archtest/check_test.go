@@ -314,6 +314,18 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/api/a.go":    "package api\n\ntype S interface{ RunConnected() }\n\nfunc F(s S) func() { return s.RunConnected }\n",
 			"cmd/factoryd/main.go": "package main\n\nimport _ \"" + module + "/internal/api\"\n\nfunc main() {}\n"},
 			"internal/api/a.go uses RunConnected, but only internal/gateway may"},
+		{"a package below the gateway records a connection", map[string]string{
+			"internal/gateway/worker/w.go": "package worker\n\ntype S interface{ RunConnected() }\n\nfunc F(s S) { s.RunConnected() }\n",
+			"cmd/factoryd/main.go":         "package main\n\nimport _ \"" + module + "/internal/gateway/worker\"\n\nfunc main() {}\n"},
+			"internal/gateway/worker/w.go uses RunConnected, but only internal/gateway may"},
+		{"a package below the gateway hands on the method value", map[string]string{
+			"internal/gateway/worker/w.go": "package worker\n\ntype S interface{ RunConnected() }\n\nfunc F(s S) func() { return s.RunConnected }\n",
+			"cmd/factoryd/main.go":         "package main\n\nimport _ \"" + module + "/internal/gateway/worker\"\n\nfunc main() {}\n"},
+			"internal/gateway/worker/w.go uses RunConnected, but only internal/gateway may"},
+		{"a package below the loop mints a pod run", map[string]string{
+			"internal/control/start/s.go": "package start\n\ntype P interface{ NewPodRun() }\n\nfunc F(p P) { p.NewPodRun() }\n",
+			"cmd/factoryd/main.go":        "package main\n\nimport _ \"" + module + "/internal/control/start\"\n\nfunc main() {}\n"},
+			"internal/control/start/s.go uses NewPodRun, but only internal/control, internal/api may"},
 		// allowed
 		{"the gateway records a connection", map[string]string{
 			"internal/gateway/g.go": "package gateway\n\ntype R interface{ RunConnected() error }\n\nfunc F(r R) error { return r.RunConnected() }\n",
