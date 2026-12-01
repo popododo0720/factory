@@ -74,6 +74,49 @@ maxSizeExponent).
 {{- fail (printf "agents.workspace.size: the exponent of %s is past 1000 either way, which the server does not take" $size) }}
 {{- end }}
 {{- end }}
+{{- /*
+At most 4Ei (2^62 bytes), as the server (compute.maxSize): past it a binary
+size is read capped and a decimal one from 10^21 bytes is written back
+wrong. Compared exactly, as text: the number's whole part in bytes against
+the limit, or for a binary suffix the number against the limit in that unit
+(4Ei, 4096Pi, …, 4503599627370496Ki), a fraction counting only when the
+whole part equals it.
+*/ -}}
+{{- $num := trimPrefix "+" $number }}
+{{- $suffix := substr (len $number) (len $size) $size }}
+{{- $int := regexReplaceAll "\\..*$" $num "" }}
+{{- $frac := regexReplaceAll "^[0-9]*\\.?" $num "" }}
+{{- $binary := dict "Ki" "4503599627370496" "Mi" "4398046511104" "Gi" "4294967296" "Ti" "4194304" "Pi" "4096" "Ei" "4" }}
+{{- $decimal := dict "" 0 "n" -9 "u" -6 "m" -3 "k" 3 "M" 6 "G" 9 "T" 12 "P" 15 "E" 18 }}
+{{- $limit := "4611686018427387904" }}
+{{- $whole := $int }}
+{{- $rest := $frac }}
+{{- if hasKey $binary $suffix }}
+{{- $limit = get $binary $suffix }}
+{{- else }}
+{{- $shift := 0 }}
+{{- if hasKey $decimal $suffix }}
+{{- $shift = get $decimal $suffix | int }}
+{{- else }}
+{{- $shift = substr 1 (len $suffix) $suffix | atoi }}
+{{- end }}
+{{- $digits := print $int $frac }}
+{{- $point := int (add (len $int) $shift) }}
+{{- if le $point 0 }}
+{{- $whole = "" }}
+{{- $rest = $digits }}
+{{- else if ge $point (len $digits) }}
+{{- $whole = print $digits (repeat (int (sub $point (len $digits))) "0") }}
+{{- $rest = "" }}
+{{- else }}
+{{- $whole = substr 0 $point $digits }}
+{{- $rest = substr $point (len $digits) $digits }}
+{{- end }}
+{{- end }}
+{{- $whole = regexReplaceAll "^0+" $whole "" }}
+{{- if or (gt (len $whole) (len $limit)) (and (eq (len $whole) (len $limit)) (or (gt $whole $limit) (and (eq $whole $limit) (regexMatch "[1-9]" $rest)))) }}
+{{- fail (printf "agents.workspace.size: %s is past 4Ei (2^62 bytes), the largest size the server writes as read" $size) }}
+{{- end }}
 {{- range $k, $_ := .Values.agents }}
 {{- if not (has $k (list "namespace" "runtimeClass" "runnerImage" "workspace" "limits")) }}
 {{- fail (printf "agents.%s: not a value of this chart (a typo?)" $k) }}
