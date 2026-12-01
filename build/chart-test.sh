@@ -41,7 +41,13 @@ if helm install none charts/factory -n factory-none --create-namespace \
 	cat "$tmp/none" >&2
 	fail "helm install --wait with an image that does not exist succeeded"
 fi
-ok "contrast: helm install --wait with an image that does not exist fails"
+# Failed for that reason: its server pod waits on the image, nothing else.
+why=$(kubectl -n factory-none get pod factory-server-0 -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}')
+case $why in
+ErrImagePull | ImagePullBackOff) ;;
+*) fail "the contrast's pod waits on '$why', want ErrImagePull or ImagePullBackOff" ;;
+esac
+ok "contrast: helm install --wait with an image that does not exist fails ($why)"
 
 helm install factory charts/factory -n "$ns" --create-namespace \
 	--set server.image="$image" --wait --timeout 180s || fail "helm install --wait"
@@ -77,7 +83,7 @@ export FACTORY_CONFIG="$tmp/config.json"
 "$factory" agent create chart-test --harness pi --model m >/dev/null || fail "factory agent create"
 "$factory" agent ls >"$tmp/ls" || fail "factory agent ls"
 grep -q chart-test "$tmp/ls" || fail "agent ls does not list the agent it made: $(cat "$tmp/ls")"
-ok "factory connect, agent create, agent ls: $(head -1 "$tmp/ls")"
+ok "factory connect, agent create, agent ls: $(grep chart-test "$tmp/ls")"
 
 uid() { kubectl -n "$ns" get pod factory-server-0 -o jsonpath='{.metadata.uid} {.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true; }
 old=$(uid)
