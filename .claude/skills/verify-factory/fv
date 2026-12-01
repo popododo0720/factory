@@ -612,15 +612,15 @@ cmd_stream() { # TURN [LAST_ID]: the turn's records until the server ends the st
 	[ $rc = 0 ] || die "stream not closed by the server (curl exit $rc)"
 }
 
-cmd_record() { # TURN TYPE: the turn's records of TYPE in full, one JSON line each (a stream the server ends)
+cmd_record() { # TURN [TYPE]: the turn's records (of TYPE) in full, one JSON line each (a stream the server ends)
 	need_run
-	local id=${1:?usage: $me record TURN TYPE} typ=${2:?TYPE} out rc=0
+	local id=${1:?usage: $me record TURN [TYPE]} typ=${2:-} out rc=0
 	out=$(next_capture "$id")
 	sse "/api/v1/turns/$id/stream" "$out" "${FV_STREAM_MAX:-60}" || rc=$?
 	[ $rc = 22 ] && { note "- $(stamp) record $id: no event stream ($out.head)"; die "no event stream for $id"; }
-	note "- $(stamp) record $id $typ -> $(records "$out" | awk -v t="$typ" '$2==t' | wc -l | tr -d ' ') records, $([ $rc = 0 ] && echo 'closed by the server' || echo "curl exit $rc") ($out)"
+	note "- $(stamp) record $id ${typ:-all} -> $(records "$out" | awk -v t="$typ" 't == "" || $2 == t' | wc -l | tr -d ' ') records, $([ $rc = 0 ] && echo 'closed by the server' || echo "curl exit $rc") ($out)"
 	[ $rc = 0 ] || die "stream not closed by the server (curl exit $rc)"
-	sed -n 's/^data: //p' "$out" | jq -c --arg t "$typ" 'select(.type == $t)'
+	sed -n 's/^data: //p' "$out" | jq -c --arg t "$typ" 'select($t == "" or .type == $t)'
 }
 
 cmd_stream_until() { # TURN TYPE [SECONDS]: until the turn has a record of TYPE
@@ -734,17 +734,79 @@ cmd_adapter_test() { # [FLAGS] -- [FAKEADAPTER FLAGS]: factory adapter-test on t
 
 cmd_cli() { # NAME ARGS...: the factory CLI as install NAME: its connection is $FV_DIR/cli/NAME.json, no pod variables
 	need_run
-	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err
+	local name=${1:?usage: $me cli NAME ARGS...} rc=0 out err pid limit=${FV_CLI_MAX:-60}
 	shift
 	case " $* " in *" --code "* | *" --code="*) die "cli: give the pairing code on stdin: a code on a command line is in ps" ;; esac
 	mkdir -p "$FV_DIR/tmp" # not cli/: the CLI makes it, 0700, as it would ~/.config/factory
 	err=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
-	out=$(env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" 2>"$err") || rc=$?
+	out=$(mktemp "$FV_DIR/tmp/cli.XXXXXX")
+	# With a limit (FV_CLI_MAX seconds): a CLI that waits for a server that
+	# does not come back (a failed restart) waits for ever.
+	env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@" <&0 >"$out" 2>"$err" 8>&- 9>&- &
+	pid=$!
+	for _ in $(seq $((limit * 20))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+	if kill -0 "$pid" 2>/dev/null; then
+		kill -TERM "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
+		rc=124
+		echo "$me: cli $name: factory $1 still ran after ${limit}s; stopped it" >>"$err"
+	else
+		wait "$pid" || rc=$?
+	fi
 	cat "$err" >&2
-	[ -z "$out" ] || printf '%s\n' "$out"
+	cat "$out"
 	note "- $(stamp) cli $name: factory $* -> exit $rc$([ -s "$err" ] && echo ": $(tail -n 1 "$err")")"
-	rm -f "$err"
+	rm -f "$err" "$out"
 	return $rc
+}
+
+# A CLI in the background is a process of this run like a runner: launched
+# with a record, so down stops it whatever became of who started it, and
+# waited for with a limit.
+cmd_cli_start() { # NAME JOB ARGS...: cli NAME ARGS... in the background; stdout in tmp/JOB.out, stderr in tmp/JOB.err
+	need_run
+	local name=${1:?usage: $me cli-start NAME JOB ARGS...} job=${2:?JOB}
+	shift 2
+	case " $* " in *" --code "* | *" --code="*) die "cli-start: give the pairing code on stdin: a code on a command line is in ps" ;; esac
+	mkdir -p "$FV_DIR/tmp"
+	stop "cli-$job" TERM # the job's earlier run, if any
+	rm -f "$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" "$FV_DIR/pids/cli-$job.exit"
+	launch "cli-$job" "$FV_DIR/logs/cli-$job.log" sh -c 'o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e"' sh \
+		"$FV_DIR/tmp/$job.out" "$FV_DIR/tmp/$job.err" \
+		env -u FACTORY_SERVER_URL -u FACTORY_TOKEN FACTORY_CONFIG="$FV_DIR/cli/$name.json" "$FV_DIR/bin/factory" "$@"
+	note "- $(stamp) cli $name: factory $* (in the background as $job)"
+}
+
+cmd_cli_signal() { # JOB SIGNAL: send SIGNAL to the factory of cli-start JOB
+	need_run
+	local job=${1:?usage: $me cli-signal JOB SIGNAL} sig=${2:?SIGNAL} leader pids
+	alive "cli-$job" || die "cli-signal: $job does not run"
+	leader=$(cat "$FV_DIR/pids/cli-$job")
+	pids=$(procs "cli-$job" | grep -vx "$leader")
+	[ -n "$pids" ] || die "cli-signal: $job has no factory"
+	# shellcheck disable=SC2086
+	kill -"$sig" $pids
+	note "- $(stamp) cli $job: SIG$sig"
+}
+
+cmd_cli_wait() { # JOB [SECONDS]: until cli-start JOB ends (60s); its exit code. Still running then: stopped, 124
+	need_run
+	local job=${1:?usage: $me cli-wait JOB [SECONDS]} secs=${2:-60} f rc
+	f="$FV_DIR/pids/cli-$job"
+	[ -e "$f" ] || [ -e "$f.exit" ] || die "cli-wait: no $job (cli-start it)"
+	for _ in $(seq $((secs * 10))); do [ -s "$f.exit" ] && break; sleep 0.1; done
+	lock # stop starts or stops processes, one at a time
+	if [ ! -s "$f.exit" ]; then
+		stop "cli-$job" TERM
+		note "- $(stamp) cli $job: still running after ${secs}s; stopped"
+		echo "$me: cli $job still ran after ${secs}s; stopped it" >&2
+		return 124
+	fi
+	rc=$(cat "$f.exit")
+	stop "cli-$job" TERM
+	rm -f "$f.exit"
+	note "- $(stamp) cli $job -> exit $rc$([ -s "$FV_DIR/tmp/$job.err" ] && echo ": $(tail -n 1 "$FV_DIR/tmp/$job.err")")"
+	return "$rc"
 }
 
 cmd_blob() { # TURN: the blobs the turn's records name, and whether the server holds each, hash checked
@@ -832,7 +894,7 @@ c=${1//-/_}
 shift
 declare -F "cmd_$c" >/dev/null || usage
 case $c in # the commands that start or stop processes, one at a time (lock)
-follow | follow_stop | runner | runner_kill | runner_again | runner_pause | runner_resume | server_restart | server_stop | down)
+follow | follow_stop | runner | runner_kill | runner_again | runner_pause | runner_resume | server_restart | server_stop | cli_start | down)
 	need_marker
 	lock
 	;;
