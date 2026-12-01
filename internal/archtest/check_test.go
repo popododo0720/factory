@@ -184,6 +184,19 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/store/s.go":      "package store\n",
 			"internal/store/s_test.go": "package store\n\nimport _ \"k8s.io/utils/ptr\"\n"},
 			"only internal/compute may import a Kubernetes client"},
+		{"compute's tagged test imports the adapter protocol", map[string]string{
+			"internal/compute/c.go":      "package compute\n",
+			"internal/compute/c_test.go": "//go:build stage3reviewonly\n\npackage compute\n\nimport _ \"" + module + "/proto/adapter\"\n"},
+			"internal/compute imports only internal/domain of this module"},
+		{"control's test reaches k8s.io through a test-only helper", map[string]string{
+			"internal/control/c.go":       "package control\n",
+			"internal/control/c_test.go":  "package control\n\nimport _ \"" + module + "/internal/_reviewhelper\"\n",
+			"internal/_reviewhelper/h.go": "package reviewhelper\n\nimport _ \"k8s.io/utils/ptr\"\n"},
+			"internal/_reviewhelper imports k8s.io/utils/ptr, but only internal/compute may import a Kubernetes client"},
+		{"a file behind a tag no file of the build sets", map[string]string{
+			"internal/store/s.go":   "package store\n",
+			"internal/store/k8s.go": "//go:build never_set_anywhere_but_here && !linux && !windows && !darwin\n\npackage store\n\nimport _ \"k8s.io/klog/v2\"\n"},
+			"only internal/compute may import a Kubernetes client"},
 		{"compute's test imports domain and compute", map[string]string{
 			"internal/compute/c.go":      "package compute\n",
 			"internal/compute/c_test.go": "package compute\n\nimport _ \"" + module + "/internal/domain\"\n",

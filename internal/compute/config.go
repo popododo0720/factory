@@ -11,6 +11,7 @@ package compute
 
 import (
 	"errors"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -88,10 +89,15 @@ func (c Config) Validate() error {
 }
 
 // runnerURL: ws or wss, a host, a port from 1 to 65535 if one is given, no
-// user, query or fragment.
+// user, query (not even an empty "?") or fragment. An IPv6 host is an
+// address in brackets: unbracketed, "2001:db8::1" splits into a host and a
+// port (review #94 r2).
 func runnerURL(s string) bool {
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	if h := u.Hostname(); strings.Contains(h, ":") && (!strings.HasPrefix(u.Host, "[") || net.ParseIP(h) == nil) {
 		return false
 	}
 	if p := u.Port(); p != "" {

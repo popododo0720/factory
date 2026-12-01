@@ -25,7 +25,10 @@
 // it). This runs once under the caller's build settings and once per
 // platform and set of custom build tags (configs), so a file behind a GOOS,
 // a tag, or several of them is checked too, and a file that none of these
-// builds is reported. harness/ is checked on disk.
+// builds is reported. harness/ is checked on disk. The stage 3 import
+// rules (Kubernetes, internal/compute, internal/control) are also read from
+// the source of every file no listing compiled: test files under any tag,
+// and packages only tests import.
 //
 // The test walks the whole module itself, so a new file anywhere changes its
 // cache key and `go test` never reports a stale pass.
@@ -146,14 +149,10 @@ type listedPackage struct {
 	GoFiles    []string
 	CgoFiles   []string
 	Imports    []string
-	// The imports of its _test.go files, in the package and outside it
-	// (package x_test): the stage 3 rules hold for them too.
-	TestImports  []string
-	XTestImports []string
-	Deps         []string // every package it needs, indirect ones too
-	Export       string
-	Module       *struct{ Path string }
-	Error        *struct{ Err string }
+	Deps       []string // every package it needs, indirect ones too
+	Export     string
+	Module     *struct{ Path string }
+	Error      *struct{ Err string }
 }
 
 // check returns one message per broken rule in the module at root. Each
@@ -250,8 +249,69 @@ func check(root string) ([]string, error) {
 			out = append(out, fmt.Sprintf("%s: built under none of the settings archtest checks (the caller's, and %s with every set of the tags %v), so its rules were not checked. Add the GOOS/GOARCH it needs to platforms in internal/archtest/deps_test.go, or change its build constraint.", f.path, platformList(), tags))
 		}
 	}
+	// The stage 3 import rules also hold for what no listing above compiles:
+	// test files, whatever their tags, and packages only tests import.
+	msgs, err := stage3Sources(root, built)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, msgs...)
 	sort.Strings(out)
 	return out, nil
+}
+
+// stage3Sources applies stage3Import to the imports, as written, of every Go
+// file of the module that no listing compiled (built): every test file, and
+// any other file behind a tag only a test file sets or in a package only
+// tests import. It reads the source, so no build setting can hide a file
+// (review #94 r2: a tagged test file and a test-only "_dir" helper slipped
+// past the listings). Skipped as the go tool skips them: nested modules,
+// harness/ (checked above), testdata, names starting with "_" or ".", and
+// //go:build ignore files.
+func stage3Sources(root string, built map[string]bool) ([]string, error) {
+	var out []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if p == root {
+				return nil
+			}
+			if d.Name() == ".git" || d.Name() == "testdata" || under(rel, noGoIn) {
+				return filepath.SkipDir
+			}
+			if _, err := os.Stat(filepath.Join(p, "go.mod")); err == nil {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := path.Base(rel)
+		if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") || built[rel] {
+			return nil
+		}
+		src, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if expr := fileConstraint(src); expr != nil && !satisfiable(expr, "ignore") {
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), p, src, parser.ImportsOnly)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: cannot read its imports, so the stage 3 rules were not checked: %v", rel, err))
+			return nil
+		}
+		for _, im := range f.Imports {
+			if v := stage3Import(path.Dir(rel), strings.Trim(im.Path.Value, "`\"")); v != "" {
+				out = append(out, v+" ("+rel+")")
+			}
+		}
+		return nil
+	})
+	return out, err
 }
 
 func platformList() string {
@@ -545,11 +605,6 @@ func checkBuild(root string, cfg buildConfig, built map[string]bool) ([]string, 
 		for _, im := range p.Imports {
 			if v := checkImport(dir, im, byPath[im].Standard); v != "" {
 				out = append(out, v)
-			}
-		}
-		for _, im := range append(append([]string(nil), p.TestImports...), p.XTestImports...) {
-			if v := stage3Import(dir, im); v != "" {
-				out = append(out, v+" (a test file)")
 			}
 		}
 		if p.Name == "main" {
