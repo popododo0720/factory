@@ -1,0 +1,20 @@
+# The runner port answers agent pods only. A Service of type ClusterIP alone
+# does not give that: a pod IP is reachable by any pod, and by any machine on
+# the node's network that routes the pod range through the node.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: factory-server
+spec:
+  podSelector:
+    matchLabels: {{- include "factory.serverLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: api
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.agents.namespace }}
+      ports:
+        - port: runner

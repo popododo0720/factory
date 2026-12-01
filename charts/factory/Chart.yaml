@@ -1,0 +1,5 @@
+apiVersion: v2
+name: factory
+description: The factory agent server (factoryd), installed by hand with helm.
+type: application
+version: 0.1.0
