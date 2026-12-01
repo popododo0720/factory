@@ -725,7 +725,7 @@ func sizeComment(values string) (string, error) {
 		}
 		depth := (len(line) - len(strings.TrimLeft(line, " "))) / 2
 		path = append(path[:min(depth, len(path))], key)
-		if strings.Join(path, ".") == "agents.workspace.size" {
+		if slices.Equal(path, []string{"agents", "workspace", "size"}) {
 			if len(comment) == 0 {
 				return "", errors.New("values.yaml: no comment right above agents.workspace.size")
 			}
@@ -747,6 +747,7 @@ func TestSizeCommentIsFoundByItsPath(t *testing.T) {
 		"server:\n  storage:\n    # 0 < size <= 4Ei\n    size: 20Gi\nagents:\n  workspace:\n    size: 20Gi\n",
 		"agents:\n  workspace:\n    size: 20Gi\n",
 		"agents:\n  # 0 < size <= 4Ei\n  size: 20Gi\n",
+		"# 0 < size <= 4Ei\nagents.workspace.size: 8Ei\nagents:\n  workspace:\n    size: 20Gi\n",
 	} {
 		if say, err := sizeComment(bad); err == nil {
 			t.Errorf("sizeComment(%q) = %q: want an error", bad, say)
