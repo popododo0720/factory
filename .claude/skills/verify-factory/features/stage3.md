@@ -16,8 +16,8 @@
 - 7절 셋째·넷째 줄(자리가 차면 쉬는 것을 내림, 모두 일하면 기다림)은 S7b′b 에서 더한다: 그 순간 자리가 찼다는 것을 구간 내내 기록으로 보는 판정이 설계 중이다 (리뷰 #133 r3).
 - `stage3-always-limit` (`5-always-past-limit`, 7절 다섯째 줄): `maxAlwaysOnPods` 2 에서 둘째 `always` 는 만들어지고 셋째는 CLI exit 1 과 `always_on_limit`(서버가 거절), `agent ls --json` 을 끝까지 jq 한 번으로 읽어 이름으로 본다(목록을 못 읽거나, 에이전트 객체가 아닌 줄이 있으면 FAIL, `s3-on-demand` 가 있어야 읽은 것). 대조: 같은 때 `on-demand` 는 만들어진다.
 
-- `stage3-on-demand-sleeps` (`6-on-demand-sleeps-same-folder`, 7절 여섯째 줄, 둘째 설치): on-demand 에이전트가 답한 뒤 쉬면 그 run 의 `pod_stopped` `idle`, 파드가 사라진다. 다시 물으면 새 run 의 파드가 같은 볼륨 요청(이름과 UID)으로 뜨고 답에 앞 입력이 있다.
-- `stage3-isolation` (`9-isolation`, 7절 아홉째 줄): Ready 인 에이전트 파드에 임시 컨테이너(`kubectl debug`, restricted, 65532)로 탐침: 그 파드의 `FACTORY_RUNNER_URL` 의 호스트·포트는 닿고, `kubernetes.default.svc:443` 과 `1.1.1.1:443` 은 안 닿는다(`nc -z -w 5`: NetworkPolicy 는 버리지 거절하지 않아서 닫힘은 5초 안에 답이 없는 것). 대조: 서버 네임스페이스의 파드에서 같은 탐침이 API 서버에 닿아야(아니면 `못함`: 탐침이 열린 포트를 못 봄), 인터넷에도 닿아야 인터넷 차단을 판단한다(아니면 `못함`).
+- `stage3-on-demand-sleeps` (`6-on-demand-sleeps-same-folder`, 7절 여섯째 줄, 둘째 설치): on-demand 에이전트에 첫 턴을 id 로 묻는다(`--no-wait`). 그 턴이 접수되기 전에는 그 에이전트의 파드가 없고, 접수 뒤 뜬 첫 run 이 그 턴을 돌린다(turn_end 의 `pod_run`). 볼륨은 그 run 의 파드에서 읽는다. 턴이 끝나고 `sleepAfterIdle`(20초, 기록의 `at` 으로 초 단위, 1초 여유) 이 지난 뒤에야 그 run 의 `pod_stopped` `idle`, 파드가 사라진다(리뷰 #142 r1: 첫 요청 전에 뜬 파드, 1초 만의 idle 이 통과했다). 다시 물으면 새 run 의 파드가 같은 볼륨 요청(이름과 UID)으로 뜨고 답에 앞 입력이 있다.
+- `stage3-isolation` (`9-isolation`, 7절 아홉째 줄): 1 이 Ready 로 본 파드에, 2 가 지우기 전에, 임시 컨테이너(`kubectl debug`, restricted, 65532)로 탐침: 그 파드의 `FACTORY_RUNNER_URL` 의 호스트·포트는 닿고, 서버 API(`factory-api.<릴리스 네임스페이스>.svc:8080`, 리뷰 #142 r1), `kubernetes.default.svc:443`, `1.1.1.1:443` 은 안 닿는다(`nc -z -w 5`: NetworkPolicy 는 버리지 거절하지 않아서 닫힘은 5초 안에 답이 없는 것). 탐침 로그를 못 읽으면 실패. 대조: 서버 네임스페이스의 파드에서 같은 탐침이 서버 API 와 API 서버에 닿아야(아니면 `못함`: 탐침이 열린 포트를 못 봄), 인터넷에도 닿아야 인터넷 차단을 판단한다(아니면 `못함`).
 
 ## How to get to it (user POV)
 
@@ -26,7 +26,7 @@
 
 ## Driving it
 
-- **kind.** `stage3 kind` 가 `ok   install`, `ok   connect`, `ok   1-always-up`, `ok   2-pod-deleted-comes-back`, `ok   5-always-past-limit`, `ok   9-isolation`, 그리고 `ok   install-2`, `ok   connect`, `ok   6-on-demand-sleeps-same-folder` 와 exit 0.
+- **kind.** `stage3 kind` 가 `ok   install`, `ok   connect`, `ok   1-always-up`, `ok   9-isolation`, `ok   2-pod-deleted-comes-back`, `ok   5-always-past-limit`, 그리고 `ok   install-2`, `ok   connect`, `ok   6-on-demand-sleeps-same-folder` 와 exit 0.
 - **대조 (CI `stage3` 잡의 contrasts).** 핸들러가 없는 RuntimeClass(`runtime-missing`)로: `FAIL 1-always-up: 파드 … 가 Ready 가 안 됨`, `못함 2-pod-deleted-comes-back`, `ok   5-always-past-limit`, 9·6 은 `못함`, exit 1. 변이 factoryd(지워진 파드를 못 봄, `always` 한도 하나 넘김, 쉬게 하지 않음)와 에이전트 네임스페이스에 NetworkPolicy 가 없는 차트로: `ok   1-always-up`, `FAIL 2-…: 120초 안에 … pod_gone 이 없음`, `FAIL 5-…: 셋째 always`, `FAIL 9-…: 에이전트 파드에서: runner open api open`, `FAIL 6-…: 120초 안에 … pod_stopped idle 이 없음`, exit 1.
 - **증거.** 출력 전체. 실패하면 `install` 은 helm 출력을 `  | ` 를 붙여 보인다.
 

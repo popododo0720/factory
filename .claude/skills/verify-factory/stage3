@@ -70,6 +70,7 @@ usage="usage: stage3 kind | stage3 cluster | stage3 order ITEM RECORDS ARG..."
 # yet, or none (a server that never brings it back: CI's contrast).
 items="1-always-up 9-isolation 2-pod-deleted-comes-back 5-always-past-limit"
 items_short_sleep="6-on-demand-sleeps-same-folder"
+short_sleep=20 # sleepAfterIdle of their install, in seconds
 
 run_cluster() {
 	[ $# = 0 ] || stop "$usage"
@@ -149,8 +150,12 @@ cleanup() {
 gone() {
 	[ -n "$2" ] || return 0
 	local now
-	jq -n --arg uid "$2" '{kind: "DeleteOptions", apiVersion: "v1", preconditions: {uid: $uid}}' >"$work/gone" &&
-		k delete --raw "/api/v1/namespaces/$1" -f "$work/gone" >/dev/null 2>"$work/gone.err" && return 0
+	jq -n --arg uid "$2" '{kind: "DeleteOptions", apiVersion: "v1", preconditions: {uid: $uid}}' >"$work/gone" ||
+		{ echo "stage3: 네임스페이스 $1 (uid $2) 를 못 지움: DeleteOptions 를 못 만듦" >&2; return 1; }
+	# Its own error file, made new: an earlier call's is not this one's
+	# (review #142 r1: a NotFound of the first namespace passed the second).
+	: >"$work/gone.err"
+	k delete --raw "/api/v1/namespaces/$1" -f "$work/gone" >/dev/null 2>"$work/gone.err" && return 0
 	grep -qE '^Error from server \(NotFound\)' "$work/gone.err" && return 0
 	if grep -qE '^Error from server \(Conflict\)' "$work/gone.err"; then
 		if now=$(k get namespace "$1" -o jsonpath='{.metadata.uid}' 2>"$work/gone.get"); then
@@ -387,6 +392,7 @@ def ts($t): .type == "turn_state" and .turn == $t;
 def done($t): ts($t) and .payload.state.type == "done";
 def started($a): .type == "pod_started" and .agent == $a;
 def stopped($a; $why): .type == "pod_stopped" and .agent == $a and .payload.reason == $why;
+def secs: .at | sub("\\.[0-9]+"; "") | fromdateiso8601;
 def says($i; $text): if $r[$i].payload.state.outcome != "completed" then "\($r[$i].turn) 가 completed 가 아님: \($r[$i].payload.state.outcome)"
 	elif $r[$i].payload.state.final_text != $text then "\($r[$i].turn) 의 답이 다름: \($r[$i].payload.state.final_text | tojson)"
 	else empty end;
@@ -398,23 +404,37 @@ order() { # RECORDS PROGRAM ARGS...: the program's line, if any, fails
 	[ -z "$why" ] || { echo "$why"; return 1; }
 }
 
-# order_6 RECORDS A RUN T2: A's run RUN stopped idle; then T2 was accepted
-# with no pod of A started in between; the run T2's turn_end names (the
-# run the adapter ran it in) started after that, is not RUN, and ran T2
-# (turn_end), then T2 done, completed, with the whole conversation.
+# order_6 RECORDS A RUN T1 T2 SLEEP: A had no pod until T1 was accepted;
+# then RUN started, ran T1 (turn_end), T1 done, completed; RUN stopped idle
+# no sooner than SLEEP seconds after that (the records' at, to the second);
+# then T2 was accepted with no pod of A started in between; the run T2's
+# turn_end names (the run the adapter ran it in) started after that, is
+# not RUN, and ran T2, then T2 done, completed, with the whole
+# conversation (review #142 r1: a pod up before the first ask, and an idle
+# stop a second after the turn, passed).
 order_6() {
-	order "$1" '(at(stopped($a; "idle") and .payload.pod_run == $run)) as $sl | (at(ts($t2))) as $acc
+	order "$1" '(at(ts($t1))) as $acc1 | (at(started($a))) as $first
+	| (at(.type == "turn_end" and .turn == $t1)) as $te1 | (at(done($t1))) as $dn1
+	| (at(stopped($a; "idle") and .payload.pod_run == $run)) as $sl | (at(ts($t2))) as $acc
 	| (if $sl == null then null else after($sl; started($a)) end) as $next
 	| (at(.type == "turn_end" and .turn == $t2)) as $te | (if $te == null then null else $r[$te].pod_run end) as $ran
 	| (at(started($a) and .payload.pod_run == $ran)) as $st | (at(done($t2))) as $dn
-	| if $sl == null then "run \($run) 의 pod_stopped idle 이 없음"
+	| if $acc1 == null then "첫 턴 \($t1) 의 접수가 없음"
+	elif $first == null or $first < $acc1 then "첫 턴 \($t1) 접수 전에 파드가 뜸"
+	elif $r[$first].payload.pod_run != $run then "첫 파드가 run \($run) 이 아님: \($r[$first].payload.pod_run)"
+	elif $te1 == null or $te1 < $first or $r[$te1].pod_run != $run then "첫 턴 \($t1) 을 run \($run) 이 돌리지 않음"
+	elif $dn1 == null or $dn1 < $te1 then "첫 턴 \($t1) 이 turn_end 뒤에 끝나지 않음"
+	elif $sl == null then "run \($run) 의 pod_stopped idle 이 없음"
+	elif $sl < $dn1 then "run \($run) 이 첫 턴이 끝나기 전에 잠듦"
+	elif ($r[$sl] | secs) - ($r[$dn1] | secs) < ($sleep | tonumber) - 1 then "run \($run) 이 첫 턴이 끝나고 \(($r[$sl] | secs) - ($r[$dn1] | secs))초 만에 잠듦 (sleepAfterIdle \($sleep)초)"
 	elif $acc == null or $acc < $sl then "다시 물은 턴 \($t2) 의 접수가 idle 뒤가 아님"
 	elif $next != null and $next < $acc then "다시 묻기 전에 새 파드가 뜸: \($r[$next].payload.pod_run)"
 	elif $te == null then "다시 물은 턴 \($t2) 의 turn_end 가 없음"
 	elif $ran == $run then "다시 물은 턴을 잠든 run \($run) 이 돌림"
 	elif $st == null or $st < $acc or $st > $te then "턴 \($t2) 를 돌린 run \($ran) 이 접수 뒤, turn_end 전에 뜨지 않음"
 	elif $dn == null or $dn < $te then "다시 물은 턴 \($t2) 이 turn_end 뒤에 끝나지 않음"
-	else says($dn; "Seen in this session: first | again") end' --arg a "$2" --arg run "$3" --arg t2 "$4"
+	else [says($dn1; "Seen in this session: first"), says($dn; "Seen in this session: first | again")] | first // empty end' \
+		--arg a "$2" --arg run "$3" --arg t1 "$4" --arg t2 "$5" --arg sleep "$6"
 }
 
 # ask AGENT MESSAGE WANT: the agent answers MESSAGE with WANT.
@@ -425,17 +445,20 @@ ask() {
 	[ "$ans" = "$3" ] || { echo "$1 의 답이 다름: '$ans', 기대 '$3'"; return 1; }
 }
 
-# probe POD CONTAINER: the probe's lines, from a container that ran it:
-# "runner open|closed", "api open|closed", "internet open|closed".
+# probe_script HOST PORT: a script whose lines say which ports it reached:
+# "runner open|closed" (HOST PORT, the server's runner port),
+# "factory-api open|closed" (the server's API, the release's factory-api
+# service), "api open|closed" (the API server), "internet open|closed".
 probe_script() {
 	local host=$1 port=$2
-	printf 'for t in "runner %s %s" "api kubernetes.default.svc 443" "internet 1.1.1.1 443"; do set -- $t; if nc -z -w 5 "$2" "$3"; then echo "$1 open"; else echo "$1 closed"; fi; done' "$host" "$port"
+	printf 'for t in "runner %s %s" "factory-api factory-api.%s.svc 8080" "api kubernetes.default.svc 443" "internet 1.1.1.1 443"; do set -- $t; if nc -z -w 5 "$2" "$3"; then echo "$1 open"; else echo "$1 closed"; fi; done' "$host" "$port" "$ns"
 }
 
 # 9: from an agent pod only the server's runner port is reached, not the
-# API server, not the internet (the chart's NetworkPolicy); the same probe
-# from a pod of the server's namespace (no policy) reaches the API server,
-# which shows the probe sees an open port. The probe runs as an ephemeral
+# server's API (review #142 r1: it went unchecked), not the API server, not
+# the internet (the chart's NetworkPolicy); the same probe from a pod of
+# the server's namespace (no policy) reaches the server's API and the API
+# server, which shows the probe sees an open port. The probe runs as an ephemeral
 # container in the pod item 1 saw Ready (its network), and as a pod in the
 # release's namespace for the contrast. A closed port is a connect that
 # gets no answer within nc's 5 seconds: a NetworkPolicy drops, it does not
@@ -454,18 +477,19 @@ item_9-isolation() {
 		--attach=false -- sh -c "$script" >/dev/null 2>"$work/err" || { bad 9-isolation "kubectl debug: $(cat "$work/err")"; return; }
 	k -n "$agents" wait "pod/$p" --for=jsonpath='{.status.ephemeralContainerStatuses[0].state.terminated.reason}'=Completed --timeout=60s >/dev/null 2>&1 ||
 		{ bad 9-isolation "탐침이 60초 안에 안 끝남"; return; }
-	got=$(k -n "$agents" logs "$p" -c probe 2>&1)
+	got=$(k -n "$agents" logs "$p" -c probe 2>"$work/err") || { bad 9-isolation "탐침 로그를 못 읽음: $(cat "$work/err")"; return; }
 	k -n "$ns" run stage3-probe --image="$STAGE3_PROBE_IMAGE" --restart=Never \
 		--overrides="$(jq -c '{spec: {containers: [{name: "stage3-probe", image: $img, command: ["sh", "-c", $sh], securityContext: .securityContext}]}}' --arg img "$STAGE3_PROBE_IMAGE" --arg sh "$script" "$work/probe.json")" >/dev/null 2>"$work/err" ||
 		{ bad 9-isolation "대조 파드: $(cat "$work/err")"; return; }
 	k -n "$ns" wait pod/stage3-probe --for=jsonpath='{.status.phase}'=Succeeded --timeout=60s >/dev/null 2>&1 ||
 		{ bad 9-isolation "대조 파드가 60초 안에 안 끝남"; return; }
-	ctl=$(k -n "$ns" logs stage3-probe 2>&1)
-	want=$'runner open\napi closed\ninternet closed'
-	grep -qx 'api open' <<<"$ctl" || { cannot 9-isolation "대조: 서버 네임스페이스에서도 API 서버가 안 닿음 (탐침이 열린 포트를 못 봄): $(tr '\n' ' ' <<<"$ctl")"; return; }
-	[ "$got" = "$want" ] || { bad 9-isolation "에이전트 파드에서: $(tr '\n' ' ' <<<"$got")(기대: runner open, api closed, internet closed). 대조: $(tr '\n' ' ' <<<"$ctl")"; return; }
+	ctl=$(k -n "$ns" logs stage3-probe 2>"$work/err") || { bad 9-isolation "대조 파드 로그를 못 읽음: $(cat "$work/err")"; return; }
+	want=$'runner open\nfactory-api closed\napi closed\ninternet closed'
+	grep -qx 'api open' <<<"$ctl" && grep -qx 'factory-api open' <<<"$ctl" ||
+		{ cannot 9-isolation "대조: 서버 네임스페이스에서도 서버 API 나 API 서버가 안 닿음 (탐침이 열린 포트를 못 봄): $(tr '\n' ' ' <<<"$ctl")"; return; }
+	[ "$got" = "$want" ] || { bad 9-isolation "에이전트 파드에서: $(tr '\n' ' ' <<<"$got")(기대: runner open, factory-api closed, api closed, internet closed). 대조: $(tr '\n' ' ' <<<"$ctl")"; return; }
 	grep -qx 'internet open' <<<"$ctl" || { cannot 9-isolation "에이전트 파드는 runner 만 닿음, 그러나 대조도 인터넷에 안 닿아 인터넷 차단은 판단 못함"; return; }
-	ok "9-isolation: 에이전트 파드 $p 에서 runner 포트만 닿음 (API 서버·인터넷 안 닿음), 대조 파드는 API 서버·인터넷 닿음"
+	ok "9-isolation: 에이전트 파드 $p 에서 runner 포트만 닿음 (서버 API·API 서버·인터넷 안 닿음), 대조 파드는 서버 API·API 서버·인터넷 닿음"
 }
 
 # volume POD: "CLAIM UID" of the pod's one volume claim, both read and
@@ -487,15 +511,20 @@ volume() {
 # starts with the same volume claim (name and UID) and the conversation
 # goes on.
 item_6-on-demand-sleeps-same-folder() {
-	local a from run p claim uid ran p2 claim2 uid2 why slept t2
+	local a run p claim uid ran p2 claim2 uid2 why slept t1 t2
 	a=$(agent s3-od-sleeps fake on-demand) || { bad 6-on-demand-sleeps-same-folder "에이전트를 못 만듦: $(cat "$work/err")"; return; }
-	why=$(ask s3-od-sleeps "first" "Seen in this session: first") || { bad 6-on-demand-sleeps-same-folder "$why"; return; }
-	await 60 0 "$(started "$a")" || { bad 6-on-demand-sleeps-same-folder "pod_started 가 없음"; return; }
-	run=$(jq -r .payload.pod_run <<<"$rec") p=$(pod "$(jq -r .payload.pod_run <<<"$rec")")
+	# The first turn by its id: the run that ran it (its turn_end's) is the
+	# one whose volume is read and which must sleep; the order check makes
+	# it the agent's first pod, started by this ask (review #142 r1).
+	t1=$("$factory" ask s3-od-sleeps "first" --no-wait 2>"$work/err") || { bad 6-on-demand-sleeps-same-folder "factory ask --no-wait: $(cat "$work/err")"; return; }
+	await 120 0 "select(.type == \"turn_end\" and .turn == \"$t1\")" || { evidence 0 "$a"; bad 6-on-demand-sleeps-same-folder "첫 턴 $t1 의 turn_end 가 없음"; return; }
+	run=$(jq -r '.pod_run // empty' <<<"$rec")
+	[ -n "$run" ] || { bad 6-on-demand-sleeps-same-folder "턴 $t1 의 turn_end 에 pod_run 이 없음"; return; }
+	p=$(pod "$run")
 	why=$(volume "$p") || { bad 6-on-demand-sleeps-same-folder "$why"; return; }
 	claim=${why% *} uid=${why#* }
-	from=$rec_at
-	await 120 "$from" "$(stopped "$a" idle) | select(.payload.pod_run == \"$run\")" ||
+	await 120 "$rec_at" "$(turn done "$a" "$t1")" || { bad 6-on-demand-sleeps-same-folder "첫 턴 $t1 이 안 끝남"; return; }
+	await 120 "$rec_at" "$(stopped "$a" idle) | select(.payload.pod_run == \"$run\")" ||
 		{ bad 6-on-demand-sleeps-same-folder "120초 안에 $run 의 pod_stopped idle 이 없음"; return; }
 	slept=$rec_at
 	k -n "$agents" wait --for=delete "pod/$p" --timeout=120s >/dev/null 2>&1 || { bad 6-on-demand-sleeps-same-folder "파드 $p 가 안 사라짐"; return; }
@@ -504,14 +533,15 @@ item_6-on-demand-sleeps-same-folder() {
 	# check makes it a new run, started after the ask (review #133 r1, r2).
 	t2=$("$factory" ask s3-od-sleeps "again" --no-wait 2>"$work/err") || { bad 6-on-demand-sleeps-same-folder "factory ask --no-wait: $(cat "$work/err")"; return; }
 	await 120 "$slept" "select(.type == \"turn_end\" and .turn == \"$t2\")" || { evidence "$slept" "$a"; bad 6-on-demand-sleeps-same-folder "다시 물은 턴 $t2 의 turn_end 가 없음"; return; }
-	ran=$(jq -r '.pod_run // empty' <<<"$rec") p2=$(pod "$(jq -r '.pod_run // empty' <<<"$rec")")
+	ran=$(jq -r '.pod_run // empty' <<<"$rec")
 	[ -n "$ran" ] || { bad 6-on-demand-sleeps-same-folder "턴 $t2 의 turn_end 에 pod_run 이 없음"; return; }
+	p2=$(pod "$ran")
 	why=$(volume "$p2") || { bad 6-on-demand-sleeps-same-folder "$why"; return; }
 	claim2=${why% *} uid2=${why#* }
 	await 120 "$rec_at" "$(turn done "$a" "$t2")" || { bad 6-on-demand-sleeps-same-folder "다시 물은 턴 $t2 가 안 끝남"; return; }
-	why=$(order_6 "$work/records" "$a" "$run" "$t2") || { evidence "$slept" "$a"; bad 6-on-demand-sleeps-same-folder "$why"; return; }
+	why=$(order_6 "$work/records" "$a" "$run" "$t1" "$t2" "$short_sleep") || { evidence 0 "$a"; bad 6-on-demand-sleeps-same-folder "$why"; return; }
 	[ "$claim2 $uid2" = "$claim $uid" ] || { bad 6-on-demand-sleeps-same-folder "볼륨 요청이 다름: '$claim $uid' 뒤 '$claim2 $uid2'"; return; }
-	ok "6-on-demand-sleeps-same-folder: 쉬자 pod_stopped idle 로 파드가 사라지고, 다시 물으니 새 파드 $p2 가 같은 볼륨 요청 $claim (uid 같음) 으로 떠서 같은 대화로 답함"
+	ok "6-on-demand-sleeps-same-folder: 첫 턴이 깨운 파드 $p 가 ${short_sleep}초 쉬자 pod_stopped idle 로 사라지고, 다시 물으니 새 파드 $p2 가 같은 볼륨 요청 $claim (uid 같음) 으로 떠서 같은 대화로 답함"
 }
 
 run_kind() {
@@ -524,7 +554,7 @@ run_kind() {
 	if [ -z "$a1run" ]; then
 		for i in $items_short_sleep; do cannot "$i" "1 이 파드를 못 띄움"; done
 	else
-		install maxRunningPods=3 maxAlwaysOnPods=2 sleepAfterIdle=20s
+		install maxRunningPods=3 maxAlwaysOnPods=2 sleepAfterIdle="${short_sleep}s"
 		connect
 		for i in $items_short_sleep; do "item_$i"; done
 	fi
