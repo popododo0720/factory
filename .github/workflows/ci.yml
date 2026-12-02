@@ -138,7 +138,7 @@ jobs:
           kind load docker-image factoryd:mutant
           STAGE3_SERVER_IMAGE=factoryd:mutant contrast "a server blind to gone pods, past the always limit, never evicting or sleeping; no NetworkPolicy" \
             "ok   1-always-up" "FAIL 2-pod-deleted-comes-back: 120초 안에 [^ ]* 의 pod_stopped pod_gone 이 없음" \
-            "FAIL 3-full-evicts-idle: factory ask s3-od-c (120초 한도)" "FAIL 4-all-busy-waits: 120초 안에 slow 턴 둘이 running 이 안 됨" \
+            "FAIL 3-full-evicts-idle: 120초 안에 s3-od-c 의 턴 [^ ]* 이 안 끝남" "FAIL 4-all-busy-waits: 120초 안에 slow 턴 둘이 running 이 안 됨" \
             "FAIL 5-always-past-limit: 셋째 always" "FAIL 9-isolation: 에이전트 파드에서: runner open api open" \
             "FAIL 6-on-demand-sleeps-same-folder: 120초 안에 [^ ]* 의 pod_stopped idle 이 없음"
           git checkout -- charts/factory/templates/agents-namespace.yaml
