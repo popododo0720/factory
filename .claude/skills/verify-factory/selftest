@@ -163,13 +163,36 @@ extra_fvs=() extra_dirs=() extra_jobs=()
 # Every run a check starts goes through this, in the clone or not
 # (review #152 r3: guard-space-path's run, not listed, outlived a down that
 # failed); guard-every-up-listed fails on an up with no listed of its own
-# fv and directory before it. An up in the background also puts its job in
-# extra_jobs: down_extra waits for it before it looks for the run (review
-# #164 r1: a selftest ended before the up claimed the directory, and the
-# up then started a server nobody took down).
+# fv and directory before it. An up in the background goes through bg_up:
+# down_extra waits for its job before it looks for the run (review #164
+# r1: a selftest ended before the up claimed the directory, and the up then
+# started a server nobody took down).
 # listed FV DIR: the run FV up makes (or made) in DIR goes down with
 # down_extra; listed before the up, so an up that is cut short too.
 listed() { extra_fvs+=("$1") extra_dirs+=("$2"); }
+# bg_up FV DIR OUT [SECONDS]: FV up DIR in the background after SECONDS,
+# its stdout to OUT; its job goes in extra_jobs, and bg is its pid. The job
+# does nothing until it is in extra_jobs: it reads "go" from a pipe this
+# shell holds the only writing end of. A selftest that ends before (a
+# signal between the & and the record) closes it, and the job ends without
+# an up (review #164 r2: such an up, known to nobody, started a server).
+bg_up() {
+	local g
+	g=$(mktemp -u "$FV_DIR/.gate.XXXXXX") && mkfifo "$g" || return 1
+	exec 5<>"$g" 6<"$g"
+	rm -f "$g"
+	(
+		exec 5>&-
+		IFS= read -r go <&6 && [ "$go" = go ] || exit 0
+		exec 6<&-
+		sleep "${4:-0}"
+		exec "$1" up "$2"
+	) >"$3" 2>/dev/null &
+	bg=$!
+	extra_jobs+=("$bg")
+	echo go >&5
+	exec 5>&- 6<&-
+}
 # down_extra: the ups in the background ended, then each listed run down
 # by its fv; a DIR up never claimed (no .fv-run: refused before) has
 # nothing to stop. Fails if one stays.
@@ -207,30 +230,44 @@ removed() {
 	done
 	return $rc
 }
-# unlisted_ups FILE: the lines of FILE that run an fv's up with no listed
-# of the same fv and a directory that ends as the up's in the four code
-# lines before, with no directory, or in the background with no extra_jobs
-# (the selftest's own run says so on its line: its trap takes it down).
+# unlisted_ups FILE: the lines of FILE that run an fv's up (or bg_up) with
+# no listed of the same fv and the same directory, written the same, in
+# the four code lines before (review #164 r2: a directory that only ended
+# the same passed; after a "cd DIR &&" on its line, a relative directory
+# may be listed as DIR/that), with no directory, or in the background other than by
+# bg_up (the selftest's own run says so on its line: its trap takes it
+# down).
 unlisted_ups() {
 	awk '		function strip(s) { gsub(/^"|"$/, "", s); return s }
+		function dirof(post,   d) {
+			if (match(post, /^[[:space:]]*"[^"]*"/)) { d = substr(post, RSTART, RLENGTH); sub(/^[[:space:]]*/, "", d); return strip(d) }
+			if (match(post, /^[[:space:]]+[^[:space:]")&|;<>]+([[:space:])]|$)/)) { d = substr(post, RSTART, RLENGTH); sub(/^[[:space:]]+/, "", d); sub(/[[:space:])]$/, "", d); return d }
+			return ""
+		}
 		/^[[:space:]]*(#|$)/ { next }
 		{
-			line = $0
-			if (match(line, /fv"?\}?["\047]*[[:space:]]+up([[:space:]"]|\)|$)/) && line !~ /own run, down by the trap/) {
+			line = $0; fvt = ""; post = "-"; bg = 0; cdd = ""; under = ""
+			if (match(line, /(^|[[:space:];&|(])bg_up[[:space:]]+"\$\{?[A-Za-z_]*fv\}?"/)) {
+				bg = 1; fvt = substr(line, RSTART, RLENGTH); sub(/^.*bg_up[[:space:]]+/, "", fvt)
+				post = substr(line, RSTART + RLENGTH)
+			} else if (match(line, /fv"?\}?["\047]*[[:space:]]+up([[:space:]"]|\)|$)/) && line !~ /own run, down by the trap/) {
 				post = substr(line, RSTART + RLENGTH - 1)
 				rest = substr(line, 1, RSTART + RLENGTH - 1)
-				fvt = ""
+				cdd = ""
+				if (match(rest, /cd[[:space:]]+("[^"]*"|[^[:space:]&;"]+)[[:space:]]*&&/)) { cdd = substr(rest, RSTART, RLENGTH); sub(/^cd[[:space:]]+/, "", cdd); sub(/[[:space:]]*&&$/, "", cdd); cdd = strip(cdd) }
 				while (match(rest, /"\$\{?[A-Za-z_]*fv\}?"/)) { fvt = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH) }
-				dir = ""
-				if (match(post, /^[[:space:]]*"[^"]*"/)) { dir = substr(post, RSTART, RLENGTH); sub(/^[[:space:]]*/, "", dir); dir = strip(dir) }
-				else if (match(post, /^[[:space:]]+[^[:space:]")&|;<>]+([[:space:])]|$)/)) { dir = substr(post, RSTART, RLENGTH); sub(/^[[:space:]]+/, "", dir); sub(/[[:space:])]$/, "", dir) }
+			}
+			if (post != "-") {
+				dir = dirof(post)
+				# after a cd on the line, the directory as written or under it
+				under = cdd != "" && dir != "" && dir !~ /^\// ? cdd "/" dir : dir
 				ok = 0
 				for (i = 1; i <= 4; i++)
-					if (dir != "" && lfv[i] == fvt && length(ldir[i]) >= length(dir) && substr(ldir[i], length(ldir[i]) - length(dir) + 1) == dir) ok = 1
+					if (dir != "" && lfv[i] == fvt && (ldir[i] == dir || ldir[i] == under)) ok = 1
 				why = ""
 				if (dir == "") why = "no directory"
-				else if (!ok) why = "no listed " fvt " \"..." dir "\" in the four code lines before"
-				else if (line ~ /(^|[^&>])&([^&>]|$)/ && line !~ /extra_jobs\+=/) why = "in the background, not in extra_jobs"
+				else if (!ok) why = "no listed " fvt " \"" dir "\" in the four code lines before"
+				else if (!bg && line ~ /(^|[^&>])&([^&>]|$)/) why = "in the background: use bg_up"
 				if (why != "") printf "%d: %s (%s)\n", NR, $0, why
 			}
 			for (i = 4; i > 1; i--) { lfv[i] = lfv[i - 1]; ldir[i] = ldir[i - 1] }
@@ -1722,11 +1759,13 @@ exit 0"
 	# Every up in this file has its run listed first (review #152 r3).
 	check guard-every-up-listed lint_says "$here/selftest" ""
 	check guard-every-up-listed-unreadable not lint_says "$FV_DIR/no-such-file" ""
-	# (an up with its listed just before passes; one four lines on, one with
-	# no directory, one whose listed is another run's (review #164 r1), and
-	# one in the background not in extra_jobs do not; written UP here, so
-	# that this file's own lint does not see them)
-	sed 's/ UP/ up/' >"$FV_DIR/.ups" <<'UPS'
+	# (an up with its listed just before passes, and a bg_up with its own;
+	# one four lines on, one with no directory, one whose listed is another
+	# run's (review #164 r1), an up in the background, also with extra_jobs
+	# on its line, one whose directory only ends as the listed one's, and a
+	# bg_up with no listed do not (r2); written UP here, so that this
+	# file's own lint does not see them)
+	sed 's/ UP/ up/; s/bg_UP/bg_up/' >"$FV_DIR/.ups" <<'UPS'
 listed "$fv" "$d"
 out=$("$fv" UP "$d")
 a=1
@@ -1740,8 +1779,13 @@ listed "$cfv" "$d"
 out=$("$fv" UP "$d")
 "$fv" UP "$e" & u=$!
 "$fv" UP "$e" & u=$!; extra_jobs+=("$u")
+listed "$fv" "$p/$r"
+out=$(cd "$o" && "$fv" UP "$r")
+listed "$fv" "$g"
+bg_up "$fv" "$g" /dev/null
+bg_UP "$fv" "$h" /dev/null
 UPS
-	check guard-every-up-listed-catches lint_says "$FV_DIR/.ups" "7 8 11 12 "
+	check guard-every-up-listed-catches lint_says "$FV_DIR/.ups" "7 8 11 12 13 15 18 "
 	rm -f "$FV_DIR/.ups"
 	d=$(mktemp -d)
 	mkdir "$d/data" && echo keep >"$d/data/mine"
@@ -2242,8 +2286,10 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# stops before it touches anything of the winner's.
 	d=$(mktemp -d)
 	listed "$fv" "$d"
-	"$fv" up "$d" >"$FV_DIR/.up1" 2>/dev/null & u1=$!; extra_jobs+=("$u1")
-	"$fv" up "$d" >"$FV_DIR/.up2" 2>/dev/null & u2=$!; extra_jobs+=("$u2")
+	bg_up "$fv" "$d" "$FV_DIR/.up1"
+	u1=$bg
+	bg_up "$fv" "$d" "$FV_DIR/.up2"
+	u2=$bg
 	r1=0 r2=0
 	wait $u1 || r1=$?
 	wait $u2 || r2=$?
@@ -2258,10 +2304,25 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# directory yet) is waited for, then taken down (review #164 r1).
 	d=$(mktemp -d)/run
 	listed "$fv" "$d"
-	(sleep 2 && "$fv" up "$d" >/dev/null 2>&1) & extra_jobs+=("$!")
+	bg_up "$fv" "$d" /dev/null 2
 	downed guard-late-up-downed
 	check guard-late-up-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
 	check guard-late-up-claimed test -e "$d/.fv-run"
+	removed "$(dirname "$d")"
+	# A shell that ends between bg_up's & and its record (here a TERM to
+	# itself just before the record): the job never runs up (review #164
+	# r2: it did, and its server ran on, known to nobody).
+	d=$(mktemp -d)/run
+	listed "$fv" "$d"
+	(me=$BASHPID && set -T && trap 'case $BASH_COMMAND in extra_jobs+=*) [ "$BASHPID" != "$me" ] || kill -TERM "$me" ;; esac' DEBUG && bg_up "$fv" "$d" /dev/null) >/dev/null 2>&1 &
+	cut_pid=$!
+	cut_rc=0
+	wait "$cut_pid" || cut_rc=$?
+	for _ in $(seq 50); do [ -e "$d/.fv-run" ] && break; sleep 0.1; done
+	check guard-cut-up-cut eq "$cut_rc" 143
+	check guard-cut-up-never-ran not test -e "$d/.fv-run"
+	check guard-cut-up-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	downed guard-cut-up-downed
 	removed "$(dirname "$d")"
 	# The python3 way of making sessions (no setsid, as on macOS): a run
 	# of its own, up to down, nothing left.
