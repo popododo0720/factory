@@ -980,18 +980,54 @@ func TestKillToFvrun(t *testing.T) { // rows 6, 6b
 // the kernel's parent-death signal is tied to the thread that started CMD,
 // so that is fvrun's main thread (whose children the kernel lists).
 func TestCMDOutlivesFvrunsThreads(t *testing.T) { // row 12, rationale 6절 5
-	f := startFv(t, setup{env: []string{"FVRUN_TEST_CHURN=1"}}, fvrunArgs([]string{"-max", "1.5"}, fixtureArgv("pid", "hang")...))
+	// No -max: the limit counts from fvrun's start, and the churn makes
+	// everything before CMD slow; under load a short one passed before CMD
+	// started (F6). What ends threads is seen in /proc, not waited for.
+	f := startFv(t, setup{env: []string{"FVRUN_TEST_CHURN=1"}}, fvrunArgs(nil, fixtureArgv("pid", "hang")...))
 	p := f.pid()
 	fvrunPid := f.cmd.Process.Pid
+	tasks := func() map[string]bool {
+		ents, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", fvrunPid))
+		m := map[string]bool{}
+		for _, e := range ents {
+			m[e.Name()] = true
+		}
+		return m
+	}
+	began, seen, gone := time.Now(), tasks(), 0
+	for until := time.Now().Add(bound); gone < threadsGone; time.Sleep(time.Millisecond) {
+		now := tasks()
+		for tid := range seen {
+			if !now[tid] {
+				gone++
+			}
+		}
+		seen = now
+		if time.Now().After(until) {
+			t.Fatalf("%d of fvrun's threads ended in %v, want %d", gone, bound, threadsGone)
+		}
+	}
+	t.Logf("%d of fvrun's threads ended in %v while CMD ran", gone, time.Since(began).Round(time.Millisecond))
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p)); err != nil {
+		t.Errorf("CMD %d is gone after fvrun's threads ended: %v", p, err)
+	} else if _, rest, _ := strings.Cut(string(b), ") "); strings.HasPrefix(rest, "Z") {
+		t.Errorf("CMD %d ended when fvrun's threads did: %s", p, b)
+	}
 	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", fvrunPid, fvrunPid)); err != nil {
 		t.Logf("which thread started CMD is not checked: %v", err)
 	} else if !slices.Contains(strings.Fields(string(b)), strconv.Itoa(p)) {
 		t.Errorf("CMD %d is not a child of fvrun's main thread (its children: %q)", p, b)
 	}
+	f.cmd.Process.Signal(syscall.SIGTERM)
 	f.wait()
-	f.wantCode(exitLimit)
+	f.wantCode(exitStopped)
 	f.nothingLeft()
 }
+
+// threadsGone: how many of fvrun's threads TestCMDOutlivesFvrunsThreads
+// sees end while CMD runs. A CMD started from one of them would die with
+// it (Pdeathsig follows the thread that forked).
+const threadsGone = 1000
 
 // Whatever read of the table fails, the answer is the same.
 func TestTableReadFails(t *testing.T) { // rows 18, 18n
