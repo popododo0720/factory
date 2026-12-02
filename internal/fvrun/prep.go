@@ -3,6 +3,13 @@
 // Command fvrun runs one command in the foreground for the verify skill's fv:
 //
 //	fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS] -- CMD ARGS...
+//	fvrun -args N
+//
+// The second form is the first with everything after "fvrun" taken from
+// descriptor N (a file: each argument ended by a NUL), read whole and
+// closed before anything else. fv uses it: fvrun's own command line is then
+// small, so the exec of fvrun cannot fail for the size of CMD's; a CMD too
+// long for the kernel is fvrun's to say (125, ran nothing).
 //
 // It imports the standard library only, nothing imports it, and only
 // `fv up` builds it (into $FV_DIR/bin). The design is Shared
@@ -79,9 +86,93 @@ type options struct {
 	argv     []string  // CMD ARGS...
 }
 
-const usage = "usage: fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS..."
+const usage = "usage: fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS...\n       fvrun -args N (the same arguments in the file on descriptor N, each ended by a NUL)"
+
+// maxArgsFile and maxArgs: more than any exec takes (the kernel's room for
+// the strings of argv and the environment is at most 6 MiB, and each string
+// has a pointer too). A file over either is refused before it is held.
+const (
+	maxArgsFile = 8 << 20
+	maxArgs     = 1 << 20
+)
+
+// fromFile: the arguments in the file on descriptor n, each ended by a NUL.
+// Read with plain system calls: no *os.File, so Go's poller is not opened
+// here, before prep has looked that there is room for it (review #145 r1),
+// and the descriptor's offset, which its opener may share, is not moved.
+// Refused: an n that is not a number from 3 to 2^20; a descriptor that is
+// not open or not a plain file (a pipe could make the read wait for ever,
+// before the limit is set); a file over maxArgsFile, with over maxArgs
+// arguments, empty, or not ending with a NUL (one cut short must not run a
+// command cut short). An open descriptor is closed whatever the answer: CMD
+// does not get it.
+func fromFile(n string) ([]string, error) {
+	fd := -1
+	if len(n) > 0 && len(n) <= 7 {
+		fd = 0
+		for _, c := range []byte(n) {
+			if c < '0' || c > '9' {
+				fd = -1
+				break
+			}
+			fd = fd*10 + int(c-'0')
+		}
+	}
+	if fd < 3 || fd > 1<<20 {
+		return nil, fmt.Errorf("-args %q: N is a descriptor, from 3 to 1048576", n)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return nil, fmt.Errorf("-args %d: %v", fd, err)
+	}
+	defer syscall.Close(fd)
+	switch {
+	case st.Mode&syscall.S_IFMT != syscall.S_IFREG:
+		return nil, fmt.Errorf("-args %d: not a plain file", fd)
+	case st.Size > maxArgsFile:
+		return nil, fmt.Errorf("-args %d: %d bytes, over %d: no command that long can run", fd, st.Size, maxArgsFile)
+	}
+	all := make([]byte, st.Size)
+	for off := 0; off < len(all); {
+		k, err := syscall.Pread(fd, all[off:], int64(off))
+		if err != nil {
+			return nil, fmt.Errorf("-args %d: %v", fd, err)
+		}
+		if k == 0 {
+			return nil, fmt.Errorf("-args %d: the file got shorter while it was read", fd)
+		}
+		off += k
+	}
+	if len(all) == 0 || all[len(all)-1] != 0 {
+		return nil, fmt.Errorf("-args %d: the file is empty or does not end with a NUL", fd)
+	}
+	count := 0
+	for _, b := range all {
+		if b == 0 {
+			count++
+		}
+	}
+	if count > maxArgs {
+		return nil, fmt.Errorf("-args %d: %d arguments, over %d: no command with that many can run", fd, count, maxArgs)
+	}
+	args := make([]string, 0, count)
+	from := 0
+	for i, b := range all {
+		if b == 0 {
+			args = append(args, string(all[from:i]))
+			from = i + 1
+		}
+	}
+	return args, nil
+}
 
 func parse(args []string, began time.Time) (options, error) {
+	if len(args) == 2 && args[0] == "-args" {
+		var err error
+		if args, err = fromFile(args[1]); err != nil {
+			return options{}, err
+		}
+	}
 	fs := flagSet()
 	secs := fs.Float64("max", 60, "")
 	var runDir string // "" only when -run is not given (review #117 r1)

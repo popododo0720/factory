@@ -15,10 +15,51 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fv="$here/fv"
 fails=0
-check() { # NAME COND...: COND is a command; its exit status is the check
-	local name=$1
+# check NAME COND...: COND is a command; its exit status is the check. A
+# failed one shows what COND printed (both streams, its last 40 lines) and
+# its exit status under the FAIL line: the next failure says why (F4, a
+# doctor that failed under load left nothing to read). Not its arguments,
+# and a token in what it printed shows as (hidden): a check that reads a
+# credential shows a safe value (a code, a count, a file name), and this is
+# the net under it (review #138 r1).
+check() {
+	local name=$1 out rc=0
 	shift
-	if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
+	out=$("$@" 2>&1) || rc=$?
+	if [ $rc = 0 ]; then
+		echo "ok   $name"
+	else
+		echo "FAIL $name"
+		fails=$((fails + 1))
+		[ -z "$out" ] || printf '%s\n' "$out" | tail -n 40 | hide_tokens | sed 's/^/     | /'
+		echo "     | exit $rc"
+	fi
+}
+# hide_tokens: stdin with every run of 43 or more base64url characters as
+# (hidden). A device or pod token is 32 random bytes, 43 such characters
+# (internal/api randomText(32)), however the text around it is laid out:
+# split JSON, quoted by eq (review #138 r2: a JSON key's shape missed
+# both). A git hash (40) still shows.
+hide_tokens() { sed -E 's/[A-Za-z0-9_-]{43,}/(hidden)/g'; }
+# error_is BODY CODE: BODY is one JSON object, read to its end, whose
+# error.code is CODE, all of it. Prints nothing of BODY when it is not: a
+# pairing's answer may hold the code that was sent, in any case and
+# without its hyphen (the server normalizes codes), so no value read from
+# it is shown (review #143 r1, r2).
+error_is() {
+	jq -n -e --arg want "$2" '[inputs] | length == 1 and (.[0] | type == "object" and (.error | type) == "object" and .error.code == $want)' <<<"$1" >/dev/null 2>&1 ||
+		{ echo "the answer is not one error body with the code $2"; false; }
+}
+# same_bytes A B: the files are the same; shows only that they differ (a
+# pod's env file holds its token).
+same_bytes() { cmp -s -- "$1" "$2" || { echo "$1 is not as $2"; false; }; }
+# no_token_in DIR...: no file under DIR has a token; names the files that
+# do. Only grep's "no match" passes: a DIR it cannot read fails (review
+# #138 r1).
+no_token_in() {
+	local rc=0
+	grep -rlE 'pod\.[A-Za-z0-9_-]{20,}|"token": *"[^"(]{5,}' "$@" || rc=$?
+	[ $rc = 1 ]
 }
 # must CMD...: CMD's stdout; if CMD fails, that is a failed check too (an
 # observation that did not happen proves nothing, also for lacks).
@@ -27,7 +68,7 @@ must() {
 	"$@" 2>/dev/null || rc=$?
 	[ $rc = 0 ] || { echo "FAIL ran: ${*##*/} (exit $rc)" >&2; echo x >>"$musts"; }
 }
-has() { grep -q -- "$2" <<<"$1"; }
+has() { grep -q -- "$2" <<<"$1" || { printf 'no %q in:\n%s\n' "$2" "$1" | head -n 20; false; }; }
 # settled RECORDS: the types in order, turn_state with its state; a queued
 # repeated right after itself (a turn waits again while its pod starts, as
 # E6 settles it) counts once. Every other record counts.
@@ -55,8 +96,22 @@ session_of() {
 not() { ! "$@"; }
 two_sessions() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; }
 one_turn="turn_input turn_state:queued turn_state:running context step_start tool_start tool_end step_end step_start step_end turn_end turn_state:done/completed "
-lacks() { ! grep -q -- "$2" <<<"$1"; }
-eq() { [ "$1" = "$2" ]; }
+# lacks TEXT PATTERN: no line of TEXT matches. The match alone decides;
+# the lines shown after are only for reading (review #131 r1: with
+# pipefail, head closing the pipe made grep fail, and a match passed).
+# Only grep's "no match" passes: a pattern grep cannot read fails (review
+# #143 r1: lacks text '[' said no match).
+lacks() {
+	local rc=0
+	grep -q -- "$2" <<<"$1" 2>/dev/null || rc=$?
+	case $rc in
+	1) return 0 ;;
+	0) grep -- "$2" <<<"$1" | head -n 5 | sed "s/^/has $(printf %q "$2"): /" ;;
+	*) echo "grep could not read $(printf %q "$2") (exit $rc)" ;;
+	esac
+	false
+}
+eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
@@ -506,7 +561,12 @@ if on stage3; then
 	# with FAKE_AGENTS_THERE (the agents' one is there). A namespace's UID is
 	# uid-NAME, the agents' one's uid-NAME-2 with FAKE_REPLACED (deleted and
 	# made again since); delete --raw deletes it only if the precondition
-	# names that UID ("deleted NAME", else "kept NAME"). With FAKE_PF_PORT
+	# names that UID ("deleted NAME", else "kept NAME" and Conflict); with
+	# FAKE_GONE the run's namespace is gone already (NotFound), with
+	# FAKE_DELETE_REFUSED every delete is Forbidden, with FAKE_CONFLICT_SAME
+	# every delete is a Conflict though the UID is the same. get namespace
+	# prints the current UID (NotFound with FAKE_GONE, Forbidden with
+	# FAKE_GET_REFUSED). With FAKE_PF_PORT
 	# the port-forward listens there (a local server) and exec prints a
 	# made-up code. Every other call fails. helm exits $FAKE_HELM_RC
 	# (default 1). Every call goes to the log with its KUBECONFIG.
@@ -525,12 +585,29 @@ case " $* " in
 *" delete --raw /api/v1/namespaces/"*)
 	name=${3##*/} cur=uid-${3##*/}
 	[ -z "${FAKE_REPLACED:-}" ] || [ "${name%-agents}" = "$name" ] || cur=$cur-2
-	if [ "$(jq -r .preconditions.uid "$5")" = "$cur" ]; then
+	if [ -n "${FAKE_DELETE_REFUSED:-}" ]; then
+		echo "${KUBECONFIG:-}|kept $name" >>"$FAKE_LOG"
+		echo "Error from server (Forbidden): namespaces \"$name\" is forbidden" >&2
+		exit 1
+	elif [ -n "${FAKE_GONE:-}" ] && [ "${name%-agents}" = "$name" ]; then
+		echo "Error from server (NotFound): namespaces \"$name\" not found" >&2
+		exit 1
+	elif [ -z "${FAKE_CONFLICT_SAME:-}" ] && [ "$(jq -r .preconditions.uid "$5")" = "$cur" ]; then
 		echo "${KUBECONFIG:-}|deleted $name" >>"$FAKE_LOG"
 	else
 		echo "${KUBECONFIG:-}|kept $name" >>"$FAKE_LOG"
+		echo "Error from server (Conflict): Operation cannot be fulfilled on namespaces \"$name\": Precondition failed" >&2
 		exit 1
 	fi ;;
+*" get namespace "*)
+	name=$3 cur=uid-$3
+	[ -z "${FAKE_REPLACED:-}" ] || [ "${name%-agents}" = "$name" ] || cur=$cur-2
+	[ -z "${FAKE_GET_REFUSED:-}" ] || { echo "Error from server (Forbidden): namespaces \"$name\" is forbidden" >&2; exit 1; }
+	if [ -n "${FAKE_GONE:-}" ] && [ "${name%-agents}" = "$name" ]; then
+		echo "Error from server (NotFound): namespaces \"$name\" not found" >&2
+		exit 1
+	fi
+	printf '%s' "$cur" ;;
 *" port-forward "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "Forwarding from 127.0.0.1:$FAKE_PF_PORT -> 8080"; exec sleep 60 ;;
 *" exec "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "code: ABCD-EFGH" ;;
 *) exit 1 ;;
@@ -551,7 +628,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2 ${3:-}" in
 "connect "*) printf '{"server":"%s","token":"SYNTHETIC-stage3-token-7f3a"}' "$2" >"$FACTORY_CONFIG"; exit 0 ;;
-"agent create s3-always-2" | "agent create s3-on-demand") exit 0 ;;
+"agent create s3-always-2" | "agent create s3-on-demand") printf '{"id":"ag_%s","name":"%s"}\n' "$3" "$3"; exit 0 ;;
 "agent create s3-always-3") echo "factory: the server refused: always_on_limit" >&2; exit 1 ;;
 "agent ls --json")
 	for n in ${FAKE_LS:-}; do printf '{"id":"ag_%s","name":"%s"}\n' "$n" "$n"; done
@@ -637,6 +714,32 @@ deleted NS"
 	out=$(st3 "${ok3[@]}" FAKE_REPLACED=1 -- kind)
 	check stage3-replaced-kept eq "$(removed)" "kept NS-agents
 deleted NS"
+	check stage3-replaced-not-a-failure lacks "$out" 'FAIL cleanup\|를 못 지움'
+	# The run's namespace is gone already: not a failure either.
+	out=$(st3 "${ok3[@]}" FAKE_GONE=1 -- kind)
+	check stage3-gone-not-a-failure lacks "$out" 'FAIL cleanup\|를 못 지움'
+	# A delete of what is still this run's is refused (review #125 r3): said
+	# with the namespace and the server's answer, a FAIL in the count; after
+	# a stop the exit stays 2 and it is said too.
+	out=$(st3 "${ok3[@]}" FAKE_DELETE_REFUSED=1 -- kind)
+	check stage3-refused-said has "$out" '^stage3: 네임스페이스 stage3-[0-9a-f]*-agents (uid uid-stage3-[0-9a-f]*-agents) 를 못 지움: Error from server (Forbidden)'
+	check stage3-refused-said-both has "$out" '^stage3: 네임스페이스 stage3-[0-9a-f]* (uid uid-stage3-[0-9a-f]*) 를 못 지움'
+	check stage3-refused-fail has "$out" '^FAIL cleanup: 이번 실행이 만든 네임스페이스를 못 지움'
+	check stage3-refused-counted has "$out" '(FAIL 2, 못함 0)'
+	check stage3-refused-exit has "$out" 'exit 1$'
+	# A Conflict whose namespace still has this run's UID is a refusal too,
+	# and so is one that cannot be read back (review #133 r1).
+	out=$(st3 "${ok3[@]}" FAKE_CONFLICT_SAME=1 -- kind)
+	check stage3-conflict-same-said has "$out" "^stage3: 네임스페이스 stage3-[0-9a-f]*-agents (uid uid-stage3-[0-9a-f]*-agents) 를 못 지움: Conflict 인데 uid 가 그대로"
+	check stage3-conflict-same-fail has "$out" '^FAIL cleanup'
+	check stage3-conflict-same-exit has "$out" 'exit 1$'
+	out=$(st3 "${ok3[@]}" FAKE_CONFLICT_SAME=1 FAKE_GET_REFUSED=1 -- kind)
+	check stage3-conflict-unread-said has "$out" "를 못 지움: Conflict 뒤 다시 못 읽음 (Error from server (Forbidden)"
+	check stage3-conflict-unread-exit has "$out" 'exit 1$'
+	out=$(st3 "${ok3[@]}" FAKE_AGENTS_THERE=1 FAKE_DELETE_REFUSED=1 -- kind)
+	check stage3-refused-at-stop has "$out" '^stage3: 네임스페이스 stage3-[0-9a-f]* (uid uid-stage3-[0-9a-f]*) 를 못 지움: Error from server (Forbidden)'
+	check stage3-refused-at-stop-exit has "$out" 'exit 2$'
+
 	# The Follow's curl reads no .curlrc and uses no proxy (review #125 r1):
 	# a caller's verbose and a proxy that points nowhere; real curl to a
 	# local server; the made-up token is nowhere in the output.
@@ -659,25 +762,101 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	# that holds.
 	pf3=(FAKE_HELM_RC=0 FAKE_PF_PORT="$(cat "$s3/port")")
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RC=7 -- kind)
-	check stage3-list-failed has "$out" '^FAIL 3-always-past-limit: agent ls'
+	check stage3-list-failed has "$out" '^FAIL 5-always-past-limit: agent ls'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="" -- kind)
-	check stage3-list-empty has "$out" '^FAIL 3-always-past-limit: .*s3-on-demand 가 없음'
+	check stage3-list-empty has "$out" '^FAIL 5-always-past-limit: .*s3-on-demand 가 없음'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand s3-always-3" -- kind)
-	check stage3-list-has-refused has "$out" '^FAIL 3-always-past-limit: 거절된 s3-always-3'
+	check stage3-list-has-refused has "$out" '^FAIL 5-always-past-limit: 거절된 s3-always-3'
 	# A row that is not an agent between them (review #125 r2), and a list
 	# that is not JSON.
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RAW='"row"\n{"name":"s3-always-3"}\n' -- kind)
-	check stage3-list-not-agents has "$out" '^FAIL 3-always-past-limit: agent ls --json 의 줄이 에이전트가 아님'
+	check stage3-list-not-agents has "$out" '^FAIL 5-always-past-limit: agent ls --json 의 줄이 에이전트가 아님'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RAW='{\n' -- kind)
-	check stage3-list-not-json has "$out" '^FAIL 3-always-past-limit: agent ls --json 을 못 읽음'
+	check stage3-list-not-json has "$out" '^FAIL 5-always-past-limit: agent ls --json 을 못 읽음'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" -- kind)
-	check stage3-list-holds has "$out" '^ok   3-always-past-limit'
+	check stage3-list-holds has "$out" '^ok   5-always-past-limit'
 	kill "$srv3" 2>/dev/null
 	wait "$srv3" 2>/dev/null
 	out=$(st3 -- cluster)
 	check stage3-cluster-placeholder eq "$(grep -c '^못함 ' <<<"$out") $(grep -c '^ok \|^FAIL ' <<<"$out")" "5 0"
 	check stage3-cluster-placeholder-exit has "$out" 'exit 3$'
 	check stage3-cluster-placeholder-no-call eq "$(wc -c <"$s3/log")" 0
+	# The order item 6 asks of the Follow's records (stage3 order; 3 and 4
+	# are S7b′b's): the order that holds, and those reviews #133 r1, r2 and
+	# #142 r1 and r2 found passing. A record a line, at second $T and a
+	# half (or at the time AT): r TYPE AGENT TURN [PAYLOAD-JQ] [POD_RUN].
+	T=0
+	r() { jq -nc --arg t "$1" --arg a "$2" --arg u "$3" --arg run "${5:-}" --argjson at "$T" --arg at2 "${AT:-}" "{type: \$t, agent: \$a, turn: (if \$u == \"\" then null else \$u end), payload: (${4:-{\}}), pod_run: (if \$run == \"\" then null else \$run end), at: (if \$at2 != \"\" then \$at2 else \$at | todate | sub(\"Z\$\"; \".5Z\") end)}"; }
+	st() { r turn_state "$1" "$2" "{state: {type: \"$3\", reason: \"${4:-}\", outcome: \"${5:-}\", final_text: \"${6:-}\"}}"; }
+	up() { r pod_started "$1" "" "{pod_run: \"$2\"}"; }
+	down() { r pod_stopped "$1" "" "{pod_run: \"$2\", reason: \"$3\"}"; }
+	ord() { # ITEM ARGS... (the records on stdin): the output and "exit N"
+		local item=$1 rc=0 out
+		shift
+		cat >"$s3/rec"
+		out=$("$here/stage3" order "$item" "$s3/rec" "$@" 2>&1) || rc=$?
+		printf '%s\nexit %s\n' "$out" "$rc"
+	}
+	o6() { ord 6 a r1 t1 t2 20; }
+	# t1_done [ENDED_AT [ANSWER]]: t1's done record, the turn ended at
+	# ENDED_AT (second 1 of the records' day; "" for none).
+	t1_done() { r turn_state a t1 "{state: {type: \"done\", outcome: \"completed\", final_text: \"${2:-Seen in this session: first}\", error: \"\"} + (if \"${1-1970-01-01T00:00:01Z}\" == \"\" then {} else {ended_at: \"${1-1970-01-01T00:00:01Z}\"} end)}"; }
+	t1_ran() { st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; t1_done "$@"; }
+	idle_at() { T=$1 AT=${2:-} down a r1 idle; }
+	slept() { t1_ran; idle_at 21; }
+	t2_end() { r turn_end a t2 "{}" "$1"; }
+	t2_done() { st a t2 done "" completed "Seen in this session: first | again"; }
+	out=$({ slept; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-holds eq "$out" $'ok\nexit 0'
+	out=$({ slept; st a t2 queued starting; up a r2; down a r2 gone; up a r3; t2_end r3; t2_done; } | o6)
+	check stage3-order6-run-that-ran-holds eq "$out" $'ok\nexit 0'
+	out=$({ slept; up a r2; st a t2 queued starting; t2_end r2; t2_done; } | o6)
+	check stage3-order6-started-before-ask has "$out" '다시 묻기 전에 새 파드가 뜸'
+	out=$({ slept; st a t2 queued starting; t2_end r2; t2_done; up a r2; } | o6)
+	check stage3-order6-started-after-done has "$out" '접수 뒤, turn_end 전에 뜨지 않음'
+	out=$({ slept; st a t2 queued starting; up a r2; t2_end r1; t2_done; } | o6)
+	check stage3-order6-slept-run-ran has "$out" '잠든 run r1 이 돌림'
+	out=$({ slept; st a t2 queued starting; up a r2; t2_done; t2_end r2; } | o6)
+	check stage3-order6-done-before-end has "$out" 'turn_end 뒤에 끝나지 않음'
+	out=$({ t1_ran; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-no-idle has "$out" 'pod_stopped idle 이 없음'
+	# The first turn (review #142 r1): its pod is the agent's first and
+	# woke for it; it slept no sooner than sleepAfterIdle after the turn.
+	out=$({ up a r1; st a t1 queued starting; r turn_end a t1 "{}" r1; t1_done; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-pod-before-first-ask has "$out" '첫 턴 t1 접수 전에 파드가 뜸'
+	slept_at() { t1_ran "$1"; idle_at 21 "$2"; st a t2 queued starting; up a r2; t2_end r2; t2_done; } # ENDED_AT IDLE_AT
+	out=$({ t1_ran; idle_at 1; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-slept-at-once has "$out" '쉰 지 0.5초 만에 잠듦'
+	# The idle time is the scheduler's: from the turn's ended_at, to the
+	# nanosecond (review #142 r2: from the done record's at, a turn_end
+	# stored late failed, and a fraction dropped passed 18 s).
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; T=5 t1_done 1970-01-01T00:00:02.1Z; idle_at 22 1970-01-01T00:00:22.2Z; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-done-stored-late-holds eq "$out" $'ok\nexit 0'
+	out=$(slept_at 1970-01-01T00:00:03.99Z 1970-01-01T00:00:22.01Z | o6)
+	check stage3-order6-slept-at-18s has "$out" '쉰 지 18.02초 만에 잠듦'
+	out=$(slept_at 1970-01-01T00:00:02.000000001Z 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-slept-a-nanosecond-early has "$out" '쉰 지 19.999999999초 만에 잠듦'
+	out=$(slept_at 1970-01-01T00:00:02Z 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-slept-at-20s-holds eq "$out" $'ok\nexit 0'
+	out=$(slept_at "" 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-no-ended-at has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	out=$(slept_at 1970-01-01T00:00:02Z 22 | o6)
+	check stage3-order6-stop-time-unread has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	# A later start of the run counts (LastBusy is the later of the two).
+	out=$({ st a t1 queued starting; T=10 up a r1; T=0 r turn_end a t1 "{}" r1; t1_done; idle_at 29; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-from-the-run-start has "$out" '쉰 지 19초 만에 잠듦'
+	# No other run of the agent from its first to the second ask (review
+	# #142 r2: one started before the idle stop passed).
+	out=$({ t1_ran; up a r5; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-another-run-before-idle has "$out" '다시 묻기 전에 새 파드가 뜸: r5'
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r9; t1_done; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-first-ran-elsewhere has "$out" '첫 턴 t1 을 run r1 이 돌리지 않음'
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; t1_done 1970-01-01T00:00:01Z other; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-first-answer has "$out" 't1 의 답이 다름'
+	T=0
+	out=$(printf 'not json\n' | o6)
+	check stage3-order-unread has "$out" '기록을 못 읽음'
+	check stage3-order-unread-exit has "$out" 'exit 1$'
 	rm -rf "$s3"
 fi
 if [ "$want" = stage0 ] || [ "$want" = stage3 ] || [ "$want" = "stage0 stage3" ] || [ "$want" = "stage3 stage0" ]; then # no run to bring up
@@ -703,8 +882,8 @@ if on pairing; then
 	r=0
 	printf '{"code":"%s","name":"one"}' "$code" | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1 || r=$?
 	check pair-once-first eq "$r" 0
-	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>&1)
-	check pair-once-second has "$out" pairing_code_invalid
+	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>/dev/null)
+	check pair-once-second error_is "$out" pairing_code_invalid
 	"$fv" --as phone follow ph device_revoked
 	"$fv" follow v device_revoked
 	check device-revoke-204 "$fv" revoke phone
@@ -987,6 +1166,66 @@ fi
 
 if on guards; then
 	echo "== guards (fv itself)"
+	# lacks decides by the match, whatever the excerpt's pipe does (review
+	# #131 r1: 20000 matching lines, head closed the pipe, lacks passed).
+	check guard-lacks-many-matches not lacks "$(yes 'MARK line' | head -n 20000)" MARK
+	check guard-lacks-no-match lacks "$(yes 'other line' | head -n 20000)" MARK
+	# A failed check shows what it printed and its exit status (in a
+	# subshell: its count stays there).
+	check guard-check-shows-why eq "$(check shown sh -c 'echo said-why; exit 3')" "FAIL shown
+     | said-why
+     | exit 3"
+	# A failed check does not show a token: not the two that read one (a
+	# changed env file, a second pairing that wrongly succeeds), not one
+	# whose arguments or output hold one, laid out on one line, over lines,
+	# or quoted by eq; synthetic tokens of the server's shape (review #138
+	# r1, r2).
+	# 32 bytes in base64url: 43 characters, the shortest a token is (review
+	# #143 r1: 44- and 45-character ones passed a 44 floor).
+	ptok=pod.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8 dtok=ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM
+	tdir=$(mktemp -d)
+	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/a\n' "$ptok" >"$tdir/before"
+	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/b\n' "$ptok" >"$tdir/after"
+	shown=$(
+		check probe-env same_bytes "$tdir/after" "$tdir/before"
+		check probe-args eq "FACTORY_TOKEN=$ptok" other
+		check probe-output has "{\"token\": \"$dtok\"}" pairing_code_invalid
+		check probe-lines has $'{\n  "token":\n    "'"$dtok"$'"\n}' pairing_code_invalid
+		check probe-quoted eq "{\"token\":\"$dtok\"}" other
+	)
+	check guard-check-hides-tokens-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 5
+	check guard-check-hides-tokens eq "$(grep -cF -e "$ptok" -e "${ptok#pod.}" -e "$dtok" <<<"$shown")" 0
+	check guard-check-hides-tokens-still-says has "$shown" "$tdir/after is not as $tdir/before"
+	# The floor is a token's length: 43 hidden, 42 shown (review #143 r1).
+	check guard-hide-tokens-43 eq "$(hide_tokens <<<"${dtok}")" "(hidden)"
+	check guard-hide-tokens-42-shown eq "$(hide_tokens <<<"${dtok%?}")" "${dtok%?}"
+	# A pairing's answer is judged, not shown: neither the code that was
+	# sent (as sent, or lower case without its hyphen: the server's same
+	# code), nor a token if it wrongly succeeded; and only one whole object
+	# with the whole code passes (review #143 r1, r2).
+	pcode=QZXW-7KPM pnorm=qzxw7kpm
+	check guard-error-is-code error_is "{\"error\":{\"code\":\"pairing_code_invalid\",\"message\":\"$pcode is not a code\"}}" pairing_code_invalid
+	shown=$(
+		check probe-pair-201 error_is "{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}" pairing_code_invalid
+		check probe-pair-code error_is "{\"error\":{\"code\":\"$pcode\"}}" pairing_code_invalid
+		check probe-pair-code-normalized error_is "{\"error\":{\"code\":\"$pnorm\"}}" pairing_code_invalid
+		check probe-pair-code-more error_is '{"error":{"code":"pairing_code_invalid\nqzxw7kpm"}}' pairing_code_invalid
+		check probe-pair-open-after error_is '{"error":{"code":"pairing_code_invalid"}} {' pairing_code_invalid
+		check probe-pair-two error_is '{"error":{"code":"pairing_code_invalid"}} {"error":{"code":"pairing_code_invalid"}}' pairing_code_invalid
+		check probe-pair-not-json error_is "pairing_code_invalid $pnorm" pairing_code_invalid
+	)
+	check guard-error-is-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 7
+	check guard-error-is-shows-neither eq "$(grep -ciF -e "$pcode" -e "$pnorm" -e "$dtok" <<<"$shown")" 0
+	check guard-error-is-says eq "$(grep -c 'the answer is not one error body with the code pairing_code_invalid$' <<<"$shown")" 7
+	# lacks passes on grep's "no match" only (review #143 r1).
+	check guard-lacks-bad-pattern not lacks text '['
+	# The token check: a clean directory passes, one with a token fails, and
+	# so does one it cannot read (review #138 r1).
+	mkdir "$tdir/clean"
+	check guard-no-token-clean no_token_in "$tdir/clean"
+	check guard-no-token-found not no_token_in "$tdir"
+	check guard-no-token-unreadable not no_token_in "$tdir/clean" "$tdir/missing"
+	rm -rf "$tdir"
 	# The live check (turns-stream-live) sees a failed state read: a fake fv
 	# whose turn prints a running body, with exit 0, 1, or a body jq refuses.
 	fake=$(mktemp -d)
@@ -1071,7 +1310,8 @@ exit 0"
 	check guard-pairing-code-not-written eq "$found" 0
 	check guard-pairing-query-paired has "$("$fv" call GET /api/v1/devices 2>/dev/null)" '"name":"query"'
 	check guard-pairing-code-argv-refused bash -c '! "$1" --as none call POST /api/v1/pair "{\"code\":\"x\",\"name\":\"y\"}"' _ "$fv"
-	check guard-no-token-in-evidence bash -c '! grep -rhoE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
+	# The files only: check shows what failed, and a token is not shown.
+	check guard-no-token-in-evidence no_token_in "$FV_DIR/evidence" "$FV_DIR/logs"
 	bad=0
 	for _ in $(seq 20); do
 		("$fv" call GET /api/v1/devices 2>/dev/null | jq -e .devices >/dev/null || echo bad) &
@@ -1234,10 +1474,15 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# settings stay as they were and the running runner goes on.
 	ag=$("$fv" spawn newline)
 	"$fv" runner "$ag" >/dev/null
-	before=$(cat "$FV_DIR/pods/$ag/env")
+	# The copy holds the pod's token: in tmp/, which down removes, and gone
+	# once compared (review #138 r2).
+	mkdir -p "$FV_DIR/tmp" && before=$(mktemp "$FV_DIR/tmp/env-before.XXXXXX")
+	cp "$FV_DIR/pods/$ag/env" "$before"
 	check guard-spool-newline-refused bash -c '! "$1" runner-again "$2" --spool "$3"' _ "$fv" "$ag" "$FV_DIR/pods/$ag/a
 b"
-	check guard-spool-newline-settings-kept eq "$(cat "$FV_DIR/pods/$ag/env")" "$before"
+	check guard-spool-newline-settings-kept same_bytes "$FV_DIR/pods/$ag/env" "$before"
+	rm -f "$before"
+	check guard-spool-newline-copy-gone test ! -e "$before"
 	check guard-spool-newline-no-dir test ! -e "$FV_DIR/pods/$ag/a"
 	check guard-spool-newline-runner-running has "$("$fv" doctor)" "runner-$ag: running"
 	check guard-spool-newline-run-works has "$("$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" 20 2>/dev/null)" '"outcome":"completed"'

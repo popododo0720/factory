@@ -95,6 +95,7 @@ func TestMain(m *testing.M) {
 //	FVRUN_TEST_STRANGER=PID        every read of the table also lists PID (its own start time) as a child of fvrun, as a number that changed hands would be
 //	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it)
 //	FVRUN_TEST_CHURN=1             threads of fvrun end all the time
+//	FVRUN_TEST_NONBLOCK=N          descriptor N is made non-blocking (O_NONBLOCK) before fvrun starts
 func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
 		var l syscall.Rlimit
@@ -158,6 +159,11 @@ func playFvrun(args []string) {
 		// one that the churn ends.
 		for i := 0; i < 20; i++ {
 			time.Sleep(time.Millisecond)
+		}
+	}
+	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NONBLOCK")); err == nil {
+		if err := syscall.SetNonblock(n, true); err != nil {
+			panic(err)
 		}
 	}
 	os.Args = append([]string{"fvrun"}, args...)
@@ -446,7 +452,8 @@ type setup struct {
 	stdout *os.File // nil: a file of the test's
 	stderr *os.File
 	sys    *syscall.SysProcAttr
-	role   string // "" is fvrun
+	role   string           // "" is fvrun
+	files  map[int]*os.File // more descriptors for fvrun, by number: 3 to 8
 }
 
 func startFv(t *testing.T, s setup, args []string) *fv {
@@ -481,6 +488,9 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 	f.cmd.Stdin, f.cmd.Stdout, f.cmd.Stderr = s.stdin, f.out, f.errf
 	f.cmd.ExtraFiles = make([]*os.File, reportFD-2)
 	f.cmd.ExtraFiles[reportFD-3] = w
+	for n, file := range s.files {
+		f.cmd.ExtraFiles[n-3] = file
+	}
 	// fvrun leads a group of its own: whatever goes wrong in it, a signal
 	// to its group does not reach go test.
 	f.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

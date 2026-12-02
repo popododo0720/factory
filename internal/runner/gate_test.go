@@ -79,7 +79,7 @@ func gate(t *testing.T, cmdLog string, accepting chan<- struct{}) (hook func(seq
 		}
 		if c == nil {
 			if accepting != nil && (seq == 0 || os.Getenv(gateBreakEnv) != "accepting-at-0") { // at 0 only: on purpose
-				accepting <- struct{}{}
+				tell(accepting)
 			}
 			var err error
 			if c, err = ln.Accept(); err != nil { // dialed before its first line
@@ -279,13 +279,19 @@ func TestAwait(t *testing.T) {
 	}
 	for range 100 { // select picks at random between the two
 		sent := make(chan struct{}, 1)
-		sent <- struct{}{}
+		tell(sent)
 		if why := await(sent, end{"the hook returned", gone}); why != "" {
 			t.Fatalf("a value that came with the end: %q, want \"\"", why)
 		}
 	}
 	if has(never) || !has(gone) {
 		t.Error("has: want false for a channel with nothing, true for a closed one")
+	}
+	full := make(chan struct{}, 1)
+	tell(full)
+	tell(full) // no room: not given, and no wait
+	if !has(full) || has(full) {
+		t.Error("tell: want one value in a channel with room for one")
 	}
 }
 
@@ -297,6 +303,19 @@ func has(ch <-chan struct{}) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// tell is the one way the gate tests send: it gives a value to ch only if
+// ch has room, and does not wait (a send to a full channel waited: review
+// #139 r1). Make ch with room for what is told.
+//
+// await, has and tell are pinned by their text in gatecheck's waiters
+// (review #139 r2): change one there too.
+func tell(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
