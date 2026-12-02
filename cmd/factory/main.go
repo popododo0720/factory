@@ -101,11 +101,7 @@ type command struct {
 	// command line is told as such with no connection; else the client is
 	// nil.
 	needsConn bool
-	// keepSignals: run leaves SIGINT and SIGTERM to end the process as the
-	// OS does. adapter-test: it waits in proto/adapter, which takes no
-	// context, and its adapter ends when its stdin closes with the process.
-	keepSignals bool
-	run         func(ctx context.Context, e env, cl *client, args []string) error
+	run       func(ctx context.Context, e env, cl *client, args []string) error
 }
 
 var commands []command // set in init: the commands refer to usage, which reads the table
@@ -125,7 +121,7 @@ func init() {
 		{name: "abort", args: "<turn id>", short: "ask a turn to stop", needsConn: true, run: abort},
 		{name: "audit", args: "[<agent>] [--subtree] [--types a,b] [--after N]", short: "the records, from the first to the end, of the agent (and below it) or all", needsConn: true, run: audit},
 		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)",
-			keepSignals: true, run: adapterTest},
+			run: adapterTest},
 	}
 }
 
@@ -177,7 +173,7 @@ func run(ctx context.Context, args []string, e env) int {
 	if c.needsConn {
 		cl = &client{load: func() (conn, error) { return loadConn(e) }, http: e.http}
 	}
-	if e.interrupts == nil || c.keepSignals {
+	if e.interrupts == nil {
 		return runOne(ctx, c, e, cl, rest)
 	}
 	sigs, stop := e.interrupts()

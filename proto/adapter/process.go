@@ -95,6 +95,13 @@ func (c *checker) start(argv []string) (*proc, bool) {
 		cmd.Wait()
 		close(p.exited)
 	}()
+	go func() { // Options.Stop: the waits below then end as for a killed adapter
+		select {
+		case <-c.opt.Stop:
+			killProcessTree(cmd)
+		case <-p.exited:
+		}
+	}()
 	go p.readStdout()
 	go p.readStderr()
 

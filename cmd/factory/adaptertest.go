@@ -24,8 +24,9 @@ func (e *envFlag) Set(v string) error {
 
 // adapter-test [flags] -- <adapter command> [args]: the conformance checks
 // of proto/adapter. Its flags come before the command; everything after it
-// is the adapter's.
-func adapterTest(_ context.Context, e env, _ *client, args []string) error {
+// is the adapter's. A signal (ctx) kills the adapter's process group: the
+// adapter is in a group of its own, which a terminal's Ctrl-C does not reach.
+func adapterTest(ctx context.Context, e env, _ *client, args []string) error {
 	stdout, stderr := e.stdout, e.stderr
 	fs := flag.NewFlagSet("adapter-test", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -52,10 +53,14 @@ func adapterTest(_ context.Context, e env, _ *client, args []string) error {
 		return quiet{errUsage}
 	}
 	opt.Env = env
+	opt.Stop = ctx.Done()
 	if *verbose {
 		opt.Log = stderr
 	}
 	vs := adapter.Conformance(cmd, opt)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(vs) == 1 && vs[0].Rule == adapter.RuleOptions {
 		fmt.Fprintf(stderr, "factory adapter-test: %s\n", vs[0].Detail)
 		return quiet{errUsage}

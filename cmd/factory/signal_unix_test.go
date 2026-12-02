@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -99,44 +100,81 @@ func TestCtrlCWhileAFileIsRead(t *testing.T) {
 	}
 }
 
-// Review #61 r1 and r3, #62 r1: adapter-test does not take the signal;
-// SIGINT ends it as the OS does, while it waits for an adapter that is up
-// (stdout open) and has not said ready. The adapter is in a process group
-// of its own, so the terminal's SIGINT does not reach it; it ends because
-// its stdin closes with adapter-test, as the adapter protocol says an
-// adapter does: it says so in a file of the test's (a pid that answers
-// kill 0 may be a zombie nobody has reaped).
+// P1 (fv-foreground rationale 8): SIGINT (a terminal's Ctrl-C, sent to
+// adapter-test's process group) and SIGTERM end adapter-test with 130 and
+// leave no adapter process. The adapter here never says ready and does not
+// end when its stdin closes; it is in a process group of its own with a
+// child. Each of them holds the write end of a FIFO: the test's read end
+// sees EOF once the last one has gone (a pid may be a zombie or reused).
 func TestCtrlCDuringAdapterTest(t *testing.T) {
-	dir := t.TempDir()
-	pidFile, endFile := filepath.Join(dir, "pid"), filepath.Join(dir, "end")
-	cmd := exec.Command(build(t, "."), "adapter-test", "-ready-timeout=60s", "--",
-		"sh", "-c", `echo $$ > "$0"; read x; echo "$?" > "$1"`, pidFile, endFile)
-	start := time.Now()
-	err := interrupt(t, cmd, syscall.SIGINT)
-	var ee *exec.ExitError
-	ws, ok := syscall.WaitStatus(0), errors.As(err, &ee)
-	if ok {
-		ws, ok = ee.Sys().(syscall.WaitStatus)
-	}
-	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGINT {
-		t.Errorf("adapter-test ended %v, want by SIGINT", err)
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("adapter-test took %s to stop", d)
-	}
-	raw, err := os.ReadFile(pidFile)
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid == 0 {
-		t.Fatalf("the adapter did not start: %v", err)
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if _, err := os.Stat(endFile); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			syscall.Kill(pid, syscall.SIGKILL)
-			t.Fatal("the adapter's stdin did not close with adapter-test")
-		}
+	factory := build(t, ".")
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			fifo := filepath.Join(t.TempDir(), "held")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pgid, up, gone := make(chan int, 1), make(chan struct{}, 1), make(chan struct{})
+			go func() {
+				defer close(gone)
+				f, err := os.Open(fifo) // until the adapter opens it
+				if err != nil {
+					return
+				}
+				defer f.Close()
+				r := bufio.NewReader(f)
+				line, _ := r.ReadString('\n')
+				if n, err := strconv.Atoi(strings.TrimSpace(line)); err == nil {
+					pgid <- n
+				}
+				tell(up)
+				io.Copy(io.Discard, r)
+			}()
+			cmd := exec.Command(factory, "adapter-test", "-ready-timeout=1h", "--",
+				"sh", "-c", `exec 3>"$0"; echo $$ >&3; sleep 3600 & wait`, fifo)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan error, 1)
+			go func() { ended <- cmd.Wait() }()
+			ctx, missed := cancelOnSignal(t, up)
+			<-ctx.Done()
+			if missed() {
+				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				<-ended
+				if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+					w.Close() // the reader, if it still waits, ends
+				}
+				t.Fatalf("the adapter did not start in %v (stderr:\n%s)", signalBound, stderr.String())
+			}
+			pg := <-pgid
+			if sig == syscall.SIGINT {
+				syscall.Kill(-cmd.Process.Pid, sig)
+			} else {
+				syscall.Kill(cmd.Process.Pid, sig)
+			}
+			select {
+			case err := <-ended:
+				wantInterrupted(t, sig.String(), err)
+			case <-time.After(signalBound):
+				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				syscall.Kill(-pg, syscall.SIGKILL)
+				<-ended
+				t.Fatalf("adapter-test still runs %v after %v", signalBound, sig)
+			}
+			select {
+			case <-gone:
+			case <-time.After(signalBound):
+				syscall.Kill(-pg, syscall.SIGKILL)
+				t.Fatalf("the adapter's processes were left: not gone %v after adapter-test ended (stderr:\n%s)", signalBound, stderr.String())
+			}
+			if stdout.Len() > 0 {
+				t.Errorf("stdout %q, want nothing: a stopped run says nothing about the adapter", stdout.String())
+			}
+		})
 	}
 }
 

@@ -69,6 +69,11 @@ type Options struct {
 	// Log, when set, receives the transcript: "> " lines sent, "< " lines
 	// received, "! " the adapter's stderr.
 	Log io.Writer
+	// Stop, when closed, ends the run: the adapter's process group is
+	// killed at once, and so is that of any adapter started after.
+	// Conformance then returns soon, with violations that say nothing about
+	// the adapter.
+	Stop <-chan struct{}
 }
 
 func (o *Options) defaults() {
