@@ -76,9 +76,11 @@ jobs:
           docker build -f build/factoryd.Dockerfile -t factoryd:ci .
           docker build -f build/runner.Dockerfile -t factory-runner:ci .
           docker build -f build/fakeadapter.Dockerfile -t factory-fakeadapter:ci .
-          # 9-isolation's probe (sh, nc), pinned
-          docker pull busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
-          docker tag busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec stage3-probe:ci
+          # 9-isolation's probe (sh, nc), pinned. Built, not tagged: a pulled
+          # multi-platform index has one platform's content, and kind load
+          # imports every platform it names.
+          echo 'FROM busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec' |
+            docker build -t stage3-probe:ci -
       - name: kind cluster with the images, a RuntimeClass on runc and one on no handler
         run: |
           kind create cluster --wait 120s \
