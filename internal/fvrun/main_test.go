@@ -96,6 +96,7 @@ func TestMain(m *testing.M) {
 //	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it)
 //	FVRUN_TEST_CHURN=1             threads of fvrun end all the time
 //	FVRUN_TEST_NONBLOCK=N          descriptor N is made non-blocking (O_NONBLOCK) before fvrun starts
+//	FVRUN_TEST_EINTR=N             the first N reads of the -args file fail with EINTR
 func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
 		var l syscall.Rlimit
@@ -164,6 +165,15 @@ func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NONBLOCK")); err == nil {
 		if err := syscall.SetNonblock(n, true); err != nil {
 			panic(err)
+		}
+	}
+	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_EINTR")); err == nil {
+		read, reads := pread, 0
+		pread = func(fd int, p []byte, off int64) (int, error) {
+			if reads++; reads <= n {
+				return 0, syscall.EINTR
+			}
+			return read(fd, p, off)
 		}
 	}
 	os.Args = append([]string{"fvrun"}, args...)

@@ -96,6 +96,9 @@ const (
 	maxArgs     = 1 << 20
 )
 
+// pread is syscall.Pread; the tests make its first calls fail with EINTR.
+var pread = syscall.Pread
+
 // fromFile: the arguments in the file on descriptor n, each ended by a NUL.
 // Read with plain system calls: no *os.File, so Go's poller is not opened
 // here, before prep has looked that there is room for it (review #145 r1),
@@ -134,7 +137,10 @@ func fromFile(n string) ([]string, error) {
 	}
 	all := make([]byte, st.Size)
 	for off := 0; off < len(all); {
-		k, err := syscall.Pread(fd, all[off:], int64(off))
+		k, err := pread(fd, all[off:], int64(off))
+		if err == syscall.EINTR { // a signal came first: read again (review #145 r2)
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("-args %d: %v", fd, err)
 		}

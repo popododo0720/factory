@@ -171,6 +171,7 @@ var restUses = []string{
 	"strings.NewReplacer",
 	"strings.TrimRight",
 	"syscall.Close",
+	"syscall.EINTR",
 	"syscall.EMFILE",
 	"syscall.ENFILE",
 	"syscall.EWOULDBLOCK",
