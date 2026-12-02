@@ -251,6 +251,25 @@ func TestReviewSignal(t *testing.T) {
 	}
 }
 X
+# The check's tool waits (REVIEW_VET_WAIT) once go vet hands it a
+# package's config, so that a signal comes while go vet runs.
+cat >internal/runner/gatecheck/review_wait.go <<'X'
+package main
+
+import (
+	"os"
+	"strings"
+	"time"
+)
+
+func init() {
+	f := os.Getenv("REVIEW_VET_WAIT")
+	if f != "" && strings.HasSuffix(os.Args[len(os.Args)-1], ".cfg") {
+		os.WriteFile(f, nil, 0o600)
+		time.Sleep(60 * time.Second)
+	}
+}
+X
 set +e
 alive() { [ -r "/proc/$1/stat" ] && ! sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | grep -q '^[ZX]'; }
 tree_of() { local p=$1 c; echo "$p"; for c in $(ps -o pid= --ppid "$p"); do tree_of "$c"; done; }
@@ -304,6 +323,16 @@ verdict() {
 }
 # shellcheck disable=SC2086
 go_test_of() { ps -o pid=,args= -p $all 2>/dev/null | awk '$2 ~ /(^|\/)go$/ && $3 == "test" {print $1; exit}'; }
+# stopped NAME PID: PID is go test's and a STOP stopped it (state T), or
+# the case fails here: a STOP that reached nothing proves nothing (#153 r2).
+stopped() {
+	if [ -n "$2" ] && kill -STOP "$2" && for _ in $(seq 50); do sed 's/.*) //' "/proc/$2/stat" 2>/dev/null | grep -q '^T' && break; sleep 0.1; done && sed 's/.*) //' "/proc/$2/stat" | grep -q '^T'; then
+		return 0
+	fi
+	echo "FAIL $1: go test (pid '${2}') was not stopped" >&2
+	fails=$((fails + 1))
+	return 1
+}
 for sig in TERM INT HUP QUIT; do
 	start "signal-$sig" REVIEW_FILES=20000
 	started
@@ -330,20 +359,54 @@ verdict test-ignores-term 130
 start go-stopped
 started
 everything
-kill -STOP "$(go_test_of)"
-kill -TERM "$pid"
-ended
-verdict go-stopped 130
+if stopped go-stopped "$(go_test_of)"; then
+	kill -TERM "$pid"
+	ended
+	verdict go-stopped 130
+else
+	kill -TERM "$pid"
+	ended
+fi
 # Stopped for a second and continued: the run goes on to its end.
 start stop-cont REVIEW_SLEEP=3s
 started
 everything
 g=$(go_test_of)
-kill -STOP "$g"
-sleep 1
-kill -CONT "$g"
+if stopped stop-cont "$g"; then
+	sleep 1
+	if kill -CONT "$g"; then
+		ended
+		verdict stop-cont 0 must-end
+	else
+		echo "FAIL stop-cont: the CONT to go test ($g) failed" >&2
+		fails=$((fails + 1))
+		ended
+	fi
+else
+	ended
+fi
+# A signal to the entry's process group, as a terminal's ^C sends it: to
+# the entry and to everything it runs at once. While the check's go vet
+# runs (its tool waiting), and while the tests run. go leaves its work
+# directory when a signal ends it; nothing is left in the caller's TMPDIR.
+start group-INT-check REVIEW_VET_WAIT="$tmp/sig-group-INT-check/vet"
+for _ in $(seq 1200); do [ -e "$s/vet" ] && break; alive "$pid" || break; sleep 0.1; done
+everything
+if [ -e "$s/vet" ]; then
+	kill -INT -- "-$pid"
+	ended
+	verdict group-INT-check 130
+else
+	echo "FAIL group-INT-check: the check's tool never waited" >&2
+	fails=$((fails + 1))
+	ended
+fi
+start group-INT-tests REVIEW_FILES=20000
+started
+everything
+kill -INT -- "-$pid"
 ended
-verdict stop-cont 0 must-end
+verdict group-INT-tests 130
 start limit GO_TEST_MAX=3
 started
 everything

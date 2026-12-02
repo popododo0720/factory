@@ -81,8 +81,9 @@ goflags="$(go env GOFLAGS)" || refuse "go env GOFLAGS failed"
 
 shown="$*"
 # One directory of this run's own: the check's tool and what it says,
-# fvrun, the pipe that tells the tests to stop, and t/, the TMPDIR of go
-# test and of the tests (go's work directory, t.TempDir).
+# fvrun, the pipe that tells the tests to stop, and t/, the TMPDIR of
+# every go command here and of the tests (go's work directories,
+# t.TempDir).
 #
 # leave is the one way out, whichever way that is (the end, a refusal, a
 # signal): tell the lines below fvrun to stop (close 8), wait for fvrun
@@ -103,6 +104,12 @@ leave() {
 trap leave EXIT
 trap 'leave; exit 130' HUP INT QUIT TERM
 tmp="$(mktemp -d)"
+# Every go command here (the builds, the check's go vet, go test) and the
+# tests have t/ as TMPDIR and GOTMPDIR: go leaves its work directory when
+# a signal ends it, and the check's go vet did in the caller's TMPDIR
+# (review #153 r2).
+mkdir "$tmp/t"
+export TMPDIR="$tmp/t" GOTMPDIR="$tmp/t"
 go build -o "$tmp/gatecheck" ./internal/runner/gatecheck
 go build -o "$tmp/fvrun" ./internal/fvrun || {
 	echo "scripts/go-test.sh: internal/fvrun did not build (it is Linux's only): no test ran" >&2
@@ -150,7 +157,6 @@ echo "gate check: ok, in the build of: go test $shown"
 #
 # The line that reads the pipe never ends with 0, whatever ended it: the
 # status of the lines below is go test's or it is not 0.
-mkdir "$tmp/t"
 mkfifo "$tmp/stop"
 exec 8<>"$tmp/stop" 7<"$tmp/stop"
 rm "$tmp/stop" # held open, and from here without a name: nobody else can open a writing end
