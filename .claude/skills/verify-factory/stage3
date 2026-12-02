@@ -230,6 +230,10 @@ teardown() {
 # is missed however late it opens). Its records come in on fd 3.
 connect() {
 	local port=
+	# The file is made here, before the &: the redirect below runs in the
+	# background job, and a tail that opened first found no file and ended
+	# (S3pf: under load, "tail: cannot open …/pf").
+	: >"$work/pf"
 	k -n "$ns" port-forward --address 127.0.0.1 svc/factory-api :8080 >"$work/pf" 2>&1 &
 	pf=$!
 	# kubectl says where it listens once it does; its output is the event.
