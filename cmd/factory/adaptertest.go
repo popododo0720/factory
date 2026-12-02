@@ -82,8 +82,21 @@ func adapterTest(ctx context.Context, e env, _ *client, args []string) error {
 	} else {
 		fmt.Fprintf(&out, "PASS %s conforms to adapter protocol %d\n", cmd[0], adapter.ProtocolVersion)
 	}
-	if _, err := io.WriteString(stdout, out.String()); err != nil {
-		return err
+	// The verdict is written aside: a signal while the write waits (a full
+	// pipe) ends the run at once, and what the pipe has not taken is not
+	// said (review #162 r1).
+	written := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(stdout, out.String())
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		if err != nil {
+			return err
+		}
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	if len(vs) > 0 {
 		return quiet{errViolations}

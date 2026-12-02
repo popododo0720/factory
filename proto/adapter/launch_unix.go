@@ -82,12 +82,11 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 		return false
 	}
 	if why := c.wait(said, saidHeld); why != "" {
-		if why != stopped {
-			// Not a holder: it does not end on its control. It is ended
-			// through its handle (not a number: os.Process does not signal
-			// what it has reaped).
-			holder.Process.Kill()
-		}
+		// Not known to be a holder, Stop or not (review #162 r1): it may not
+		// end on its control. It is ended through its handle (not a number:
+		// os.Process does not signal what it has reaped). Before go a
+		// holder has started nothing that runs CMD.
+		holder.Process.Kill()
 		return fail(RuleOptions, "the holder %q did not hold: %s", c.opt.Hold[0], why)
 	}
 	if startHook != nil {
@@ -99,8 +98,13 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 		return fail("", "%s", stopped)
 	default:
 	}
-	if _, err := ctlW.Write([]byte{holdGo}); err != nil { // closed by endOnStop: stopped
-		return fail("", "%s", stopped)
+	if _, err := ctlW.Write([]byte{holdGo}); err != nil {
+		select {
+		case <-c.opt.Stop: // endOnStop closed the control
+			return fail("", "%s", stopped)
+		default: // the holder's end of it (review #162 r1)
+			return fail(RuleProcessExit, "cannot start %q: its holder's control: %v", argv[0], err)
+		}
 	}
 	if why := c.wait(said, saidStarted); why != "" {
 		return fail(RuleProcessExit, "cannot start %q: %s", argv[0], why)

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -488,4 +489,169 @@ func mkfifo(t *testing.T, path string) {
 	if out, err := exec.Command("mkfifo", "-m", "600", path).CombinedOutput(); err != nil {
 		t.Fatalf("mkfifo: %v\n%s", err, out)
 	}
+}
+
+// Review #162 r1: a holder that took its control's end before go. Writing
+// go fails, and with Stop open that is a violation, not a stopped run.
+func TestAHolderThatCannotTakeGo(t *testing.T) {
+	t.Parallel()
+	opt := testOptions(t)
+	opt.Stop = make(chan struct{}) // open: no stop
+	opt.Hold = []string{"sh", "-c", `exec 3<&-; echo held >&4`}
+	vs := adapter.Conformance([]string{fakeBin}, opt)
+	if !hasRule(vs, adapter.RuleProcessExit) {
+		t.Errorf("violations %v, want a %s one: go could not be written", vs, adapter.RuleProcessExit)
+	}
+}
+
+// Review #162 r1: Stop closes before the holder said held. What runs is not
+// known to be a holder, so it is ended through its handle, as one that
+// never says held is: here a shell that waits to open a FIFO.
+func TestStopBeforeHeldEndsWhatRuns(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	mark, fifo := filepath.Join(dir, "mark"), filepath.Join(dir, "fifo")
+	mkfifo(t, fifo)
+	t.Cleanup(func() { // one that still waits in its open is let go
+		if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+	})
+	stop := make(chan struct{})
+	opt := testOptions(t)
+	opt.Stop = stop
+	opt.Hold = []string{"sh", "-c", `: >"$0"; exec 3<"$1"`, mark, fifo}
+	done := make(chan []adapter.Violation, 1)
+	go func() { done <- adapter.Conformance([]string{fakeBin}, opt) }()
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(mark); err == nil {
+			break
+		}
+		if time.Now().After(until) {
+			close(stop)
+			<-done
+			t.Fatal("the shell did not start")
+		}
+	}
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Conformance did not return 5s after Stop")
+	}
+	// A reader, waiting in open or not, takes a writer; none: ENXIO.
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if errors.Is(err, syscall.ENXIO) {
+			return
+		}
+		if err == nil {
+			w.Close()
+		}
+		if time.Now().After(until) {
+			t.Fatalf("the shell started as the holder still runs 5s after Conformance returned (open: %v)", err)
+		}
+	}
+}
+
+// Review #162 r1: Stop ends the adapter's group by itself (endOnStop),
+// while the run is held elsewhere: here in its Log, as a caller's writer
+// can hold it. The group is gone before the Log lets go. The adapter's
+// child holds the FIFO held; the test's read end sees EOF when no process
+// of the group is left.
+func TestStopEndsTheGroupWhileTheRunIsHeld(t *testing.T) {
+	t.Parallel()
+	held := filepath.Join(t.TempDir(), "held")
+	mkfifo(t, held)
+	up, gone := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(gone)
+		f, err := os.Open(held) // until a writer opens it
+		if err != nil {
+			up <- err
+			return
+		}
+		defer f.Close()
+		r := bufio.NewReader(f)
+		if line, err := r.ReadString('\n'); line != "up\n" {
+			up <- fmt.Errorf("the child said %q (%v), want up", line, err)
+			return
+		}
+		up <- nil
+		io.Copy(io.Discard, r)
+	}()
+	gate, waiting := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() {
+		once.Do(func() { close(waiting) })
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+		if w, err := os.OpenFile(held, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+	})
+	stop := make(chan struct{})
+	opt := testOptions(t)
+	opt.Stop = stop
+	opt.Log = stopAt{testLog{t}, func(line string) {
+		if strings.HasPrefix(line, "> ") {
+			once.Do(func() { close(waiting); <-gate })
+		}
+	}}
+	script := `exec 4<>"$1"; (echo up >&4; exec sleep 600) & exec "$0"`
+	done := make(chan []adapter.Violation, 1)
+	go func() { done <- adapter.Conformance([]string{"sh", "-c", script, fakeBin, held}, opt) }()
+	for _, c := range []struct {
+		what string
+		ch   <-chan struct{}
+	}{{"the child said up", nil}, {"the run's Log was held", waiting}} {
+		if c.ch == nil {
+			select {
+			case err := <-up:
+				if err != nil {
+					t.Fatal(err)
+				}
+				continue
+			case <-time.After(5 * time.Second):
+			}
+		} else {
+			select {
+			case <-c.ch:
+				continue
+			case <-time.After(5 * time.Second):
+			}
+		}
+		t.Fatalf("not within 5s: %s", c.what)
+	}
+	close(stop)
+	select {
+	case <-gone:
+	case <-time.After(5 * time.Second):
+		t.Errorf("the adapter's group still runs 5s after Stop, while the run's Log is held")
+	}
+	select {
+	case <-done:
+		t.Errorf("Conformance returned while its Log was held")
+	default:
+	}
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Conformance did not return 5s after its Log let go")
+	}
+}
+
+// stopAt is a transcript writer that also hands each line to see.
+type stopAt struct {
+	testLog
+	see func(string)
+}
+
+func (s stopAt) Write(p []byte) (int, error) {
+	s.see(string(p))
+	return s.testLog.Write(p)
 }

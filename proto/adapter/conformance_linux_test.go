@@ -109,14 +109,3 @@ func opens(t *testing.T, fd int) int {
 		}
 	}
 }
-
-// stopAt is a transcript writer that also hands each line to see.
-type stopAt struct {
-	testLog
-	see func(string)
-}
-
-func (s stopAt) Write(p []byte) (int, error) {
-	s.see(string(p))
-	return s.testLog.Write(p)
-}

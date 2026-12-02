@@ -67,7 +67,9 @@ type Options struct {
 	AbortTimeout time.Duration
 	ExitTimeout  time.Duration
 	// Log, when set, receives the transcript: "> " lines sent, "< " lines
-	// received, "! " the adapter's stderr.
+	// received, "! " the adapter's stderr. The run waits for each Write:
+	// one that blocks holds the run, and Conformance does not return
+	// before it does, Stop or not (review #162 r1).
 	Log io.Writer
 	// Hold is the command line that runs Hold in a process of its own: the
 	// caller's own executable and the argument that makes its main call
@@ -78,9 +80,10 @@ type Options struct {
 	// Stop, when closed, ends the run: the adapter's process group is
 	// killed at once, and no other adapter starts (one whose start was
 	// already under way is killed as soon as it has started). A group
-	// whose leader has exited was killed then, Stop or not. Conformance
-	// then returns soon, with violations that say nothing about the
-	// adapter.
+	// whose leader has exited was killed then, Stop or not. The group is
+	// killed whatever the run is waiting for; Conformance then returns
+	// soon (once a Write to Log that blocks has returned), with violations
+	// that say nothing about the adapter.
 	Stop <-chan struct{}
 }
 
