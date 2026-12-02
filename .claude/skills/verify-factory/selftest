@@ -1222,6 +1222,8 @@ if on guards; then
 	# copied (review #149 r1: a copy outside the run stayed on a TERM).
 	shown_probes() {
 		local rtok
+		# An empty token file would leak nothing and pass (review #149 r2).
+		[ -s "$1" ] || { shown="" failed=0 leaked="$1 is empty"; return; }
 		rtok=$(cat "$1")
 		shown=$(
 			check probe-env same_bytes "$tdir/after" "$tdir/before"
@@ -1253,6 +1255,13 @@ if on guards; then
 	check guard-tokens-argv-written has "$(cat "$tdir/argv.log")" "^-cF$"
 	check guard-tokens-not-on-a-command-line eq "$(grep -cFf "$tdir/synthetic.token" "$tdir/argv.log")" 0
 	check guard-tokens-not-copied eq "$(grep -rlFf "$tdir/synthetic.token" "$tdir")" "$tdir/synthetic.token"
+	# A copy made and deleted during the probes leaves no file: every file
+	# grep was given with -f is the token file itself or the list of
+	# synthetic ones (review #149 r2).
+	check guard-tokens-read-in-place eq "$(awk 'p { print; p = 0 } $0 == "-f" { p = 1 }' "$tdir/argv.log" | sort -u)" "$(printf '%s\n' "$tdir/synthetic.token" "$tdir/tokens" | sort -u)"
+	: >"$tdir/empty.token"
+	(shown_probes "$tdir/empty.token" && [ "$failed" = 6 ] && [ "$leaked" = 0 ]) >/dev/null 2>&1
+	check guard-tokens-empty-file-fails not eq "$?" 0
 	# The floor is a token's length: 43 hidden, 42 shown (review #143 r1).
 	check guard-hide-tokens-43 eq "$(hide_tokens <<<"${dtok}")" "(hidden)"
 	check guard-hide-tokens-42-shown eq "$(hide_tokens <<<"${dtok%?}")" "${dtok%?}"
@@ -1260,13 +1269,16 @@ if on guards; then
 	# sent (as sent, or lower case without its hyphen: the server's same
 	# code), nor a token if it wrongly succeeded; and only one whole object
 	# with the whole code passes (review #143 r1, r2).
-	pcode=QZXW-7KPM pnorm=qzxw7kpm
+	# Letters only: the code shape fv once let through (^[a-z_]{1,64}$)
+	# takes it, so a fv that writes error.code fails here (review #149 r2: a
+	# code with a digit was refused by that shape anyway).
+	pcode=QZXW-HKPM pnorm=qzxwhkpm
 	check guard-error-is-code error_is pairing_code_invalid <<<"{\"error\":{\"code\":\"pairing_code_invalid\",\"message\":\"$pcode is not a code\"}}"
 	shown=$(
 		check probe-pair-201 error_is pairing_code_invalid <<<"{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}"
 		check probe-pair-code error_is pairing_code_invalid <<<"{\"error\":{\"code\":\"$pcode\"}}"
 		check probe-pair-code-normalized error_is pairing_code_invalid <<<"{\"error\":{\"code\":\"$pnorm\"}}"
-		check probe-pair-code-more error_is pairing_code_invalid <<<'{"error":{"code":"pairing_code_invalid\nqzxw7kpm"}}'
+		check probe-pair-code-more error_is pairing_code_invalid <<<"{\"error\":{\"code\":\"pairing_code_invalid\\n$pnorm\"}}"
 		check probe-pair-open-after error_is pairing_code_invalid <<<'{"error":{"code":"pairing_code_invalid"}} {'
 		check probe-pair-two error_is pairing_code_invalid <<<'{"error":{"code":"pairing_code_invalid"}} {"error":{"code":"pairing_code_invalid"}}'
 		check probe-pair-not-json error_is pairing_code_invalid <<<"pairing_code_invalid $pnorm"
@@ -1289,8 +1301,8 @@ if on guards; then
 	# the bytes judged are whole UTF-16 (one added would break them).
 	python3 -I -c 'import sys; sys.stdout.buffer.write((sys.argv[1] + "\n").encode("utf-16-be"))' '{"error":{"code":"pairing_code_invalid","message":"no such code"}}' >"$tdir/refused-utf16"
 	printf '{"error":{"code":"pairing_code_invalid","message":"no such code \377"}}' >"$tdir/refused-bad-utf8"
-	printf '{"error":{"code":"qzxw7kpm"}}' >"$tdir/code-back"
-	paired_again() { FAKE_STATUS=$1 FAKE_ANSWER=$tdir/$2 FAKE_SAID=$dtok PATH=$tdir/curl:$PATH second_pairing "$fv" "$tdir/pair-status" <<<'{"code":"QZXW-7KPM","name":"two"}'; }
+	printf '{"error":{"code":"%s"}}' "$pnorm" >"$tdir/code-back"
+	paired_again() { FAKE_STATUS=$1 FAKE_ANSWER=$tdir/$2 FAKE_SAID=$dtok PATH=$tdir/curl:$PATH second_pairing "$fv" "$tdir/pair-status" <<<'{"code":"QZXW-HKPM","name":"two"}'; }
 	check guard-second-pairing paired_again 400 refused
 	check guard-second-pairing-status-only eq "$(cat "$tdir/pair-status")" "HTTP 400"
 	# Both fail without showing the answer: none of its keys or its message
@@ -1309,24 +1321,33 @@ if on guards; then
 	# refused, and neither the status file nor the transcript holds it
 	# (review #149 r1: the transcript wrote error.code).
 	check guard-second-pairing-code-back not paired_again 400 code-back
-	check guard-second-pairing-code-back-transcript lacks "$(cat "$tdir/pair-status" "$FV_DIR/evidence/transcript.md")" '[qQ][zZ][xX][wW]-\?7[kK][pP][mM]'
+	check guard-second-pairing-code-back-transcript lacks "$(cat "$tdir/pair-status" "$FV_DIR/evidence/transcript.md")" '[qQ][zZ][xX][wW]-\?[hH][kK][pP][mM]'
 	# The status not written is a failure, and tmp/ keeps nothing (review
 	# #149 r1: a directory as the evidence passed).
 	mkdir "$tdir/pair-status-dir"
-	paired_into() { FAKE_STATUS=400 FAKE_ANSWER=$tdir/refused FAKE_SAID=- PATH=$tdir/curl:$PATH second_pairing "$fv" "$1" <<<'{"code":"QZXW-7KPM","name":"two"}'; }
+	paired_into() { FAKE_STATUS=400 FAKE_ANSWER=$tdir/refused FAKE_SAID=- PATH=$tdir/curl:$PATH second_pairing "$fv" "$1" <<<'{"code":"QZXW-HKPM","name":"two"}'; }
 	check guard-second-pairing-evidence-unwritten not paired_into "$tdir/pair-status-dir"
 	check guard-second-pairing-evidence-unwritten-says has "$(paired_into "$tdir/pair-status-dir")" '^could not write the status to '
 	check guard-second-pairing-201 not paired_again 201 refused
 	check guard-second-pairing-201-status eq "$(cat "$tdir/pair-status")" "HTTP 201"
-	check guard-second-pairing-tmp-empty eq "$(find "$FV_DIR/tmp" -name 'second-pairing*' | wc -l)" 0
+	check guard-second-pairing-tmp-empty eq "$(($(find "$FV_DIR/tmp" -name 'second-pairing*' | wc -l)))" 0
 	# A reader that stops after one byte: fv's answer file is gone and its
 	# transcript line written all the same (review #149 r1: SIGPIPE left
 	# tmp/http.* and no line).
 	head -c 1048576 /dev/zero | tr '\0' a | sed 's/^/{"x":"/; s/$/"}/' >"$tdir/big"
-	noted=$(wc -l <"$FV_DIR/evidence/transcript.md")
+	noted=$(($(wc -l <"$FV_DIR/evidence/transcript.md"))) # a number: some wc pad it (review #149 r2)
 	(FAKE_STATUS=200 FAKE_ANSWER=$tdir/big FAKE_SAID=- PATH=$tdir/curl:$PATH "$fv" call GET /api/v1/devices </dev/null 2>/dev/null | head -c 1 >/dev/null) || true
-	check guard-http-reader-gone-tmp-empty eq "$(find "$FV_DIR/tmp" -name 'http.*' | wc -l)" 0
-	check guard-http-reader-gone-noted eq "$(wc -l <"$FV_DIR/evidence/transcript.md")" "$((noted + 1))"
+	check guard-http-reader-gone-tmp-empty eq "$(($(find "$FV_DIR/tmp" -name 'http.*' | wc -l)))" 0
+	check guard-http-reader-gone-noted eq "$(($(wc -l <"$FV_DIR/evidence/transcript.md")))" "$((noted + 1))"
+	# The last byte not read (od fails): the call fails, and its answer
+	# file is gone all the same (review #149 r2: set -e left tmp/http.*).
+	mkdir "$tdir/od"
+	printf '#!/bin/sh\nexit 23\n' >"$tdir/od/od"
+	chmod +x "$tdir/od/od"
+	rc=0
+	FAKE_STATUS=200 FAKE_ANSWER=$tdir/refused FAKE_SAID=- PATH=$tdir/od:$tdir/curl:$PATH "$fv" call GET /api/v1/devices </dev/null >/dev/null 2>&1 || rc=$?
+	check guard-http-last-byte-unread-fails not eq "$rc" 0
+	check guard-http-last-byte-unread-tmp-empty eq "$(($(find "$FV_DIR/tmp" -name 'http.*' | wc -l)))" 0
 	# lacks passes on grep's "no match" only (review #143 r1).
 	check guard-lacks-bad-pattern not lacks text '['
 	# The token check: a clean directory passes, one with a token fails, and

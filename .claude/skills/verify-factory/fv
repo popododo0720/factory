@@ -319,13 +319,16 @@ http() {
 	else
 		status=$(curl "${args[@]}" "http://$host$path") || status=000
 	fi
-	out=$(tr -d '\0' <"$resp")
-	last=$(tail -c 1 "$resp" | od -An -tu1 | tr -d ' \n') # a number: a NUL is 0, not ""
+	# Read first, judged after the file is gone: a read that fails must not
+	# end fv (set -e) with the answer left in tmp/ (review #149 r2).
+	out=$(tr -d '\0' <"$resp") || out=
+	last=$(tail -c 1 "$resp" | od -An -tu1 | tr -d ' \n') || last=unread # a number: a NUL is 0, not ""
 	exec 7<"$resp"
 	rm -f "$resp"
 	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
 	serve_unlock # only now: a down deletes tmp/
 	note "- $(stamp) as ${FV_AS:-verify}: $method $path $(shown "$path" "$body")-> $status $(shown "$path" "$out")"
+	[ "$last" != unread ] || { exec 7<&-; die "$method $path: could not read the answer's last byte"; }
 	echo "HTTP $status" >&2 # before the answer: callers read its last line
 	cat <&7
 	exec 7<&-
