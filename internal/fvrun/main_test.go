@@ -95,6 +95,7 @@ func TestMain(m *testing.M) {
 //	FVRUN_TEST_STRANGER=PID        every read of the table also lists PID (its own start time) as a child of fvrun, as a number that changed hands would be
 //	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it)
 //	FVRUN_TEST_CHURN=1             threads of fvrun end all the time
+//	FVRUN_TEST_NONBLOCK=N          descriptor N is made non-blocking (O_NONBLOCK) before fvrun starts
 func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
 		var l syscall.Rlimit
@@ -158,6 +159,11 @@ func playFvrun(args []string) {
 		// one that the churn ends.
 		for i := 0; i < 20; i++ {
 			time.Sleep(time.Millisecond)
+		}
+	}
+	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NONBLOCK")); err == nil {
+		if err := syscall.SetNonblock(n, true); err != nil {
+			panic(err)
 		}
 	}
 	os.Args = append([]string{"fvrun"}, args...)

@@ -55,7 +55,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -89,38 +88,74 @@ type options struct {
 
 const usage = "usage: fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS...\n       fvrun -args N (the same arguments in the file on descriptor N, each ended by a NUL)"
 
+// maxArgsFile and maxArgs: more than any exec takes (the kernel's room for
+// the strings of argv and the environment is at most 6 MiB, and each string
+// has a pointer too). A file over either is refused before it is held.
+const (
+	maxArgsFile = 8 << 20
+	maxArgs     = 1 << 20
+)
+
 // fromFile: the arguments in the file on descriptor n, each ended by a NUL.
-// The descriptor is closed whatever the answer: CMD does not get it. Refused:
-// an n that is not a number of 3 or over; a descriptor that is not open or
-// is not a file (a pipe has no size: reading one could wait for ever, before
-// the limit is set); an empty file; a file that does not end with a NUL (one
-// cut short must not run a command cut short).
+// Read with plain system calls: no *os.File, so Go's poller is not opened
+// here, before prep has looked that there is room for it (review #145 r1),
+// and the descriptor's offset, which its opener may share, is not moved.
+// Refused: an n that is not a number from 3 to 2^20; a descriptor that is
+// not open or not a plain file (a pipe could make the read wait for ever,
+// before the limit is set); a file over maxArgsFile, with over maxArgs
+// arguments, empty, or not ending with a NUL (one cut short must not run a
+// command cut short). An open descriptor is closed whatever the answer: CMD
+// does not get it.
 func fromFile(n string) ([]string, error) {
-	fd := 0
-	for _, c := range []byte(n) {
-		if c < '0' || c > '9' || fd > 1<<20 {
-			fd = -1
-			break
+	fd := -1
+	if len(n) > 0 && len(n) <= 7 {
+		fd = 0
+		for _, c := range []byte(n) {
+			if c < '0' || c > '9' {
+				fd = -1
+				break
+			}
+			fd = fd*10 + int(c-'0')
 		}
-		fd = fd*10 + int(c-'0')
 	}
-	if fd < 3 {
-		return nil, fmt.Errorf("-args %q: N is a descriptor, 3 or over", n)
+	if fd < 3 || fd > 1<<20 {
+		return nil, fmt.Errorf("-args %q: N is a descriptor, from 3 to 1048576", n)
 	}
-	f := os.NewFile(uintptr(fd), "-args")
-	defer f.Close()
-	size, err := f.Seek(0, io.SeekEnd)
-	if err != nil {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
 		return nil, fmt.Errorf("-args %d: %v", fd, err)
 	}
-	all := make([]byte, size)
-	if _, err := f.ReadAt(all, 0); err != nil {
-		return nil, fmt.Errorf("-args %d: %v", fd, err)
+	defer syscall.Close(fd)
+	switch {
+	case st.Mode&syscall.S_IFMT != syscall.S_IFREG:
+		return nil, fmt.Errorf("-args %d: not a plain file", fd)
+	case st.Size > maxArgsFile:
+		return nil, fmt.Errorf("-args %d: %d bytes, over %d: no command that long can run", fd, st.Size, maxArgsFile)
 	}
-	if size == 0 || all[size-1] != 0 {
+	all := make([]byte, st.Size)
+	for off := 0; off < len(all); {
+		k, err := syscall.Pread(fd, all[off:], int64(off))
+		if err != nil {
+			return nil, fmt.Errorf("-args %d: %v", fd, err)
+		}
+		if k == 0 {
+			return nil, fmt.Errorf("-args %d: the file got shorter while it was read", fd)
+		}
+		off += k
+	}
+	if len(all) == 0 || all[len(all)-1] != 0 {
 		return nil, fmt.Errorf("-args %d: the file is empty or does not end with a NUL", fd)
 	}
-	var args []string
+	count := 0
+	for _, b := range all {
+		if b == 0 {
+			count++
+		}
+	}
+	if count > maxArgs {
+		return nil, fmt.Errorf("-args %d: %d arguments, over %d: no command with that many can run", fd, count, maxArgs)
+	}
+	args := make([]string, 0, count)
 	from := 0
 	for i, b := range all {
 		if b == 0 {
