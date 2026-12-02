@@ -222,9 +222,10 @@ func playFvrun(args []string) {
 //	ignterm             ignore TERM
 //	out TEXT, err TEXT  a line to stdout or stderr
 //	spawn MODE { ... }  start a fixture with the steps in braces: MODE same, group (its own), session (its own), session-stderr (and our stderr)
-//	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own; report "kid N" for each
+//	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own; report "started N" for each, and "kid N" once it is ready (kids)
 //	stopkid             start a `sleep 60` and stop it; report "started N", and "kid N" once it is stopped
 //	unready             from now on no child of many or stopkid is ready: each is a failed start
+//	width N             from now on many and stopkid report each pid N digits wide, zeros first (the report as long as with pids that long)
 //	sleep D             sleep for the duration D
 //	hang                sleep 2 minutes
 //	mainexit            only the main thread exits; another lives 2 minutes, then exits 0
@@ -312,6 +313,8 @@ func fixture(steps []string) {
 			ignoreTERM = true
 		case "unready":
 			neverReady = true
+		case "width":
+			pidWidth, _ = strconv.Atoi(arg())
 		case "forkchain":
 			stop, _ := syscall.BytePtrFromString(arg())
 			n, _ := strconv.Atoi(arg())
@@ -336,16 +339,24 @@ func fixture(steps []string) {
 			}
 			spawn(rep, mode, body)
 		case "many":
+			// Each is reported when it starts ("started N": the test owns it
+			// from then on), and as a kid once it is ready (kids): past its
+			// sh -c, TERM ignored, and still there after all were. One that
+			// is not is said as a failed start (review #151 r1-r3).
 			n, _ := strconv.Atoi(arg())
+			argv := []string{"/bin/sh", "-c", "trap '' TERM; exec sleep 60"}
+			var pids []int
 			for i := 0; i < n; i++ {
-				c := exec.Command("/bin/sh", "-c", "trap '' TERM; exec sleep 60")
+				c := exec.Command(argv[0], argv[1:]...)
 				c.SysProcAttr = &syscall.SysProcAttr{Setpgid: i%2 == 1}
 				if err := c.Start(); err != nil {
 					report("many: %v", err)
-				} else {
-					report("kid %d", c.Process.Pid)
+					continue
 				}
+				report("started %0*d", pidWidth, c.Process.Pid)
+				pids = append(pids, c.Process.Pid)
 			}
+			kids(report, "many", pids, strings.Join(argv, "\x00")+"\x00", 0, 1<<(syscall.SIGTERM-1))
 		case "stopkid":
 			// Reported when it starts, and as a kid once it is stopped.
 			c := exec.Command("sleep", "60")
@@ -353,7 +364,7 @@ func fixture(steps []string) {
 				report("stopkid: %v", err)
 				break
 			}
-			report("started %d", c.Process.Pid)
+			report("started %0*d", pidWidth, c.Process.Pid)
 			if err := c.Process.Signal(syscall.SIGSTOP); err != nil {
 				report("stopkid: %v", err)
 				break
@@ -519,7 +530,7 @@ func kids(report func(string, ...any), what string, pids []int, start string, st
 		if err := ready(pid, start, state, ignored); err != nil {
 			report("%s: %v", what, err)
 		} else {
-			report("kid %d", pid)
+			report("kid %0*d", pidWidth, pid)
 		}
 	}
 }
@@ -527,6 +538,9 @@ func kids(report func(string, ...any), what string, pids []int, start string, st
 // neverReady: the fixture step unready (a test of a child that is started
 // and never ready).
 var neverReady bool
+
+// pidWidth: the fixture step width.
+var pidWidth int
 
 // ready: see kids. An end (a zombie) is an error at once.
 func ready(pid int, start string, state byte, ignored uint64) error {
@@ -625,6 +639,7 @@ type setup struct {
 	sys    *syscall.SysProcAttr
 	role   string           // "" is fvrun
 	files  map[int]*os.File // more descriptors for fvrun, by number: 3 to 8
+	report int              // the report pipe's size (F_SETPIPE_SZ); 0: the system's
 }
 
 // coverEnv: the coverage directory of a go test -cover run, the one variable
@@ -646,6 +661,12 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 	}
 	if err := syscall.SetNonblock(p[0], true); err != nil {
 		t.Fatal(err)
+	}
+	if s.report > 0 {
+		const fSetpipeSz = 1031
+		if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, uintptr(p[0]), fSetpipeSz, uintptr(s.report)); e != 0 {
+			t.Fatalf("F_SETPIPE_SZ %d: %v", s.report, e)
+		}
 	}
 	w := os.NewFile(uintptr(p[1]), "report")
 	var st syscall.Stat_t
@@ -711,17 +732,36 @@ func runFv(t *testing.T, s setup, args []string) *fv {
 	return f
 }
 
-// wait waits for fvrun to exit (bound is the failure).
+// wait waits for fvrun to exit (bound is the failure), and reads the
+// report all the while: a full pipe would hold what writes to it, and so
+// fvrun (review #151 r3: 301 children's two lines each, with 7-digit pids,
+// are more than a pipe of 8 KiB, which Linux makes when a user's pipes are
+// many).
 func (f *fv) wait() {
 	f.t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- f.cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(bound):
-		f.cmd.Process.Kill()
-		<-done
-		f.t.Fatalf("fvrun did not exit in %v", bound)
+	ended := false
+	for until := time.Now().Add(bound); ; {
+		select {
+		case <-done:
+		default:
+			if !ended {
+				ended = f.read()
+			}
+			if time.Now().After(until) {
+				f.cmd.Process.Kill()
+				<-done
+				f.t.Fatalf("fvrun did not exit in %v", bound)
+			}
+			if ended {
+				time.Sleep(10 * time.Millisecond)
+			} else {
+				readable(f.rep, 10*time.Millisecond)
+			}
+			continue
+		}
+		break
 	}
 	f.exited = true
 	f.elapsed = time.Since(f.began)
@@ -1723,7 +1763,9 @@ func TestStdio(t *testing.T) { // row 28
 }
 
 // 300 children that ignore TERM (half in groups of their own) and a stopped
-// one: all ended.
+// one: all started, all ready, and all ended. Each is reported twice
+// (started, kid) 7 digits wide, on a report pipe of 8 KiB: 8,428 bytes,
+// which fvrun's wait must read while fvrun runs (review #151 r3).
 func TestManyLeft(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -1735,9 +1777,25 @@ func TestManyLeft(t *testing.T) {
 		{"CMD stays, the limit", "1", []string{"many", "300", "stopkid", "hang"}, exitLimit},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := runFv(t, setup{env: []string{"FVRUN_TEST_GRACE=300ms,5s"}}, fvrunArgs([]string{"-max", c.max}, fixtureArgv(c.steps...)...))
+			s := setup{env: []string{"FVRUN_TEST_GRACE=300ms,5s", pathEnv}, report: 8 << 10}
+			f := runFv(t, s, fvrunArgs([]string{"-max", c.max}, fixtureArgv(append([]string{"width", "7"}, c.steps...)...)...))
 			f.wantCode(c.code)
 			f.nothingLeft()
+			// All 301 started and ready, the stopped one too (review #148
+			// r3: with no PATH its sleep did not start, and the test passed;
+			// #151 r1: a sleep that ended at once was counted).
+			kids, failed := 0, []string(nil)
+			for _, l := range f.all {
+				switch {
+				case strings.HasPrefix(l, "kid "):
+					kids++
+				case strings.HasPrefix(l, "many: "), strings.HasPrefix(l, "stopkid: "):
+					failed = append(failed, l)
+				}
+			}
+			if kids != 301 || failed != nil {
+				t.Errorf("%d children started, want 301; failed: %q", kids, failed)
+			}
 		})
 	}
 }
@@ -1947,7 +2005,9 @@ func TestCleanupEndsWhatFvrunLeft(t *testing.T) {
 // A child that changes right after its stat was read is not ready (review
 // #151 r3, #163 r1). One that ends: its command line then reads "" and its
 // SigIgn stays, which looked like a child past its start that ignores TERM.
-// One stopped that goes on: its state was read once. The child is this
+// One stopped that goes on: its state was read once. Each is told as what
+// it is: an end is an error at once, a state not yet the one wanted is a
+// why to look again (review #163 r2). The child is this
 // test binary's fixture, no program found by PATH (review #163 r1: a
 // wrapper's sleep was left).
 func TestAChildThatChangesAfterItsStatIsNotReady(t *testing.T) {
@@ -1959,13 +2019,14 @@ func TestAChildThatChangesAfterItsStatIsNotReady(t *testing.T) {
 		state  byte
 		change func(p *os.Process) // after the stat
 		done   func(st byte, err error) bool
+		want   string // what notReady says: an end (an error), or a state (a why)
 	}{
 		{"ends", append([]string{"/bin/sh", "-c", `exec "$0" "$@"`}, fixtureArgv("ignterm", "hang")...), true, 0,
 			func(p *os.Process) { p.Kill() }, // not waited for: a zombie, as the fixture's are
-			func(_ byte, err error) bool { return err != nil }},
+			func(_ byte, err error) bool { return err != nil }, "an end"},
 		{"goes on", fixtureArgv("hang"), false, 'T',
 			func(p *os.Process) { p.Signal(syscall.SIGCONT) },
-			func(st byte, err error) bool { return err == nil && st != 'T' }},
+			func(st byte, err error) bool { return err == nil && st != 'T' }, "a state"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			cmd := exec.Command(c.argv[0], c.argv[1:]...)
@@ -1994,8 +2055,9 @@ func TestAChildThatChangesAfterItsStatIsNotReady(t *testing.T) {
 				t.Fatalf("pid %d did not change in %v", pid, bound)
 			}
 			defer func() { statRead = nil }()
-			if why, err := notReady(pid, start, c.state, ignored); why == "" && err == nil {
-				t.Errorf("changed after its stat: notReady says it is ready")
+			why, err := notReady(pid, start, c.state, ignored)
+			if got := map[bool]string{true: "an end", false: "a state"}[err != nil]; got != c.want || err == nil && !strings.HasPrefix(why, "state ") {
+				t.Errorf("changed after its stat: notReady says %q, %v; want %s", why, err, c.want)
 			}
 		})
 	}
