@@ -13,6 +13,7 @@ unset CDPATH # cd goes where it is told, and prints nothing
 
 me=$(basename "$0")
 die() { echo "$me: $*" >&2; exit 1; }
+refuse() { echo "$me: $*" >&2; exit 2; } # what it was given is not taken
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # ---- the run -------------------------------------------------------------
@@ -20,11 +21,19 @@ have() { command -v "$1" >/dev/null 2>&1; }
 need_marker() { # FV_DIR is a directory `up` made (it may have failed half way)
 	[ -n "${FV_DIR:-}" ] || die "FV_DIR is not set (run: out=\$($me up) && eval \"\$out\")"
 	[ -f "$FV_DIR/.fv-run" ] || die "$FV_DIR is not a run of $me (no .fv-run marker)"
+	# Absolute from here on, as up made it: go is run in the checkout and
+	# is given $FV_DIR/bin (a relative one would be another directory there).
+	FV_DIR=$(cd -- "$FV_DIR" && pwd -P) || die "cannot enter $FV_DIR"
 }
 
 need_run() { # FV_DIR is a run `up` finished
 	need_marker
 	[ -f "$FV_DIR/state.env" ] || die "$FV_DIR: up did not finish (no state.env); clean it with: FV_DIR=$FV_DIR $me down"
+	# What the run saved, and nothing from the environment: a value it did
+	# not save stays empty (review #131 r3: a value from the caller was
+	# taken for one the run had not saved). FV_REPO is the checkout doctor
+	# asks go about: the run's, never the caller's.
+	FV_REPO= FV_REV= FV_API= FV_RUNNER=
 	# shellcheck disable=SC1091
 	. "$FV_DIR/state.env"
 }
@@ -203,6 +212,71 @@ save_state() {
 	printf 'FV_REPO=%q\nFV_REV=%q\nFV_API=%q\nFV_RUNNER=%q\n' "$FV_REPO" "$FV_REV" "$FV_API" "$FV_RUNNER" >"$FV_DIR/state.env"
 }
 
+# The four binaries of a run, and the one way fv runs go for them. up
+# installs them into the run's bin/; doctor asks go whether it would install
+# any of them again (go list's Stale: the build ID in the file in bin/
+# against the one go computes now from what it would compile). So what
+# counts as a build input is go's answer, not a list kept here (reviews
+# #131 r1 to r3: a file git ignores, a replaced module, a saved -modfile
+# were each outside a list).
+#
+# The flags are these whatever the caller exported or go env -w saved (a set
+# GOFLAGS wins over a saved one; an empty one does not). -trimpath: the
+# build ID does not hold the directory, so a build in up's copy and a
+# question in the checkout agree. A setting that is not fixed here and
+# differs between up and doctor is a different build ID: rebuild.
+mains='./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/factory'
+# copy_source: the checkout's source, copied for go to build from, into a
+# new directory in the run's tmp/ ($up_src). Ends up when it cannot.
+#
+# One walk, and the names before the copy. find writes down every name
+# under cmd internal proto that is not a directory, before the first byte
+# is copied; then each name, at its turn, is copied as one regular file (cp
+# without -R copies no directory), or up ends naming it. So nothing is
+# walked while it is written, and the copy is in no list (reviews #140 r1
+# to r3: a run in cmd/, a TMPDIR in cmd/, a link in cmd/ to a TMPDIR each
+# had the copy copied into itself: the copy was a walk of a tree that
+# could hold it, with a list of what to leave out).
+#
+# No name is skipped. What is listed and is not a regular file when its
+# turn comes ends up with 2: a link (not followed, at any depth: go would
+# read through it in the checkout, and the copy would not hold it; links
+# are refused, not supported), a FIFO or a socket (go would wait on it), a
+# name that is gone or behind a directory that cannot be entered.
+copy_source() {
+	local names f why d
+	names=$(tmpfile names) || die "cannot list the source of $FV_REPO"
+	(cd -- "$FV_REPO" && find cmd internal proto go.mod go.sum ! -type d -print0) >"$names" ||
+		die "cannot list the source of $FV_REPO"
+	up_src=$(mktemp -d "$FV_DIR/tmp/src.XXXXXX") || die "cannot make a directory for the copy"
+	while IFS= read -r -d '' f; do
+		if [ -L "$FV_REPO/$f" ]; then
+			why="a link"
+		elif [ -f "$FV_REPO/$f" ]; then
+			why=
+		elif [ -e "$FV_REPO/$f" ]; then
+			why="not a regular file"
+		else
+			why="gone or cannot be reached"
+		fi
+		[ -z "$why" ] || refuse "cannot copy $f: $why: $me copies regular files only"
+		d=$up_src/$f
+		d=${d%/*}
+		[ -d "$d" ] || mkdir -p "$d" || die "cannot copy $f"
+		cp -- "$FV_REPO/$f" "$up_src/$f" || die "cannot copy $f"
+	done <"$names"
+	rm -f "$names"
+}
+
+fvgo() { env GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs=false' GOBIN="$FV_DIR/bin" go "$@"; }
+
+# fresh_four: what go says of the four when each is up to date: one line a
+# binary, the file go would install it to. doctor compares go's answer with
+# this text; anything else go prints (a stale one and why, a package with no
+# Go file left, a target somewhere else, nothing at all) is not it.
+fresh_four() { printf 'fresh %s\n' "$FV_DIR"/bin/{factoryd,factory-runner,fakeadapter,factory}; }
+asked='{{if and (eq .Name "main") .GoFiles (not .Stale) (not .Incomplete)}}fresh {{.Target}}{{else}}{{.ImportPath}}: {{if .Stale}}{{.StaleReason}}{{else}}go would not install it{{end}}{{end}}'
+
 # server_ours HOST:PORT: the factoryd this run started is up and is the one
 # listening there, else die before anything is sent: a token or a pairing
 # code must not go to whatever took the port while ours was down. The
@@ -373,6 +447,16 @@ cmd_up() {
 	FV_REV=$(git -C "$FV_REPO" rev-parse --short HEAD)
 	[ -z "$(git -C "$FV_REPO" status --porcelain -- cmd internal proto)" ] || FV_REV="$FV_REV+dirty"
 	have setsid || have python3 || die "need setsid or python3 (each process gets a session of its own)"
+	# go builds in another directory: a relative TMPDIR or GOTMPDIR given
+	# here is taken from here (review #140 r1: a relative TMPDIR, which go
+	# could not open in the copy).
+	local v p
+	for v in TMPDIR GOTMPDIR; do
+		p=${!v:-}
+		case $p in "" | /*) continue ;; esac
+		p=$(cd -- "$p" && pwd -P) || die "cannot enter $v=${!v}"
+		export "$v=$p"
+	done
 	if [ $# -gt 0 ]; then
 		# Only a new or empty directory: down deletes what is in it.
 		FV_DIR=$1
@@ -380,12 +464,13 @@ cmd_up() {
 			[ -d "$FV_DIR" ] && [ -z "$(ls -A "$FV_DIR")" ] || die "$FV_DIR exists and is not an empty directory: give a new path"
 		fi
 		mkdir -p "$FV_DIR"
-		# Absolute from here on: the build runs in the repo root, and the
-		# printed FV_DIR is used from other directories and shells.
-		FV_DIR=$(cd -- "$FV_DIR" && pwd -P)
 	else
 		FV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-XXXXXX")
 	fi
+	# Absolute and resolved from here on (a TMPDIR may be relative or hold
+	# ..): go builds in the copy and is given $FV_DIR/bin, and the printed
+	# FV_DIR is used from other directories and shells.
+	FV_DIR=$(cd -- "$FV_DIR" && pwd -P) || die "cannot enter $FV_DIR"
 	# Claim it: the marker is created only if it is not there (noclobber is
 	# O_EXCL), so of two ups on one empty directory one wins and the other
 	# stops here, before it could clean up anything.
@@ -397,11 +482,25 @@ cmd_up() {
 	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
 	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
 	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
-	(cd "$FV_REPO" &&
-		go build -o "$FV_DIR/bin/factoryd" ./cmd/factoryd &&
-		go build -o "$FV_DIR/bin/factory-runner" ./cmd/factory-runner &&
-		go build -o "$FV_DIR/bin/fakeadapter" ./proto/adapter/fakeadapter &&
-		go build -o "$FV_DIR/bin/factory" ./cmd/factory) >&2 || die "build failed"
+	# The four are built from one copy of the source, taken once, by one go
+	# command: go hashes a file and then compiles it, and a checkout that
+	# changes between the two and back would be built as one content under
+	# the ID of the other. Nobody writes the copy. What the copy lacks fails
+	# the build; it cannot make doctor say up to date (the ID is go's, of
+	# what it compiled). In the run's tmp/, which down deletes; the run and
+	# TMPDIR may be anywhere, in cmd/ too (review #140 r1, r2).
+	copy_source
+	# A module replaced by a directory would be built from outside the copy:
+	# not supported, said here and not by a build that cannot find it. Asked
+	# in the copy, as the install is: go picks its toolchain by the module
+	# where it runs (review #140 r1).
+	local mod local_mods
+	mod=$(cd "$up_src" && fvgo mod edit -json) && local_mods=$(jq -r '.Replace[]? | select(.New.Version == null) | .New.Path' <<<"$mod") ||
+		die "cannot read $FV_REPO/go.mod"
+	[ -z "$local_mods" ] || die "go.mod replaces a module with a directory ($(echo $local_mods)): $me builds only what is in the checkout"
+	# shellcheck disable=SC2086
+	(cd "$up_src" && fvgo install $mains) >&2 || die "build failed"
+	rm -rf "$up_src"
 	cat >"$FV_DIR/config.json" <<'EOF'
 {"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}
 EOF
@@ -434,9 +533,19 @@ cmd_doctor() {
 		echo "factoryd: DOWN"; ok=1
 	fi
 	echo "api $FV_API, runner port $FV_RUNNER"
-	local now
+	local now stale
 	now=$(git -C "$FV_REPO" rev-parse --short HEAD)
-	if [ "${FV_REV%+dirty}" = "$now" ]; then echo "build: $FV_REV (checkout $now)"; else echo "build: $FV_REV, but the checkout is at $now: rebuild (down, up)"; ok=1; fi
+	# Up to date only when go answered, and its answer is the four fresh
+	# lines: a checkout go cannot load, a go that is not there, and any
+	# other answer are a rebuild.
+	# shellcheck disable=SC2086
+	if stale=$(cd "$FV_REPO" && fvgo list -f "$asked" $mains 2>&1) && [ "$stale" = "$(fresh_four)" ]; then
+		echo "build: $FV_REV, what go would build from the checkout now (checkout $now)"
+	else
+		echo "build: $FV_REV, but go would not build these binaries from the checkout now (checkout $now): rebuild (down, up)"
+		grep -v '^fresh ' <<<"$stale" | grep . | head -4 | sed 's/^/  go: /'
+		ok=1
+	fi
 	local st
 	st=$(tmpfile status)
 	if ! (server_ours "$FV_API") 2>"$st"; then # no token to a port that is not ours

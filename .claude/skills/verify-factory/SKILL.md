@@ -35,7 +35,7 @@ out=$($fv up) && eval "$out"   # 또는 $fv up /tmp/my-run (없는 경로나 빈
 $fv doctor
 ```
 
-읽기만 한다: transcript, 인증 파일, 기록을 안 바꾼다. 우리 factoryd 가 내려가 있으면 토큰을 보내지 않고 `device verify: not checked` 로 exit 1. 토큰 헤더도 `tmp/` 의 제 임시 파일에만 쓰고 지운다(인증 파일이 없어도 안 만든다). 이상하면 먼저 이걸 돈다. 보는 것: 우리가 띄운 factoryd 가 살아 있는지(`$FV_DIR/pids/factoryd` 의 pid), api·runner 포트, 빌드한 커밋과 지금 checkout 이 같은지(다르면 `down` 후 `up`), 기기 `verify` 토큰이 통하는지, 러너마다 running 인지 exit 코드. 하나라도 틀리면 exit 1.
+읽기만 한다: transcript, 인증 파일, 기록을 안 바꾼다. 우리 factoryd 가 내려가 있으면 토큰을 보내지 않고 `device verify: not checked` 로 exit 1. 토큰 헤더도 `tmp/` 의 제 임시 파일에만 쓰고 지운다(인증 파일이 없어도 안 만든다). 이상하면 먼저 이걸 돈다. 보는 것: 우리가 띄운 factoryd 가 살아 있는지(`$FV_DIR/pids/factoryd` 의 pid), api·runner 포트, `bin/` 의 네 바이너리가 Go 가 지금 checkout 에서 만들 것인지 (`go list` 의 `Stale`: Go 가 넷 각각을 "이 run 의 `bin/` 에 있는 그대로 최신"이라고 말할 때만 `what go would build from the checkout now`, 아니면 Go 의 이유와 함께 `down` 후 `up`. 커밋만 한 것은 다시 빌드할 일이 아니다. `up` 은 checkout 의 복사본(run 의 `tmp/`)에서 `go install` 한다; 디렉터리로 대체한 모듈은 거절. `cmd internal proto` 밑의 링크와 보통 파일 아닌 것은 이름을 대고 exit 2 로 거절한다), 기기 `verify` 토큰이 통하는지, 러너마다 running 인지 exit 코드. 하나라도 틀리면 exit 1.
 
 `$FV_DIR` 가 없는 run, 남이 띄운 factoryd 에는 붙지 마라. `fv` 는 자기가 띄운 pid 만 안다.
 
