@@ -1415,10 +1415,15 @@ b"
 	# 70,000 bytes: one note of both was over the system's 128 KiB): it
 	# runs, and the line is cut (review #141 r1).
 	long1=$(head -c 70000 /dev/zero | tr '\0' a) long2=$(head -c 70000 /dev/zero | tr '\0' b)
+	n0=$(lines "$FV_DIR")
 	rc=0
 	"$fv" cli fg adapter-test -env "A=$long1" -env "B=$long2" -- "$FV_DIR/bin/fakeadapter" >/dev/null 2>&1 || rc=$?
 	check guard-fg-long-args-0 eq "$rc" 0
-	check guard-fg-long-args-cut lt "$(tail -n 1 "$FV_DIR/evidence/transcript.md" | wc -c)" 8192
+	# Exactly one new line, this command's, cut (review #141 r2).
+	check guard-fg-long-args-one-line eq "$(lines "$FV_DIR")" "$((n0 + 1))"
+	last=$(tail -n 1 "$FV_DIR/evidence/transcript.md")
+	check guard-fg-long-args-noted has "$last" 'cli fg: factory adapter-test -env A=aaaa.* ... (cut)'
+	check guard-fg-long-args-cut lt "${#last}" 8192
 	# A failed exec of fvrun: 125, not bash's 126 (a directory there).
 	mv "$FV_DIR/bin/fvrun" "$FV_DIR/bin/fvrun.off"
 	mkdir "$FV_DIR/bin/fvrun"
@@ -1495,6 +1500,7 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_SH); print("held", flush=T
 		g=$!
 		rc=0
 		FV_LOCK_WAIT=30 fv2 down >/dev/null 2>&1 || rc=$?
+		down_rc=$rc
 		check guard-down-waits-0 eq "$rc" 0
 		check guard-down-nothing-left cli_none "$d2"
 		check guard-down-stream-ran test -s "$gen/rc"
@@ -1508,10 +1514,12 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_SH); print("held", flush=T
 		check guard-down-then-cli-125 eq "$rc" 125
 		check guard-down-then-cli-at-once lt "$(since "$t0")" 1
 		check guard-down-run-nothing-runs eq "$(ps -eo args | grep -F "$d2/" | grep -v grep | grep -c .)" 0
-		[ ! -d "$d2/bin" ] && extra= # down held (it removes bin/)
+		[ "$down_rc" != 0 ] || extra= # down held
 	else
 		check guard-down-run-up false
-		extra= # a failed up cleans itself
+		# A failed up cleans itself, unless that failed too: a run that has
+		# its marker is the trap's to down (review #141 r2).
+		[ -f "$d2/.fv-run" ] || extra=
 	fi
 	[ -n "$extra" ] || rm -rf "$(dirname "$d2")"
 	rm -rf "$gen"
