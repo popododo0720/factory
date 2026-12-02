@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -394,10 +395,15 @@ func TestPadRunEndsAtItsLimit(t *testing.T) {
 
 // Review #174 r1: a process below the padded run, in a session of its own,
 // holds the run's output after the run's KILL. padRun says so after its
-// wait for the output (the limit again), not at the end of go test. That
-// one waits for a file, which the test then makes, and reports its pid on
-// descriptor 9, a pipe of the test's: when the pipe's read end sees its
-// end, it is gone.
+// wait for the output (the limit again), not at the end of go test.
+//
+// The run and that process say their stdio on descriptor 9, a pipe of the
+// test's: the process's stderr is the run's output, which the run's stdout
+// and stderr both are (review #174 r2). Each ends by itself within bound
+// (sleep, waitfor), even if this test process is gone. And before the
+// temporary directory goes, on a failure too, the process's file is made
+// and the pipe is read to its end: everything that held it has ended
+// (review #174 r2).
 func TestPadRunEndsWhenItsOutputIsHeld(t *testing.T) {
 	const limit = 300 * time.Millisecond
 	file := filepath.Join(t.TempDir(), "go")
@@ -405,13 +411,29 @@ func TestPadRunEndsWhenItsOutputIsHeld(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
 	files := make([]*os.File, reportFD-2)
 	files[reportFD-3] = w
-	t.Cleanup(func() { os.WriteFile(file, nil, 0o600) }) // what is left ends
+	var once sync.Once
+	var said string
+	ended := func() string {
+		once.Do(func() {
+			w.Close()
+			defer r.Close()
+			if err := os.WriteFile(file, nil, 0o600); err != nil {
+				t.Error(err)
+			}
+			r.SetReadDeadline(time.Now().Add(bound))
+			b, err := io.ReadAll(r)
+			if said = string(b); err != nil {
+				t.Errorf("what the run started holds descriptor 9 %v after its file (%v); it said %q", bound, err, b)
+			}
+		})
+		return said
+	}
+	t.Cleanup(func() { ended() })
 	done := make(chan string, 1)
 	go func() {
-		_, v := padRun(limit, coverEnv(), files, "fixture", "spawn", "session-stderr", "{", "pid", "waitfile", file, "}", "hang")
+		_, v := padRun(limit, coverEnv(), files, "fixture", "stdio", "spawn", "session-stderr", "{", "stdio", "waitfor", file, bound.String(), "}", "sleep", bound.String())
 		done <- v
 	}()
 	select {
@@ -422,14 +444,19 @@ func TestPadRunEndsWhenItsOutputIsHeld(t *testing.T) {
 	case <-time.After(bound):
 		t.Fatalf("a run whose output is held, with a limit of %v: no verdict after %v", limit, bound)
 	}
-	w.Close()
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
+	// stdio 0 1 2 of the run, then of what it started, each dev:ino.
+	var run, held []string
+	for _, l := range strings.Split(ended(), "\n") {
+		switch f := strings.Fields(l); {
+		case len(f) != 4 || f[0] != "stdio":
+		case run == nil:
+			run = f[1:]
+		default:
+			held = f[1:]
+		}
 	}
-	r.SetReadDeadline(time.Now().Add(bound))
-	b, err := io.ReadAll(r)
-	if err != nil || !strings.HasPrefix(string(b), "pid ") {
-		t.Errorf("the one that held the output: reported %q, and %v after its file it holds descriptor 9 (%v)", b, bound, err)
+	if run == nil || held == nil || run[1] != run[2] || held[2] != run[2] {
+		t.Errorf("stdio of the run %q, of what it started %q: want the latter's stderr to be the run's output, its stdout and stderr", run, held)
 	}
 }
 
