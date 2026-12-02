@@ -471,15 +471,22 @@ func fvrunArgs(opts []string, cmd ...string) []string {
 	return append(append(append([]string(nil), opts...), "--"), cmd...)
 }
 
+// pathEnv: PATH for fvrun, for a test whose CMD or fixture runs a program
+// by its name (sleep).
+var pathEnv = "PATH=" + os.Getenv("PATH")
+
 type setup struct {
-	env    []string // FVRUN_TEST_* and others for fvrun
-	only   bool     // env is fvrun's whole environment, not added to the test's
-	stdin  *os.File
-	stdout *os.File // nil: a file of the test's
-	stderr *os.File
-	sys    *syscall.SysProcAttr
-	role   string           // "" is fvrun
-	files  map[int]*os.File // more descriptors for fvrun, by number: 3 to 8
+	env []string // fvrun's whole environment: FVRUN_TEST_* and others (review #148 r2: no test depends on the environment go test was given)
+	// inherit: fvrun's environment is the test's, then env. Only for a
+	// test that measures the room the test's own environment leaves; say
+	// why where it is set.
+	inherit bool
+	stdin   *os.File
+	stdout  *os.File // nil: a file of the test's
+	stderr  *os.File
+	sys     *syscall.SysProcAttr
+	role    string           // "" is fvrun
+	files   map[int]*os.File // more descriptors for fvrun, by number: 3 to 8
 }
 
 func startFv(t *testing.T, s setup, args []string) *fv {
@@ -510,9 +517,9 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		role = "fvrun"
 	}
 	f.cmd = exec.Command(exe, append([]string{role}, args...)...)
-	f.cmd.Env = append(os.Environ(), s.env...)
-	if s.only {
-		f.cmd.Env = s.env
+	f.cmd.Env = append([]string{}, s.env...) // not nil: nil would be the test's environment
+	if s.inherit {
+		f.cmd.Env = append(os.Environ(), s.env...)
 	}
 	f.cmd.Stdin, f.cmd.Stdout, f.cmd.Stderr = s.stdin, f.out, f.errf
 	f.cmd.ExtraFiles = make([]*os.File, reportFD-2)
@@ -1128,9 +1135,9 @@ func TestOthersAreLeftAlone(t *testing.T) { // row 17
 				t.Fatal(err)
 			}
 			defer func() { c.Process.Kill(); c.Wait() }()
-			var env []string
+			env := []string{pathEnv}
 			if listed {
-				env = []string{"FVRUN_TEST_STRANGER=" + strconv.Itoa(c.Process.Pid)}
+				env = append(env, "FVRUN_TEST_STRANGER="+strconv.Itoa(c.Process.Pid))
 			}
 			f := runFv(t, setup{env: env}, fvrunArgs([]string{"-max", "0.3"}, "sleep", "60"))
 			f.wantCode(exitLimit)
@@ -1778,7 +1785,7 @@ func TestFvrunIsOne(t *testing.T) {
 // child that CMD started is reported, owned, killed, and the report ends
 // (review #95 r2: it stayed stopped after the test).
 func TestCleanupEndsWhatFvrunLeft(t *testing.T) {
-	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms"}},
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms", pathEnv}},
 		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("stopkid", "hang")...))
 	f.wantCode(exitLeft)
 	kid := f.next("kid ")

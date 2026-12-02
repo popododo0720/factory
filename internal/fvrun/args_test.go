@@ -74,14 +74,11 @@ func TestArgsFromAFile(t *testing.T) {
 			}
 		}
 	})
-	// The two byte comparisons run in a small environment of their own: what
-	// they check does not depend on the room the test's leaves (review #148 r1).
-	small := setup{env: []string{"LC_ALL=C"}, only: true}
 	t.Run("CMD gets the same bytes", func(t *testing.T) {
 		t.Parallel()
-		direct := runFv(t, small, fvrunArgs(nil, echoArgv(tricky...)...))
+		direct := runFv(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
 		direct.wantCode(0)
-		f := viaFile(t, small, fvrunArgs(nil, echoArgv(tricky...)...))
+		f := viaFile(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
 		f.wantCode(0)
 		f.nothingLeft()
 		if want := string(nulled(tricky)); direct.stdout() != want || f.stdout() != want {
@@ -91,7 +88,7 @@ func TestArgsFromAFile(t *testing.T) {
 	t.Run("with -run and -note", func(t *testing.T) {
 		t.Parallel()
 		dir := runDir(t)
-		f := viaFile(t, small, fvrunArgs([]string{"-run", dir, "-note", "cli x", "-tail", "stderr"}, echoArgv(tricky...)...))
+		f := viaFile(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli x", "-tail", "stderr"}, echoArgv(tricky...)...))
 		f.wantCode(0)
 		if f.stdout() != string(nulled(tricky)) {
 			t.Errorf("CMD got %q", f.stdout())
@@ -217,6 +214,9 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 	true_ := func(n int) []string { return append([]string{"/bin/true"}, zs(n)...) }
 	echo := func(n int) []string { return echoArgv(zs(n)...) }
 	one := func(n int) []string { return []string{"/bin/true", strings.Repeat("z", n)} }
+	// Inherit: the edges are measured in the test's own environment, and
+	// fvrun must run in the environment they were measured in.
+	room := setup{inherit: true}
 	lo := most(t, 7_000_000, true_)
 	t.Logf("the most bytes of arguments /bin/true takes here: %d", lo)
 	err := exec.Command(exe, append([]string{"fvrun", "--"}, true_(lo)...)...).Run()
@@ -225,22 +225,22 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 	}
 	t.Run("the most", func(t *testing.T) {
 		t.Parallel()
-		viaFile(t, setup{}, fvrunArgs(nil, true_(lo)...)).wantCode(0)
+		viaFile(t, room, fvrunArgs(nil, true_(lo)...)).wantCode(0)
 	})
 	t.Run("one byte more", func(t *testing.T) {
 		t.Parallel()
-		viaFile(t, setup{}, fvrunArgs(nil, true_(lo+1)...)).notRun("argument list too long: ran nothing")
+		viaFile(t, room, fvrunArgs(nil, true_(lo+1)...)).notRun("argument list too long: ran nothing")
 	})
 	t.Run("the most, every byte", func(t *testing.T) {
 		t.Parallel()
 		n := most(t, 7_000_000, echo)
-		f := viaFile(t, setup{}, fvrunArgs(nil, echo(n)...))
+		f := viaFile(t, room, fvrunArgs(nil, echo(n)...))
 		f.wantCode(0)
 		f.nothingLeft()
 		if want := nulled(zs(n)); f.stdout() != string(want) {
 			t.Errorf("CMD got %d bytes, want %d", len(f.stdout()), len(want))
 		}
-		viaFile(t, setup{}, fvrunArgs(nil, echo(n+1)...)).notRun("argument list too long: ran nothing")
+		viaFile(t, room, fvrunArgs(nil, echo(n+1)...)).notRun("argument list too long: ran nothing")
 	})
 	// One argument: the kernel's limit is 32 pages with its NUL, or less
 	// when the whole is less (a small stack).
@@ -249,14 +249,14 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 		pages := os.Getpagesize() * 32
 		n := most(t, pages, one)
 		t.Logf("the longest argument here: %d bytes (32 pages: %d)", n, pages)
-		viaFile(t, setup{}, fvrunArgs(nil, one(n)...)).wantCode(0)
-		viaFile(t, setup{}, fvrunArgs(nil, one(n+1)...)).notRun("argument list too long: ran nothing")
-		viaFile(t, setup{}, fvrunArgs(nil, one(pages)...)).notRun("argument list too long: ran nothing")
+		viaFile(t, room, fvrunArgs(nil, one(n)...)).wantCode(0)
+		viaFile(t, room, fvrunArgs(nil, one(n+1)...)).notRun("argument list too long: ran nothing")
+		viaFile(t, room, fvrunArgs(nil, one(pages)...)).notRun("argument list too long: ran nothing")
 	})
 	// Over 6 MiB, over any stack's limit, under fvrun's: the kernel's 125.
 	t.Run("7 MB", func(t *testing.T) {
 		t.Parallel()
-		viaFile(t, setup{}, fvrunArgs(nil, true_(7_000_000)...)).notRun("argument list too long: ran nothing")
+		viaFile(t, room, fvrunArgs(nil, true_(7_000_000)...)).notRun("argument list too long: ran nothing")
 	})
 }
 
