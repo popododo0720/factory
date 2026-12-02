@@ -456,6 +456,10 @@ func fvrunArgs(opts []string, cmd ...string) []string {
 	return append(append(append([]string(nil), opts...), "--"), cmd...)
 }
 
+// pathEnv: PATH for fvrun, for a test whose CMD or fixture runs a program
+// by its name (sleep).
+var pathEnv = "PATH=" + os.Getenv("PATH")
+
 type setup struct {
 	env    []string // FVRUN_TEST_* and others for fvrun
 	stdin  *os.File
@@ -1109,9 +1113,9 @@ func TestOthersAreLeftAlone(t *testing.T) { // row 17
 				t.Fatal(err)
 			}
 			defer func() { c.Process.Kill(); c.Wait() }()
-			var env []string
+			env := []string{pathEnv}
 			if listed {
-				env = []string{"FVRUN_TEST_STRANGER=" + strconv.Itoa(c.Process.Pid)}
+				env = append(env, "FVRUN_TEST_STRANGER="+strconv.Itoa(c.Process.Pid))
 			}
 			f := runFv(t, setup{env: env}, fvrunArgs([]string{"-max", "0.3"}, "sleep", "60"))
 			f.wantCode(exitLimit)
@@ -1560,9 +1564,23 @@ func TestManyLeft(t *testing.T) {
 		{"CMD stays, the limit", "1", []string{"many", "300", "stopkid", "hang"}, exitLimit},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := runFv(t, setup{env: []string{"FVRUN_TEST_GRACE=300ms,5s"}}, fvrunArgs([]string{"-max", c.max}, fixtureArgv(c.steps...)...))
+			f := runFv(t, setup{env: []string{"FVRUN_TEST_GRACE=300ms,5s", pathEnv}}, fvrunArgs([]string{"-max", c.max}, fixtureArgv(c.steps...)...))
 			f.wantCode(c.code)
 			f.nothingLeft()
+			// All 301 started, the stopped one too (review #148 r3: with no
+			// PATH its sleep did not start, and the test passed).
+			kids, failed := 0, []string(nil)
+			for _, l := range f.all {
+				switch {
+				case strings.HasPrefix(l, "kid "):
+					kids++
+				case strings.HasPrefix(l, "many: "), strings.HasPrefix(l, "stopkid: "):
+					failed = append(failed, l)
+				}
+			}
+			if kids != 301 || failed != nil {
+				t.Errorf("%d children started, want 301; failed: %q", kids, failed)
+			}
 		})
 	}
 }
@@ -1759,7 +1777,7 @@ func TestFvrunIsOne(t *testing.T) {
 // child that CMD started is reported, owned, killed, and the report ends
 // (review #95 r2: it stayed stopped after the test).
 func TestCleanupEndsWhatFvrunLeft(t *testing.T) {
-	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms"}},
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms", pathEnv}},
 		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("stopkid", "hang")...))
 	f.wantCode(exitLeft)
 	kid := f.next("kid ")
