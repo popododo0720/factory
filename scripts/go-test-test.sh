@@ -88,6 +88,10 @@ read_in() { echo "has its method Read in $1"; }
 # signal lost during the exec: Shared go-test-fvrun). signals_nothing
 # FILE: the lines of FILE, comments aside and continued lines joined, with
 # a kill or jobs word, or an exec of anything but descriptors (exec 8>&-).
+# Quotes and backslashes go first, as the shell drops them from a word
+# (k'ill', 'ex'ec: review #175 r1). After exec, a word is a redirection
+# (its target attached or next) up to a ; | or & of its own, which ends
+# the command (exec 8>&-; echo ok is descriptors only).
 signals_nothing() {
 	awk '
 	function flag() { printf "%d ", start; bad = 1 }
@@ -97,6 +101,7 @@ signals_nothing() {
 	{
 		cont = 0
 		if (line ~ /^[[:space:]]*#/) next
+		gsub(/[\047"\\]/, "", line)
 		if (line ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); next }
 		rest = line
 		while (match(rest, /(^|[^[:alnum:]_-])exec([^[:alnum:]_-]|$)/)) {
@@ -105,8 +110,11 @@ signals_nothing() {
 			n = split(rest, w, /[[:space:]]+/)
 			for (i = 1; i <= n; i++) {
 				if (w[i] == "") continue
-				if (w[i] ~ /^(;|&&|\|\||\||&)/) break
-				if (w[i] !~ /^[0-9]*(<>|<&|>&|>>|<|>)/) { flag(); next }
+				if (w[i] ~ /^[;|&]/) break
+				if (!match(w[i], /^[0-9]*(<>|<&|>&|>>|<|>)/)) { flag(); next }
+				target = substr(w[i], RLENGTH + 1)
+				if (target == "") { i++; target = w[i] }
+				if (target ~ /[;|&]/) break
 			}
 		}
 	}
@@ -130,12 +138,19 @@ echo killed skill execs
 { exec 8<>"$f" ; kill 0; }
 bash -c 'kill $$'
 exec 8<>"$tmp/stop" 7<"$tmp/stop"
+k'ill' -TERM x
+'ex'ec /bin/true
+exec 8>&-; echo ok
+exec 3> "$log" || exit 1
+k\ill 0
+"jobs"
+exec 8>&-;exec go
 X
 bad=$(signals_nothing "$tmp/signals.sh") || :
-if [ "$bad" = "1 2 3 6 7 9 11 12 " ]; then
+if [ "$bad" = "1 2 3 6 7 9 11 12 14 15 18 19 20 " ]; then
 	echo "ok   entry-signals-nothing-catches"
 else
-	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 '" >&2
+	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 14 15 18 19 20 '" >&2
 	fails=$((fails + 1))
 fi
 
@@ -611,23 +626,49 @@ verdict held-in-mktemp 130
 # it runs when it returns, and its TMPDIR is empty.
 #   two-close   TERM, then INT 0-400 us later, while the test runs
 #   end-window  TERM 150-700 us after the entry reaped fvrun, the test
-#               passing in 1 s (exit 0 is right too: it may come too late)
+#               passing in 1 s (exit 0 is right too: it may come too late).
+#               A round that finds no fvrun below the entry (it has
+#               reaped it already) missed the window and is judged by its
+#               exit and cleanup alone; all rounds missing it is a FAIL.
 #   early       TERM at the i-th of N even steps of the first 120 ms
+#               (a 143's own $(...) reads may end on their own, in 10 s)
 #   anytime     the same over the first 3.6 s
 # Few rounds, so that CI runs the four in under 2 minutes: a round can
 # miss a wrong entry, never fail a right one.
+# What a round leaves is windows.py's own: it is a subreaper, so the
+# entry's orphans come up to it, and nothing else is below it. It counts
+# and KILLs only processes below itself, and signals only its own
+# children, whose numbers stay theirs until it reaps them. A process of
+# someone else that names the round's TMPDIR is not its (review #175 r1:
+# windows.py KILLed one).
 cat >"$tmp/windows.py" <<'X'
-import os, random, shutil, signal, subprocess, sys, time
+import ctypes, os, random, shutil, signal, subprocess, sys, time
 name, n, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-def alive(pid):
-    try: return open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[0] not in "ZX"
-    except OSError: return False
-def runs(t):  # the processes whose command line names t, and the test's
-    found = []
-    for p in os.listdir("/proc"):
-        try: found += [int(p)] if p.isdigit() and t.encode() in open("/proc/%s/cmdline" % p, "rb").read() else []
-        except OSError: pass
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    sys.exit("FAIL %s: cannot be a subreaper: %s" % (name, os.strerror(ctypes.get_errno())))
+def kids(pid):  # raises if /proc cannot say
+    return [int(c) for t in os.listdir("/proc/%d/task" % pid) for c in open("/proc/%d/task/%s/children" % (pid, t)).read().split()]
+def below():  # the live processes below windows.py
+    found, todo = [], kids(os.getpid())
+    while todo:
+        p = todo.pop()
+        try:
+            if open("/proc/%d/stat" % p).read().rsplit(")", 1)[1].split()[0] in "ZX": continue
+            todo += kids(p)
+        except OSError: continue  # ended while read
+        found.append(p)
     return found
+def end_below():  # KILL own children and reap them, until none is left
+    for _ in range(1000):
+        while True:
+            try:
+                if os.waitpid(-1, os.WNOHANG)[0] == 0: break
+            except ChildProcessError: break
+        left = kids(os.getpid())
+        if not left: return
+        for k in left: os.kill(k, signal.SIGKILL)
+        time.sleep(0.01)
+    sys.exit("FAIL %s: what a round left does not end" % name)
 def spin(us):
     t0 = time.perf_counter()
     while time.perf_counter() - t0 < us / 1e6: pass
@@ -638,7 +679,7 @@ def mark(t, p):  # the test is under way, within 120 s while the entry lives
         if p.poll() is not None: return None
         time.sleep(0.02)
     return None
-start, bad = time.time(), []
+start, bad, missed = time.time(), [], 0
 for i in range(n):
     t = os.path.join(out, name)
     subprocess.run(["chmod", "-R", "u+rwX", t], stderr=subprocess.DEVNULL)
@@ -663,31 +704,39 @@ for i in range(n):
         else:
             want = (0, 130)
             try: fv = int(open("/proc/%d/task/%d/children" % (p.pid, p.pid)).read().split()[0])
-            except (OSError, IndexError, ValueError): fv, why = None, "no fvrun below the entry"
-            t0 = time.time()
-            while fv and os.path.exists("/proc/%d" % fv) and time.time() - t0 < 60: pass
-            spin(random.uniform(150, 700))
-            try: os.kill(p.pid, signal.SIGTERM)
-            except ProcessLookupError: pass
+            except (OSError, IndexError, ValueError): fv = None  # reaped already, or the entry ended
+            if fv is None: missed += 1
+            else:
+                t0 = time.time()
+                while os.path.exists("/proc/%d" % fv) and time.time() - t0 < 60: pass
+                spin(random.uniform(150, 700))
+                os.kill(p.pid, signal.SIGTERM)  # its own child, not reaped yet
     try: rc = p.wait(timeout=60)
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL); rc = "hung"
+        p.kill(); p.wait(); rc = "hung"
     if isinstance(rc, int) and rc < 0: rc = 128 - rc  # ended by that signal, as a shell says it
-    if test is None: test = mark(t, p)
-    left, running = os.listdir(t + "/tmp"), [q for q in runs(t + "/tmp/") + [test or 0] if q and alive(q)]
+    # 143 is a TERM before the traps: bash ended at the default, and a
+    # $(dirname) or $(go env) it was waiting for, not signalled, ends on
+    # its own. Those get 10 s; after a 130 nothing may run at all.
+    t0 = time.time()
+    while rc == 143 and below() and time.time() - t0 < 10: time.sleep(0.05)
+    left, running = os.listdir(t + "/tmp"), below()
     if rc == 143 and left: why += " exit 143 having made something;"
     elif rc not in want: why += " exit %s;" % rc
     if left: why += " left in its TMPDIR: %s;" % " ".join(sorted(left)[:3])
     if running: why += " still running: %d;" % len(running)
-    for q in running:
-        try: os.kill(q, signal.SIGKILL)
-        except OSError: pass
+    end_below()
     if why: bad.append("round %d:%s" % (i, why.rstrip(";")))
-took = "%d of %d, %.0f s" % (n - len(bad), n, time.time() - start)
+if missed == n: bad.append("no round found fvrun below the entry: the window was never reached")
+took = "%d of %d, %.0f s%s" % (n - len(bad), n, time.time() - start, ", %d missed the window" % missed if missed else "")
 if bad: print("FAIL %s (%s): %s" % (name, took, "; ".join(bad[:3])))
 else: print("ok   %s (%s)" % (name, took))
 sys.exit(1 if bad else 0)
 X
+# An onlooker, not below windows.py, names each round's TMPDIR: the
+# windows pass and leave it running (review #175 r1).
+python3 -I -c 'import time; time.sleep(600)' "$tmp/sig-windows/"{two-close,end-window,early,anytime}/tmp/ &
+onlooker=$!
 for w in two-close:15 end-window:15 early:60 anytime:20; do
 	if python3 -I "$tmp/windows.py" "${w%:*}" "${w#*:}" "$tmp/sig-windows" >"$tmp/window.out" 2>&1; then
 		cat "$tmp/window.out"
@@ -696,6 +745,14 @@ for w in two-close:15 end-window:15 early:60 anytime:20; do
 		fails=$((fails + 1))
 	fi
 done
+if alive "$onlooker"; then
+	echo "ok   windows-leave-an-onlooker"
+else
+	echo "FAIL windows-leave-an-onlooker: a process that only names the rounds' TMPDIR was ended" >&2
+	fails=$((fails + 1))
+fi
+kill "$onlooker"
+wait "$onlooker" 2>/dev/null
 set -e
 # This tree's fvrun turns every status into 0: its own tests fail below
 # it, and the entry must not say 0.
