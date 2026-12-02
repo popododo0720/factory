@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -561,8 +562,27 @@ func TestUpdateAgentOverHTTP(t *testing.T) {
 // MiB however long the instructions; no parameter is the first page; name
 // finds that name under every parent; a bad parameter is 400; a pod token
 // is 403 whatever it asks.
-func TestAgentListPagesOverHTTP(t *testing.T) {
+func TestAgentListPagesOverHTTP(t *testing.T) { agentListPages(t, nil, false) }
+
+// F5: the agent made last (twin) is made in the same second as the small
+// ones, and agents of one second are in id order: about one time in a
+// hundred its id is right after the one deleted below, and the page after
+// that one starts with it. The service's randomness with this seed gives
+// such ids every time.
+func TestAgentListPagesTwinRightAfterTheDeleted(t *testing.T) {
+	var seed [32]byte
+	seed[0] = 37
+	agentListPages(t, mrand.NewChaCha8(seed), true)
+}
+
+// agentListPages: rnd is the service's randomness (nil: crypto/rand), so a
+// test can give it the ids it wants; twinNext says the ids put twin right
+// after the agent it deletes, which the test checks first.
+func agentListPages(t *testing.T, rnd io.Reader, twinNext bool) {
 	f := newFixture(t)
+	if rnd != nil {
+		f.svc = New(f.st, testRules, f.clk.now, rnd)
+	}
 	c := f.serve(t)
 	_, tok, by := f.first(t, "laptop")
 	long := strings.Repeat(" ", 21000) // 63 KB in, 126 KB out: JSON writes it as
@@ -654,10 +674,25 @@ func TestAgentListPagesOverHTTP(t *testing.T) {
 	if l, size := page("?name=a" + strings.Repeat("%E2%80%A8", 62) + "a"); len(l.Agents) != 0 || size > 1<<10 {
 		t.Errorf("the longest name, escaped: %d bytes", size)
 	}
-	// A deleted agent's id goes on; it is in no page.
+	// A deleted agent's id goes on; it is in no page. What comes after it is
+	// what came after it in the unpaged order before it was deleted: twin
+	// too is there now, in the same second as want[20] and want[21], so
+	// that is not want[21] when twin's id is between theirs (F5).
+	var now []string
+	all, _, err = f.svc.ListAgents(ctx, by, store.AgentPage{Limit: 500})
+	for _, a := range all {
+		now = append(now, string(a.ID))
+	}
+	i := slices.Index(now, want[20])
+	if err != nil || i < 0 || i+1 >= len(now) {
+		t.Fatalf("%v, want[20] at %d of %d", err, i, len(now))
+	}
+	if twinNext && now[i+1] != fffd.ID {
+		t.Fatalf("the seed no longer puts twin right after want[20]: %v", now[i-1:i+3])
+	}
 	deleteAgent(t, f.path, domain.AgentID(want[20]))
-	if l, _ := page("?limit=1&after=" + want[20]); len(l.Agents) != 1 || l.Agents[0].ID != want[21] {
-		t.Errorf("after a deleted agent: %+v", l.Agents)
+	if l, _ := page("?limit=1&after=" + want[20]); len(l.Agents) != 1 || l.Agents[0].ID != now[i+1] {
+		t.Errorf("after a deleted agent: %+v, want %s", l.Agents, now[i+1])
 	}
 	for _, q := range []string{"after=ag_nope", "after=", "after=" + want[0] + "&after=" + want[1], "limit=0", "limit=501", "limit=01", "limit=x", "name=", "name=a&name=b",
 		"name=twin%FF", "name=" + strings.Repeat("a", 65), "name=a%00", "name=%20a"} { // review #71 r3: no name an agent may have
