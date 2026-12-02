@@ -96,6 +96,16 @@ func TestTranscript(t *testing.T) { // row 19
 			0, "cli g: crlf -> exit 0: last", "", "last\r\n" + strings.Repeat("\r\n", 3000)},
 		{"a CR inside the last line is written as \\r", []string{"-note", "cli g: cr", "-tail", "stderr"},
 			`printf 'step 1\rstep 2\r\n' >&2`, nil, 0, `cli g: cr -> exit 0: step 1\rstep 2`, "", "step 1\rstep 2\r\n"},
+		// Only the CR of a CR LF is a line end (review #127 r1).
+		{"a CR with no LF after it is the line's", []string{"-note", "cli g: cr", "-tail", "stderr"},
+			`printf 'first\nlast\r' >&2`, nil, 0, `cli g: cr -> exit 0: last\r`, "", "first\nlast\r"},
+		{"one more CR before the CR LF is the line's", []string{"-note", "cli g: cr", "-tail", "stderr"},
+			`printf 'last\r\r\n' >&2`, nil, 0, `cli g: cr -> exit 0: last\r`, "", "last\r\r\n"},
+		{"a line of CRs with no LF after the last is empty", []string{"-note", "cli g: cr", "-tail", "stderr"},
+			`printf 'last\r\n\r\r' >&2`, nil, 0, "cli g: cr -> exit 0: last", "", "last\r\n\r\r"},
+		{"5000 CRs before the LF: the line's last 400 bytes are CRs", []string{"-note", "cli g: cr", "-tail", "stderr"},
+			`printf x >&2; awk 'BEGIN { for (i = 0; i < 5000; i++) printf "\r" }' >&2; printf '\n' >&2`, nil,
+			0, "cli g: cr -> exit 0: " + strings.Repeat(`\r`, 400), "", "x" + strings.Repeat("\r", 5000) + "\n"},
 		{"FV_NOTE=0 is fv's: fvrun writes the line it is told to", []string{"-note", "cli g: told"}, `exit 0`, []string{"FV_NOTE=0"},
 			0, "cli g: told -> exit 0", "", ""},
 	} {
