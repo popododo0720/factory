@@ -1914,6 +1914,12 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	mkdir "$cl/awk-fails" && printf '#!/bin/sh\ncase $PWD in */tmp/src.*) exit 23 ;; esac\nexec %s "$@"\n' "$(command -v awk)" >"$cl/awk-fails/awk" && chmod +x "$cl/awk-fails/awk"
 	odd assembly-awk-fails "not Go: [^ ]*/internal/domain: zz_selftest.s: " PATH="$cl/awk-fails:$PATH"
 	rm -rf "$cl/awk-fails"
+	# And by what bash 3.2 (macOS) has: fv's bash without bash 4's array
+	# readers, turned off through BASH_ENV, still names the file (review
+	# #158 r2: mapfile was not found, and up said "not Go: :").
+	printf 'enable -n mapfile readarray\n' >"$cl/bash3.env"
+	odd assembly-no-mapfile "not Go: [^ ]*/internal/domain: zz_selftest.s: " BASH_ENV="$cl/bash3.env"
+	rm -f "$cl/bash3.env"
 	rm "$cl/repo/internal/domain/zz_selftest.go" "$cl/repo/internal/domain/zz_selftest.s"
 	# A Go file that imports "C" (in a group, with a comment: review #140 r1)
 	# is not built, also for a caller with cgo on, and doctor agrees: the

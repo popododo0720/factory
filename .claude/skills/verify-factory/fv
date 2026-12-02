@@ -565,14 +565,16 @@ cmd_up() {
 		# to date over a changed one (F4b rationale 6, limit 1). Such a
 		# package is not built at all; go's own answer names it.
 		# The refusal is decided on go's answer as given; only what is
-		# shown is cut to three, by builtins (review #158 r1: an awk that
-		# failed while shortening it emptied the answer, and up built).
+		# shown is cut to three, by read, which every bash has (review #158
+		# r1: an awk that failed while shortening it emptied the answer, and
+		# up built; r2: bash 3.2 has no mapfile, and the names were lost).
 		other=$(fvgo list -deps -f "$other_than_go" $mains) || die "go cannot say what it would build"
 		if [ -n "$other" ]; then
-			local lines shown
-			mapfile -t -n 3 lines <<<"$other"
-			shown=${lines[0]}
-			for f in "${lines[@]:1}"; do shown+="; $f"; done
+			local line shown= n=0
+			while [ "$n" -lt 3 ] && IFS= read -r line; do
+				shown="$shown${shown:+; }$line"
+				n=$((n + 1))
+			done <<<"$other"
 			refuse "not Go: $shown: $me builds only Go (go does not count what such a file includes from elsewhere as a build input, so doctor could not see it change)"
 		fi
 		fvgo install $mains >&2 || die "build failed"
