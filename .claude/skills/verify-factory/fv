@@ -687,7 +687,12 @@ EOF
 	# read, held `out=$(fv up)` after FV_DIR, and a TERM then made it 143).
 	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2 || :
 	printf 'export FV_DIR=%q\n' "$FV_DIR" || exit 1
-	trap - EXIT INT TERM
+	# FV_DIR is out: from here up ends 0, and INT and TERM are ignored until
+	# it has (review #182 r2: they were cleared here, and a TERM before the
+	# exit made `out=$(fv up)` 143 with factoryd serving). One that came
+	# before this line was a failure, and cleaned.
+	trap '' INT TERM
+	trap - EXIT
 	exec 2>&4 4>&-
 	trap - PIPE
 }
@@ -695,9 +700,13 @@ EOF
 # up_signalled: INT or TERM in up. Later ones are ignored from here on,
 # by the cleanup and what it runs (down's subshell, its flock, kill,
 # sleep): a second TERM ended the cleanup before it stopped factoryd
-# (review #182 r1). up_failed gives them back once it has cleaned.
+# (review #182 r1). It cleans before it exits: it may run inside the EXIT
+# trap, before that trap's cleanup has ignored them, and an exit there
+# ends the EXIT trap (review #182 r2: a TERM as the EXIT trap began left
+# factoryd and its record). up_failed gives them back once it has cleaned.
 up_signalled() {
 	trap '' INT TERM
+	up_failed
 	exit 130
 }
 
@@ -708,7 +717,9 @@ up_signalled() {
 # full one held it (r3). A signal does not cut the cleanup (ignored until
 # it is done); then it ends the telling.
 up_failed() {
-	trap '' INT TERM
+	trap '' INT TERM # first: before it, a signal's up_signalled does all of this itself
+	[ -z "${up_cleaned:-}" ] || return 0
+	up_cleaned=1
 	serve_unlock # a request that failed may still hold it shared; down takes it exclusive
 	exec 5>&- 6<&- # a start gate left open (launch cut short): its wrapper reads end of file, runs nothing
 	local done="cleaned $FV_DIR (logs and evidence stay)"

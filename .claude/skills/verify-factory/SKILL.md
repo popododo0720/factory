@@ -25,7 +25,7 @@ out=$($fv up) && eval "$out"   # 또는 $fv up /tmp/my-run (없는 경로나 빈
 
 - 이 checkout 에서 `factoryd`·`factory-runner`·`fakeadapter`·`factory` 를 `$FV_DIR/bin` 에 빌드한다.
 - 빈 데이터 디렉터리에서 `factoryd serve` 를 띄운다. 포트는 factoryd 가 `127.0.0.1:0` 으로 고르고, stderr 의 `factoryd: api on …`·`factoryd: runner port on …` 줄에서 읽는다. 그래서 여러 run 을 동시에 띄워도 안 부딪친다. 포트를 정하려면 `FV_API_PORT=… FV_RUNNER_PORT=…`.
-- 준비 = 쓸 수 있음: 기기 `verify` 를 페어링하고 그 토큰으로 `GET /api/v1/devices` 가 200 이어야 `up` 이 끝난다. 끝나면 stdout 에 `export FV_DIR=…` (경로는 셸 인용: 공백이 든 경로도 된다) 만 내고 끝난다. `up` 이 하는 말(빌드 출력, `fv: up: api …, runner port …, rev …, device verify`)은 `logs/up.log` 로 간다. 실패하면 먼저 정리하고, 그다음 그 로그와 `fv: up failed; cleaned …` 를 stderr 로 넘긴다. 아무도 안 읽는 stderr 가 `FV_DIR`·성공 반환·정리를 붙잡지 않는다. INT·TERM 을 받으면 정리하고 130 (정리 중의 두 번째 신호는 무시).
+- 준비 = 쓸 수 있음: 기기 `verify` 를 페어링하고 그 토큰으로 `GET /api/v1/devices` 가 200 이어야 `up` 이 끝난다. 끝나면 stdout 에 `export FV_DIR=…` (경로는 셸 인용: 공백이 든 경로도 된다) 만 내고 끝난다. `up` 이 하는 말(빌드 출력, `fv: up: api …, runner port …, rev …, device verify`)은 `logs/up.log` 로 간다. 실패하면 먼저 정리하고, 그다음 그 로그와 `fv: up failed; cleaned …` 를 stderr 로 넘긴다. 아무도 안 읽는 stderr 가 `FV_DIR`·성공 반환·정리를 붙잡지 않는다. INT·TERM 을 받으면 정리하고 130 (정리 중의 두 번째 신호는 무시). `FV_DIR` 을 낸 뒤에 온 INT·TERM 은 무시하고 0 으로 끝난다.
 - DB 마이그레이션은 `store.Open` 이 한다. 시드 데이터는 없다: 에이전트는 각 여정이 `fv spawn` 으로 만든다.
 - 이후 모든 명령은 `$FV_DIR` 의 run 에 붙는다. 다른 셸에서 이어가려면 `export FV_DIR=…` 만 하면 된다.
 

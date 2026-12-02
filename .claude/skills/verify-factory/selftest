@@ -174,7 +174,8 @@ command_exec() {
 # goes on: { exec N>&1; } >>FILE, { exec N<&0; } <FILE. And no ! before
 # such a group: bash does not apply it when the redirection fails (the
 # gate's cleanup in launch was skipped so). Continued lines as in
-# command_exec (#182 r1: `exec \` then `3>>l` passed).
+# command_exec (#182 r1: `exec \` then `3>>l` passed). After >& or <&,
+# only a descriptor or - (#182 r2: `exec >&"$1"` opens a file named by $1).
 exec_opens() {
 	unreadable "$@"
 	awk '
@@ -190,8 +191,9 @@ exec_opens() {
 			seg = l
 			if (match(seg, /[;|}]|&&/)) seg = substr(seg, 1, RSTART - 1)
 			while (match(seg, /[0-9]*(<>|>>|>\||<|>)[[:space:]]*/)) {
-				if (substr(seg, RSTART + RLENGTH, 1) != "&") { bad = 1; break }
 				seg = substr(seg, RSTART + RLENGTH)
+				# a copy N>&M or a close N>&-: anything else after & is a file
+				if (substr(seg, 1, 1) != "&" || substr(seg, 2) !~ /^([0-9]+-?|-)([^[:alnum:]_$]|$)/) { bad = 1; break }
 			}
 			if (bad) break
 		}
@@ -210,8 +212,9 @@ exec_opens() {
 # blanks, comment lines are skipped before (their \ continues nothing),
 # options may be quoted. A file it cannot read fails. A list of the wrong
 # forms was passed by a tab, a continued line and an escaped quote in turn
-# (review #166 r1, r2), -c by -ce and --noprofile -c (r3), and by "-c"
-# (#182 r1).
+# (review #166 r1, r2), -c by -ce and --noprofile -c (r3), by "-c"
+# (#182 r1), and by "bash" and \-c (#182 r2): a quote or backslash around
+# the name or an option is read as the shell drops it.
 no_spliced_bash_c() {
 	[ -f "$1" ] && [ -r "$1" ] || return 2
 	awk -v q="'" '
@@ -221,12 +224,12 @@ no_spliced_bash_c() {
 		while (/\\$/ && (getline more) > 0) { sub(/\\$/, ""); $0 = $0 more }
 		rest = $0
 		bad = 0
-		while (match(rest, /(^|[^[:alnum:]_.-])(ba)?sh[[:space:]]+["\047]?[-+]/)) {
+		while (match(rest, /(^|[^[:alnum:]_.-])(ba)?sh["\047]?[[:space:]]+["\047\\]?[-+]/)) {
 			rest = substr(rest, RSTART + RLENGTH - 1)
 			c = 0
-			while (match(rest, /^["\047]?[-+][^[:space:]]*/)) {
+			while (match(rest, /^["\047\\]?[-+][^[:space:]]*/)) {
 				w = substr(rest, 1, RLENGTH)
-				gsub(/["\047]/, "", w)
+				gsub(/["\047\\]/, "", w)
 				rest = substr(rest, RLENGTH + 1)
 				sub(/^[[:space:]]+/, "", rest)
 				if (w ~ /^-[[:alpha:]]*c[[:alpha:]]*$/) { c = 1; break }
@@ -1731,8 +1734,8 @@ exec %q "$@"
 	printf '%s\n' "$e 3>>\"\$log\" || $e 3>/dev/null" "{ $e 3>&1; } >>\"\$log\" || :" "$e 5<>\"\$g\" 6<\"\$g\"" "$e 2>&3 3>&-" \
 		"x=1; $e 7< \"\$f\"" "# $e 3>>log" "os.${e}vp(a) >x" "$e >\"\$out\"" "$e 4< <(tail -f x)" "$e 6<&-; \"\$@\"; echo \$? >\"\$x\"" \
 		"command $e 7</dev/null" "{ $e 5<&0; } <>\"\$g\" && echo go >&5" "if ! { $e 6<&0; } <\"\$g\"; then die; fi" "x || ! { :; } >>l" \
-		"$e \\" "  3>>l" "# a note \\" "$e 3>>l" >"$tdir/exec-opens"
-	check guard-exec-opens-on-group-catches eq "$(exec_opens "$tdir/exec-opens" | cut -d: -f2 | paste -sd ' ')" "1 3 5 8 9 11 13 14 15 18"
+		"$e \\" "  3>>l" "# a note \\" "$e 3>>l" "$e >&\"\$1\"" "{ $e 4>&1; } >&2" >"$tdir/exec-opens"
+	check guard-exec-opens-on-group-catches eq "$(exec_opens "$tdir/exec-opens" | cut -d: -f2 | paste -sd ' ')" "1 3 5 8 9 11 13 14 15 18 19"
 	check guard-bash-c-takes-arguments no_spliced_bash_c "$here/selftest"
 	check guard-bash-c-takes-arguments-unreadable not no_spliced_bash_c "$tdir/no-such-file"
 	# Each wrong form is caught, on its own line (the third spans two); the
@@ -1761,8 +1764,11 @@ exec %q "$@"
 		printf '%s\n' "check x $b \"-c\" \"\$x\""                                # 21 a quoted option
 		printf '%s\n' "check x $b '-c' 'echo \"\$1\"' _ x"                        # 22 holds
 		printf '%s\n' "# a note \\" "check x $b -c \"\$t\""                       # 23-24 the note continues nothing
+		printf '%s\n' "check x \"$b\" \"-c\" \"\$x\""                            # 25 the name quoted too
+		printf '%s\n' "check x $b \\-c \"\$x\""                                   # 26 an escaped option
+		printf '%s\n' "check x \"$b\" -c 'echo \"\$1\"' _ x"                    # 27 holds
 	} >"$tdir/spliced"
-	check guard-bash-c-takes-arguments-catches eq "$(no_spliced_bash_c "$tdir/spliced" | cut -d: -f1 | paste -sd ' ')" "1 2 3 5 7 8 10 11 14 15 16 17 20 21 24"
+	check guard-bash-c-takes-arguments-catches eq "$(no_spliced_bash_c "$tdir/spliced" | cut -d: -f1 | paste -sd ' ')" "1 2 3 5 7 8 10 11 14 15 16 17 20 21 24 25 26"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
 		mkdir "$tdir/curl-noread"
 		sed 's/^cat "$FAKE_ANSWER" >"$o" || exit 23$/cat "$FAKE_ANSWER" >"$o" || exit 23; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
@@ -2414,13 +2420,15 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# does (review #166 r1: a ps up ran for the record was ended by it).
 	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) [ -e %q ] || { : >%q; sleep 3; } ;; esac\nexec %q "$@"\n' \
 		"$cl/ps-slow/once" "$cl/ps-slow/once" "$(command -v ps)" >"$cl/ps-slow/ps"
-	# -twice: the cleanup's down holds 2s before it takes the serve lock
-	# exclusive (a flock that marks and sleeps, once), and a second TERM
-	# goes to up's group in those 2s: the cleanup goes on, and ends 130
+	# -twice: the cleanup's down holds before it takes the serve lock
+	# exclusive (a flock that marks, once, and waits), and a second TERM
+	# goes to up's group while it holds; the hold ends only once that TERM
+	# was sent (flock-slow/go; 30 s at most: review #182 r2, a hold that
+	# slept 2 s could be over first). The cleanup goes on, and ends 130
 	# (review #182 r1: the second TERM ended it, factoryd and its record
 	# left). Without flock, fv locks with python3: not shimmed, skipped.
-	printf '#!/usr/bin/env bash\n[ "$1 $4" = "-x 8" ] && [ ! -e %q ] && { : >%q; sleep 2; }\nexec %q "$@"\n' \
-		"$cl/flock-slow/once" "$cl/flock-slow/once" "$(command -v flock || echo /nonexistent)" >"$cl/flock-slow/flock"
+	printf '#!/usr/bin/env bash\nif [ "$1 $4" = "-x 8" ] && [ ! -e %q ]; then\n\t: >%q\n\tn=0\n\twhile [ ! -e %q ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\nfi\nexec %q "$@"\n' \
+		"$cl/flock-slow/once" "$cl/flock-slow/once" "$cl/flock-slow/go" "$(command -v flock || echo /nonexistent)" >"$cl/flock-slow/flock"
 	chmod +x "$cl/cat-slow/cat" "$cl/ps-slow/ps" "$cl/flock-slow/flock"
 	# -out-full: the signal comes while up's last line waits for a full
 	# stdout pipe; -out-closed: nobody reads its stdout (EPIPE, not a
@@ -2500,7 +2508,8 @@ else:
         said = " no hold"
         for _ in range(600):
             if os.path.exists(flock_mark):
-                said = ""; os.killpg(p.pid, signal.SIGTERM); break
+                said = ""; os.killpg(p.pid, signal.SIGTERM)
+                open(os.path.join(os.path.dirname(flock_mark), "go"), "w").close(); break
             if p.poll() is not None: break
             time.sleep(0.1)
     if case.endswith("-out-full"):
@@ -2526,6 +2535,72 @@ print((str(rc) if rc >= 0 else "signal %d" % -rc) + said)
 	check guard-up-INT-group-start-held test -e "$cl/ps-slow/once"
 	! command -v flock >/dev/null || check guard-up-TERM-twice-held test -e "$cl/flock-slow/once"
 	rm -rf "$cl/cat-slow" "$cl/ps-slow" "$cl/flock-slow"
+	# Two moments no double of a program can hold, in a copy of fv that holds
+	# there (FV_HOLD_DONE, FV_HOLD_EXIT: marks FILE.once, waits for FILE.go,
+	# 30 s at most) while a TERM goes to up:
+	# -after-FV_DIR: FV_DIR is out and up has not ended. up ends 0 and its
+	#   run serves (review #182 r2: the traps were cleared there, the TERM
+	#   ended up, and `out=$(fv up)` was 143 with factoryd serving).
+	# -in-EXIT: up failed (stdout closed) and its EXIT trap has begun, before
+	#   its cleanup ignores INT and TERM. up cleans and ends 130 (review #182
+	#   r2: the handler's exit ended the EXIT trap, factoryd and its record
+	#   left).
+	hfv=$(dirname "$cfv")/fv-held
+	python3 -I - "$cfv" "$hfv" <<'PY'
+import sys
+src, dst = sys.argv[1:]
+s = open(src).read()
+hold = '{ : >"$H.once"; fvhold_n=0; while [ ! -e "$H.go" ] && [ "$fvhold_n" -lt 300 ]; do sleep 0.1; fvhold_n=$((fvhold_n + 1)); done; }'
+def sub(old, new):
+    global s
+    assert s.count(old) == 1, old
+    s = s.replace(old, new)
+sub("\ttrap - PIPE\n}\n", "\t[ -z \"${FV_HOLD_DONE:-}\" ] || { H=$FV_HOLD_DONE; " + hold + "; }\n\ttrap - PIPE\n}\n")
+sub("trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT", "trap 'rc=$?; [ -z \"${FV_HOLD_EXIT:-}\" ] || { H=$FV_HOLD_EXIT; " + hold + "; }; [ $rc = 0 ] || up_failed' EXIT")
+open(dst, "w").write(s)
+PY
+	chmod +x "$hfv"
+	for c in TERM-after-FV_DIR TERM-in-EXIT; do
+		listed "$cl/run-$c"
+		out=$(env -u FV_DIR python3 -I -c '
+import os, signal, subprocess, sys, time
+fv, d, case, mark = sys.argv[1:]
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+env = dict(os.environ, **{"FV_HOLD_DONE" if case.endswith("-FV_DIR") else "FV_HOLD_EXIT": mark})
+if case.endswith("-EXIT"):
+    r, w = os.pipe()
+    os.close(r)
+    p = subprocess.Popen([fv, "up", d], stdout=w, stderr=subprocess.DEVNULL, env=env)
+    os.close(w)
+else:
+    p = subprocess.Popen([fv, "up", d], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+said = " no hold"
+for _ in range(3000):
+    if os.path.exists(mark + ".once"):
+        said = ""; p.send_signal(signal.SIGTERM); break
+    if p.poll() is not None: break
+    time.sleep(0.1)
+open(mark + ".go", "w").close()
+out = p.stdout.read().decode().strip() if p.stdout else ""
+rc = p.wait()
+print(((str(rc) if rc >= 0 else "signal %d" % -rc) + said + " " + out).strip())
+' "$hfv" "$cl/run-$c" "$c" "$cl/hold-$c" 2>&1)
+		case $c in
+		*-FV_DIR)
+			check "guard-up-$c-exit" eq "$out" "0 export FV_DIR=$(printf %q "$cl/run-$c")"
+			check "guard-up-$c-runs" not eq "$(ps -eo args | grep -F "$cl/run-$c/" | grep -v grep | grep -c .)" 0
+			;;
+		*)
+			check "guard-up-$c-exit" eq "$out" 130
+			check "guard-up-$c-nothing-runs" eq "$(ps -eo args | grep -F "$cl/run-$c/" | grep -v grep | grep -c .)" 0
+			check "guard-up-$c-cleaned" bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/pids" ]' _ "$cl/run-$c"
+			;;
+		esac
+		check "guard-up-$c-held" test -e "$cl/hold-$c.once"
+		downed "guard-up-$c-down"
+	done
+	rm -f "$hfv" "$cl"/hold-*
 	# A stderr nobody reads holds neither FV_DIR nor up's end: up's words
 	# go to its log (review #166 r3: the line before FV_DIR waited for that
 	# pipe; #182 r1: the line after it held `out=$(fv up)`, and a TERM then
