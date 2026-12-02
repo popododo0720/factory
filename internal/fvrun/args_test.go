@@ -42,8 +42,10 @@ func echoArgv(args ...string) []string {
 	return append([]string{"/bin/sh", "-c", `printf '%s\0' "$@"`, "sh"}, args...)
 }
 
-// tricky: arguments a shell, a flag parser or a split could change.
-var tricky = []string{"", " ", "a b", "-max", "1", "--", "-args", "5", "\n", "x\n", "\t", `'"$HOME` + "`*?", "\xff\xfe", "é", `\`, "%s", "-", "a=b", "", strings.Repeat("y", 100000)}
+// tricky: arguments a shell, a flag parser or a split could change. Small
+// enough to fit next to a large environment; the most bytes that fit are
+// TestArgsTooLongForTheKernel's (review #145 r2).
+var tricky = []string{"", " ", "a b", "-max", "1", "--", "-args", "5", "\n", "x\n", "\t", `'"$HOME` + "`*?", "\xff\xfe", "é", `\`, "%s", "-", "a=b", "", strings.Repeat("y", 1000)}
 
 // viaFile: fvrun run with -args 5, these arguments in the file on 5.
 func viaFile(t *testing.T, s setup, args []string) *fv {
@@ -158,10 +160,11 @@ func TestArgsUnderEveryDescriptorLimit(t *testing.T) {
 	})
 }
 
-// fits: whether the kernel takes /bin/true with these arguments from this
-// process: the environment fvrun gives CMD is this process's.
-func fits(t *testing.T, args []string) bool {
-	err := exec.Command("/bin/true", args...).Run()
+// fits: whether the kernel takes this command line from this process: the
+// environment fvrun gives CMD is this process's. The command runs (its
+// output goes nowhere).
+func fits(t *testing.T, argv []string) bool {
+	err := exec.Command(argv[0], argv[1:]...).Run()
 	if errors.Is(err, syscall.E2BIG) {
 		return false
 	}
@@ -169,6 +172,23 @@ func fits(t *testing.T, args []string) bool {
 		t.Fatal(err)
 	}
 	return true
+}
+
+// most: the largest n from 0 up to max with which line(n) fits (fatal if
+// line(0) does not, or line(max) does).
+func most(t *testing.T, max int, line func(n int) []string) int {
+	lo, hi := 0, max
+	if !fits(t, line(lo)) || fits(t, line(hi)) {
+		t.Fatalf("the kernel's limit is not between 0 and %d", max)
+	}
+	for hi-lo > 1 {
+		if mid := (lo + hi) / 2; fits(t, line(mid)) {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // zs: total bytes of z, in arguments of 100,000 bytes and one for the rest.
@@ -183,66 +203,73 @@ func zs(total int) []string {
 
 // A CMD too long for the kernel: fvrun starts (its own command line is
 // small), the fork's exec says E2BIG, and fvrun ends with 125, ran nothing.
-// The edge is measured here (review #145 r1: it is the stack limit's): the
-// most bytes the kernel takes from this process runs through -args, one
-// byte more is 125; fvrun with the same CMD on its own command line cannot
-// be started at all, which is what -args is for.
+// Each edge is measured here, for the command line that runs (review #145
+// r1, r2: the limits are the stack limit's and move with the environment):
+// the most that fits runs through -args with every byte, one byte more is
+// 125; fvrun with that CMD on its own command line cannot be started at
+// all, which is what -args is for.
 func TestArgsTooLongForTheKernel(t *testing.T) {
 	t.Parallel()
-	lo, hi := 0, 7_000_000 // fits, does not
-	if !fits(t, zs(lo)) || fits(t, zs(hi)) {
-		t.Fatal("the kernel's limit is not between 0 and 7,000,000 bytes")
-	}
-	for hi-lo > 1 {
-		if mid := (lo + hi) / 2; fits(t, zs(mid)) {
-			lo = mid
-		} else {
-			hi = mid
-		}
-	}
+	true_ := func(n int) []string { return append([]string{"/bin/true"}, zs(n)...) }
+	echo := func(n int) []string { return echoArgv(zs(n)...) }
+	one := func(n int) []string { return []string{"/bin/true", strings.Repeat("z", n)} }
+	lo := most(t, 7_000_000, true_)
 	t.Logf("the most bytes of arguments /bin/true takes here: %d", lo)
-	err := exec.Command(exe, append([]string{"fvrun", "--", "/bin/true"}, zs(lo)...)...).Run()
+	err := exec.Command(exe, append([]string{"fvrun", "--"}, true_(lo)...)...).Run()
 	if !errors.Is(err, syscall.E2BIG) {
 		t.Fatalf("fvrun with CMD on its own command line: %v, want E2BIG", err)
 	}
 	t.Run("the most", func(t *testing.T) {
 		t.Parallel()
-		f := viaFile(t, setup{}, fvrunArgs(nil, append([]string{"/bin/true"}, zs(lo)...)...))
-		f.wantCode(0)
+		viaFile(t, setup{}, fvrunArgs(nil, true_(lo)...)).wantCode(0)
 	})
 	t.Run("one byte more", func(t *testing.T) {
 		t.Parallel()
-		f := viaFile(t, setup{}, fvrunArgs(nil, append([]string{"/bin/true"}, zs(hi)...)...))
-		f.notRun("argument list too long: ran nothing")
+		viaFile(t, setup{}, fvrunArgs(nil, true_(lo+1)...)).notRun("argument list too long: ran nothing")
 	})
-	t.Run("near the most, every byte", func(t *testing.T) {
+	t.Run("the most, every byte", func(t *testing.T) {
 		t.Parallel()
-		args := zs(lo - 4096)
-		f := viaFile(t, setup{}, fvrunArgs(nil, echoArgv(args...)...))
+		n := most(t, 7_000_000, echo)
+		f := viaFile(t, setup{}, fvrunArgs(nil, echo(n)...))
 		f.wantCode(0)
 		f.nothingLeft()
-		if f.stdout() != string(nulled(args)) {
-			t.Errorf("CMD got %d bytes, want %d", len(f.stdout()), len(nulled(args)))
+		if want := nulled(zs(n)); f.stdout() != string(want) {
+			t.Errorf("CMD got %d bytes, want %d", len(f.stdout()), len(want))
 		}
+		viaFile(t, setup{}, fvrunArgs(nil, echo(n+1)...)).notRun("argument list too long: ran nothing")
 	})
-	// One argument: the kernel's limit is 32 pages with its NUL.
-	one := os.Getpagesize() * 32
-	t.Run("one argument too long", func(t *testing.T) {
-		t.Parallel()
-		f := viaFile(t, setup{}, fvrunArgs(nil, "/bin/true", strings.Repeat("z", one)))
-		f.notRun("argument list too long: ran nothing")
-	})
+	// One argument: the kernel's limit is 32 pages with its NUL, or less
+	// when the whole is less (a small stack).
 	t.Run("the longest argument", func(t *testing.T) {
 		t.Parallel()
-		f := viaFile(t, setup{}, fvrunArgs(nil, "/bin/true", strings.Repeat("z", one-1)))
-		f.wantCode(0)
+		pages := os.Getpagesize() * 32
+		n := most(t, pages, one)
+		t.Logf("the longest argument here: %d bytes (32 pages: %d)", n, pages)
+		viaFile(t, setup{}, fvrunArgs(nil, one(n)...)).wantCode(0)
+		viaFile(t, setup{}, fvrunArgs(nil, one(n+1)...)).notRun("argument list too long: ran nothing")
+		viaFile(t, setup{}, fvrunArgs(nil, one(pages)...)).notRun("argument list too long: ran nothing")
 	})
 	// Over 6 MiB, over any stack's limit, under fvrun's: the kernel's 125.
 	t.Run("7 MB", func(t *testing.T) {
 		t.Parallel()
-		f := viaFile(t, setup{}, fvrunArgs(nil, append([]string{"/bin/true"}, zs(7_000_000)...)...))
-		f.notRun("argument list too long: ran nothing")
+		viaFile(t, setup{}, fvrunArgs(nil, true_(7_000_000)...)).notRun("argument list too long: ran nothing")
 	})
+}
+
+// Review #145 r2: a read of the file that a signal cuts short (EINTR) is
+// made again, however many times: CMD runs as with no EINTR.
+func TestArgsReadAgainAfterEINTR(t *testing.T) {
+	for _, n := range []string{"1", "3", "1000"} {
+		t.Run(n, func(t *testing.T) {
+			t.Parallel()
+			f := viaFile(t, setup{env: []string{"FVRUN_TEST_EINTR=" + n}}, fvrunArgs(nil, fixtureArgv("pid")...))
+			f.wantCode(0)
+			f.nothingLeft()
+			if len(f.all) != 1 || !strings.HasPrefix(f.all[0], "pid ") {
+				t.Errorf("CMD did not run: %q; stderr: %s", f.all, f.stderr())
+			}
+		})
+	}
 }
 
 // Each refusal: exit 2, CMD not run, nothing left; and the same with the
