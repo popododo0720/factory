@@ -43,6 +43,18 @@ const (
 	saidExited = "exited" // + "ok" or "not" + the adapter's exit as the os package words it
 )
 
+// holdStep runs at each step of a start, in the holder's process (stepJoin,
+// stepGone) and in the one that becomes the adapter (stepExec). It does
+// nothing but in this package's tests (SetHoldStep), which make a step
+// slow, or stop the holder at one.
+var holdStep = func(step string) {}
+
+const (
+	stepJoin = "join" // the holder is in the group, before it says joined
+	stepGone = "go"   // the holder gave go
+	stepExec = "exec" // the process that becomes the adapter has its go, before its exec
+)
+
 // becomeWord, as the first word of Hold's arguments, makes the process the
 // one that becomes the adapter (become). No adapter command is this word:
 // the checker gives a path.
@@ -179,9 +191,11 @@ func Hold(argv []string) int {
 	// Step 3. Said before the go: from the go on, the adapter may stop its
 	// group, this process with it, and nothing this process does after it
 	// is waited for (the checker reads the why).
+	holdStep(stepJoin)
 	say(saidJoined)
 	goW.Write([]byte{holdGo})
 	goW.Close()
+	holdStep(stepGone)
 	select {
 	case err := <-exited:
 		switch st := cmd.ProcessState; {
@@ -215,6 +229,7 @@ func become(argv []string) int {
 		fmt.Fprint(why, "no adapter command")
 		return 1
 	}
+	holdStep(stepExec)
 	path, err := exec.LookPath(argv[0])
 	if err == nil {
 		// Worded as the os package words a start that failed, which is what
