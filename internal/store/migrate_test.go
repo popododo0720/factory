@@ -18,7 +18,7 @@ func userVersion(t *testing.T, path string) int {
 	}
 	defer db.Close()
 	var v int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+	if err := queryRowByHand(db, `PRAGMA user_version`).Scan(&v); err != nil {
 		t.Fatal(err)
 	}
 	return v
@@ -54,7 +54,7 @@ func TestDatabaseFromBeforeVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(migrations[0]); err != nil {
+	if _, err := execByHand(db, migrations[0]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO devices (id, name, token_hash, created_at, last_seen) VALUES ('dv_1', 'x', randomblob(32), 1, 1)`); err != nil {
@@ -115,7 +115,7 @@ func TestUnknownVersionIsRefusedUntouched(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE later (x INTEGER) STRICT; PRAGMA user_version = %d`, v)); err != nil {
+		if _, err := execByHand(db, fmt.Sprintf(`CREATE TABLE later (x INTEGER) STRICT; PRAGMA user_version = %d`, v)); err != nil {
 			t.Fatal(err)
 		}
 		db.Close()
@@ -129,7 +129,7 @@ func TestUnknownVersionIsRefusedUntouched(t *testing.T) {
 		}
 		db, _ = sql.Open("sqlite", path)
 		var mode string
-		db.QueryRow(`PRAGMA journal_mode`).Scan(&mode)
+		queryRowByHand(db, `PRAGMA journal_mode`).Scan(&mode)
 		db.Close()
 		if mode != "delete" || userVersion(t, path) != v {
 			t.Errorf("version %d: journal %s, version now %d", v, mode, userVersion(t, path))
@@ -145,7 +145,7 @@ func TestMigrateChecksUnderItsLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`PRAGMA user_version = 99`); err != nil {
+	if _, err := execByHand(db, `PRAGMA user_version = 99`); err != nil {
 		t.Fatal(err)
 	}
 	if err := migrate(ctx, db); err == nil || !strings.Contains(err.Error(), "version 99;") {
@@ -163,7 +163,7 @@ func TestNameMigrationOnDuplicates(t *testing.T) {
 	}
 	ins := `INSERT INTO agents (id, name, harness, model, instructions, lifetime, pod_mode, secret_refs, login_group,
 		spawn_disposable, spawn_standing, created_at) VALUES (?, 'lead', 'pi', 'm', '', 'standing', 'always', '[]', '', 'no', 'no', 1)`
-	if _, err := db.Exec(migrations[0] + `PRAGMA user_version = 1;`); err != nil {
+	if _, err := execByHand(db, migrations[0]+`PRAGMA user_version = 1;`); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"ag_1", "ag_2"} {
@@ -204,7 +204,7 @@ func TestTurnMigrationOnTwoRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(migrations[0] + migrations[1] + `PRAGMA user_version = 2;
+	if _, err := execByHand(db, migrations[0]+migrations[1]+`PRAGMA user_version = 2;
 		INSERT INTO agents (id, name, harness, model, instructions, lifetime, pod_mode, secret_refs, login_group, spawn_disposable, spawn_standing, created_at)
 			VALUES ('ag_1', 'lead', 'pi', 'm', '', 'standing', 'always', '[]', '', 'no', 'no', 1);
 		INSERT INTO sessions (id, agent, title, created_at) VALUES ('se_1', 'ag_1', '', 1);
@@ -248,7 +248,7 @@ func TestNoHintForOtherFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(migrations[0] + migrations[1] + `PRAGMA user_version = 1;`); err != nil {
+	if _, err := execByHand(db, migrations[0]+migrations[1]+`PRAGMA user_version = 1;`); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -282,7 +282,7 @@ func TestConcurrentOpens(t *testing.T) {
 		}
 		s := open(t, path)
 		var mode string
-		s.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode)
+		queryRowByHand(s.db, `PRAGMA journal_mode`).Scan(&mode)
 		if n := count(t, s, "notes"); n != 1 || userVersion(t, path) != 2 || mode != "wal" {
 			t.Fatalf("%d notes, version %d, journal %s", n, userVersion(t, path), mode)
 		}

@@ -485,7 +485,7 @@ func TestAdapterRecordsOfLiveRunsOnly(t *testing.T) {
 // cannot be written, the record is not stored either.
 func TestTurnEndIsOneTransaction(t *testing.T) {
 	s, t1, _ := running(t)
-	if _, err := s.db.Exec(`CREATE TRIGGER no_end BEFORE UPDATE ON turns WHEN NEW.state = 'done' BEGIN SELECT RAISE(ABORT, 'no'); END`); err != nil {
+	if _, err := execByHand(s.db, `CREATE TRIGGER no_end BEFORE UPDATE ON turns WHEN NEW.state = 'done' BEGIN SELECT RAISE(ABORT, 'no'); END`); err != nil {
 		t.Fatal(err)
 	}
 	before := len(all(t, s))
@@ -558,7 +558,7 @@ func TestAbortTurn(t *testing.T) {
 func TestReplacePodRun(t *testing.T) {
 	s, _, t9 := running(t)
 	started := json.RawMessage(`{"pod_run":"pr_2"}`)
-	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER no_start BEFORE INSERT ON events WHEN NEW.type = 'pod_started'
+	if _, err := execByHand(s.db, `CREATE TRIGGER no_start BEFORE INSERT ON events WHEN NEW.type = 'pod_started'
 		BEGIN SELECT RAISE(ABORT, 'no pod_started'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -572,7 +572,7 @@ func TestReplacePodRun(t *testing.T) {
 	if _, ok := state(t, s, "tu_1").(domain.Running); !ok || len(all(t, s)) != before {
 		t.Errorf("tu_1 %+v, %d new records", state(t, s, "tu_1"), len(all(t, s))-before)
 	}
-	if _, err := s.db.ExecContext(ctx, `DROP TRIGGER no_start`); err != nil {
+	if _, err := execByHand(s.db, `DROP TRIGGER no_start`); err != nil {
 		t.Fatal(err)
 	}
 

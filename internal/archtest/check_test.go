@@ -276,6 +276,37 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/fvrun/sub/s.go":   "package sub\n",
 			"cmd/factoryd/main_test.go": "package main\n\nimport _ \"" + module + "/internal/fvrun/sub\"\n"},
 			"but nothing imports internal/fvrun"},
+		// database/sql: the store only, and the tests of sqlTestsIn (S3b2).
+		{"the loop imports database/sql", map[string]string{
+			"internal/control/c.go": "package control\n\nimport _ \"database/sql\"\n"},
+			"internal/control imports database/sql, but only internal/store may import database/sql"},
+		{"a test of the loop imports database/sql/driver", map[string]string{
+			"internal/control/c.go":      "package control\n",
+			"internal/control/c_test.go": "package control_test\n\nimport _ \"database/sql/driver\"\n"},
+			"internal/control imports database/sql/driver, but only internal/store may import database/sql, tests too"},
+		{"the API (not its tests) imports database/sql", map[string]string{
+			"internal/api/a.go": "package api\n\nimport _ \"database/sql\"\n"},
+			"internal/api imports database/sql, but only internal/store may import database/sql"},
+		{"a test of a package below the API imports database/sql", map[string]string{
+			"internal/api/sub/s.go":      "package sub\n",
+			"internal/api/sub/s_test.go": "package sub\n\nimport _ \"database/sql\"\n"},
+			"internal/api/sub imports database/sql, but only internal/store may import database/sql, tests too"},
+		{"a package below the store imports database/sql (review #123 r1)", map[string]string{
+			"internal/store/helper/h.go": "package helper\n\nimport _ \"database/sql\"\n"},
+			"internal/store/helper imports database/sql, but only internal/store may import database/sql"},
+		{"a test of a package below the store imports database/sql (review #123 r1)", map[string]string{
+			"internal/store/helper/h.go":      "package helper\n",
+			"internal/store/helper/h_test.go": "package helper\n\nimport _ \"database/sql\"\n"},
+			"internal/store/helper imports database/sql, but only internal/store may import database/sql, tests too"},
+		{"the store and the tests of the API, the gateway and the CLI import database/sql", map[string]string{
+			"internal/store/s.go":        "package store\n\nimport _ \"database/sql\"\n",
+			"internal/store/s_test.go":   "package store\n\nimport _ \"database/sql/driver\"\n",
+			"internal/api/a.go":          "package api\n",
+			"internal/api/a_test.go":     "package api_test\n\nimport _ \"database/sql\"\n",
+			"internal/gateway/g.go":      "package gateway\n",
+			"internal/gateway/g_test.go": "package gateway\n\nimport _ \"database/sql\"\n",
+			"cmd/factory/main.go":        "package main\n\nfunc main() {}\n",
+			"cmd/factory/main_test.go":   "package main\n\nimport _ \"database/sql\"\n"}, ""},
 		// Review #98 r1.
 		{"a helper go lists only rebuilt for a test", map[string]string{
 			"internal/control/c.go":                 "package control\n",

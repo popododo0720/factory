@@ -199,7 +199,7 @@ func TestDeletedAgentHasNoPod(t *testing.T) {
 // would write them.
 func TestSchemaRules(t *testing.T) {
 	s := newStore(t)
-	exec := func(q string) error { _, err := s.db.Exec(q); return err }
+	exec := func(q string) error { _, err := execByHand(s.db, q); return err }
 	const agentCols = `INSERT INTO agents (id, parent, name, harness, model, instructions, lifetime, pod_mode, task, secret_refs, login_group, spawn_disposable, spawn_standing, created_at) VALUES `
 	const turnCols = `INSERT INTO turns (id, session, agent, from_kind, from_id, parent_turn, send_key, input, state, wait_reason, started_at, outcome, final_text, error, ended_at, created_at) VALUES `
 	for _, q := range []string{
@@ -282,7 +282,7 @@ func TestSchemaRules(t *testing.T) {
 		}
 	}
 	var fk int
-	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
+	if err := queryRowByHand(s.db, `PRAGMA foreign_keys`).Scan(&fk); err != nil || fk != 1 {
 		t.Errorf("foreign_keys = %d, %v", fk, err)
 	}
 }

@@ -232,7 +232,7 @@ func TestStartHistoryMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(strings.Join(migrations[:8], "\n") + `
+	if _, err := execByHand(db, strings.Join(migrations[:8], "\n")+`
 		PRAGMA user_version = 8;
 		INSERT INTO agents (id, name, harness, model, instructions, lifetime, pod_mode, secret_refs, login_group, spawn_disposable, spawn_standing, created_at)
 			VALUES ('ag_1', 'lead', 'pi', 'm', '', 'standing', 'always', '[]', '', 'no', 'no', 1),
