@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,13 +26,14 @@ import (
 )
 
 // A holder started by hand (P1a, rationale 9 P1a 3): this test binary
-// with the holder's argument, a control and a report as its descriptors 3
-// and 4, and a life pipe as 5 (descriptors from 5 on go to the adapter and
-// what it starts).
+// with the holder's argument, its line and why as its descriptors 3 and 4,
+// and a life pipe as 5 (descriptors from 5 on go to the adapter and what it
+// starts).
 type byHand struct {
 	t      *testing.T
 	cmd    *exec.Cmd
-	ctl    *os.File // the control's write end: this test's alone
+	line   *net.UnixConn // this test's end of the holder's line
+	whyR   *os.File
 	words  chan string
 	lifeR  *os.File
 	waited chan error
@@ -47,23 +49,39 @@ func holdByHand(t *testing.T, leads bool, argv ...string) *byHand {
 		t.Cleanup(func() { r.Close(); w.Close() })
 		return r, w
 	}
-	ctlR, ctlW := pipe()
-	repR, repW := pipe()
+	syscall.ForkLock.RLock() // no fork of a parallel test between the pair and its close-on-exec
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err == nil {
+		syscall.CloseOnExec(fds[0])
+		syscall.CloseOnExec(fds[1])
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, theirs := os.NewFile(uintptr(fds[0]), "line"), os.NewFile(uintptr(fds[1]), "line")
+	conn, err := net.FileConn(mine)
+	mine.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close(); theirs.Close() })
+	whyR, whyW := pipe()
 	lifeR, lifeW := pipe()
-	h := &byHand{t: t, ctl: ctlW, words: make(chan string, 8), lifeR: lifeR, waited: make(chan error, 1)}
+	h := &byHand{t: t, line: conn.(*net.UnixConn), whyR: whyR, words: make(chan string, 8), lifeR: lifeR, waited: make(chan error, 1)}
 	h.cmd = exec.Command(hold[0], append(slices.Clone(hold[1:]), argv...)...)
-	h.cmd.ExtraFiles = []*os.File{ctlR, repW, lifeW}
+	h.cmd.ExtraFiles = []*os.File{theirs, whyW, lifeW}
 	if leads {
 		h.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	if err := h.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	ctlR.Close()
-	repW.Close()
+	theirs.Close()
+	whyW.Close()
 	lifeW.Close()
 	go func() {
-		sc := bufio.NewScanner(repR)
+		sc := bufio.NewScanner(h.line)
 		for sc.Scan() {
 			h.words <- sc.Text()
 		}
@@ -71,7 +89,7 @@ func holdByHand(t *testing.T, leads bool, argv ...string) *byHand {
 	}()
 	go func() { h.waited <- h.cmd.Wait() }()
 	t.Cleanup(func() {
-		h.ctl.Close()
+		h.end()
 		select {
 		case <-h.waited:
 		case <-time.After(10 * time.Second):
@@ -91,6 +109,20 @@ func (h *byHand) say(want string) {
 		}
 	case <-time.After(10 * time.Second):
 		h.t.Fatalf("the holder did not say %q in 10 s", want)
+	}
+}
+
+// end ends this test's writing on the line: the control's end.
+func (h *byHand) end() { h.line.CloseWrite() }
+
+// started: the holder says joined, and the why ends with no word (the
+// adapter's program runs), within 10 s.
+func (h *byHand) started() {
+	h.t.Helper()
+	h.say("joined")
+	h.whyR.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if why, err := io.ReadAll(h.whyR); err != nil || len(why) > 0 {
+		h.t.Fatalf("the why: %q, %v; want its end with no word", why, err)
 	}
 }
 
@@ -153,7 +185,7 @@ func TestHolderByHand(t *testing.T) {
 		mark := filepath.Join(t.TempDir(), "mark")
 		h := holdByHand(t, false, marking(mark)...)
 		h.say("held")
-		h.ctl.Close()
+		h.end()
 		if code := h.exit(); code != 0 || ran(mark) {
 			t.Errorf("exit %d, adapter ran %v; want 0, false", code, ran(mark))
 		}
@@ -163,7 +195,7 @@ func TestHolderByHand(t *testing.T) {
 		mark := filepath.Join(t.TempDir(), "mark")
 		h := holdByHand(t, false, marking(mark)...)
 		h.say("held")
-		h.ctl.Write([]byte("x"))
+		h.line.Write([]byte("x"))
 		if code := h.exit(); code != 0 || ran(mark) {
 			t.Errorf("exit %d, adapter ran %v; want 0, false", code, ran(mark))
 		}
@@ -173,9 +205,9 @@ func TestHolderByHand(t *testing.T) {
 		mark := filepath.Join(t.TempDir(), "mark")
 		h := holdByHand(t, false, marking(mark)...)
 		h.say("held")
-		h.ctl.Write([]byte("g"))
-		h.say("started")
-		h.ctl.Close()
+		h.line.Write([]byte("g"))
+		h.started()
+		h.end()
 		if h.lives(10 * time.Second) {
 			t.Error("the adapter's group is left 10 s after the control ended")
 		}
@@ -196,9 +228,9 @@ func TestHolderByHand(t *testing.T) {
 		defer bystander.Process.Kill()
 		waited := make(chan struct{})
 		go func() { bystander.Wait(); close(waited) }()
-		h.ctl.Write([]byte("g"))
-		h.say("started")
-		h.ctl.Close()
+		h.line.Write([]byte("g"))
+		h.started()
+		h.end()
 		if h.lives(10 * time.Second) {
 			t.Error("the adapter's group is left 10 s after the control ended")
 		}
@@ -250,8 +282,8 @@ func TestHolderDropsSignals(t *testing.T) {
 	mark := filepath.Join(t.TempDir(), "mark")
 	h := holdByHand(t, false, marking(mark)...)
 	h.say("held")
-	h.ctl.Write([]byte("g"))
-	h.say("started")
+	h.line.Write([]byte("g"))
+	h.started()
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGPIPE, syscall.SIGTSTP} {
 		if err := h.cmd.Process.Signal(sig); err != nil {
 			t.Fatalf("%v: %v", sig, err)
@@ -260,7 +292,7 @@ func TestHolderDropsSignals(t *testing.T) {
 	if !h.lives(500*time.Millisecond) || !h.alive() {
 		t.Errorf("after the signals: the holder runs %v, the adapter's group runs %v; want both", h.alive(), h.lives(0))
 	}
-	h.ctl.Close()
+	h.end()
 	if h.lives(10 * time.Second) {
 		t.Error("the adapter's group is left 10 s after the control ended")
 	}
@@ -345,7 +377,7 @@ func hasRule(vs []adapter.Violation, rule string) bool {
 	return false
 }
 
-// P1a 5: the holder's control and report do not reach the adapter (its 3
+// P1a 5: the holder's line and why do not reach the adapter (its 3
 // and 4 are closed). And a holder ended alone by SIGKILL (a stated limit:
 // its group is left) does not make the checker hang: one violation, at
 // once.
@@ -492,13 +524,23 @@ func mkfifo(t *testing.T, path string) {
 	}
 }
 
-// Review #162 r1: a holder that took its control's end before go. Writing
-// go fails, and with Stop open that is a violation, not a stopped run.
+// Review #162 r1: a holder that closed its line before go. Writing go
+// fails, and with Stop open that is a violation, not a stopped run. go is
+// written only once the holder's line is closed (the start hook waits for
+// the mark it makes after that): not parallel.
 func TestAHolderThatCannotTakeGo(t *testing.T) {
-	t.Parallel()
+	mark := filepath.Join(t.TempDir(), "closed")
+	defer adapter.SetStartHook(func(<-chan struct{}) {
+		for until := time.Now().Add(10 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(mark); err == nil {
+				return
+			}
+		}
+		t.Error("the holder did not close its line within 10s")
+	})()
 	opt := testOptions(t)
 	opt.Stop = make(chan struct{}) // open: no stop
-	opt.Hold = []string{"sh", "-c", `exec 3<&-; echo held >&4`}
+	opt.Hold = []string{"sh", "-c", `echo held >&3; exec 3<&-; : >"$0"`, mark}
 	vs := adapter.Conformance([]string{fakeBin}, opt)
 	if !hasRule(vs, adapter.RuleProcessExit) {
 		t.Errorf("violations %v, want a %s one: go could not be written", vs, adapter.RuleProcessExit)
@@ -696,9 +738,10 @@ func within(t *testing.T, d time.Duration, ch <-chan struct{}, what string) bool
 }
 
 // Review #180 r1: Stop's wake reached the holder, and the adapter's group
-// stopped again before the holder found its control ended. Cleanup wakes
-// it once more, and the group ends. Here the first wake does nothing, with
-// the group stopped before it: that is the group stopped right after it.
+// stopped again before the holder found the writing on its line ended.
+// Cleanup wakes it once more, and the group ends. Here the first wake does
+// nothing, with the group stopped before it: that is the group stopped
+// right after it.
 // Not parallel: wake is the package's.
 func TestCleanupWakesAHolderStoppedAfterStop(t *testing.T) {
 	dir := t.TempDir()
@@ -828,8 +871,8 @@ func TestCleanupWaitsForTheLastStderrLog(t *testing.T) {
 // with Stop open, is a holder that failed, not a run that was stopped.
 func TestAHolderThatSaysStoppedFailed(t *testing.T) {
 	for _, c := range []struct{ name, hold string }{
-		{"instead of held", `echo "failed stopped" >&4`},
-		{"after go", `echo held >&4; head -c 1 <&3 >/dev/null; echo "failed stopped" >&4`},
+		{"instead of held", `echo "failed stopped" >&3`},
+		{"after go", `echo held >&3; head -c 1 <&3 >/dev/null; echo "failed stopped" >&3`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
