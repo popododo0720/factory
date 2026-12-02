@@ -2,18 +2,22 @@
 
 설계는 Shared `factory-arch/factory/2026-12-01-stage3-pods` 의 rationale.md 7절 표다. 그 kind 열을 `stage3 kind` 가, 실제 클러스터 열을 `stage3 cluster` 가 돈다(아직 자리만).
 
-- `stage3 kind`: kind 클러스터에서. 이 checkout 의 `charts/factory` 를 이번 실행의 네임스페이스 둘(`stage3-<id>`, `stage3-<id>-agents`)에 주어진 이미지와 RuntimeClass 로 설치하고(나머지는 `charts/factory/ci/example-values.yaml`, `maxAlwaysOnPods` 는 2), 항목을 차례로 본 뒤 그 둘과 릴리스를 지운다.
+- `stage3 kind`: kind 클러스터에서. 이 checkout 의 `charts/factory` 를 이번 실행의 네임스페이스 둘(`stage3-<id>`, `stage3-<id>-agents`)에 주어진 이미지와 RuntimeClass 로 설치하고(나머지는 `charts/factory/ci/example-values.yaml`; 하네스는 `fake`), 항목을 차례로 본 뒤 그 둘을 지운다. 설치는 두 번이다: 첫째는 `maxRunningPods` 3·`maxAlwaysOnPods` 2·`sleepAfterIdle` 10m (자리를 만드는 길이 내리기뿐이게), 항목 1·2·5·9. 그것을 지운 뒤 둘째는 `sleepAfterIdle` 20s 로 항목 6.
 - `stage3 cluster`: 실제 클러스터 열(Kata, 실제 StorageClass). 단위 E 에서 쓴다. 지금은 항목마다 `못함` 과 exit 3, 아무것도 안 부른다.
 
-환경 값은 레포에 없다. `KUBECONFIG`(kind 의 kubeconfig 파일), `STAGE3_SERVER_IMAGE`·`STAGE3_RUNNER_IMAGE`·`STAGE3_HARNESS_IMAGE`(클러스터에 있는 이미지), `STAGE3_RUNTIME_CLASS`(그 클러스터의 RuntimeClass), 선택으로 `STAGE3_FACTORY`(CLI, 없으면 빌드)·`FACTORY_HELM`. CI 의 `stage3` 잡이 이 값을 준다.
+환경 값은 레포에 없다. `KUBECONFIG`(kind 의 kubeconfig 파일), `STAGE3_SERVER_IMAGE`·`STAGE3_RUNNER_IMAGE`·`STAGE3_HARNESS_IMAGE`(클러스터에 있는 이미지), `STAGE3_RUNTIME_CLASS`(그 클러스터의 RuntimeClass), 선택으로 `STAGE3_FACTORY`(CLI, 없으면 빌드)·`FACTORY_HELM`·`STAGE3_PROBE_IMAGE`(sh 과 nc 가 있는 이미지, 9 의 탐침; 없으면 9 는 `못함`). CI 의 `stage3` 잡이 이 값을 준다.
 
 ## Sub-features
 
 - `stage3-guard`: 무엇을 쓰기 전에. `KUBECONFIG` 가 없거나 파일이 아니면 `클러스터 없음`, 값이 없으면 `환경 값 없음: <이름>`, 둘 다 `kubectl` 을 안 부르고 exit 2. 노드 JSON 을 jq 가 파일에서 읽어, 노드가 없거나 하나라도 `providerID` 가 없거나 `kind://` 로 시작하지 않으면 `kind 가 아님` 으로 exit 2, 그때까지 부른 것은 `get nodes` 뿐(셸을 거치면 마지막 빈 줄이 지워져 빠진 `providerID` 가 통과했다, 리뷰 #125 r1). RuntimeClass 가 없으면 exit 2. 맞으면 그 뒤의 모든 호출이 가드가 읽은 kubeconfig 의 복사본으로 간다. 인자가 틀리면 usage 와 exit 2.
-- `stage3-owns`: 지우는 것은 이번 실행이 만든 것뿐이다. 네임스페이스 둘을 `kubectl create` 로 만들어(있으면 그 뒤로 아무것도 안 하고 exit 2, 만든 것만 지움) 그 답의 UID 를 적고, 지울 때 그 UID 를 전제 조건으로 준다(`delete --raw` 와 `DeleteOptions.preconditions.uid`: 그 사이 같은 이름으로 다시 생긴 것은 API 서버가 안 지운다, 리뷰 #125 r2). 에이전트 네임스페이스는 helm 소유 표시를 달고 만들어 릴리스가 넘겨받는다. `helm uninstall` 은 안 부른다(이름으로 지운다): 릴리스와 그 객체는 두 네임스페이스 안에 있고, 차트가 그 밖에 만드는 것은 그 네임스페이스뿐이다. helm 이 실패해도 그 규칙대로. Follow 의 curl 은 `-q`(`.curlrc` 안 읽음)·`--noproxy '*'`: 호출자의 `verbose`·프록시가 토큰을 찍거나 다른 데로 보내지 않는다.
+- `stage3-owns`: 지우는 것은 이번 실행이 만든 것뿐이다. 네임스페이스 둘을 `kubectl create` 로 만들어(있으면 그 뒤로 아무것도 안 하고 exit 2, 만든 것만 지움) 그 답의 UID 를 적고, 지울 때 그 UID 를 전제 조건으로 준다(`delete --raw` 와 `DeleteOptions.preconditions.uid`: 그 사이 같은 이름으로 다시 생긴 것은 API 서버가 안 지운다, 리뷰 #125 r2). 에이전트 네임스페이스는 helm 소유 표시를 달고 만들어 릴리스가 넘겨받는다. `helm uninstall` 은 안 부른다(이름으로 지운다): 릴리스와 그 객체는 두 네임스페이스 안에 있고, 차트가 그 밖에 만드는 것은 그 네임스페이스뿐이다. helm 이 실패해도 그 규칙대로. 지우기가 거절되면(이미 없음·UID 가 바뀜이 아니면) stderr 에 네임스페이스와 서버의 답, `FAIL cleanup` (리뷰 #125 r3). Follow 의 curl 은 `-q`(`.curlrc` 안 읽음)·`--noproxy '*'`: 호출자의 `verbose`·프록시가 토큰을 찍거나 다른 데로 보내지 않는다.
 - `stage3-always-up` (7절 첫 줄): `--pod always` 로 만든 에이전트의 `pod_started` 가 Follow 에 오고, 그 run 의 파드(`run-` 과 run id 의 sha256 앞 32자리, `compute.Name`)가 생기고 Ready 가 되고, 에이전트가 턴 `first` 에 `Seen in this session: first` 로 답한다(가짜 어댑터는 세션의 입력을 다 나열한다). 에이전트의 상태(`idle`)는 아직 API 에 없어서, Ready 인 파드의 러너가 턴을 받는 것을 `idle` 로 본다.
 - `stage3-pod-deleted` (7절 둘째 줄): 그 파드를 `kubectl delete pod` 하면 그 run 의 `pod_stopped` reason `pod_gone`, 이어서 같은 에이전트의 새 run 의 `pod_started`, 새 이름의 파드가 Ready 가 되고 같은 대화로 답한다(답에 앞 턴의 입력 `first` 가 있다: 대화는 에이전트의 볼륨에 있다).
-- `stage3-always-limit` (7절 다섯째 줄): `maxAlwaysOnPods` 2 에서 둘째 `always` 는 만들어지고 셋째는 CLI exit 1 과 `always_on_limit`(서버가 거절), `agent ls --json` 을 끝까지 jq 한 번으로 읽어 이름으로 본다(목록을 못 읽거나, 에이전트 객체가 아닌 줄이 있으면 FAIL, `s3-on-demand` 가 있어야 읽은 것). 대조: 같은 때 `on-demand` 는 만들어진다.
+- 7절 셋째·넷째 줄(자리가 차면 쉬는 것을 내림, 모두 일하면 기다림)은 S7b′b 에서 더한다: 그 순간 자리가 찼다는 것을 구간 내내 기록으로 보는 판정이 설계 중이다 (리뷰 #133 r3).
+- `stage3-always-limit` (`5-always-past-limit`, 7절 다섯째 줄): `maxAlwaysOnPods` 2 에서 둘째 `always` 는 만들어지고 셋째는 CLI exit 1 과 `always_on_limit`(서버가 거절), `agent ls --json` 을 끝까지 jq 한 번으로 읽어 이름으로 본다(목록을 못 읽거나, 에이전트 객체가 아닌 줄이 있으면 FAIL, `s3-on-demand` 가 있어야 읽은 것). 대조: 같은 때 `on-demand` 는 만들어진다.
+
+- `stage3-on-demand-sleeps` (`6-on-demand-sleeps-same-folder`, 7절 여섯째 줄, 둘째 설치): on-demand 에이전트가 답한 뒤 쉬면 그 run 의 `pod_stopped` `idle`, 파드가 사라진다. 다시 물으면 새 run 의 파드가 같은 볼륨 요청(이름과 UID)으로 뜨고 답에 앞 입력이 있다.
+- `stage3-isolation` (`9-isolation`, 7절 아홉째 줄): Ready 인 에이전트 파드에 임시 컨테이너(`kubectl debug`, restricted, 65532)로 탐침: 그 파드의 `FACTORY_RUNNER_URL` 의 호스트·포트는 닿고, `kubernetes.default.svc:443` 과 `1.1.1.1:443` 은 안 닿는다(`nc -z -w 5`: NetworkPolicy 는 버리지 거절하지 않아서 닫힘은 5초 안에 답이 없는 것). 대조: 서버 네임스페이스의 파드에서 같은 탐침이 API 서버에 닿아야(아니면 `못함`: 탐침이 열린 포트를 못 봄), 인터넷에도 닿아야 인터넷 차단을 판단한다(아니면 `못함`).
 
 ## How to get to it (user POV)
 
@@ -22,8 +26,8 @@
 
 ## Driving it
 
-- **kind.** `stage3 kind` 가 `ok   install`, `ok   connect`, 그리고 `ok   1-always-up`, `ok   2-pod-deleted-comes-back`, `ok   3-always-past-limit` 와 exit 0.
-- **대조 (CI `stage3` 잡의 contrasts).** 핸들러가 없는 RuntimeClass(`runtime-missing`)로: `FAIL 1-always-up: 파드 … 가 Ready 가 안 됨`, `못함 2-pod-deleted-comes-back`, `ok   3-always-past-limit`, exit 1. 지워진 파드를 못 보고(`judge` 가 `pod_gone` 을 안 냄) `always` 한도를 하나 넘게 두는 factoryd 로: `ok   1-always-up`, `FAIL 2-pod-deleted-comes-back: 120초 안에 … pod_gone 이 없음`, `FAIL 3-always-past-limit: 셋째 always …`, exit 1.
+- **kind.** `stage3 kind` 가 `ok   install`, `ok   connect`, `ok   1-always-up`, `ok   2-pod-deleted-comes-back`, `ok   5-always-past-limit`, `ok   9-isolation`, 그리고 `ok   install-2`, `ok   connect`, `ok   6-on-demand-sleeps-same-folder` 와 exit 0.
+- **대조 (CI `stage3` 잡의 contrasts).** 핸들러가 없는 RuntimeClass(`runtime-missing`)로: `FAIL 1-always-up: 파드 … 가 Ready 가 안 됨`, `못함 2-pod-deleted-comes-back`, `ok   5-always-past-limit`, 9·6 은 `못함`, exit 1. 변이 factoryd(지워진 파드를 못 봄, `always` 한도 하나 넘김, 쉬게 하지 않음)와 에이전트 네임스페이스에 NetworkPolicy 가 없는 차트로: `ok   1-always-up`, `FAIL 2-…: 120초 안에 … pod_gone 이 없음`, `FAIL 5-…: 셋째 always`, `FAIL 9-…: 에이전트 파드에서: runner open api open`, `FAIL 6-…: 120초 안에 … pod_stopped idle 이 없음`, exit 1.
 - **증거.** 출력 전체. 실패하면 `install` 은 helm 출력을 `  | ` 를 붙여 보인다.
 
 ## Gotchas
@@ -31,4 +35,5 @@
 - 기다림은 모두 사건이다: Follow 의 기록(`Last-Event-ID: 0` 으로 처음부터 열어서, 늦게 열어도 빠짐이 없다. DB 가 이번 설치의 새것이라 가능하다), `kubectl wait --for=create`·`--for=condition=Ready`, port-forward 가 듣는다는 줄. 시간(60·120초)은 실패로 볼 한도일 뿐이다.
 - 페어링 코드와 기기 토큰은 명령행에도 출력에도 안 나온다: 코드는 파일로 `factory connect` 에, 토큰은 0600 파일의 헤더로 curl 에.
 - 지우는 것은 이번 실행이 만든 네임스페이스 둘뿐이고, 만든 UID 일 때만이다(릴리스 기록과 서버가 만든 파드·Secret·볼륨 요청은 그 안에 있어 같이 사라진다). CI 는 세 실행 뒤 `stage3-` 네임스페이스가 모두 지워지는 중인지 본다.
-- 7절 kind 열의 나머지(자리가 차면 내리기, `starting` 으로 기다리기, `on_demand`, 격리, 폴더에 쓰기 (가)(나), 접속 전에 끝나는 파드)는 S7b·S7c 에서 이 스크립트에 더한다.
+- 7절 kind 열의 나머지(폴더에 쓰기 (가)(나), 접속 전에 끝나는 파드)는 S7c 에서 이 스크립트에 더한다.
+- 기록은 `await` 가 읽은 순서대로 `records` 에 한 줄씩 쌓인다. 기다림은 "이 줄 뒤의 첫 기록" 이고, 두 기록의 순서는 줄 번호로 본다 (6 의 `idle` 이 다시 물은 턴의 접수보다 앞).
