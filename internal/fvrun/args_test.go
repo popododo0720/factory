@@ -1,0 +1,367 @@
+//go:build linux && !mips && !mipsle && !mips64 && !mips64le
+
+package main
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"reflect"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// -args N: fvrun's arguments in a file on a descriptor (the U2 design,
+// u2-argv-transport.md).
+
+// nulled: each argument ended by a NUL, the bytes fv's printf '%s\0' writes.
+func nulled(args []string) []byte {
+	var b []byte
+	for _, a := range args {
+		b = append(append(b, a...), 0)
+	}
+	return b
+}
+
+// argsFile: a file with these bytes.
+func argsFile(t *testing.T, b []byte) *os.File {
+	t.Helper()
+	f := tempFile(t)
+	if _, err := f.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// echoArgv: a CMD that writes its arguments to its stdout, each ended by a
+// NUL.
+func echoArgv(args ...string) []string {
+	return append([]string{"/bin/sh", "-c", `printf '%s\0' "$@"`, "sh"}, args...)
+}
+
+// tricky: arguments a shell, a flag parser or a split could change.
+var tricky = []string{"", " ", "a b", "-max", "1", "--", "-args", "5", "\n", "x\n", "\t", `'"$HOME` + "`*?", "\xff\xfe", "é", `\`, "%s", "-", "a=b", "", strings.Repeat("y", 100000)}
+
+// viaFile: fvrun run with -args 5, these arguments in the file on 5.
+func viaFile(t *testing.T, s setup, args []string) *fv {
+	t.Helper()
+	s.files = map[int]*os.File{5: argsFile(t, nulled(args))}
+	return runFv(t, s, []string{"-args", "5"})
+}
+
+func TestArgsFromAFile(t *testing.T) {
+	t.Run("parse", func(t *testing.T) {
+		began := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+		for _, opts := range [][]string{nil, {"-max", "1.5"}, {"-run", "d", "-note", "cli g: x", "-tail", "stdout", "-max", "30"}} {
+			args := fvrunArgs(opts, tricky...)
+			want, err := parse(args, began)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fd, err := syscall.Dup(int(argsFile(t, nulled(args)).Fd()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := parse([]string{"-args", strconv.Itoa(fd)}, began)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("%q: -args gave %+v, %v; want %+v", opts, got, err, want)
+			}
+		}
+	})
+	t.Run("CMD gets the same bytes", func(t *testing.T) {
+		t.Parallel()
+		direct := runFv(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
+		direct.wantCode(0)
+		f := viaFile(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
+		f.wantCode(0)
+		f.nothingLeft()
+		if want := string(nulled(tricky)); direct.stdout() != want || f.stdout() != want {
+			t.Errorf("CMD got %q with -args, %q without; want %q", f.stdout(), direct.stdout(), want)
+		}
+	})
+	t.Run("with -run and -note", func(t *testing.T) {
+		t.Parallel()
+		dir := runDir(t)
+		f := viaFile(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli x", "-tail", "stderr"}, echoArgv(tricky...)...))
+		f.wantCode(0)
+		if f.stdout() != string(nulled(tricky)) {
+			t.Errorf("CMD got %q", f.stdout())
+		}
+		if b, err := os.ReadFile(dir + "/evidence/transcript.md"); err != nil || !strings.Contains(string(b), " cli x -> exit 0\n") {
+			t.Errorf("transcript: %q, %v", b, err)
+		}
+	})
+	// CMD does not get descriptor 5: fvrun closed it. Without -args, the
+	// same file on 5 reaches CMD (the check sees it when it is there).
+	has5 := []string{"/bin/sh", "-c", "test -e /proc/self/fd/5 && echo has5; exit 0"}
+	t.Run("CMD does not get N", func(t *testing.T) {
+		t.Parallel()
+		f := viaFile(t, setup{}, fvrunArgs(nil, has5...))
+		f.wantCode(0)
+		if f.stdout() != "" {
+			t.Errorf("CMD got descriptor 5: %q", f.stdout())
+		}
+		other := runFv(t, setup{files: map[int]*os.File{5: argsFile(t, nil)}}, fvrunArgs(nil, has5...))
+		other.wantCode(0)
+		if other.stdout() != "has5\n" {
+			t.Errorf("the check does not see a descriptor 5 CMD has: %q", other.stdout())
+		}
+	})
+	// Review #145 r1: the file on N is also CMD's stdin (one open file, one
+	// offset): CMD reads all of it, as it does without -args.
+	t.Run("the offset is not moved", func(t *testing.T) {
+		t.Parallel()
+		b := nulled(fvrunArgs(nil, "/bin/cat"))
+		for _, via := range []bool{false, true} {
+			in := argsFile(t, b)
+			if _, err := in.Seek(0, 0); err != nil {
+				t.Fatal(err)
+			}
+			s, args := setup{stdin: in}, fvrunArgs(nil, "/bin/cat")
+			if via {
+				s.files, args = map[int]*os.File{5: in}, []string{"-args", "5"}
+			}
+			f := runFv(t, s, args)
+			f.wantCode(0)
+			if f.stdout() != string(b) {
+				t.Errorf("-args %v: CMD read %q from its stdin, want %q", via, f.stdout(), b)
+			}
+		}
+	})
+}
+
+// Review #145 r1: N not blocking, under each descriptor limit from 3: the
+// same answer as without -args (125 for too few descriptors, or CMD runs),
+// never the Go runtime's death for a poller opened before prep's look.
+func TestArgsUnderEveryDescriptorLimit(t *testing.T) {
+	parallelRuns(t, 10, func(t *testing.T, k int) {
+		limit := []string{"FVRUN_TEST_NOFILE=" + strconv.Itoa(k+3)}
+		direct := runFv(t, setup{env: limit}, fvrunArgs(nil, fixtureArgv("pid")...))
+		direct.nothingLeft()
+		f := viaFile(t, setup{env: append(limit, "FVRUN_TEST_NONBLOCK=5")}, fvrunArgs(nil, fixtureArgv("pid")...))
+		f.nothingLeft()
+		if f.code != direct.code || len(f.all) != len(direct.all) {
+			t.Fatalf("limit %d: %d %q with -args, %d %q without; stderr: %s", k+3, f.code, f.all, direct.code, direct.all, f.stderr())
+		}
+		switch f.code {
+		case exitNotRun:
+			if !strings.Contains(f.stderr(), "too few descriptors") {
+				t.Errorf("limit %d: 125 for another reason: %s", k+3, f.stderr())
+			}
+		case 0:
+		default:
+			t.Errorf("limit %d: exit %d, want 125 or 0; stderr: %s", k+3, f.code, f.stderr())
+		}
+	})
+}
+
+// fits: whether the kernel takes /bin/true with these arguments from this
+// process: the environment fvrun gives CMD is this process's.
+func fits(t *testing.T, args []string) bool {
+	err := exec.Command("/bin/true", args...).Run()
+	if errors.Is(err, syscall.E2BIG) {
+		return false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return true
+}
+
+// zs: total bytes of z, in arguments of 100,000 bytes and one for the rest.
+func zs(total int) []string {
+	piece := strings.Repeat("z", 100000)
+	var out []string
+	for ; total > len(piece); total -= len(piece) {
+		out = append(out, piece)
+	}
+	return append(out, piece[:total])
+}
+
+// A CMD too long for the kernel: fvrun starts (its own command line is
+// small), the fork's exec says E2BIG, and fvrun ends with 125, ran nothing.
+// The edge is measured here (review #145 r1: it is the stack limit's): the
+// most bytes the kernel takes from this process runs through -args, one
+// byte more is 125; fvrun with the same CMD on its own command line cannot
+// be started at all, which is what -args is for.
+func TestArgsTooLongForTheKernel(t *testing.T) {
+	t.Parallel()
+	lo, hi := 0, 7_000_000 // fits, does not
+	if !fits(t, zs(lo)) || fits(t, zs(hi)) {
+		t.Fatal("the kernel's limit is not between 0 and 7,000,000 bytes")
+	}
+	for hi-lo > 1 {
+		if mid := (lo + hi) / 2; fits(t, zs(mid)) {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	t.Logf("the most bytes of arguments /bin/true takes here: %d", lo)
+	err := exec.Command(exe, append([]string{"fvrun", "--", "/bin/true"}, zs(lo)...)...).Run()
+	if !errors.Is(err, syscall.E2BIG) {
+		t.Fatalf("fvrun with CMD on its own command line: %v, want E2BIG", err)
+	}
+	t.Run("the most", func(t *testing.T) {
+		t.Parallel()
+		f := viaFile(t, setup{}, fvrunArgs(nil, append([]string{"/bin/true"}, zs(lo)...)...))
+		f.wantCode(0)
+	})
+	t.Run("one byte more", func(t *testing.T) {
+		t.Parallel()
+		f := viaFile(t, setup{}, fvrunArgs(nil, append([]string{"/bin/true"}, zs(hi)...)...))
+		f.notRun("argument list too long: ran nothing")
+	})
+	t.Run("near the most, every byte", func(t *testing.T) {
+		t.Parallel()
+		args := zs(lo - 4096)
+		f := viaFile(t, setup{}, fvrunArgs(nil, echoArgv(args...)...))
+		f.wantCode(0)
+		f.nothingLeft()
+		if f.stdout() != string(nulled(args)) {
+			t.Errorf("CMD got %d bytes, want %d", len(f.stdout()), len(nulled(args)))
+		}
+	})
+	// One argument: the kernel's limit is 32 pages with its NUL.
+	one := os.Getpagesize() * 32
+	t.Run("one argument too long", func(t *testing.T) {
+		t.Parallel()
+		f := viaFile(t, setup{}, fvrunArgs(nil, "/bin/true", strings.Repeat("z", one)))
+		f.notRun("argument list too long: ran nothing")
+	})
+	t.Run("the longest argument", func(t *testing.T) {
+		t.Parallel()
+		f := viaFile(t, setup{}, fvrunArgs(nil, "/bin/true", strings.Repeat("z", one-1)))
+		f.wantCode(0)
+	})
+	// Over 6 MiB, over any stack's limit, under fvrun's: the kernel's 125.
+	t.Run("7 MB", func(t *testing.T) {
+		t.Parallel()
+		f := viaFile(t, setup{}, fvrunArgs(nil, append([]string{"/bin/true"}, zs(7_000_000)...)...))
+		f.notRun("argument list too long: ran nothing")
+	})
+}
+
+// Each refusal: exit 2, CMD not run, nothing left; and the same with the
+// one thing that is wrong put right runs CMD.
+func TestArgsRefused(t *testing.T) {
+	good := nulled(fvrunArgs(nil, fixtureArgv("pid")...))
+	at5 := func(b []byte) func(t *testing.T) map[int]*os.File {
+		return func(t *testing.T) map[int]*os.File { return map[int]*os.File{5: argsFile(t, b)} }
+	}
+	pipe := func(t *testing.T) map[int]*os.File {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close() })
+		if _, err := w.Write(good); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		return map[int]*os.File{5: r}
+	}
+	// A file of this size that has no blocks: refused before it is held.
+	// In the test's directory, or else in /dev/shm (tmpfs has files of
+	// 2^56 bytes).
+	sparse := func(size int64) func(t *testing.T) map[int]*os.File {
+		return func(t *testing.T) map[int]*os.File {
+			var errs []error
+			for _, dir := range []string{t.TempDir(), "/dev/shm"} {
+				f, err := os.CreateTemp(dir, "sparse")
+				if err == nil {
+					t.Cleanup(func() { f.Close(); os.Remove(f.Name()) })
+					if err = f.Truncate(size); err == nil {
+						return map[int]*os.File{5: f}
+					}
+				}
+				errs = append(errs, err)
+			}
+			t.Skipf("no file system here has a file of %d bytes: %v", size, errs)
+			return nil
+		}
+	}
+	cut := len(good) / 2
+	if good[cut-1] == 0 {
+		cut++
+	}
+	// maxArgs arguments, and one more.
+	most := append(nulled([]string{"--", "/bin/true"}), make([]byte, maxArgs-2)...)
+	tooMany := append(most[:len(most):len(most)], 0)
+	// maxArgsFile bytes, the last a NUL.
+	biggest := nulled([]string{"--", "/bin/true"})
+	for _, a := range zs(maxArgsFile) {
+		biggest = append(append(biggest, a...), 0)
+	}
+	biggest = append(biggest[:maxArgsFile-1:maxArgsFile-1], 0)
+	for _, c := range []struct {
+		name  string
+		args  []string
+		files func(t *testing.T) map[int]*os.File
+		stdin func(t *testing.T) *os.File
+		say   string
+	}{
+		{name: "the file is empty", args: []string{"-args", "5"}, files: at5(nil), say: "-args 5: the file is empty or does not end with a NUL"},
+		{name: "no NUL at the end", args: []string{"-args", "5"}, files: at5(good[:len(good)-1]), say: "-args 5: the file is empty or does not end with a NUL"},
+		{name: "the file cut short", args: []string{"-args", "5"}, files: at5(good[:cut]), say: "-args 5: the file is empty or does not end with a NUL"},
+		{name: "N not open", args: []string{"-args", "5"}, say: "-args 5: bad file descriptor"},
+		{name: "N a pipe", args: []string{"-args", "5"}, files: pipe, say: "-args 5: not a plain file"},
+		{name: "N empty", args: []string{"-args", ""}, files: at5(good), say: `-args "": N is a descriptor, from 3 to 1048576`},
+		{name: "N under 3", args: []string{"-args", "0"}, stdin: func(t *testing.T) *os.File { return argsFile(t, good) }, say: `-args "0": N is a descriptor, from 3 to 1048576`},
+		{name: "N not a number", args: []string{"-args", "5x"}, files: at5(good), say: `-args "5x": N is a descriptor, from 3 to 1048576`},
+		{name: "N over 2^20", args: []string{"-args", "1048577"}, files: at5(good), say: `-args "1048577": N is a descriptor, from 3 to 1048576`},
+		{name: "N far over", args: []string{"-args", "99999999999999999999"}, files: at5(good), say: `N is a descriptor, from 3 to 1048576`},
+		{name: "N 2^64+5, 5 in 64 bits", args: []string{"-args", "18446744073709551621"}, files: at5(good), say: `N is a descriptor, from 3 to 1048576`},
+		{name: "N 2^20, not open", args: []string{"-args", "1048576"}, files: at5(good), say: "-args 1048576: bad file descriptor"},
+		{name: "-args in the file", args: []string{"-args", "5"}, say: "flag provided but not defined: -args",
+			files: func(t *testing.T) map[int]*os.File {
+				return map[int]*os.File{5: argsFile(t, nulled([]string{"-args", "6"})), 6: argsFile(t, good)}
+			}},
+		{name: "more after -args N", args: []string{"-args", "5", "--", "/bin/true"}, files: at5(good), say: "flag provided but not defined: -args"},
+		{name: "one byte over 8 MiB", args: []string{"-args", "5"}, files: sparse(maxArgsFile + 1), say: "-args 5: 8388609 bytes, over 8388608: no command that long can run"},
+		{name: "2^56 bytes", args: []string{"-args", "5"}, files: sparse(1 << 56), say: "bytes, over 8388608: no command that long can run"},
+		{name: "one argument over 2^20", args: []string{"-args", "5"}, files: at5(tooMany), say: "-args 5: 1048577 arguments, over 1048576: no command with that many can run"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var s setup
+			if c.files != nil {
+				s.files = c.files(t)
+			}
+			if c.stdin != nil {
+				s.stdin = c.stdin(t)
+			}
+			f := runFv(t, s, c.args)
+			f.wantCode(exitUsage)
+			f.nothingLeft()
+			if len(f.all) != 0 {
+				t.Errorf("CMD ran: %q", f.all)
+			}
+			if !strings.Contains(f.stderr(), c.say) {
+				t.Errorf("fvrun said %q, want %q in it", f.stderr(), c.say)
+			}
+		})
+	}
+	// Put right: the whole file, on 5, as a file.
+	t.Run("the same, right", func(t *testing.T) {
+		t.Parallel()
+		f := viaFile(t, setup{}, fvrunArgs(nil, fixtureArgv("pid")...))
+		f.wantCode(0)
+		f.nothingLeft()
+		if len(f.all) != 1 || !strings.HasPrefix(f.all[0], "pid ") {
+			t.Errorf("CMD did not run: %q", f.all)
+		}
+	})
+	// At the limits, read: the kernel says no to the command (125), not
+	// fvrun to the file.
+	for name, b := range map[string][]byte{"8 MiB": biggest, "2^20 arguments": most} {
+		t.Run(name+", the kernel's no", func(t *testing.T) {
+			t.Parallel()
+			f := runFv(t, setup{files: at5(b)(t)}, []string{"-args", "5"})
+			f.notRun("argument list too long: ran nothing")
+		})
+	}
+}
