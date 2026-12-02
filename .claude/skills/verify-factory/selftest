@@ -2583,18 +2583,29 @@ b"
 	check guard-lock-wait-too-long-fails eq "$rc" 1
 	check guard-lock-wait-too-long-says has "$err" 'FV_LOCK_WAIT=9223372036854775808: not a whole number'
 	check guard-lock-wait-too-long-deletes-nothing whole "$FV_DIR"
+	# An empty FV_LOCK_WAIT is refused too; only an unset one is 120
+	# (review #181 r1: down took the empty one for 120 and deleted).
+	rc=0
+	err=$(FV_LOCK_WAIT= "$fv" down 2>&1) || rc=$?
+	check guard-lock-wait-empty-fails eq "$rc" 1
+	check guard-lock-wait-empty-says has "$err" 'FV_LOCK_WAIT=: not a whole number'
+	check guard-lock-wait-empty-deletes-nothing whole "$FV_DIR"
 	# A bad FV_LOCK_WAIT is refused before up makes anything (review #156
 	# r1: up made the run and then failed at its first lock).
 	# The run's path is in a directory made here (review #156 r2: a name
 	# from mktemp -u is no one's, and rm -rf took another's).
+	# Listed before the up, and deleted only once down took what it may
+	# have made (review #181 r1: an fv that took 0 left its factoryd, and
+	# the directory was deleted under it).
 	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX")
 	bad=$bp/run
+	extra_fvs+=("$fv") extra_dirs+=("$bad") # down, should up make it
 	rc=0
 	err=$(FV_LOCK_WAIT=0 "$fv" up "$bad" 2>&1) || rc=$?
 	check guard-lock-wait-zero-up-fails eq "$rc" 1
 	check guard-lock-wait-zero-up-says has "$err" 'FV_LOCK_WAIT=0: not a whole number'
 	check guard-lock-wait-zero-up-makes-nothing test ! -e "$bad"
-	rm -rf "$bp"
+	downed guard-lock-wait-zero-up-downed && rm -rf "$bp"
 	# A bad FV_LOCK_WAIT is refused in any locale: "1" and a fullwidth 2 is
 	# not a number, where a range [0-9] took it (review #167 r1), in each
 	# UTF-8 locale this system has.
@@ -2631,16 +2642,30 @@ b"
 	# its pid), it holds this run's .fg.lock while the command runs, and
 	# TERM ends both, with 130, and lets the lock go (review #167 r1: a
 	# stand-in that held the lock and gave 130 passed the pid alone).
+	# fvrun is the child of a python3 that holds its handle: the TERM goes
+	# through it (Popen.send_signal: nothing to a child it has reaped), at
+	# a line or the end of its input, whichever comes first.
+	# This shell signals no number (review #181 r1: the TERM went to the
+	# number of an fvrun that had ended and been reaped).
 	if $linux; then
 		mk=$(mktemp -d "${TMPDIR:-/tmp}/fv-mark.XXXXXX")
+		mkfifo "$mk/say"
 		check guard-fvrun-free-before fg_free "$FV_DIR"
-		"$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" &
+		python3 -c 'import signal, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+sys.stdin.readline()
+p.send_signal(signal.SIGTERM)
+rc = p.wait()
+sys.exit(rc if rc >= 0 else 128 - rc)' "$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- \
+			sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" <"$mk/say" &
 		h=$!
+		exec 9>"$mk/say"
 		check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
 		cmd=$(cat "$mk/cmd" 2>/dev/null)
 		check guard-fvrun-holds fg_held "$FV_DIR"
 		check guard-fvrun-command-runs kill -0 "${cmd:-none}"
-		kill -TERM "$h"
+		(echo TERM >&9) 2>/dev/null # a subshell: a supervisor gone is a PIPE there, not here
+		exec 9>&-
 		rc=0
 		wait "$h" || rc=$?
 		check guard-fvrun-term-130 eq "$rc" 130

@@ -53,10 +53,10 @@ serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.
 serve_unlock() { exec 8>&-; }
 
 # FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
-# unset). It is checked before any command does anything (below the
+# unset; empty is refused). It is checked before any command does anything (below the
 # commands).
 flock_fd() { # FD sh|ex FILE
-	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT:-120}
+	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT-120}
 	[ "$2" = sh ] && how=-s py=LOCK_SH
 	if have flock; then
 		flock "$how" -w "$w" "$1" || die "another $me command held $3 for ${w}s"
@@ -1088,8 +1088,10 @@ usage() {
 # nine digits: flock cannot set a timer from 2^63 s on, nor python3's alarm
 # from 2^31 s on, and either failed as if the lock were held. The digits
 # are named: a range such as 0-9 follows the locale's collation, where it
-# can take other digits (review #167 r1: "1２" under en_US.utf8).
-[[ ${FV_LOCK_WAIT:-120} =~ ^[123456789][0123456789]{0,8}$ ]] ||
+# can take other digits (review #167 r1: "1２" under en_US.utf8). Only an
+# unset one is 120: an empty one is refused (review #181 r1: down took it
+# for 120 and deleted the run).
+[[ ${FV_LOCK_WAIT-120} =~ ^[123456789][0123456789]{0,8}$ ]] ||
 	die "FV_LOCK_WAIT=$FV_LOCK_WAIT: not a whole number of seconds from 1 to 999999999"
 # --as NAME | pod:AGENT  and  --runner-port  may come first.
 while [ $# -gt 0 ]; do
