@@ -12,6 +12,7 @@ root="$(cd "$here/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 fails=0
+label=
 
 # tree NAME: a fresh copy of the tracked files, in $tmp/NAME; cd's there.
 tree() {
@@ -23,9 +24,10 @@ tree() {
 
 # entry WANT-EXIT WANT-LINE [ENV=VALUE...] -- ARGS...: go-test.sh in this
 # copy; its exit must be WANT-EXIT and a line of its output match
-# WANT-LINE (grep -E). A refusal (exit 1 or 2) must run no test.
+# WANT-LINE (grep -E). A refusal (exit 1 or 2) must run no test. The case
+# is named by the copy, or by $label when it is set.
 entry() {
-	want=$1 line=$2 name=$(basename "$PWD")
+	want=$1 line=$2 name=${label:-$(basename "$PWD")}
 	shift 2
 	envs=
 	while [ "$1" != -- ]; do
@@ -158,8 +160,11 @@ printf '\nfunc TestReviewHarmless(t *testing.T) {}\n' >>_ov/gate_test.go
 printf '{"Replace":{"%s":"%s"}}\n' "$PWD/internal/runner/gate_test.go" "$PWD/_ov/gate_test.go" >_ov/overlay.json
 entry 1 'did not read internal/runner/gate_test.go in this build' -- -overlay=_ov/overlay.json ./proto/api
 cp _ov/gate_test.go internal/runner/gate_test.go
-mv "$tmp/kept-results" "$tmp/kept-results-on-disk" && cd "$tmp/kept-results-on-disk"
+# In the same directory: go vet keys what it keeps by the files' paths
+# and bytes, and a copy elsewhere would be another key.
+label=kept-results-on-disk
 entry 0 '^gate check: ok' -- ./proto/api
+label=
 
 # ---- controls: nothing to refuse
 tree control-not-built
