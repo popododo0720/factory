@@ -508,7 +508,10 @@ if on stage3; then
 	# made again since); delete --raw deletes it only if the precondition
 	# names that UID ("deleted NAME", else "kept NAME" and Conflict); with
 	# FAKE_GONE the run's namespace is gone already (NotFound), with
-	# FAKE_DELETE_REFUSED every delete is Forbidden. With FAKE_PF_PORT
+	# FAKE_DELETE_REFUSED every delete is Forbidden, with FAKE_CONFLICT_SAME
+	# every delete is a Conflict though the UID is the same. get namespace
+	# prints the current UID (NotFound with FAKE_GONE, Forbidden with
+	# FAKE_GET_REFUSED). With FAKE_PF_PORT
 	# the port-forward listens there (a local server) and exec prints a
 	# made-up code. Every other call fails. helm exits $FAKE_HELM_RC
 	# (default 1). Every call goes to the log with its KUBECONFIG.
@@ -534,13 +537,22 @@ case " $* " in
 	elif [ -n "${FAKE_GONE:-}" ] && [ "${name%-agents}" = "$name" ]; then
 		echo "Error from server (NotFound): namespaces \"$name\" not found" >&2
 		exit 1
-	elif [ "$(jq -r .preconditions.uid "$5")" = "$cur" ]; then
+	elif [ -z "${FAKE_CONFLICT_SAME:-}" ] && [ "$(jq -r .preconditions.uid "$5")" = "$cur" ]; then
 		echo "${KUBECONFIG:-}|deleted $name" >>"$FAKE_LOG"
 	else
 		echo "${KUBECONFIG:-}|kept $name" >>"$FAKE_LOG"
 		echo "Error from server (Conflict): Operation cannot be fulfilled on namespaces \"$name\": Precondition failed" >&2
 		exit 1
 	fi ;;
+*" get namespace "*)
+	name=$3 cur=uid-$3
+	[ -z "${FAKE_REPLACED:-}" ] || [ "${name%-agents}" = "$name" ] || cur=$cur-2
+	[ -z "${FAKE_GET_REFUSED:-}" ] || { echo "Error from server (Forbidden): namespaces \"$name\" is forbidden" >&2; exit 1; }
+	if [ -n "${FAKE_GONE:-}" ] && [ "${name%-agents}" = "$name" ]; then
+		echo "Error from server (NotFound): namespaces \"$name\" not found" >&2
+		exit 1
+	fi
+	printf '%s' "$cur" ;;
 *" port-forward "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "Forwarding from 127.0.0.1:$FAKE_PF_PORT -> 8080"; exec sleep 60 ;;
 *" exec "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "code: ABCD-EFGH" ;;
 *) exit 1 ;;
@@ -660,6 +672,15 @@ deleted NS"
 	check stage3-refused-fail has "$out" '^FAIL cleanup: 이번 실행이 만든 네임스페이스를 못 지움'
 	check stage3-refused-counted has "$out" '(FAIL 2, 못함 0)'
 	check stage3-refused-exit has "$out" 'exit 1$'
+	# A Conflict whose namespace still has this run's UID is a refusal too,
+	# and so is one that cannot be read back (review #133 r1).
+	out=$(st3 "${ok3[@]}" FAKE_CONFLICT_SAME=1 -- kind)
+	check stage3-conflict-same-said has "$out" "^stage3: 네임스페이스 stage3-[0-9a-f]*-agents (uid uid-stage3-[0-9a-f]*-agents) 를 못 지움: Conflict 인데 uid 가 그대로"
+	check stage3-conflict-same-fail has "$out" '^FAIL cleanup'
+	check stage3-conflict-same-exit has "$out" 'exit 1$'
+	out=$(st3 "${ok3[@]}" FAKE_CONFLICT_SAME=1 FAKE_GET_REFUSED=1 -- kind)
+	check stage3-conflict-unread-said has "$out" "를 못 지움: Conflict 뒤 다시 못 읽음 (Error from server (Forbidden)"
+	check stage3-conflict-unread-exit has "$out" 'exit 1$'
 	out=$(st3 "${ok3[@]}" FAKE_AGENTS_THERE=1 FAKE_DELETE_REFUSED=1 -- kind)
 	check stage3-refused-at-stop has "$out" '^stage3: 네임스페이스 stage3-[0-9a-f]* (uid uid-stage3-[0-9a-f]*) 를 못 지움: Error from server (Forbidden)'
 	check stage3-refused-at-stop-exit has "$out" 'exit 2$'
