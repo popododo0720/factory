@@ -1847,9 +1847,11 @@ exit 0"
 	# The two checks catch: the marker read before the lock, written in up
 	# before its lock, read in another function; a serve_lock before
 	# need_run.
-	printf '%s\n' 'need_marker() {' '	[ -f "$FV_DIR/.fv-run" ] || die x' '	run_lock sh' '}' 'cmd_up() {' '	# .fv-run in a comment' '	(set -C && echo a >"$FV_DIR/.fv-run")' '	run_lock ex' '}' 'cmd_down() {' '	need_marker ex' '	[ -e "$FV_DIR/.fv-run" ]' '	serve_lock sh' '	need_run' '}' >"$tdir/markers.fv"
-	check guard-marker-places-catch eq "$(marker_places "$tdir/markers.fv")" "need_marker-unlocked cmd_up-unlocked cmd_down-unlocked"
-	check guard-lock-order-catches eq "$(lock_order "$tdir/markers.fv")" "cmd_down"
+	mf=$(mktemp)
+	printf '%s\n' 'need_marker() {' '	[ -f "$FV_DIR/.fv-run" ] || die x' '	run_lock sh' '}' 'cmd_up() {' '	# .fv-run in a comment' '	(set -C && echo a >"$FV_DIR/.fv-run")' '	run_lock ex' '}' 'cmd_down() {' '	need_marker ex' '	[ -e "$FV_DIR/.fv-run" ]' '	serve_lock sh' '	need_run' '}' >"$mf"
+	check guard-marker-places-catch eq "$(marker_places "$mf")" "need_marker-unlocked cmd_up-unlocked cmd_down-unlocked"
+	check guard-lock-order-catches eq "$(lock_order "$mf")" "cmd_down"
+	rm -f "$mf"
 	# Values go to bash -c as arguments, never into its text: a TMPDIR with
 	# a $ in its name made this up run on another, new directory, and its
 	# factoryd was left (F4c, Kiln's adversary base-spaces.log). The used

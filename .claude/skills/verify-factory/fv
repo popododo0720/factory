@@ -65,7 +65,10 @@ need_run() { # FV_DIR is a run `up` finished
 # .serve.lock: a command that holds .serve.lock never waits for .lock.
 run_lock() {
 	[ "$run_locked" != ex ] || return 0
-	exec 9<"$FV_DIR/.lock" && flock_fd 9 "$1" "$FV_DIR/.lock" "${2:-}" && run_locked=$1
+	# opened on a group: with POSIXLY_CORRECT an exec that cannot open
+	# ends the shell before the || (review #154 r1)
+	{ exec 9<&0; } <"$FV_DIR/.lock" || die "cannot open $FV_DIR/.lock"
+	flock_fd 9 "$1" "$FV_DIR/.lock" "${2:-}" && run_locked=$1
 }
 run_unlock() { exec 9<&-; run_locked=; }
 
