@@ -1658,11 +1658,21 @@ exit 0"
 	# background (cli-start, cli-wait took nine review rounds of races,
 	# #76–#79, and were taken out: AGENTS.md).
 	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
-	d=$(mktemp -d)
-	mkdir "$d/data" && echo keep >"$d/data/mine"
-	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
+	# Values go to bash -c as arguments, never into its text: a TMPDIR with
+	# a $ in its name made this up run on another, new directory, and its
+	# factoryd was left (F4c, Kiln's adversary base-spaces.log). The used
+	# directory's name has such characters in every run.
+	# Its parent is checked made: an empty one would put the directory at
+	# the root, and the rm below would get "/" (review #166 r1).
+	ud=$(mktemp -d) && [ -d "$ud" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+	d="$ud/used  'q' \$x"
+	mkdir -p "$d/data" && echo keep >"$d/data/mine"
+	# Refused for being used, by up's own words: an up that stopped
+	# earlier (no go on PATH) refused it too (review #166 r1).
+	check guard-up-refuses-used-dir bash -c '! out=$("$1" up "$2" 2>&1) && grep -qF "exists and is not an empty directory" <<<"$out"' _ "$fv" "$d"
 	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
-	rm -rf "$d"
+	check guard-up-refuses-used-dir-nothing-new eq "$(ls -A "$ud")" "$(basename "$d")"
+	rm -rf "$ud"
 	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
 	"$fv" follow g turn_state
 	"$fv" follow g turn_state
@@ -1696,9 +1706,9 @@ exit 0"
 	wait
 	check guard-concurrent-calls eq "$(grep -c bad "$FV_DIR/.guard")" 0
 	rm -f "$FV_DIR/.guard"
-	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
-	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
-	check guard-record-missing-turn-fails bash -c '! "'"$fv"'" record tu_nonexistent00 context'
+	check guard-stream-missing-turn-fails bash -c '! "$1" stream tu_nonexistent00' _ "$fv"
+	check guard-blob-missing-turn-fails bash -c '! "$1" blob tu_nonexistent00' _ "$fv"
+	check guard-record-missing-turn-fails bash -c '! "$1" record tu_nonexistent00 context' _ "$fv"
 	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
 	before=$(snap)
 	"$fv" doctor >/dev/null
@@ -2120,6 +2130,58 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		echo "skip guard-listed-quiet-*: no flock to make up's own down fail (the python3 lock is not shimmed)"
 	fi
 	rm -rf "$quiet"
+	# Nobody reads up's stdout: its last line fails (EPIPE, not a SIGPIPE
+	# that ends up uncleaned), the caller has no FV_DIR, and the run is
+	# cleaned (review #166 r1).
+	listed "$cl/run-PIPE-out-closed"
+	out=$(env -u FV_DIR python3 -I -c '
+import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.run([sys.argv[1], "up", sys.argv[2]], stdout=w, stderr=subprocess.DEVNULL)
+print(p.returncode if p.returncode >= 0 else "signal %d" % -p.returncode)
+' "$cfv" "$cl/run-PIPE-out-closed" 2>&1)
+	check guard-up-PIPE-out-closed-exit eq "$out" 1
+	check guard-up-PIPE-out-closed-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-PIPE-out-closed/" | grep -v grep | grep -c .)" 0
+	# Cleaned as down cleans (bin, pids and the rest gone; state.env, which
+	# down keeps, was written).
+	check guard-up-PIPE-out-closed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/pids" ]' _ "$cl/run-PIPE-out-closed"
+	downed guard-up-PIPE-out-closed-down
+	# Nobody reads stderr, stdout is read: up holds and FV_DIR comes (its
+	# words to stderr are said if they can be; review #166 r2: the first
+	# one ended up by SIGPIPE, FV_DIR never came, and the server ran on).
+	listed "$cl/run-err-closed"
+	out=$(env -u FV_DIR python3 -I -c '
+import os, subprocess, sys
+er, ew = os.pipe()
+os.close(er)
+p = subprocess.run([sys.argv[1], "up", sys.argv[2]], stdout=subprocess.PIPE, stderr=ew)
+print(p.returncode, p.stdout.decode().strip())
+' "$cfv" "$cl/run-err-closed" 2>&1)
+	check guard-up-err-closed-said eq "$out" "0 export FV_DIR=$(printf %q "$cl/run-err-closed")"
+	check guard-up-err-closed-runs not eq "$(ps -eo args | grep -F "$cl/run-err-closed/" | grep -v grep | grep -c .)" 0
+	downed guard-up-err-closed-down
+	check guard-up-err-closed-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-err-closed/" | grep -v grep | grep -c .)" 0
+	# A record that comes after up gave up on it: CMD never starts (review
+	# #166 r2: the wrapper wrote it late, after down had looked for pids
+	# and before it deleted the run, and started factoryd after the
+	# cleanup). Two doubles hand over in that order: the first ps that
+	# reads a start time waits until down's rm of the run's bin is about to
+	# run (up gave up after 5 s, down found no pid); that rm waits until the
+	# wrapper wrote its record, and a second more.
+	mkdir "$cl/late"
+	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) [ -e %q ] || { : >%q; for _ in $(seq 300); do [ -e %q ] && break; sleep 0.1; done; } ;; esac\nexec %q "$@"\n' \
+		"$cl/late/ps-held" "$cl/late/ps-held" "$cl/late/rm-held" "$(command -v ps)" >"$cl/late/ps"
+	printf '#!/usr/bin/env bash\ncase " $* " in *%q*) : >%q; for _ in $(seq 300); do [ -s %q ] && break; sleep 0.1; done; sleep 1 ;; esac\nexec %q "$@"\n' \
+		"/run-late-record/bin " "$cl/late/rm-held" "$cl/run-late-record/pids/factoryd" "$(command -v rm)" >"$cl/late/rm"
+	chmod +x "$cl/late/ps" "$cl/late/rm"
+	listed "$cl/run-late-record"
+	out=$(env -u FV_DIR PATH="$cl/late:$PATH" "$cfv" up "$cl/run-late-record" 2>/dev/null) && rc=0 || rc=$?
+	sleep 1
+	check guard-up-late-record-failed eq "$rc:$out" "1:"
+	check guard-up-late-record-held bash -c '[ -e "$1/ps-held" ] && [ -e "$1/rm-held" ]' _ "$cl/late"
+	check guard-up-late-record-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-late-record/" | grep -v grep | grep -c .)" 0
+	downed guard-up-late-record-down
 	# A down that fails in a check is not forgotten (review #152 r1: in_run
 	# listed its run in check's subshell; the first down failed, nothing
 	# tried again, and the directory with the server's pid was deleted). An
@@ -2633,7 +2695,7 @@ PYT
 	pr1=$(sed -n 's/^FACTORY_POD_RUN=//p' "$FV_DIR/pods/$ag/env")
 	"$fv" follow pods pod_stopped
 	pr2=$("$fv" runner "$ag")
-	check runner-replace-new-run bash -c '[ "'"$pr1"'" != "'"$pr2"'" ]'
+	check runner-replace-new-run bash -c '[ "$1" != "$2" ]' _ "$pr1" "$pr2"
 	# written by the operator command into the database: the server's feed
 	# polls it within a second (pollEvery in internal/api/streams.go)
 	for _ in $(seq 50); do grep -q pod_stopped "$FV_DIR/evidence/streams/follow-pods.current" && break; sleep 0.1; done

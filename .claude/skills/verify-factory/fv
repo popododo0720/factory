@@ -169,21 +169,38 @@ launch() {
 	[ -z "$(procs "$name")" ] || die "$name still runs: stop it first"
 	forget "$name"
 	rm -f "$FV_DIR/pids/$name.exit"
-	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
+	# The record is made in the new session, before CMD runs: its start
+	# time, then its pid. A ps run from this shell was in up's process
+	# group, and a ^C there ended it: the start time was empty, the cleanup
+	# took factoryd for another's and forgot it, and it ran on (review
+	# #166 r1). No record, no CMD (125).
+	# And CMD runs only once this shell has read the record and said go,
+	# on a pipe with no name (6, the wrapper's; 5, the writing end, ours
+	# alone): a record that came after this shell gave up on it ran CMD
+	# after the cleanup (review #166 r2). The wrapper reads end of file,
+	# and starts nothing, when this shell closes 5 or is gone.
+	local gate
+	gate=$(mktemp -u "$FV_DIR/pids/.gate.XXXXXX") && mkfifo "$gate" || die "cannot make the start gate for $name"
+	exec 5<>"$gate" 6<"$gate"
+	rm -f "$gate"
+	local wrap='s=$(ps -o lstart= -p $$ | sed "s/^ *//") && [ -n "$s" ] && printf "%s\n" "$s" >"$FV_PIDF.start" && echo $$ >"$FV_PIDF" || exit 125; IFS= read -r go <&6 && [ "$go" = go ] || exit 125; exec 6<&-; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
-		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
+		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 5>&- 8>&- 9>&- &
 	elif have python3; then
 		FV_PIDF="$FV_DIR/pids/$name" python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
-			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
+			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 5>&- 8>&- 9>&- &
 	else
+		exec 5>&- 6<&-
 		die "need setsid or python3 to give each process a session of its own"
 	fi
+	exec 6<&-
 	local pid=""
 	for _ in $(seq 50); do [ -s "$FV_DIR/pids/$name" ] && pid=$(cat "$FV_DIR/pids/$name") && break; sleep 0.1; done
+	if [ -n "$pid" ]; then
+		echo go >&5 || pid=
+	fi
+	exec 5>&-
 	[ -n "$pid" ] || die "$name did not start"
-	# A command that ends at once (a runner on a wrong spool) may be gone
-	# already: then there is no start time, and nothing of it to stop.
-	started_at "$pid" >"$FV_DIR/pids/$name.start" || true
 }
 
 # ---- factoryd serve ----------------------------------------------------------
@@ -555,6 +572,10 @@ cmd_up() {
 	# From here a failure stops what this up started and deletes what down
 	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
 	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
+	# A closed stdout or stderr is a failed write (EPIPE), not a SIGPIPE
+	# that ends this shell uncleaned (review #166 r1, r2). A handler, not
+	# an ignore: what up starts gets PIPE at its default.
+	trap : PIPE
 	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
 	# The four are built from one copy of the source, taken once, by one go
 	# command: go hashes a file and then compiles it, and a checkout that
@@ -611,13 +632,18 @@ EOF
 	pair_device verify >/dev/null
 	FV_AS=verify http GET /api/v1/devices >/dev/null 2>&1 || die "paired, but GET /api/v1/devices failed"
 	save_state
-	trap - EXIT
-	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2
-	printf 'export FV_DIR=%q\n' "$FV_DIR"
+	# Said if it can be: a caller that closed stderr still gets FV_DIR.
+	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2 2>/dev/null || :
+	# The cleanup stands until the caller has FV_DIR: a caller that closed
+	# it is a failed up (review #166 r1: the run was left with nobody told
+	# where).
+	printf 'export FV_DIR=%q\n' "$FV_DIR" || exit 1
+	trap - EXIT PIPE
 }
 
 up_failed() {
 	serve_unlock # a request that failed may still hold it shared; down takes it exclusive
+	exec 5>&- 6<&- # a start gate left open (launch cut short): its wrapper reads end of file, runs nothing
 	echo "$me: up failed; cleaning $FV_DIR (logs and evidence stay)" >&2
 	(cmd_down) || echo "$me: could not clean it: FV_DIR=$FV_DIR $me down" >&2
 }
