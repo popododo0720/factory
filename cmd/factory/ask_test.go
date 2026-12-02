@@ -358,19 +358,30 @@ func TestAskSendsAgainWithTheSameKey(t *testing.T) {
 // cancelOnSignal: a context that ends when the server says the moment has
 // come (a value on seen), not after a while: under load the CLI may not
 // have got there yet (F3: a cancel 200 ms after the start came while the
-// agent was still being looked up, before the POST).
-func cancelOnSignal(t *testing.T, seen <-chan struct{}) context.Context {
+// agent was still being looked up, before the POST). Time is only the
+// bound of the wait: a signal that never comes fails the test then, and
+// the context ends so the command returns (review #129 r1: without it the
+// test hung to the package's timeout). The test checks missed() after the
+// command, since 130 and its hints come from that cancel too.
+func cancelOnSignal(t *testing.T, seen <-chan struct{}) (ctx context.Context, missed func() bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	var late atomic.Bool
 	go func() {
 		select {
 		case <-seen:
-			cancel()
 		case <-ctx.Done():
+		case <-time.After(signalBound):
+			late.Store(true)
 		}
+		cancel()
 	}()
-	return ctx
+	return ctx, late.Load
 }
+
+// signalBound: how long cancelOnSignal waits for the server's signal before
+// the test fails.
+const signalBound = 10 * time.Second
 
 // tell tells cancelOnSignal, once; a second time is dropped.
 func tell(c chan struct{}) {
@@ -402,7 +413,11 @@ func TestAskInterrupted(t *testing.T) {
 	}))
 	defer hs.Close()
 	defer close(hold)
-	code, out, errs := cliCtx(cancelOnSignal(t, streamed), connected(t, hs.URL), "ask", "ag_1", "hi")
+	ctx, missed := cancelOnSignal(t, streamed)
+	code, out, errs := cliCtx(ctx, connected(t, hs.URL), "ask", "ag_1", "hi")
+	if missed() {
+		t.Fatalf("the stream's first record was not flushed in %v (exit %d; stderr:\n%s)", signalBound, code, errs)
+	}
 	if code != exitInterrupted || out != "" || !strings.Contains(errs, "factory log tu_1") || !strings.Contains(errs, "factory abort tu_1") {
 		t.Errorf("exit %d, stdout %q; stderr:\n%s", code, out, errs)
 	}
@@ -424,7 +439,11 @@ func TestAskInterruptedWhileSending(t *testing.T) {
 		io.WriteString(w, a.body)
 	}))
 	defer hs.Close()
-	code, _, errs := cliCtx(cancelOnSignal(t, posted), connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
+	ctx, missed := cancelOnSignal(t, posted)
+	code, _, errs := cliCtx(ctx, connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
+	if missed() {
+		t.Fatalf("the POST did not reach the server in %v (exit %d; stderr:\n%s)", signalBound, code, errs)
+	}
 	if code != exitInterrupted || !strings.HasSuffix(errs, "factory ask --key k1 --server "+hs.URL+" --token-hash "+tokenHash("tok")+" -- ag_1 hi\n") {
 		t.Errorf("exit %d; stderr:\n%s", code, errs)
 	}
@@ -432,7 +451,11 @@ func TestAskInterruptedWhileSending(t *testing.T) {
 	// stderr says so (review #75 r2).
 	p := connected(t, hs.URL)
 	p.stdin = strings.NewReader("line 1\nline 2\n")
-	code, _, errs = cliCtx(cancelOnSignal(t, posted), p, "ask", "ag_1", "-", "--key", "k1")
+	ctx, missed = cancelOnSignal(t, posted)
+	code, _, errs = cliCtx(ctx, p, "ask", "ag_1", "-", "--key", "k1")
+	if missed() {
+		t.Fatalf("stdin: the POST did not reach the server in %v (exit %d; stderr:\n%s)", signalBound, code, errs)
+	}
 	if code != exitInterrupted || !strings.Contains(errs, "Give it the same message on stdin.") || !strings.HasSuffix(errs, " -- ag_1 -\n") {
 		t.Errorf("stdin: exit %d; stderr:\n%s", code, errs)
 	}
