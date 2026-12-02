@@ -580,30 +580,43 @@ func TestStopEndsTheGroupWhileTheRunIsHeld(t *testing.T) {
 		up <- nil
 		io.Copy(io.Discard, r)
 	}()
-	gate, waiting := make(chan struct{}), make(chan struct{})
+	gate, waiting, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var once sync.Once
+	opt := testOptions(t)
+	opt.Stop = stop
+	// The Log waits outside the once: a cleanup that comes while it waits
+	// does not wait in the once behind it (review #162 r2).
+	opt.Log = stopAt{testLog{t}, func(line string) {
+		if strings.HasPrefix(line, "> ") {
+			once.Do(func() { close(waiting) })
+			<-gate
+		}
+	}}
+	script := `exec 4<>"$1"; (echo up >&4; exec sleep 600) & exec "$0"`
+	done, returned := make(chan []adapter.Violation, 1), make(chan struct{})
+	go func() {
+		defer close(returned)
+		done <- adapter.Conformance([]string{"sh", "-c", script, fakeBin, held}, opt)
+	}()
+	// However the test ends: Stop, the Log let go, and the run returned.
 	t.Cleanup(func() {
+		for _, c := range []chan struct{}{stop, gate} {
+			select {
+			case <-c:
+			default:
+				close(c)
+			}
+		}
 		once.Do(func() { close(waiting) })
 		select {
-		case <-gate:
-		default:
-			close(gate)
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Error("Conformance did not return 5s after Stop and its Log let go")
 		}
 		if w, err := os.OpenFile(held, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			w.Close()
 		}
 	})
-	stop := make(chan struct{})
-	opt := testOptions(t)
-	opt.Stop = stop
-	opt.Log = stopAt{testLog{t}, func(line string) {
-		if strings.HasPrefix(line, "> ") {
-			once.Do(func() { close(waiting); <-gate })
-		}
-	}}
-	script := `exec 4<>"$1"; (echo up >&4; exec sleep 600) & exec "$0"`
-	done := make(chan []adapter.Violation, 1)
-	go func() { done <- adapter.Conformance([]string{"sh", "-c", script, fakeBin, held}, opt) }()
 	for _, c := range []struct {
 		what string
 		ch   <-chan struct{}

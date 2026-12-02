@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,21 +81,13 @@ func adapterTest(ctx context.Context, e env, _ *client, args []string) error {
 	} else {
 		fmt.Fprintf(&out, "PASS %s conforms to adapter protocol %d\n", cmd[0], adapter.ProtocolVersion)
 	}
-	// The verdict is written aside: a signal while the write waits (a full
-	// pipe) ends the run at once, and what the pipe has not taken is not
-	// said (review #162 r1).
-	written := make(chan error, 1)
-	go func() {
-		_, err := io.WriteString(stdout, out.String())
-		written <- err
-	}()
-	select {
-	case err := <-written:
-		if err != nil {
-			return err
-		}
-	case <-ctx.Done():
+	// A signal while the verdict waits (a full pipe) ends the run at once,
+	// and what the pipe has not taken is not said, then or later (review
+	// #162 r1, r2).
+	if err := say(ctx.Done(), stdout, out.String()); ctx.Err() != nil {
 		return ctx.Err()
+	} else if err != nil {
+		return err
 	}
 	if len(vs) > 0 {
 		return quiet{errViolations}
