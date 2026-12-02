@@ -137,7 +137,9 @@ func run(o options, e *ends) int {
 	if left != "" {
 		say("something of %s still runs after KILL (%s)", o.argv[0], left)
 	}
-	return exitCode(left != "", because, st)
+	code = exitCode(left != "", because, st)
+	record(o, p, code) // the kept stream, then the transcript line: CMD ran, the lock is held
+	return code
 }
 
 // flagSet: where parse declares fvrun's flags. Made here because a flag set
