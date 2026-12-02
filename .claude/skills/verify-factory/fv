@@ -52,14 +52,17 @@ lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
 serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.lock"; }
 serve_unlock() { exec 8>&-; }
 
+# FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
+# unset). It is checked before any command does anything (below the
+# commands).
 flock_fd() { # FD sh|ex FILE
-	local how=-x py=LOCK_EX
+	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT:-120}
 	[ "$2" = sh ] && how=-s py=LOCK_SH
 	if have flock; then
-		flock "$how" -w 120 "$1" || die "another $me command held $3 for 120s"
+		flock "$how" -w "$w" "$1" || die "another $me command held $3 for ${w}s"
 	elif have python3; then
-		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" ||
-			die "another $me command held $3 for 120s"
+		python3 -c "import fcntl, signal; signal.alarm($w); fcntl.flock($1, fcntl.$py)" ||
+			die "another $me command held $3 for ${w}s"
 	else
 		die "need flock or python3 to lock $3"
 	fi
@@ -212,7 +215,7 @@ save_state() {
 	printf 'FV_REPO=%q\nFV_REV=%q\nFV_API=%q\nFV_RUNNER=%q\n' "$FV_REPO" "$FV_REV" "$FV_API" "$FV_RUNNER" >"$FV_DIR/state.env"
 }
 
-# The four binaries of a run, and the one way fv runs go for them. up
+# The binaries of a run (mains), and the one way fv runs go for them. up
 # installs them into the run's bin/; doctor asks go whether it would install
 # any of them again (go list's Stale: the build ID in the file in bin/
 # against the one go computes now from what it would compile). So what
@@ -226,6 +229,10 @@ save_state() {
 # question in the checkout agree. A setting that is not fixed here and
 # differs between up and doctor is a different build ID: rebuild.
 mains='./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/factory'
+# fvrun (internal/fvrun) is Linux's only: elsewhere it is not built. It is
+# one of the mains, so it is built from up's one copy by the one go command,
+# and doctor asks about it as about the others.
+[ "$(uname -s)" != Linux ] || mains="$mains ./internal/fvrun"
 # copy_source: the checkout's source, copied for go to build from, into a
 # new directory in the run's tmp/ ($up_src). Ends up when it cannot.
 #
@@ -291,7 +298,7 @@ caller_dirs() {
 	done
 }
 
-# host_only: the four are built for this host, where up runs them: go
+# host_only: the mains are built for this host, where up runs them: go
 # install with GOBIN installs nothing for another GOOS or GOARCH (review
 # #152 r1). Said before the build, by the go that builds (up's one cd).
 host_only() {
@@ -299,7 +306,7 @@ host_only() {
 	t=$(fvgo env GOOS GOARCH GOHOSTOS GOHOSTARCH | paste -sd ' ') || die "cannot ask go for its target"
 	# shellcheck disable=SC2086 # four words, go's
 	set -- $t
-	[ "$1/$2" = "$3/$4" ] || refuse "GOOS/GOARCH $1/$2 is not this host's ($3/$4): $me builds the four for here, where it runs them"
+	[ "$1/$2" = "$3/$4" ] || refuse "GOOS/GOARCH $1/$2 is not this host's ($3/$4): $me builds its binaries for here, where it runs them"
 }
 
 # CGO_ENABLED=0 whatever the caller exported: what fv builds has no cgo in
@@ -313,7 +320,7 @@ fvgo() { env CGO_ENABLED=0 GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs
 # that go lists as a source that is not Go (all ten lists go help list
 # names; with cgo off, what can be there and still build is assembly, a
 # header, a .syso). up asks it of the go that builds, through fvgo, in the
-# directory it builds in, of the four and what they import, right before it
+# directory it builds in, of the mains and what they import, right before it
 # builds: not a second description of the build that a setting could set
 # apart from it (review #140 r1: a pattern for import "C"; r2: go's saved
 # flags; r3: cgo on in the question and the caller's setting in the build).
@@ -322,11 +329,11 @@ fvgo() { env CGO_ENABLED=0 GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs
 other_than_go='{{if and .Module .Module.Main}}{{$p := .ImportPath}}'$(printf '{{range .%s}}{{$p}}: {{.}}{{"\\n"}}{{end}}' \
 	CgoFiles CFiles CXXFiles MFiles HFiles FFiles SFiles SwigFiles SwigCXXFiles SysoFiles)'{{end}}'
 
-# fresh_four: what go says of the four when each is up to date: one line a
-# binary, the file go would install it to. doctor compares go's answer with
-# this text; anything else go prints (a stale one and why, a package with no
-# Go file left, a target somewhere else, nothing at all) is not it.
-fresh_four() { printf 'fresh %s\n' "$FV_DIR"/bin/{factoryd,factory-runner,fakeadapter,factory}; }
+# fresh_mains: what go says of the mains when each is up to date: one line
+# a binary, the file go would install it to. doctor compares go's answer
+# with this text; anything else go prints (a stale one and why, a package
+# with no Go file left, a target somewhere else, nothing at all) is not it.
+fresh_mains() { local m; for m in $mains; do printf 'fresh %s\n' "$FV_DIR/bin/${m##*/}"; done; }
 asked='{{if and (eq .Name "main") .GoFiles (not .Stale) (not .Incomplete)}}fresh {{.Target}}{{else}}{{.ImportPath}}: {{if .Stale}}{{.StaleReason}}{{else}}go would not install it{{end}}{{end}}'
 
 # server_ours HOST:PORT: the factoryd this run started is up and is the one
@@ -556,7 +563,7 @@ cmd_up() {
 	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
 	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
 	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
-	# The four are built from one copy of the source, taken once, by one go
+	# The mains are built from one copy of the source, taken once, by one go
 	# command: go hashes a file and then compiles it, and a checkout that
 	# changes between the two and back would be built as one content under
 	# the ID of the other. Nobody writes the copy. What the copy lacks fails
@@ -635,11 +642,11 @@ cmd_doctor() {
 	local now stale
 	now=$(git -C "$FV_REPO" rev-parse --short HEAD)
 	caller_dirs
-	# Up to date only when go answered, and its answer is the four fresh
+	# Up to date only when go answered, and its answer is the mains' fresh
 	# lines: a checkout go cannot load, a go that is not there, and any
 	# other answer are a rebuild.
 	# shellcheck disable=SC2086
-	if stale=$(cd "$FV_REPO" && fvgo list -f "$asked" $mains 2>&1) && [ "$stale" = "$(fresh_four)" ]; then
+	if stale=$(cd "$FV_REPO" && fvgo list -f "$asked" $mains 2>&1) && [ "$stale" = "$(fresh_mains)" ]; then
 		echo "build: $FV_REV, what go would build from the checkout now (checkout $now)"
 	else
 		echo "build: $FV_REV, but go would not build these binaries from the checkout now (checkout $now): rebuild (down, up)"
@@ -1030,6 +1037,12 @@ usage() {
 }
 
 [ $# -gt 0 ] || usage
+# FV_LOCK_WAIT, before any command makes or changes anything (review #156
+# r1: up refused it at its first lock, with the run already made). At most
+# nine digits: flock cannot set a timer from 2^63 s on, nor python3's alarm
+# from 2^31 s on, and either failed as if the lock were held.
+[[ ${FV_LOCK_WAIT:-120} =~ ^[1-9][0-9]{0,8}$ ]] ||
+	die "FV_LOCK_WAIT=$FV_LOCK_WAIT: not a whole number of seconds from 1 to 999999999"
 # --as NAME | pod:AGENT  and  --runner-port  may come first.
 while [ $# -gt 0 ]; do
 	case $1 in
