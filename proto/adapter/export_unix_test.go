@@ -11,9 +11,10 @@ func SetHoldStep(f func(step string)) { holdStep = f }
 
 // The steps of a start, by name (holdStep).
 const (
-	StepJoin = stepJoin
-	StepGone = stepGone
-	StepExec = stepExec
+	StepJoin   = stepJoin
+	StepGone   = stepGone
+	StepExec   = stepExec
+	StepExited = stepExited
 )
 
 // SetHoldWait sets holdWait; restore puts the old one back. Not for

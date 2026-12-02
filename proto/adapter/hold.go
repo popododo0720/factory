@@ -44,15 +44,17 @@ const (
 )
 
 // holdStep runs at each step of a start, in the holder's process (stepJoin,
-// stepGone) and in the one that becomes the adapter (stepExec). It does
-// nothing but in this package's tests (SetHoldStep), which make a step
-// slow, or stop the holder at one.
+// stepGone, and stepExited at the adapter's end) and in the one that
+// becomes the adapter (stepExec). It does nothing but in this package's
+// tests (SetHoldStep), which make a step slow, or stop the holder at one.
 var holdStep = func(step string) {}
 
 const (
 	stepJoin = "join" // the holder is in the group, before it says joined
 	stepGone = "go"   // the holder gave go
 	stepExec = "exec" // the process that becomes the adapter has its go, before its exec
+	// the holder said the adapter's exit, before the group ends
+	stepExited = "exited"
 )
 
 // becomeWord, as the first word of Hold's arguments, makes the process the
@@ -206,6 +208,7 @@ func Hold(argv []string) int {
 		default:
 			say("%s not %s", saidExited, st)
 		}
+		holdStep(stepExited)
 	case <-ended:
 	}
 	return 1 // the group ends: the deferred endGroup

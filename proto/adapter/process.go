@@ -252,6 +252,10 @@ const (
 	gotStop        // stdout ended or broke; no more lines
 )
 
+// exitSeen runs when next has seen the adapter's exit. It does nothing but
+// in this package's tests (SetExitSeen).
+var exitSeen = func() {}
+
 // exitGrace is how long lines may still arrive after the adapter exited.
 // A child of the adapter may keep stdout open; do not wait for it.
 const exitGrace = 500 * time.Millisecond
@@ -275,6 +279,7 @@ func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
 			return p.take(it)
 		case <-exited:
 			p.exitedAt = time.Now()
+			exitSeen()
 		case <-grace:
 			return Event{}, nil, gotStop
 		case <-t.C:
