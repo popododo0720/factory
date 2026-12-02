@@ -407,6 +407,10 @@ def ts($t): .type == "turn_state" and .turn == $t;
 def done($t): ts($t) and .payload.state.type == "done";
 def started($a): .type == "pod_started" and .agent == $a;
 def stopped($a; $why): .type == "pod_stopped" and .agent == $a and .payload.reason == $why;
+# owns($t; $a; who): why not, if turn $t is not one of agent $a (its records name
+# another agent; review #146 r1: a turn of another agent passed).
+def owns($t; $a; $who): ([$r[] | select(ts($t)) | .agent] | first) as $o
+	| if $o == null then "\($who) 의 턴 \($t) 의 기록이 없음" elif $o != $a then "턴 \($t) 이 \($who) 의 것이 아니라 \($o) 의 것" else empty end;
 # rooms: the account of the records, folded from the first line: who holds a
 # room, and where every turn stands, after each record.
 #   {why: null, at: [{RUN: AGENT, ...}, ...], open: [{TURN: {agent, type, reason}, ...}, ...]}
@@ -494,9 +498,14 @@ def heldbut($T; $i; $j; $always; $others): ([$always] + $others | sort) as $all
 	| select($k == $j - 1 or ($in | length) != $cap - 1 or $in != ($others | sort))
 	| "id \(id($k)) 뒤 자리 \($in | length)/\($cap): \($in | join(" ")) (id \(id($i)) 부터 id \(id($j)) 전까지 \($all | join(" ")) 로 꽉 차 있어야\(if $k == $j - 1 then "" else ", 비면 \($always) 의 자리 하나만" end))");
 # alwaysgap(T; i; j; $always; others): 못함 and why, if held does not hold
-# (heldbut did, before it).
-def alwaysgap($T; $i; $j; $always; $others): held($T; $i; $j; [$always] + $others)
-	| "못함: \(.): always \($always) 의 run 이 구간 안에서 내려갔다 퇴거 전에 다시 떴음. 빈자리는 always 가 먼저 갖지만, 서버가 퇴거를 정할 때 자리가 비어 있었는지는 기록에 없어 가릴 수 없음";
+# (heldbut did, before it); but a FAIL if the always run missing in the
+# interval had ended for another reason than pod_gone: the pod lost is the one case an honest
+# server writes, an always pod evicted is a fault (review #146 r1).
+def alwaysgap($T; $i; $j; $always; $others): held($T; $i; $j; [$always] + $others) as $why
+	| ([range(0; $j) as $k | select($r[$k].type == "pod_stopped" and $r[$k].agent == $always)
+		| select((after($k; started($always)) // $j) > $i) | $r[$k] | select(.payload.reason != "pod_gone")] | first) as $x
+	| if $x != null then "\($why): always \($always) 의 run 이 pod_gone 이 아니라 \($x.payload.reason) 로 끝나 구간에 빠짐 (id \($x.id))"
+	else "못함: \($why): always \($always) 의 run 이 구간 안에서 내려갔다 퇴거 전에 다시 떴음. 빈자리는 always 가 먼저 갖지만, 서버가 퇴거를 정할 때 자리가 비어 있었는지는 기록에 없어 가릴 수 없음" end;
 # over(T): why not, if more runs than rooms were ever live.
 def over($T): first(range(0; $r | length) as $k | select(($T.at[$k] | length) > $cap)
 	| "id \(id($k)) 뒤 살아 있는 run 이 \($T.at[$k] | length) 개: maxRunningPods \($cap) 를 넘음");
@@ -506,14 +515,21 @@ def quiet($i; $j): first(range($i + 1; $j) as $k | select($r[$k].type == "pod_st
 # works(T; $t; i; j): turn $t is running in every state from after record
 # i to before record j.
 def works($T; $t; $i; $j): all(range($i; $j); $T.open[.][$t].type == "running");
+# firstrun($t; $st; who): why not, if turn $t first runs before record
+# $st, the new pod of its agent, or never. With $st after the eviction,
+# the turn waited, queued, until then: it cannot be done unless it ran
+# (review #146 r1: the turn ran in the full rooms, and passed).
+def firstrun($t; $st; $who): (at(ts($t) and .payload.state.type == "running")) as $u
+	| if $u == null then "\($who) 의 턴 \($t) 이 running 이 된 적 없음" elif $u < $st then "\($who) 의 턴 \($t) 이 그 파드가 뜨기 전에 running (id \(id($u)))" else empty end;
 # rests(T; $a; i; j): agent $a has no open turn (queued or running) in any
 # state from after record i to before record j.
 def rests($T; $a; $i; $j): all(range($i; $j); all($T.open[.][]; .agent != $a));
 # time: a time of the server as [seconds, nanoseconds] (what the store
 # keeps, and Go writes it whole), or null for anything else. A date not
 # on the calendar is null too: jq would carry 2026-02-30 to March 2, so
-# the seconds must print back as the same text (review #142 r3).
-def time: if type != "string" then null else (try ([capture("^(?<s>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.](?<f>[0-9]{1,9}))?Z$")] | .[0]) catch null) as $m
+# the seconds must print back as the same text (review #142 r3). \A and
+# \z: in jq ^ and $ also match at a newline (review #146 r1).
+def time: if type != "string" then null else (try ([capture("\\A(?<s>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.](?<f>[0-9]{1,9}))?Z\\z")] | .[0]) catch null) as $m
 	| if $m == null then null else ($m.s + "Z" | try fromdateiso8601 catch null) as $s
 	| if $s == null or ($s | todate) != $m.s + "Z" then null else [$s, (($m.f // "") + "000000000" | .[:9] | tonumber)] end end end;
 # since($a; $b): nanoseconds from time $a to time $b (both [s, ns]).
@@ -565,9 +581,8 @@ order_3() {
 	order "$1" 'rooms as $T | if $T.why != null then "기록으로 자리와 턴을 못 셈: \($T.why)" else
 	(at(ts($tc))) as $acc | (at(.type == "pod_stopped" and .payload.pod_run == $runa)) as $ev
 	| (at(started($c))) as $st | (at(done($tc))) as $dn
-	| first(over($T),
-	if $acc == null then "c 의 턴 \($tc) 의 접수 기록이 없음"
-	elif $T.at[$acc][$runa] != $a then "run \($runa) 은 c 의 턴 \($tc) 접수 때 a 의 살아 있는 run 이 아님"
+	| first(over($T), owns($tc; $c; "c"),
+	if $T.at[$acc][$runa] != $a then "run \($runa) 은 c 의 턴 \($tc) 접수 때 a 의 살아 있는 run 이 아님"
 	elif $ev == null then "a 의 run \($runa) 의 pod_stopped evicted 가 없음"
 	elif $r[$ev].payload.reason != "evicted" then "a 의 run \($runa) 이 evicted 가 아니라 \($r[$ev].payload.reason) 로 끝남"
 	else empty end,
@@ -577,8 +592,8 @@ order_3() {
 	else empty end,
 	idler($T; $a; $b; $acc),
 	if $st == null or $st < $ev then "c 의 첫 pod_started 가 a 의 evicted 뒤가 아님" else empty end,
-	quiet($ev; $st),
-	if $dn == null or $dn < $st then "c 의 턴 \($tc) 이 c 의 파드가 뜬 뒤에 끝나지 않음" else says($dn; "Seen in this session: c") end,
+	quiet($ev; $st), firstrun($tc; $st; "c"),
+	if $dn == null then "c 의 턴 \($tc) 이 c 의 파드가 뜬 뒤에 끝나지 않음" else says($dn; "Seen in this session: c") end,
 	alwaysgap($T; $acc; $ev; $always; [$a, $b])) end' \
 		--argjson cap "$2" --arg always "$3" --arg a "$4" --arg runa "$5" --arg b "$6" --arg c "$7" --arg tc "$8"
 }
@@ -600,7 +615,7 @@ order_4() {
 	| (if $q == null then null else $T.at[$q] | to_entries | map(select(.value == $s1)) | .[0].key end) as $run1
 	| (at(.type == "pod_stopped" and .payload.pod_run == $run1)) as $ev
 	| (at(started($a2))) as $st | (at(done($t3))) as $d3
-	| first(over($T),
+	| first(over($T), owns($t3; $a2; "always-2"), owns($t1; $s1; "slow-1"), owns($t2; $s2; "slow-2"),
 	if $q == null then "always-2 의 턴 \($t3) 이 capacity 로 기다리지 않음"
 	elif $run1 == null then "큐 기록 때 slow-1 의 살아 있는 run 이 없음"
 	elif $ab == null or $ab < $q then "큐 기록 뒤 slow-1 의 턴 \($t1) 의 turn_abort 가 없음\(if $ab == null then "" else ": 그 전에 있음 (id \(id($ab)))" end)"
@@ -616,8 +631,8 @@ order_4() {
 	elif works($T; $t2; $q; $ev) | not then "slow-2 의 턴 \($t2) 이 큐 기록부터 slow-1 이 evicted 될 때까지 running 이 아님: 자리는 abort 가 아니어도 났음"
 	elif $st == null or $st < $ev then "always-2 의 첫 pod_started 가 slow-1 의 evicted 뒤가 아님"
 	else empty end,
-	quiet($ev; $st),
-	if $d3 == null or $d3 < $st then "always-2 의 턴 \($t3) 이 그 파드가 뜬 뒤에 끝나지 않음" else says($d3; "Seen in this session: after room") end,
+	quiet($ev; $st), firstrun($t3; $st; "always-2"),
+	if $d3 == null then "always-2 의 턴 \($t3) 이 그 파드가 뜬 뒤에 끝나지 않음" else says($d3; "Seen in this session: after room") end,
 	alwaysgap($T; $q; $ev; $always; [$s1, $s2])) end' \
 		--argjson cap "$2" --arg always "$3" --arg s1 "$4" --arg s2 "$5" --arg t1 "$6" --arg t2 "$7" --arg a2 "$8" --arg t3 "$9"
 }

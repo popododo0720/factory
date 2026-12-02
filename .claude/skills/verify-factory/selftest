@@ -808,7 +808,7 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	# "못함: " and a part of it)
 	cannot_tell() { [ "$2" = 3 ] && [ "$(printf '%s\n' "$1" | wc -l)" = 1 ] && has "$1" "^못함: .*${3#못함: }"; }
 	streams=0
-	while IFS=$'\t' read -r name item base args ids want edit what; do
+	while IFS=$'\t' read -r name item base args ids stream_want edit what; do
 		streams=$((streams + 1))
 		new='to_entries[] | .value + {id: (.key + 100)}' # the server numbers what it writes
 		[ "$ids" = new ] || new='.[]'
@@ -818,12 +818,12 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 		rc=0
 		# shellcheck disable=SC2086 # ARGS is the words after the records
 		out=$("$here/stage3" order "$item" "$s3/rec" $args 2>&1) || rc=$?
-		if [ "$want" = ok ]; then
+		if [ "$stream_want" = ok ]; then
 			check "stage3-order$item-$name" eq "$out exit $rc" "ok exit 0"
-		elif [ "${want#못함: }" != "$want" ]; then
-			check "stage3-order$item-$name" cannot_tell "$out" "$rc" "$want"
+		elif [ "${stream_want#못함: }" != "$stream_want" ]; then
+			check "stage3-order$item-$name" cannot_tell "$out" "$rc" "$stream_want"
 		else
-			check "stage3-order$item-$name" refuses "$out" "$rc" "$want"
+			check "stage3-order$item-$name" refuses "$out" "$rc" "$stream_want"
 		fi
 	done < <(grep -v '^#' "$here/stage3-streams.tsv")
 	check stage3-order-streams-read test "$streams" -ge 4
@@ -896,7 +896,12 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	check stage3-order-unread-exit has "$out" 'exit 1$'
 	rm -rf "$s3"
 fi
-if [ "$want" = stage0 ] || [ "$want" = stage3 ] || [ "$want" = "stage0 stage3" ] || [ "$want" = "stage3 stage0" ]; then # no run to bring up
+# stage0 and stage3 alone bring up no run; any other feature does (review
+# #146 r1: a loop variable named want emptied the choice, and stage3 went
+# on to fv up).
+run_wanted=""
+for w in $want; do case $w in stage0 | stage3) ;; *) run_wanted=1 ;; esac; done
+if [ -z "$run_wanted" ]; then
 	fails=$((fails + $(wc -l <"$musts")))
 	rm -f "$musts"
 	[ "$fails" = 0 ] && echo "selftest: all checks held" || echo "selftest: $fails check(s) failed"

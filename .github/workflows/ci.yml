@@ -24,6 +24,16 @@ jobs:
       # tests before their own failure says why (review #137 r1, r2).
       - run: go test -count=1 ./internal/runner/gatecheck
       - run: go test -count=1 ./...
+      # The order streams of stage3-streams.tsv, and the guards of stage3
+      # with a fake kubectl (selftest stage3): no run, so a go that fails
+      # first on PATH must never be called (review #146 r1: a loop
+      # variable emptied the choice and stage3 went on to fv up).
+      - name: selftest stage3, no run
+        run: |
+          mkdir -p "$RUNNER_TEMP/nogo"
+          printf '#!/bin/sh\necho "selftest stage3 ran go" >&2\nexit 97\n' >"$RUNNER_TEMP/nogo/go"
+          chmod +x "$RUNNER_TEMP/nogo/go"
+          PATH="$RUNNER_TEMP/nogo:$PATH" .claude/skills/verify-factory/selftest stage3
       - name: TestChart and TestChartAgents ran on charts/factory (a skip is a failure)
         shell: bash   # -eo pipefail: a failing go test fails the step through tee
         run: |
