@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"reflect"
@@ -42,10 +43,10 @@ func echoArgv(args ...string) []string {
 	return append([]string{"/bin/sh", "-c", `printf '%s\0' "$@"`, "sh"}, args...)
 }
 
-// tricky: arguments a shell, a flag parser or a split could change. Small
-// enough to fit next to a large environment; the most bytes that fit are
-// TestArgsTooLongForTheKernel's (review #145 r2).
-var tricky = []string{"", " ", "a b", "-max", "1", "--", "-args", "5", "\n", "x\n", "\t", `'"$HOME` + "`*?", "\xff\xfe", "é", `\`, "%s", "-", "a=b", "", strings.Repeat("y", 1000)}
+// tricky: arguments a shell, a flag parser or a split could change. No
+// long ones: these must fit next to a large environment; long arguments are
+// TestArgsTooLongForTheKernel's (review #147 r1).
+var tricky = []string{"", " ", "a b", "-max", "1", "--", "-args", "5", "\n", "x\n", "\t", `'"$HOME` + "`*?", "\xff\xfe", "é", `\`, "%s", "-", "a=b", ""}
 
 // viaFile: fvrun run with -args 5, these arguments in the file on 5.
 func viaFile(t *testing.T, s setup, args []string) *fv {
@@ -75,9 +76,9 @@ func TestArgsFromAFile(t *testing.T) {
 	})
 	t.Run("CMD gets the same bytes", func(t *testing.T) {
 		t.Parallel()
-		direct := runFv(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
+		direct := runFv(t, setup{only: true}, fvrunArgs(nil, echoArgv(tricky...)...))
 		direct.wantCode(0)
-		f := viaFile(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
+		f := viaFile(t, setup{only: true}, fvrunArgs(nil, echoArgv(tricky...)...))
 		f.wantCode(0)
 		f.nothingLeft()
 		if want := string(nulled(tricky)); direct.stdout() != want || f.stdout() != want {
@@ -87,7 +88,7 @@ func TestArgsFromAFile(t *testing.T) {
 	t.Run("with -run and -note", func(t *testing.T) {
 		t.Parallel()
 		dir := runDir(t)
-		f := viaFile(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli x", "-tail", "stderr"}, echoArgv(tricky...)...))
+		f := viaFile(t, setup{only: true}, fvrunArgs([]string{"-run", dir, "-note", "cli x", "-tail", "stderr"}, echoArgv(tricky...)...))
 		f.wantCode(0)
 		if f.stdout() != string(nulled(tricky)) {
 			t.Errorf("CMD got %q", f.stdout())
@@ -101,12 +102,12 @@ func TestArgsFromAFile(t *testing.T) {
 	has5 := []string{"/bin/sh", "-c", "test -e /proc/self/fd/5 && echo has5; exit 0"}
 	t.Run("CMD does not get N", func(t *testing.T) {
 		t.Parallel()
-		f := viaFile(t, setup{}, fvrunArgs(nil, has5...))
+		f := viaFile(t, setup{only: true}, fvrunArgs(nil, has5...))
 		f.wantCode(0)
 		if f.stdout() != "" {
 			t.Errorf("CMD got descriptor 5: %q", f.stdout())
 		}
-		other := runFv(t, setup{files: map[int]*os.File{5: argsFile(t, nil)}}, fvrunArgs(nil, has5...))
+		other := runFv(t, setup{only: true, files: map[int]*os.File{5: argsFile(t, nil)}}, fvrunArgs(nil, has5...))
 		other.wantCode(0)
 		if other.stdout() != "has5\n" {
 			t.Errorf("the check does not see a descriptor 5 CMD has: %q", other.stdout())
@@ -122,7 +123,7 @@ func TestArgsFromAFile(t *testing.T) {
 			if _, err := in.Seek(0, 0); err != nil {
 				t.Fatal(err)
 			}
-			s, args := setup{stdin: in}, fvrunArgs(nil, "/bin/cat")
+			s, args := setup{only: true, stdin: in}, fvrunArgs(nil, "/bin/cat")
 			if via {
 				s.files, args = map[int]*os.File{5: in}, []string{"-args", "5"}
 			}
@@ -141,9 +142,9 @@ func TestArgsFromAFile(t *testing.T) {
 func TestArgsUnderEveryDescriptorLimit(t *testing.T) {
 	parallelRuns(t, 10, func(t *testing.T, k int) {
 		limit := []string{"FVRUN_TEST_NOFILE=" + strconv.Itoa(k+3)}
-		direct := runFv(t, setup{env: limit}, fvrunArgs(nil, fixtureArgv("pid")...))
+		direct := runFv(t, setup{only: true, env: limit}, fvrunArgs(nil, fixtureArgv("pid")...))
 		direct.nothingLeft()
-		f := viaFile(t, setup{env: append(limit, "FVRUN_TEST_NONBLOCK=5")}, fvrunArgs(nil, fixtureArgv("pid")...))
+		f := viaFile(t, setup{only: true, env: append(limit, "FVRUN_TEST_NONBLOCK=5")}, fvrunArgs(nil, fixtureArgv("pid")...))
 		f.nothingLeft()
 		if f.code != direct.code || len(f.all) != len(direct.all) {
 			t.Fatalf("limit %d: %d %q with -args, %d %q without; stderr: %s", k+3, f.code, f.all, direct.code, direct.all, f.stderr())
@@ -259,14 +260,26 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 // Review #145 r2: a read of the file that a signal cuts short (EINTR) is
 // made again, however many times: CMD runs as with no EINTR.
 func TestArgsReadAgainAfterEINTR(t *testing.T) {
-	for _, n := range []string{"1", "3", "1000"} {
-		t.Run(n, func(t *testing.T) {
+	// N,K: K bytes read first, then N reads fail; each read again must be at
+	// the offset where the last one ended (review #147 r1). The file is over
+	// 100 bytes on any path of the test binary, so K < 100 is a short read
+	// (review #148 r1), and each of the N is said on stderr.
+	label := strings.Repeat("read-again-", 10)
+	args := fvrunArgs(nil, fixtureArgv("me", label)...)
+	for _, c := range []struct{ n, k int }{{1, 0}, {3, 0}, {1000, 0}, {1, 4}, {3, 4}, {3, 1}, {1000, 99}} {
+		t.Run(fmt.Sprintf("%d,%d", c.n, c.k), func(t *testing.T) {
 			t.Parallel()
-			f := viaFile(t, setup{env: []string{"FVRUN_TEST_EINTR=" + n}}, fvrunArgs(nil, fixtureArgv("pid")...))
+			if size := len(nulled(args)); size <= c.k || size < 100 {
+				t.Fatalf("the file is %d bytes: no short read of %d", size, c.k)
+			}
+			f := viaFile(t, setup{only: true, env: []string{fmt.Sprintf("FVRUN_TEST_EINTR=%d,%d", c.n, c.k)}}, args)
 			f.wantCode(0)
 			f.nothingLeft()
-			if len(f.all) != 1 || !strings.HasPrefix(f.all[0], "pid ") {
+			if len(f.all) != 1 || !strings.HasPrefix(f.all[0], label+" ") {
 				t.Errorf("CMD did not run: %q; stderr: %s", f.all, f.stderr())
+			}
+			if want := strings.Repeat(fmt.Sprintf("test: EINTR at %d\n", c.k), c.n); f.stderr() != want {
+				t.Errorf("stderr %q, want %d EINTRs at %d", f.stderr(), c.n, c.k)
 			}
 		})
 	}
@@ -375,7 +388,7 @@ func TestArgsRefused(t *testing.T) {
 	// Put right: the whole file, on 5, as a file.
 	t.Run("the same, right", func(t *testing.T) {
 		t.Parallel()
-		f := viaFile(t, setup{}, fvrunArgs(nil, fixtureArgv("pid")...))
+		f := viaFile(t, setup{only: true}, fvrunArgs(nil, fixtureArgv("pid")...))
 		f.wantCode(0)
 		f.nothingLeft()
 		if len(f.all) != 1 || !strings.HasPrefix(f.all[0], "pid ") {
@@ -387,7 +400,7 @@ func TestArgsRefused(t *testing.T) {
 	for name, b := range map[string][]byte{"8 MiB": biggest, "2^20 arguments": most} {
 		t.Run(name+", the kernel's no", func(t *testing.T) {
 			t.Parallel()
-			f := runFv(t, setup{files: at5(b)(t)}, []string{"-args", "5"})
+			f := runFv(t, setup{only: true, files: at5(b)(t)}, []string{"-args", "5"})
 			f.notRun("argument list too long: ran nothing")
 		})
 	}
