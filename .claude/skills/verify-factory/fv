@@ -229,12 +229,18 @@ save_state() {
 # question in the checkout agree. A setting that is not fixed here and
 # differs between up and doctor is a different build ID: rebuild.
 mains='./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/factory'
-# fvrun (internal/fvrun) is Linux's only: elsewhere it is not built. It is
-# one of the mains, so it is built from up's one copy by the one go command,
-# and doctor asks about it as about the others.
-# An uname that fails is not taken for another system (review #167 r1).
-host_os=$(uname -s) || die "uname -s failed: cannot tell whether this is Linux, where fvrun is built"
-[ "$host_os" != Linux ] || mains="$mains ./internal/fvrun"
+# host_mains: fvrun (internal/fvrun) is Linux's only: elsewhere it is not
+# built. On Linux it is one of the mains, so it is built from up's one copy
+# by the one go command, and doctor asks about it as about the others. Only
+# up and doctor ask, before they do anything: down goes by what the run
+# recorded (review #167 r2: asked by every command, a failing uname kept
+# down from stopping a run). An uname that fails is not another system
+# (review #167 r1).
+host_mains() {
+	local os
+	os=$(uname -s) || die "uname -s failed: cannot tell whether this is Linux, where fvrun is built"
+	[ "$os" != Linux ] || mains="$mains ./internal/fvrun"
+}
 # copy_source: the checkout's source, copied for go to build from, into a
 # new directory in the run's tmp/ ($up_src). Ends up when it cannot.
 #
@@ -532,6 +538,7 @@ sse() {
 # ---- commands --------------------------------------------------------------
 
 cmd_up() {
+	host_mains
 	have go || die "go is not on PATH"
 	have curl || die "curl is not on PATH"
 	have jq || die "jq is not on PATH"
@@ -632,6 +639,7 @@ up_failed() {
 }
 
 cmd_doctor() {
+	host_mains
 	need_run
 	local ok=0 pid
 	if alive factoryd; then
