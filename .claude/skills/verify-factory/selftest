@@ -15,10 +15,42 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fv="$here/fv"
 fails=0
-check() { # NAME COND...: COND is a command; its exit status is the check
-	local name=$1
+# check NAME COND...: COND is a command; its exit status is the check. A
+# failed one shows what COND printed (both streams, its last 40 lines) and
+# its exit status under the FAIL line: the next failure says why (F4, a
+# doctor that failed under load left nothing to read). Not its arguments,
+# and a token in what it printed shows as (hidden): a check that reads a
+# credential shows a safe value (a code, a count, a file name), and this is
+# the net under it (review #138 r1).
+check() {
+	local name=$1 out rc=0
 	shift
-	if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
+	out=$("$@" 2>&1) || rc=$?
+	if [ $rc = 0 ]; then
+		echo "ok   $name"
+	else
+		echo "FAIL $name"
+		fails=$((fails + 1))
+		[ -z "$out" ] || printf '%s\n' "$out" | tail -n 40 | hide_tokens | sed 's/^/     | /'
+		echo "     | exit $rc"
+	fi
+}
+# hide_tokens: stdin with every run of 43 or more base64url characters as
+# (hidden). A device or pod token is 32 random bytes, 43 such characters
+# (internal/api randomText(32)), however the text around it is laid out:
+# split JSON, quoted by eq (review #138 r2: a JSON key's shape missed
+# both). A git hash (40) still shows.
+hide_tokens() { sed -E 's/[A-Za-z0-9_-]{43,}/(hidden)/g'; }
+# same_bytes A B: the files are the same; shows only that they differ (a
+# pod's env file holds its token).
+same_bytes() { cmp -s -- "$1" "$2" || { echo "$1 is not as $2"; false; }; }
+# no_token_in DIR...: no file under DIR has a token; names the files that
+# do. Only grep's "no match" passes: a DIR it cannot read fails (review
+# #138 r1).
+no_token_in() {
+	local rc=0
+	grep -rlE 'pod\.[A-Za-z0-9_-]{20,}|"token": *"[^"(]{5,}' "$@" || rc=$?
+	[ $rc = 1 ]
 }
 # must CMD...: CMD's stdout; if CMD fails, that is a failed check too (an
 # observation that did not happen proves nothing, also for lacks).
@@ -27,7 +59,7 @@ must() {
 	"$@" 2>/dev/null || rc=$?
 	[ $rc = 0 ] || { echo "FAIL ran: ${*##*/} (exit $rc)" >&2; echo x >>"$musts"; }
 }
-has() { grep -q -- "$2" <<<"$1"; }
+has() { grep -q -- "$2" <<<"$1" || { printf 'no %q in:\n%s\n' "$2" "$1" | head -n 20; false; }; }
 # settled RECORDS: the types in order, turn_state with its state; a queued
 # repeated right after itself (a turn waits again while its pod starts, as
 # E6 settles it) counts once. Every other record counts.
@@ -55,8 +87,15 @@ session_of() {
 not() { ! "$@"; }
 two_sessions() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; }
 one_turn="turn_input turn_state:queued turn_state:running context step_start tool_start tool_end step_end step_start step_end turn_end turn_state:done/completed "
-lacks() { ! grep -q -- "$2" <<<"$1"; }
-eq() { [ "$1" = "$2" ]; }
+# lacks TEXT PATTERN: no line of TEXT matches. The match alone decides;
+# the lines shown after are only for reading (review #131 r1: with
+# pipefail, head closing the pipe made grep fail, and a match passed).
+lacks() {
+	grep -q -- "$2" <<<"$1" || return 0
+	grep -- "$2" <<<"$1" | head -n 5 | sed "s/^/has $(printf %q "$2"): /"
+	false
+}
+eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
@@ -987,6 +1026,41 @@ fi
 
 if on guards; then
 	echo "== guards (fv itself)"
+	# lacks decides by the match, whatever the excerpt's pipe does (review
+	# #131 r1: 20000 matching lines, head closed the pipe, lacks passed).
+	check guard-lacks-many-matches not lacks "$(yes 'MARK line' | head -n 20000)" MARK
+	check guard-lacks-no-match lacks "$(yes 'other line' | head -n 20000)" MARK
+	# A failed check shows what it printed and its exit status (in a
+	# subshell: its count stays there).
+	check guard-check-shows-why eq "$(check shown sh -c 'echo said-why; exit 3')" "FAIL shown
+     | said-why
+     | exit 3"
+	# A failed check does not show a token: not the two that read one (a
+	# changed env file, a second pairing that wrongly succeeds), not one
+	# whose arguments or output hold one, laid out on one line, over lines,
+	# or quoted by eq; synthetic tokens of the server's shape (review #138
+	# r1, r2).
+	ptok=pod.SyntheticPodToken0123456789abcdefghijklmnopq dtok=SyntheticDeviceToken0123456789abcdefghijklmno
+	tdir=$(mktemp -d)
+	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/a\n' "$ptok" >"$tdir/before"
+	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/b\n' "$ptok" >"$tdir/after"
+	shown=$(
+		check probe-env same_bytes "$tdir/after" "$tdir/before"
+		check probe-args eq "FACTORY_TOKEN=$ptok" other
+		check probe-output has "{\"token\": \"$dtok\"}" pairing_code_invalid
+		check probe-lines has $'{\n  "token":\n    "'"$dtok"$'"\n}' pairing_code_invalid
+		check probe-quoted eq "{\"token\":\"$dtok\"}" other
+	)
+	check guard-check-hides-tokens-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 5
+	check guard-check-hides-tokens eq "$(grep -cF -e "$ptok" -e "${ptok#pod.}" -e "$dtok" <<<"$shown")" 0
+	check guard-check-hides-tokens-still-says has "$shown" "$tdir/after is not as $tdir/before"
+	# The token check: a clean directory passes, one with a token fails, and
+	# so does one it cannot read (review #138 r1).
+	mkdir "$tdir/clean"
+	check guard-no-token-clean no_token_in "$tdir/clean"
+	check guard-no-token-found not no_token_in "$tdir"
+	check guard-no-token-unreadable not no_token_in "$tdir/clean" "$tdir/missing"
+	rm -rf "$tdir"
 	# The live check (turns-stream-live) sees a failed state read: a fake fv
 	# whose turn prints a running body, with exit 0, 1, or a body jq refuses.
 	fake=$(mktemp -d)
@@ -1071,7 +1145,8 @@ exit 0"
 	check guard-pairing-code-not-written eq "$found" 0
 	check guard-pairing-query-paired has "$("$fv" call GET /api/v1/devices 2>/dev/null)" '"name":"query"'
 	check guard-pairing-code-argv-refused bash -c '! "$1" --as none call POST /api/v1/pair "{\"code\":\"x\",\"name\":\"y\"}"' _ "$fv"
-	check guard-no-token-in-evidence bash -c '! grep -rhoE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
+	# The files only: check shows what failed, and a token is not shown.
+	check guard-no-token-in-evidence no_token_in "$FV_DIR/evidence" "$FV_DIR/logs"
 	bad=0
 	for _ in $(seq 20); do
 		("$fv" call GET /api/v1/devices 2>/dev/null | jq -e .devices >/dev/null || echo bad) &
@@ -1234,10 +1309,15 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# settings stay as they were and the running runner goes on.
 	ag=$("$fv" spawn newline)
 	"$fv" runner "$ag" >/dev/null
-	before=$(cat "$FV_DIR/pods/$ag/env")
+	# The copy holds the pod's token: in tmp/, which down removes, and gone
+	# once compared (review #138 r2).
+	mkdir -p "$FV_DIR/tmp" && before=$(mktemp "$FV_DIR/tmp/env-before.XXXXXX")
+	cp "$FV_DIR/pods/$ag/env" "$before"
 	check guard-spool-newline-refused bash -c '! "$1" runner-again "$2" --spool "$3"' _ "$fv" "$ag" "$FV_DIR/pods/$ag/a
 b"
-	check guard-spool-newline-settings-kept eq "$(cat "$FV_DIR/pods/$ag/env")" "$before"
+	check guard-spool-newline-settings-kept same_bytes "$FV_DIR/pods/$ag/env" "$before"
+	rm -f "$before"
+	check guard-spool-newline-copy-gone test ! -e "$before"
 	check guard-spool-newline-no-dir test ! -e "$FV_DIR/pods/$ag/a"
 	check guard-spool-newline-runner-running has "$("$fv" doctor)" "runner-$ag: running"
 	check guard-spool-newline-run-works has "$("$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" 20 2>/dev/null)" '"outcome":"completed"'
