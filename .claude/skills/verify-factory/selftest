@@ -1534,10 +1534,27 @@ exec %s "$@"
 	# fails, and what it says holds no token (review #154 r2: its die
 	# showed the answer it had read). Its token, if any, is the run's next
 	# device's, never written.
+	# The case is reached, or the guard fails (review #154 r3: a fixed 400
+	# passed all four). Its marks hold no token: the transcript's last line
+	# is the pairing's 201, and the cat writes fixed words to its own file
+	# once it has given out an answer that holds a device and a token-shaped
+	# token, then fails.
 	mkdir "$tdir/cat-all"
-	printf '#!/bin/sh\n[ $# = 0 ] && { %s; exit 23; }\nexec %s "$@"\n' "$(command -v cat)" "$(command -v cat)" >"$tdir/cat-all/cat"
+	printf '#!/usr/bin/env bash
+[ $# = 0 ] || exec %s "$@"
+a=$(%s; echo x) && a=${a%%x}
+printf %%s "$a"
+if %s -e %s <<<"$a" >/dev/null 2>&1; then w="gave out a paired answer"; else w="gave out another answer"; fi
+echo "$w, then failed" >>%s
+exit 23
+' "$(command -v cat)" "$(command -v cat)" "$(command -v jq)" \
+		"$(printf %q '(.token | type == "string" and test("^[A-Za-z0-9_-]{43,}$")) and (.device.id | type == "string")')" \
+		"$(printf %q "$tdir/cat-all.mark")" >"$tdir/cat-all/cat"
 	chmod +x "$tdir/cat-all/cat"
 	out=$(PATH=$tdir/cat-all:$PATH "$fv" pair cat-all-fails 2>&1 >/dev/null) && rc=0 || rc=$?
+	check guard-http-given-then-failed-pair-reached-201 has "$(tail -n 1 "$FV_DIR/evidence/transcript.md")" "POST /api/v1/pair .*-> 201"
+	check guard-http-given-then-failed-pair-reached-copy-failed eq "$(cat "$tdir/cat-all.mark" 2>&1)" "gave out a paired answer, then failed"
+	check guard-http-given-then-failed-pair-mark-no-token lacks "$(cat "$tdir/cat-all.mark" 2>&1)" '[A-Za-z0-9_-]\{43,\}'
 	check guard-http-given-then-failed-pair-fails not eq "$rc" 0
 	check guard-http-given-then-failed-pair-says has "$out" "pair: POST /api/v1/pair failed; its answer is not shown"
 	check guard-http-given-then-failed-pair-no-token lacks "$out" '[A-Za-z0-9_-]\{43,\}'
