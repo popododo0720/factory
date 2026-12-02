@@ -145,10 +145,15 @@ func Hold(argv []string) int {
 	// by a run: with the Wait under way before the join, a child that was
 	// SIGKILLed from outside was reaped, its number given to another group
 	// leader of the session, and the holder joined and ended that group.)
-	// It is the only use of a number here, and it is not a signal.
+	// It is the only use of a number here, and it is not a signal. A
+	// setpgid that succeeds is the join: it moves this process into a group
+	// of its session that exists, and the group with that number is the
+	// child's while the number is. (Not checked again with getpgrp: Go has
+	// no getpgrp on aix, illumos and solaris, and the one path is for every
+	// unix. Review #157 r1.)
 	adapter := cmd.Process
 	signal.Notify(make(chan os.Signal, 1)) // every signal that can be taken: dropped
-	if err := syscall.Setpgid(0, adapter.Pid); err != nil || syscall.Getpgrp() != adapter.Pid {
+	if err := syscall.Setpgid(0, adapter.Pid); err != nil {
 		say("%s the holder cannot join the adapter's process group: %v", saidFailed, err)
 		return 1 // its go ends with this process: it runs nothing
 	}

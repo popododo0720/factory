@@ -280,6 +280,32 @@ func TestAdaptersThatSignalTheirGroupPass(t *testing.T) {
 	}
 }
 
+// Review #157 r1: the group ends when the adapter exits (SPEC 1). A line
+// the adapter writes before it exits is judged; a child that would write
+// one 80 ms after it is ended first, as under the runner. With no holder
+// the checker read that line after the adapter's exit and failed it.
+func TestLinesOnceTheAdapterExits(t *testing.T) {
+	for _, c := range []struct {
+		script string
+		bad    bool
+	}{
+		{`"$0"; echo '{bad'`, true},
+		{`"$0"; (sleep 0.08; echo '{bad') & exit 0`, false},
+	} {
+		t.Run(c.script, func(t *testing.T) {
+			t.Parallel()
+			vs := adapter.Conformance([]string{"sh", "-c", c.script, fakeBin}, testOptions(t))
+			bad := false
+			for _, v := range vs {
+				bad = bad || v.Rule == adapter.RuleLineJSON
+			}
+			if bad != c.bad || len(vs) > 0 && !c.bad {
+				t.Errorf("violations %v, want a %s one: %v", vs, adapter.RuleLineJSON, c.bad)
+			}
+		})
+	}
+}
+
 // P1a 5: the holder's control and report do not reach the adapter (its 3
 // and 4 are closed). And a holder ended alone by SIGKILL (a stated limit:
 // its group is left) does not make the checker hang: one violation, at

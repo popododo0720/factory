@@ -20,13 +20,12 @@ import (
 )
 
 // probe is the adapter of the holder tests: it writes what it sees to the
-// file args[0] (whether it leads its process group, what setsid says,
+// file args[0] (what setsid says: EPERM only for a process group's leader;
 // whether HUP and TSTP are ignored), starts a child (sleep 300) that keeps
 // its descriptors, and then says nothing and reads nothing for ever: an
 // adapter that is never ready and does not end when its stdin does.
 func probe(args []string) int {
 	var b strings.Builder
-	fmt.Fprintf(&b, "leads %v\n", syscall.Getpgrp() == syscall.Getpid())
 	_, err := syscall.Setsid()
 	fmt.Fprintf(&b, "setsid %v\n", err)
 	fmt.Fprintf(&b, "hup-ignored %v\n", ignored(syscall.SIGHUP))
@@ -162,8 +161,9 @@ func TestAdapterTestEndedByASignalLeavesNoGroup(t *testing.T) {
 	}
 }
 
-// P1a 7a: the adapter leads its process group (getpgrp is its pid) and
-// cannot setsid out of it; its child is gone after adapter-test ends, by
+// P1a 7a: the adapter leads its process group (setsid, which fails with
+// EPERM for a group's leader and only for it, says so; no getpgrp: Go has
+// none on illumos) and cannot setsid out of it; its child is gone after adapter-test ends, by
 // SIGINT, SIGKILL or its ready timeout (review round 2-3 of the holder's
 // design: an adapter that does not lead its group can setsid, and the
 // children it starts then are out of reach). 7d: what adapter-test was
@@ -198,7 +198,7 @@ func TestTheAdapterLeadsItsGroup(t *testing.T) {
 			if runtime.GOOS != "linux" {
 				ign = "unknown"
 			}
-			want := fmt.Sprintf("leads true\nsetsid %v\nhup-ignored %s\ntstp-ignored %s\n", syscall.EPERM, ign, ign)
+			want := fmt.Sprintf("setsid %v\nhup-ignored %s\ntstp-ignored %s\n", syscall.EPERM, ign, ign)
 			if got != want {
 				t.Errorf("the adapter saw:\n%s\nwant:\n%s", got, want)
 			}
