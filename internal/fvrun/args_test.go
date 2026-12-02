@@ -3,12 +3,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -335,20 +337,15 @@ func TestPadVerdictKeepsAPass(t *testing.T) {
 // end of a pipe of this test's (descriptor 9, as a fixture's report): when
 // the read end sees its end, all of them have ended.
 func TestSubreapEndsEverythingBelow(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
+	r, w := reportPipe(t)
 	out, err := os.CreateTemp(t.TempDir(), "out")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer out.Close()
 	ctx, limit := context.WithCancel(context.Background())
 	defer limit()
-	// PATH for stopkid's sleep, the same on every machine: no part of this
-	// test's environment.
-	run := reaped(ctx, append(coverEnv(), "PATH=/usr/bin:/bin"), fixtureArgv("ignhup", "spawn", "session", "{", "stopkid", "hang", "}", "hang")...)
+	run := reaped(ctx, stopkidEnv(), stopkidArgv()...)
 	run.Stdout, run.Stderr = out, out
 	run.ExtraFiles = make([]*os.File, reportFD-2)
 	run.ExtraFiles[reportFD-3] = w
@@ -356,7 +353,153 @@ func TestSubreapEndsEverythingBelow(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Close()
-	// The stopped one: its pid, then its state (T), read, not signaled.
+	if err := kidStopped(r); err != nil {
+		limit()
+		run.Wait()
+		t.Fatal(err)
+	}
+	limit()
+	err = run.Wait()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != subreapTERM {
+		t.Errorf("subreap ended %v, want exit %d (TERM)", err, subreapTERM)
+	}
+	allGone(t, r)
+}
+
+// Review #160 r1: the test that runs subreap ends first: by SIGKILL, and
+// nobody reads subreap's stderr any more (it died writing there, SIGPIPE);
+// or by a Ctrl-C to the test's process group (it was in that group). The
+// test here is "outer": ARGV under reaped, as the padded run is, with its
+// stderr and report pipe. subreap still ends everything below it.
+func TestSubreapOutlivesItsTest(t *testing.T) {
+	for _, end := range []string{"KILL, its stderr unread", "INT to its group"} {
+		t.Run(end, func(t *testing.T) {
+			r, w := reportPipe(t)
+			er, ew, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer er.Close()
+			defer ew.Close()
+			outer := exec.Command(exe, append([]string{"outer"}, stopkidArgv()...)...)
+			outer.Env = stopkidEnv()
+			outer.Stdout, outer.Stderr = ew, ew
+			outer.ExtraFiles = make([]*os.File, reportFD-2)
+			outer.ExtraFiles[reportFD-3] = w
+			outer.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := outer.Start(); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			ew.Close()
+			if err := kidStopped(r); err != nil {
+				outer.Process.Signal(syscall.SIGTERM)
+				outer.Wait()
+				t.Fatal(err)
+			}
+			if end == "INT to its group" {
+				// Its group's number: outer's, not waited for yet.
+				syscall.Kill(-outer.Process.Pid, syscall.SIGINT)
+			} else {
+				er.Close()
+				outer.Process.Kill()
+			}
+			outer.Wait()
+			allGone(t, r)
+		})
+	}
+}
+
+// Review #160 r1: subreap says it ended them only when it did. A process
+// below it that it cannot open (pidfd_open) or signal (pidfd_send_signal)
+// is not waited for: subreap ends with subreapLeft and what failed, at
+// once. Its children it cannot list: it starts nothing (subreapNoList).
+// The process left waits for a file; the test makes it, and then waits for
+// that process to be gone (the pipe's end), before its directory goes.
+func TestSubreapSaysWhatItCouldNotEnd(t *testing.T) {
+	for _, c := range []struct {
+		fail string
+		code int
+		says string
+		runs bool
+	}{
+		{"open", subreapLeft, "pidfd_open: operation not permitted", true},
+		{"kill", subreapLeft, "KILL: operation not permitted", true},
+		{"list", subreapNoList, "cannot be listed, so nothing is started", false},
+	} {
+		t.Run(c.fail, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "go")
+			r, w := reportPipe(t)
+			t.Cleanup(func() { // before the directory's: what is left ends
+				os.WriteFile(file, nil, 0o600)
+				allGone(t, r)
+			})
+			var out strings.Builder
+			ctx, limit := context.WithTimeout(context.Background(), bound)
+			defer limit()
+			argv := append([]string{"-fail=" + c.fail}, fixtureArgv("spawn", "group", "{", "pid", "waitfile", file, "}", "pid", "waitfile", file)...)
+			run := reaped(ctx, coverEnv(), argv...)
+			run.Stdout, run.Stderr = &out, &out
+			run.ExtraFiles = make([]*os.File, reportFD-2)
+			run.ExtraFiles[reportFD-3] = w
+			if err := run.Start(); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			br := bufio.NewReader(r)
+			r.SetReadDeadline(time.Now().Add(bound))
+			for n := 0; c.runs && n < 2; n++ { // the child's pid and its child's
+				if l, err := br.ReadString('\n'); !strings.HasPrefix(l, "pid ") {
+					limit()
+					run.Wait()
+					t.Fatalf("got %q (%v), want a pid", l, err)
+				}
+			}
+			if c.runs {
+				limit()
+			}
+			start := time.Now()
+			err := run.Wait()
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != c.code {
+				t.Errorf("subreap ended %v after %v, want exit %d; it said:\n%s", err, time.Since(start), c.code, out.String())
+			}
+			if !strings.Contains(out.String(), c.says) || strings.Contains(out.String(), "left below the run, ended") {
+				t.Errorf("subreap said:\n%s\nwant %q, and no word of all ended", out.String(), c.says)
+			}
+			if !c.runs {
+				if b, _ := br.Peek(1); len(b) > 0 {
+					t.Errorf("the run started: it reported %q", b)
+				}
+			}
+		})
+	}
+}
+
+// reportPipe: a pipe for descriptor 9 of what the test starts.
+func reportPipe(t *testing.T) (r, w *os.File) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close(); w.Close() })
+	return r, w
+}
+
+// stopkidArgv: a fixture that ignores HUP and starts one in a session of
+// its own that starts a sleep and stops it (it reports "kid PID"); then
+// they hang. stopkidEnv: PATH for that sleep, the same on every machine,
+// no part of this test's environment.
+func stopkidArgv() []string {
+	return fixtureArgv("ignhup", "spawn", "session", "{", "stopkid", "hang", "}", "hang")
+}
+
+func stopkidEnv() []string { return append(coverEnv(), "PATH=/usr/bin:/bin") }
+
+// kidStopped reads the report until "kid PID", then waits for that process
+// to be stopped (its state T, read, not signaled), at most bound.
+func kidStopped(r *os.File) error {
 	r.SetReadDeadline(time.Now().Add(bound))
 	var got []byte
 	kid := 0
@@ -365,9 +508,7 @@ func TestSubreapEndsEverythingBelow(t *testing.T) {
 		n, err := r.Read(b)
 		got = append(got, b[:n]...)
 		if err != nil {
-			limit()
-			run.Wait()
-			t.Fatalf("no kid reported (%v): %q", err, got)
+			return fmt.Errorf("no kid reported (%v): %q", err, got)
 		}
 		lines := strings.Split(string(got), "\n")
 		for _, l := range lines[:len(lines)-1] { // whole lines only
@@ -383,17 +524,16 @@ func TestSubreapEndsEverythingBelow(t *testing.T) {
 	}
 	for until := time.Now().Add(bound); !stopped(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(until) {
-			limit()
-			run.Wait()
-			t.Fatalf("%d is not stopped after %v", kid, bound)
+			return fmt.Errorf("%d is not stopped after %v", kid, bound)
 		}
 	}
-	limit()
-	err = run.Wait()
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) || ee.ExitCode() != subreapTERM {
-		t.Errorf("subreap ended %v, want exit %d (TERM)", err, subreapTERM)
-	}
+	return nil
+}
+
+// allGone: the report's read end sees its end within bound: no process
+// below holds the write end any more.
+func allGone(t *testing.T, r *os.File) {
+	t.Helper()
 	r.SetReadDeadline(time.Now().Add(bound))
 	if b, err := io.ReadAll(r); err != nil {
 		t.Errorf("%v after subreap ended, a process below it still holds the pipe (%v; %q)", bound, err, b)

@@ -583,14 +583,15 @@ func TestTheZonesCatch(t *testing.T) {
 // pidfd_open in own, in groupSignalWorks (on the test itself) and in
 // endBelow (subreap's children it has not waited for: a subreaper's, review
 // #150 r3), kill(2) in the Ctrl-C test (to the group of fvrun, a child not
-// yet waited for).
+// yet waited for) and in TestSubreapOutlivesItsTest (to the group of
+// outer, a child not yet waited for: review #160 r1).
 // Processes the tests started themselves (exec.Cmd) are signaled through
 // os.Process. Every declaration of every test file, a package named by its
 // path (review #95 r2, r3).
 func testRules(fset *token.FileSet, files map[string]*ast.File) []string {
 	allowed := map[string][]string{
 		"sysPidfdOpen":       {"fv.own", "groupSignalWorks", "endBelow"},
-		"syscall.Kill":       {"TestCtrlCReachesFvrunAndCMDGetsOneTERM"},
+		"syscall.Kill":       {"TestCtrlCReachesFvrunAndCMDGetsOneTERM", "TestSubreapOutlivesItsTest"},
 		"syscall.Tgkill":     nil,
 		"os.FindProcess":     nil,
 		"syscall.SYS_KILL":   nil,

@@ -69,6 +69,15 @@ func TestMain(m *testing.M) {
 			os.Exit(98)
 		case "subreap":
 			os.Exit(subreap(os.Args[2:]))
+		case "outer":
+			// outer ARGV: a test that runs ARGV under reaped, as the
+			// padded run is, with its stderr and report (descriptor 9).
+			c := reaped(context.Background(), os.Environ(), os.Args[2:]...)
+			c.Stdout, c.Stderr = os.Stderr, os.Stderr
+			c.ExtraFiles = make([]*os.File, reportFD-2)
+			c.ExtraFiles[reportFD-3] = os.NewFile(reportFD, "report")
+			c.Run()
+			os.Exit(0)
 		case "pid1":
 			// Process 1 of a pid namespace of its own, with that namespace's
 			// /proc: fvrun runs as 1.
@@ -102,22 +111,47 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// subreapTERM: subreap's code when a TERM ended it.
-const subreapTERM = 3
+// subreap's own codes: a TERM ended it, and every process below it was
+// ended and waited for (subreapTERM); a process below it could not be
+// ended or waited for, or not found (subreapLeft); its children cannot be
+// listed here, so it started nothing (subreapNoList).
+const (
+	subreapTERM   = 3
+	subreapLeft   = 4
+	subreapNoList = 5
+)
 
-// subreap runs argv and, when that ends or a TERM comes, ends every process
-// below this one. The TERM is the limit of the test that started subreap, or
-// that test's own end (reaped: Pdeathsig). This process is the subreaper of
-// all of them (PR_SET_CHILD_SUBREAPER): a process whose parent ends comes
-// to it, whatever group or session it is in, so every process left below
-// it is its child at last, and a child it has not waited for keeps its
-// number (review #150 r3: the limit ended the padded run alone, and the
-// fvrun it had stopped in a group of its own was left).
+// subreap [-fail=open|kill|list] ARGV: runs ARGV and, when that ends or a
+// TERM comes, ends every process below this one. The TERM is the limit of
+// the test that started subreap, or that test's own end (reaped:
+// Pdeathsig). This process is the subreaper of all of them
+// (PR_SET_CHILD_SUBREAPER): a process whose parent ends comes to it,
+// whatever group or session it is in, so every process left below it is
+// its child at last, and a child it has not waited for keeps its number
+// (review #150 r3: the limit ended the padded run alone, and the fvrun it
+// had stopped in a group of its own was left).
+//
+// What it says comes after the ends, and a stderr nobody reads does not end
+// it (SIGPIPE ignored): when the test that started it is gone, so is the
+// reader of its stderr (review #160 r1). It says it ended them only when
+// it did; else subreapLeft, and what failed. -fail makes pidfd_open,
+// pidfd_send_signal or the list of children fail (EPERM, EPERM, ENOENT),
+// for the tests of those ends.
 func subreap(argv []string) int {
+	signal.Ignore(syscall.SIGPIPE)
+	var fail string
+	if len(argv) > 0 && strings.HasPrefix(argv[0], "-fail=") {
+		fail, argv = strings.TrimPrefix(argv[0], "-fail="), argv[1:]
+	}
 	const prSetChildSubreaper = 36
 	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0); e != 0 {
 		fmt.Fprintln(os.Stderr, "subreap: PR_SET_CHILD_SUBREAPER:", e)
-		return 99
+		return subreapNoList
+	}
+	// What ends them needs the list: looked at before anything starts.
+	if _, err := children(fail); err != nil {
+		fmt.Fprintln(os.Stderr, "subreap: its children cannot be listed, so nothing is started:", err)
+		return subreapNoList
 	}
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM)
@@ -130,6 +164,7 @@ func subreap(argv []string) int {
 	ended := make(chan struct{})
 	go func() { c.Wait(); close(ended) }()
 	var code int
+	termed := false
 	select {
 	case <-ended:
 		code = c.ProcessState.ExitCode()
@@ -139,13 +174,15 @@ func subreap(argv []string) int {
 	case <-term:
 		c.Process.Kill()
 		<-ended
-		fmt.Fprintln(os.Stderr, "subreap: TERM: the run and every process below it are ended")
-		code = subreapTERM
+		code, termed = subreapTERM, true
 	}
-	n, err := endBelow()
+	n, err := endBelow(fail)
+	if termed {
+		fmt.Fprintln(os.Stderr, "subreap: TERM: the run is ended")
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "subreap:", err)
-		return 99
+		fmt.Fprintf(os.Stderr, "subreap: %d process(es) below the run ended; not all: %v\n", n, err)
+		return subreapLeft
 	}
 	if n > 0 {
 		fmt.Fprintf(os.Stderr, "subreap: %d process(es) left below the run, ended\n", n)
@@ -156,26 +193,68 @@ func subreap(argv []string) int {
 // endBelow ends this process's children with KILL and waits for each, until
 // it has none: each one ended leaves its own children to this process, the
 // subreaper. A child not yet waited for keeps its number, so the handle
-// opened to a number on the list is to that child.
-func endBelow() (int, error) {
+// opened to a number on the list is to that child. A child it cannot open
+// or signal is not waited for, and nor is one that is not gone within bound
+// of its KILL: what is left is the error.
+func endBelow(fail string) (int, error) {
 	n := 0
 	for {
-		pids, err := children()
-		if err != nil || len(pids) == 0 {
+		pids, err := children(fail)
+		if err != nil {
 			return n, err
 		}
+		if len(pids) == 0 {
+			return n, nil
+		}
+		var errs []error
 		for _, pid := range pids {
-			if fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0); e == 0 {
-				syscall.RawSyscall6(sysPidfdSendSignal, fd, uintptr(syscall.SIGKILL), 0, 0, 0, 0)
+			fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
+			if fail == "open" {
 				syscall.Close(int(fd))
+				e = syscall.EPERM
 			}
-			var ws syscall.WaitStatus
-			for {
-				if _, err := syscall.Wait4(pid, &ws, 0, nil); err != syscall.EINTR {
-					break
-				}
+			if e != 0 {
+				errs = append(errs, fmt.Errorf("%d: pidfd_open: %v", pid, e))
+				continue
+			}
+			_, _, e = syscall.RawSyscall6(sysPidfdSendSignal, fd, uintptr(syscall.SIGKILL), 0, 0, 0, 0)
+			syscall.Close(int(fd))
+			if fail == "kill" {
+				e = syscall.EPERM
+			}
+			if e != 0 {
+				errs = append(errs, fmt.Errorf("%d: KILL: %v", pid, e))
+				continue
+			}
+			if err := waitGone(pid); err != nil {
+				errs = append(errs, err)
+				continue
 			}
 			n++
+		}
+		if errs != nil {
+			return n, errors.Join(errs...)
+		}
+	}
+}
+
+// waitGone waits for this process's child pid, which was sent KILL, at most
+// bound.
+func waitGone(pid int) error {
+	var ws syscall.WaitStatus
+	for until := time.Now().Add(bound); ; time.Sleep(5 * time.Millisecond) {
+		got, err := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%d: wait: %v", pid, err)
+		}
+		if got == pid {
+			return nil
+		}
+		if time.Now().After(until) {
+			return fmt.Errorf("%d: not gone %v after its KILL", pid, bound)
 		}
 	}
 }
@@ -183,7 +262,10 @@ func endBelow() (int, error) {
 // children: this process's children, from every thread's list
 // (/proc/self/task/T/children). A thread that ended since the directory was
 // read has none; the main thread's list must be there.
-func children() ([]int, error) {
+func children(fail string) ([]int, error) {
+	if fail == "list" {
+		return nil, &os.PathError{Op: "stat", Path: "/proc/self/task/children", Err: syscall.ENOENT}
+	}
 	if _, err := os.Stat(fmt.Sprintf("/proc/self/task/%d/children", os.Getpid())); err != nil {
 		return nil, err
 	}
@@ -211,13 +293,17 @@ func children() ([]int, error) {
 	return pids, nil
 }
 
-// reaped: exe subreap ARGV with the environment env (only it). The end of ctx
-// sends subreap a TERM, and so does the end of this process (Pdeathsig); subreap
-// then ends ARGV and all below it, and has bound to do so before its KILL.
+// reaped: exe subreap ARGV with the environment env (only it), in a process
+// group of its own. The end of ctx sends subreap a TERM, and so does the
+// end of this process (Pdeathsig); subreap then ends ARGV and all below it,
+// and has bound to do so before its KILL. Its own group: a terminal's
+// Ctrl-C to this test's group ends this test, not subreap, which then gets
+// its TERM (review #160 r1: it died with the test, and left the stopped
+// fvrun).
 func reaped(ctx context.Context, env []string, argv ...string) *exec.Cmd {
 	c := exec.CommandContext(ctx, exe, append([]string{"subreap"}, argv...)...)
 	c.Env = append([]string{}, env...)
-	c.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	c.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setpgid: true}
 	c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
 	c.WaitDelay = bound
 	return c
