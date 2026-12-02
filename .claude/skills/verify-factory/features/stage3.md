@@ -10,10 +10,10 @@
 ## Sub-features
 
 - `stage3-guard`: 무엇을 쓰기 전에. `KUBECONFIG` 가 없거나 파일이 아니면 `클러스터 없음`, 값이 없으면 `환경 값 없음: <이름>`, 둘 다 `kubectl` 을 안 부르고 exit 2. 노드 JSON 을 jq 가 파일에서 읽어, 노드가 없거나 하나라도 `providerID` 가 없거나 `kind://` 로 시작하지 않으면 `kind 가 아님` 으로 exit 2, 그때까지 부른 것은 `get nodes` 뿐(셸을 거치면 마지막 빈 줄이 지워져 빠진 `providerID` 가 통과했다, 리뷰 #125 r1). RuntimeClass 가 없으면 exit 2. 맞으면 그 뒤의 모든 호출이 가드가 읽은 kubeconfig 의 복사본으로 간다. 인자가 틀리면 usage 와 exit 2.
-- `stage3-owns`: 지우는 것은 이번 실행이 만든 것뿐이다. 자기 네임스페이스는 `kubectl create namespace` 가 성공해야 제 것이고(있으면 아무것도 안 지우고 exit 2), 에이전트 네임스페이스는 설치 전에 없어야 하며(있으면 자기 것만 지우고 exit 2), 설치 뒤에는 helm 소유 주석이 이 릴리스일 때만 지운다. helm 이 실패해도 그 규칙대로. Follow 의 curl 은 `-q`(`.curlrc` 안 읽음)·`--noproxy '*'`: 호출자의 `verbose` 가 토큰을 찍지 않는다.
+- `stage3-owns`: 지우는 것은 이번 실행이 만든 것뿐이다. 네임스페이스 둘을 `kubectl create` 로 만들어(있으면 그 뒤로 아무것도 안 하고 exit 2, 만든 것만 지움) 그 답의 UID 를 적고, 지울 때 그 UID 를 전제 조건으로 준다(`delete --raw` 와 `DeleteOptions.preconditions.uid`: 그 사이 같은 이름으로 다시 생긴 것은 API 서버가 안 지운다, 리뷰 #125 r2). 에이전트 네임스페이스는 helm 소유 표시를 달고 만들어 릴리스가 넘겨받는다. `helm uninstall` 은 안 부른다(이름으로 지운다): 릴리스와 그 객체는 두 네임스페이스 안에 있고, 차트가 그 밖에 만드는 것은 그 네임스페이스뿐이다. helm 이 실패해도 그 규칙대로. Follow 의 curl 은 `-q`(`.curlrc` 안 읽음)·`--noproxy '*'`: 호출자의 `verbose`·프록시가 토큰을 찍거나 다른 데로 보내지 않는다.
 - `stage3-always-up` (7절 첫 줄): `--pod always` 로 만든 에이전트의 `pod_started` 가 Follow 에 오고, 그 run 의 파드(`run-` 과 run id 의 sha256 앞 32자리, `compute.Name`)가 생기고 Ready 가 되고, 에이전트가 턴 `first` 에 `Seen in this session: first` 로 답한다(가짜 어댑터는 세션의 입력을 다 나열한다). 에이전트의 상태(`idle`)는 아직 API 에 없어서, Ready 인 파드의 러너가 턴을 받는 것을 `idle` 로 본다.
 - `stage3-pod-deleted` (7절 둘째 줄): 그 파드를 `kubectl delete pod` 하면 그 run 의 `pod_stopped` reason `pod_gone`, 이어서 같은 에이전트의 새 run 의 `pod_started`, 새 이름의 파드가 Ready 가 되고 같은 대화로 답한다(답에 앞 턴의 입력 `first` 가 있다: 대화는 에이전트의 볼륨에 있다).
-- `stage3-always-limit` (7절 다섯째 줄): `maxAlwaysOnPods` 2 에서 둘째 `always` 는 만들어지고 셋째는 CLI exit 1 과 `always_on_limit`(서버가 거절), `agent ls --json` 을 끝까지 읽어 이름으로 본다(목록을 못 읽으면 FAIL, `s3-on-demand` 가 있어야 읽은 것). 대조: 같은 때 `on-demand` 는 만들어진다.
+- `stage3-always-limit` (7절 다섯째 줄): `maxAlwaysOnPods` 2 에서 둘째 `always` 는 만들어지고 셋째는 CLI exit 1 과 `always_on_limit`(서버가 거절), `agent ls --json` 을 끝까지 jq 한 번으로 읽어 이름으로 본다(목록을 못 읽거나, 에이전트 객체가 아닌 줄이 있으면 FAIL, `s3-on-demand` 가 있어야 읽은 것). 대조: 같은 때 `on-demand` 는 만들어진다.
 
 ## How to get to it (user POV)
 
@@ -30,5 +30,5 @@
 
 - 기다림은 모두 사건이다: Follow 의 기록(`Last-Event-ID: 0` 으로 처음부터 열어서, 늦게 열어도 빠짐이 없다. DB 가 이번 설치의 새것이라 가능하다), `kubectl wait --for=create`·`--for=condition=Ready`, port-forward 가 듣는다는 줄. 시간(60·120초)은 실패로 볼 한도일 뿐이다.
 - 페어링 코드와 기기 토큰은 명령행에도 출력에도 안 나온다: 코드는 파일로 `factory connect` 에, 토큰은 0600 파일의 헤더로 curl 에.
-- 지우는 것은 이번 실행의 릴리스와 네임스페이스 둘뿐이다(서버가 만든 파드·Secret·볼륨 요청은 에이전트 네임스페이스에 있어 같이 사라진다).
+- 지우는 것은 이번 실행이 만든 네임스페이스 둘뿐이고, 만든 UID 일 때만이다(릴리스 기록과 서버가 만든 파드·Secret·볼륨 요청은 그 안에 있어 같이 사라진다). CI 는 세 실행 뒤 `stage3-` 네임스페이스가 모두 지워지는 중인지 본다.
 - 7절 kind 열의 나머지(자리가 차면 내리기, `starting` 으로 기다리기, `on_demand`, 격리, 폴더에 쓰기 (가)(나), 접속 전에 끝나는 파드)는 S7b·S7c 에서 이 스크립트에 더한다.

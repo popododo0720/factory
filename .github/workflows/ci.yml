@@ -125,6 +125,13 @@ jobs:
           kind load docker-image factoryd:mutant
           STAGE3_SERVER_IMAGE=factoryd:mutant contrast "a server blind to gone pods, past the always limit" \
             "ok   1-always-up" "FAIL 2-pod-deleted-comes-back: 120초 안에 [^ ]* 의 pod_stopped pod_gone 이 없음" "FAIL 3-always-past-limit: 셋째 always"
+      - name: the runs deleted what they made
+        run: |
+          # Each run deletes its two namespaces by the UID it made them with:
+          # none of them is left standing.
+          left=$(kubectl get namespaces -o json | jq -r '.items[] | select(.metadata.name | startswith("stage3-")) | select(.metadata.deletionTimestamp == null) | .metadata.name')
+          [ -z "$left" ] || { echo "left: $left"; exit 1; }
+          kubectl get namespaces
   harness-pi:
     runs-on: ubuntu-latest
     defaults:

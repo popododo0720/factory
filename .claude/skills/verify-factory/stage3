@@ -66,7 +66,7 @@ run_cluster() {
 
 # ---- kind ----
 
-work= ns= agents= helm= factory= base= pf= fol= ns_made= installed=
+work= ns= agents= helm= factory= base= pf= fol= ns_uid= agents_uid=
 k() { kubectl "$@"; }
 
 # guard: nothing is written before this holds. KUBECONFIG is a file (never
@@ -106,22 +106,24 @@ guard() {
 	fi
 }
 
-# cleanup: only what this run made, as it can tell (review #125 r1): the
-# namespace it created (ns_made: kubectl create said so), the release in it
-# (only this run installs there), and the agents' namespace if that
-# release made it (helm's ownership annotations name it), read before the
-# release goes. The server's pods and claims are in the agents' one.
+# cleanup: only what this run made (review #125 r1, r2): its two
+# namespaces, each deleted only while it is the object this run created
+# (the UID kubectl create answered, a precondition the API server checks),
+# so one of that name made since is not touched. The release lives in
+# them: the chart makes nothing outside them but the agents' Namespace,
+# which is this run's own, adopted. No helm uninstall: it deletes by name.
 cleanup() {
-	local owner=
 	[ -z "$fol" ] || kill "$fol" 2>/dev/null
 	[ -z "$pf" ] || kill "$pf" 2>/dev/null
-	[ -n "$ns_made" ] || return 0
-	if [ -n "$installed" ]; then
-		owner=$(k get namespace "$agents" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}' 2>/dev/null)
-		"$helm" uninstall factory -n "$ns" --wait --timeout 120s >/dev/null 2>&1
-		[ "$owner" != "factory $ns" ] || k delete namespace "$agents" --ignore-not-found --wait=false >/dev/null 2>&1
-	fi
-	k delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
+	gone "$agents" "$agents_uid"
+	gone "$ns" "$ns_uid"
+}
+
+# gone NAME UID: delete namespace NAME if its UID is UID; nothing without one.
+gone() {
+	[ -n "$2" ] || return 0
+	jq -n --arg uid "$2" '{kind: "DeleteOptions", apiVersion: "v1", preconditions: {uid: $uid}}' >"$work/gone" &&
+		k delete --raw "/api/v1/namespaces/$1" -f "$work/gone" >/dev/null 2>&1
 }
 
 # install: the chart in namespaces of this run, the images and RuntimeClass
@@ -131,13 +133,16 @@ install() {
 	local run
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	ns=stage3-$run agents=stage3-$run-agents
-	# Made here or not at all: one that is there is not this run's.
-	k create namespace "$ns" >/dev/null 2>"$work/err" || stop "네임스페이스 $ns 를 못 만듦: $(cat "$work/err"). 아무것도 안 지움"
-	ns_made=1
-	local there
-	there=$(k get namespace "$agents" --ignore-not-found -o name 2>"$work/err") || stop "네임스페이스 $agents 를 못 읽음: $(cat "$work/err")"
-	[ -z "$there" ] || stop "네임스페이스 $agents 가 이미 있음: 이번 실행의 것이 아니라 안 건드림"
-	installed=1
+	# Made here or not at all, known by UID: one that is there is not this
+	# run's. The agents' one carries helm's ownership marks, so the release
+	# adopts it instead of making it.
+	ns_uid=$(k create namespace "$ns" -o jsonpath='{.metadata.uid}' 2>"$work/err") && [ -n "$ns_uid" ] ||
+		stop "네임스페이스 $ns 를 못 만듦: $(cat "$work/err"). 아무것도 안 지움"
+	agents_uid=$(jq -n --arg name "$agents" --arg ns "$ns" '{apiVersion: "v1", kind: "Namespace", metadata: {name: $name,
+		labels: {"app.kubernetes.io/managed-by": "Helm"},
+		annotations: {"meta.helm.sh/release-name": "factory", "meta.helm.sh/release-namespace": $ns}}}' |
+		k create -f - -o jsonpath='{.metadata.uid}' 2>"$work/err") && [ -n "$agents_uid" ] ||
+		stop "네임스페이스 $agents 를 못 만듦 (있으면 이번 실행의 것이 아님): $(cat "$work/err")"
 	"$helm" install factory "$root/charts/factory" -n "$ns" \
 		-f "$root/charts/factory/ci/example-values.yaml" \
 		--set server.image="$STAGE3_SERVER_IMAGE" --set agents.runnerImage="$STAGE3_RUNNER_IMAGE" \
@@ -264,10 +269,11 @@ item_3-always-past-limit() {
 	# The list, read whole and by name: a list that could not be read
 	# shows no agent, which is no proof (review #125 r1).
 	"$factory" agent ls --json >"$work/ls" 2>"$work/err" || { bad 3-always-past-limit "agent ls: $(cat "$work/err")"; return; }
-	jq -se 'any(.[]; .name == "s3-on-demand")' "$work/ls" >/dev/null ||
-		{ bad 3-always-past-limit "agent ls --json 에 s3-on-demand 가 없음: 목록을 못 읽음"; return; }
-	! jq -se 'any(.[]; .name == "s3-always-3")' "$work/ls" >/dev/null ||
-		{ bad 3-always-past-limit "거절된 s3-always-3 이 agent ls 에 있음"; return; }
+	why=$(jq -sr 'if any(.[]; type != "object" or (.name | type) != "string") then "agent ls --json 의 줄이 에이전트가 아님"
+		elif all(.[]; .name != "s3-on-demand") then "agent ls --json 에 s3-on-demand 가 없음: 목록을 못 읽음"
+		elif any(.[]; .name == "s3-always-3") then "거절된 s3-always-3 이 agent ls 에 있음"
+		else empty end' "$work/ls" 2>&1) || why="agent ls --json 을 못 읽음: $why"
+	[ -z "$why" ] || { bad 3-always-past-limit "$why"; return; }
 	ok "3-always-past-limit: 셋째 always 는 exit 1 always_on_limit, 같은 때 on-demand 는 만들어짐"
 }
 
