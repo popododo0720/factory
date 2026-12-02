@@ -193,8 +193,8 @@ func playFvrun(args []string) {
 //	ignterm             ignore TERM
 //	out TEXT, err TEXT  a line to stdout or stderr
 //	spawn MODE { ... }  start a fixture with the steps in braces: MODE same, group (its own), session (its own), session-stderr (and our stderr)
-//	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own; report "kid N" for each
-//	stopkid             start a `sleep 60` and stop it; report "kid N"
+//	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own; report "started N" for each, and "kid N" once it is ready (kids)
+//	stopkid             start a `sleep 60` and stop it; report "started N", and "kid N" once it is stopped
 //	sleep D             sleep for the duration D
 //	hang                sleep 2 minutes
 //	mainexit            only the main thread exits; another lives 2 minutes, then exits 0
@@ -304,42 +304,37 @@ func fixture(steps []string) {
 			}
 			spawn(rep, mode, body)
 		case "many":
-			// All are started, then each is reported once it is sleep with
-			// TERM ignored; one that is not (it ended first) is said as a
-			// failed start.
+			// Each is reported when it starts ("started N": the test owns it
+			// from then on), and as a kid once it is ready (kids): past its
+			// sh -c, TERM ignored, and still there after all were. One that
+			// is not is said as a failed start.
 			n, _ := strconv.Atoi(arg())
-			var kids []int
+			argv := []string{"/bin/sh", "-c", "trap '' TERM; exec sleep 60"}
+			var pids []int
 			for i := 0; i < n; i++ {
-				c := exec.Command("/bin/sh", "-c", "trap '' TERM; exec sleep 60")
+				c := exec.Command(argv[0], argv[1:]...)
 				c.SysProcAttr = &syscall.SysProcAttr{Setpgid: i%2 == 1}
 				if err := c.Start(); err != nil {
 					report("many: %v", err)
-				} else {
-					kids = append(kids, c.Process.Pid)
+					continue
 				}
+				report("started %d", c.Process.Pid)
+				pids = append(pids, c.Process.Pid)
 			}
-			for _, pid := range kids {
-				if err := settled(pid, 0, 1<<(syscall.SIGTERM-1)); err != nil {
-					report("many: %v", err)
-				} else {
-					report("kid %d", pid)
-				}
-			}
+			kids(report, "many", pids, strings.Join(argv, "\x00")+"\x00", 0, 1<<(syscall.SIGTERM-1))
 		case "stopkid":
-			// Reported once it is sleep and stopped.
+			// Reported when it starts, and as a kid once it is stopped.
 			c := exec.Command("sleep", "60")
-			err := c.Start()
-			if err == nil {
-				err = c.Process.Signal(syscall.SIGSTOP)
-			}
-			if err == nil {
-				err = settled(c.Process.Pid, 'T', 0)
-			}
-			if err != nil {
+			if err := c.Start(); err != nil {
 				report("stopkid: %v", err)
-			} else {
-				report("kid %d", c.Process.Pid)
+				break
 			}
+			report("started %d", c.Process.Pid)
+			if err := c.Process.Signal(syscall.SIGSTOP); err != nil {
+				report("stopkid: %v", err)
+				break
+			}
+			kids(report, "stopkid", []int{c.Process.Pid}, "", 'T', 0)
 		case "sleep":
 			d, _ := time.ParseDuration(arg())
 			time.Sleep(d)
@@ -474,29 +469,74 @@ func fvrunArgs(opts []string, cmd ...string) []string {
 	return append(append(append([]string(nil), opts...), "--"), cmd...)
 }
 
-// settled: the fixture's child pid runs sleep (its exec is done), is in
-// state (0: any but ended), and ignores every signal in ignored (a SigIgn
-// mask): what a test of the cleanup needs it to be before it is reported
-// (review #151 r1: reported at once, a child that ended at once was
-// counted). One that ends first is an error, as is one that is not so
-// within bound.
-func settled(pid int, state byte, ignored uint64) error {
+// kids reports as "kid N" each of the fixture's children that is what a
+// test of the cleanup needs (review #151 r1, r2: reported at once, a sleep
+// that ended at once was counted). Each must be past start (its command
+// line is another: the exec the test asked for is done, whatever program
+// it ran: sleep or a wrapper of it; "" for none), in state (0: any), with
+// every signal in ignored (a SigIgn mask) ignored, within bound; and still
+// there once all were. Any other is said as "WHAT: why".
+func kids(report func(string, ...any), what string, pids []int, start string, state byte, ignored uint64) {
+	var ok []int
+	for _, pid := range pids {
+		if err := ready(pid, start, state, ignored); err != nil {
+			report("%s: %v", what, err)
+		} else {
+			ok = append(ok, pid)
+		}
+	}
+	for _, pid := range ok {
+		if err := ready(pid, start, state, ignored); err != nil {
+			report("%s: %v", what, err)
+		} else {
+			report("kid %d", pid)
+		}
+	}
+}
+
+// ready: see kids. An end (a zombie) is an error at once.
+func ready(pid int, start string, state byte, ignored uint64) error {
 	for until := time.Now().Add(bound); ; time.Sleep(time.Millisecond) {
-		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-		if err != nil {
+		why, err := notReady(pid, start, state, ignored)
+		if err != nil || why == "" {
 			return err
 		}
-		i, j := bytes.IndexByte(stat, '('), bytes.LastIndexByte(stat, ')')
-		if i < 0 || j+2 >= len(stat) {
-			return fmt.Errorf("pid %d: stat %q", pid, stat)
+		if time.Now().After(until) {
+			return fmt.Errorf("pid %d: %s", pid, why)
 		}
-		comm, st := string(stat[i+1:j]), stat[j+2]
-		if st == 'Z' || st == 'X' {
-			return fmt.Errorf("pid %d (%s) ended", pid, comm)
+	}
+}
+
+// notReady: why pid is not ready yet ("" when it is); an error when it
+// ended or cannot be read.
+func notReady(pid int, start string, state byte, ignored uint64) (string, error) {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", err
+	}
+	i := bytes.LastIndexByte(stat, ')')
+	if i < 0 || i+2 >= len(stat) {
+		return "", fmt.Errorf("pid %d: stat %q", pid, stat)
+	}
+	switch st := stat[i+2]; {
+	case st == 'Z' || st == 'X':
+		return "", fmt.Errorf("pid %d ended", pid)
+	case state != 0 && st != state:
+		return fmt.Sprintf("state %c, want %c", st, state), nil
+	}
+	if start != "" {
+		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil {
+			return "", err
 		}
+		if string(cmdline) == start {
+			return fmt.Sprintf("still %q", cmdline), nil
+		}
+	}
+	if ignored != 0 {
 		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 		if err != nil {
-			return err
+			return "", err
 		}
 		var ign uint64
 		for _, l := range strings.Split(string(status), "\n") {
@@ -504,13 +544,11 @@ func settled(pid int, state byte, ignored uint64) error {
 				ign, _ = strconv.ParseUint(strings.TrimSpace(v), 16, 64)
 			}
 		}
-		if comm == "sleep" && (state == 0 || st == state) && ign&ignored == ignored {
-			return nil
-		}
-		if time.Now().After(until) {
-			return fmt.Errorf("pid %d is %s in state %c, SigIgn %x: not sleep in state %q with %x ignored", pid, comm, st, ign, state, ignored)
+		if ign&ignored != ignored {
+			return fmt.Sprintf("SigIgn %x, want %x in it", ign, ignored), nil
 		}
 	}
+	return "", nil
 }
 
 // pathEnv: PATH for fvrun, for a test whose CMD or fixture runs a program
