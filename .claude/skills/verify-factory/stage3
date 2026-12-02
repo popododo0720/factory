@@ -253,6 +253,18 @@ await() {
 	rec_at=${hit%% *} rec=${hit#* }
 }
 
+# evidence FROM AGENT...: what a failed wait saw, on stdout as "  | "
+# lines: the records of those agents past line FROM, the agents' pods, and
+# the server's last log lines (no token is logged: control.Tick).
+evidence() {
+	local from=$1
+	shift
+	tail -n +"$((from + 1))" "$work/records" | jq -rc '. as $r | select(any($ARGS.positional[]; . == $r.agent))
+		| [.type, .agent, .turn, .payload.type, .payload.reason, .payload.outcome, .payload.pod_run] | map(select(. != null)) | join(" ")' --args "$@" 2>&1
+	k -n "$agents" get pods -o json 2>&1 | jq -r '.items[]? | "\(.metadata.name) \(.status.phase) \([.status.containerStatuses[]?.state | keys[0]] | join(","))"' 2>&1
+	k -n "$ns" logs factory-server-0 --tail=20 2>&1
+} 2>&1 | sed 's/^/  | /'
+
 # read: the number of records await has read so far, for a wait on what
 # comes after now.
 read_so_far() { wc -l <"$work/records"; }
@@ -388,7 +400,7 @@ item_4-all-busy-waits() {
 	t1=$("$factory" ask s3-slow-1 "slow 1" --no-wait 2>"$work/err") && t2=$("$factory" ask s3-slow-2 "slow 2" --no-wait 2>"$work/err") ||
 		{ bad 4-all-busy-waits "factory ask --no-wait: $(cat "$work/err")"; return; }
 	await 120 "$from" "$(turn running "$s1" "$t1")" && await 120 "$from" "$(turn running "$s2" "$t2")" ||
-		{ bad 4-all-busy-waits "120초 안에 slow 턴 둘이 running 이 안 됨"; return; }
+		{ evidence "$from" "$s1" "$s2"; bad 4-all-busy-waits "120초 안에 slow 턴 둘이 running 이 안 됨"; return; }
 	a2=$(agent s3-always-2 fake always) || { bad 4-all-busy-waits "s3-always-2 를 못 만듦: $(cat "$work/err")"; return; }
 	t3=$("$factory" ask s3-always-2 "after room" --no-wait 2>"$work/err") || { bad 4-all-busy-waits "factory ask --no-wait: $(cat "$work/err")"; return; }
 	await 60 "$from" "$(turn queued "$a2" "$t3" ' and .payload.reason == "capacity"')" ||
