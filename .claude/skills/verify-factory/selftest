@@ -726,6 +726,73 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	check stage3-cluster-placeholder eq "$(grep -c '^못함 ' <<<"$out") $(grep -c '^ok \|^FAIL ' <<<"$out")" "5 0"
 	check stage3-cluster-placeholder-exit has "$out" 'exit 3$'
 	check stage3-cluster-placeholder-no-call eq "$(wc -c <"$s3/log")" 0
+	# The orders items 3, 4 and 6 ask of the Follow's records (stage3
+	# order): the order that holds, and those reviews #133 r1 and r2 found
+	# passing. A record a line: r TYPE AGENT TURN [PAYLOAD-JQ] [POD_RUN].
+	r() { jq -nc --arg t "$1" --arg a "$2" --arg u "$3" --arg run "${5:-}" "{type: \$t, agent: \$a, turn: (if \$u == \"\" then null else \$u end), payload: (${4:-{\}}), pod_run: (if \$run == \"\" then null else \$run end)}"; }
+	st() { r turn_state "$1" "$2" "{state: {type: \"$3\", reason: \"${4:-}\", outcome: \"${5:-}\", final_text: \"${6:-}\"}}"; }
+	up() { r pod_started "$1" "" "{pod_run: \"$2\"}"; }
+	down() { r pod_stopped "$1" "" "{pod_run: \"$2\", reason: \"$3\"}"; }
+	ord() { # ITEM ARGS... (the records on stdin): the output and "exit N"
+		local item=$1 rc=0 out
+		shift
+		cat >"$s3/rec"
+		out=$("$here/stage3" order "$item" "$s3/rec" "$@" 2>&1) || rc=$?
+		printf '%s\nexit %s\n' "$out" "$rc"
+	}
+	o3() { ord 3 a ra c tc; }
+	c_done() { st c tc done "" completed "Seen in this session: c"; }
+	out=$({ st c tc queued starting; down a ra evicted; up c rc; c_done; } | o3)
+	check stage3-order3-holds eq "$out" $'ok\nexit 0'
+	out=$({ down a ra evicted; st c tc queued starting; up c rc; c_done; } | o3)
+	check stage3-order3-evicted-before-ask has "$out" '접수 전에 evicted'
+	check stage3-order3-evicted-before-ask-exit has "$out" 'exit 1$'
+	out=$({ st c tc queued starting; down a other evicted; up c rc; c_done; } | o3)
+	check stage3-order3-other-run has "$out" 'pod_stopped evicted 가 없음'
+	out=$({ st c tc queued starting; up c rc; down a ra evicted; c_done; } | o3)
+	check stage3-order3-started-first has "$out" 'evicted 뒤가 아님'
+	out=$({ st c tc queued starting; down a ra evicted; up c rc; st c tc done "" completed "Seen in this session: x"; } | o3)
+	check stage3-order3-other-answer has "$out" '답이 다름'
+	o4() { ord 4 s1 s2 t1 t2 a2 t3; }
+	busy() { up s1 r1; up s2 r2; st s1 t1 running; st s2 t2 running; }
+	queued() { st a2 t3 queued capacity; }
+	abort1() { r turn_abort s1 t1; st s1 t1 done "" aborted; }
+	a2_done() { st a2 t3 done "" completed "Seen in this session: after room"; }
+	out=$({ busy; queued; abort1; down s1 r1 evicted; up a2 ra; a2_done; } | o4)
+	check stage3-order4-holds eq "$out" $'ok\nexit 0'
+	out=$({ busy; queued; abort1; up a2 ra0; down s1 r1 evicted; up a2 ra; a2_done; } | o4)
+	check stage3-order4-first-start-before-eviction has "$out" '첫 pod_started 가 slow-1 의 evicted 뒤가 아님'
+	out=$({ busy; st s2 t2 done "" failed; queued; abort1; down s1 r1 evicted; up a2 ra; a2_done; } | o4)
+	check stage3-order4-slow-over-at-queue has "$out" '큐 기록 전에 slow 턴이 끝남'
+	out=$({ busy; down s2 r2 gone; queued; abort1; down s1 r1 evicted; up a2 ra; a2_done; } | o4)
+	check stage3-order4-slow-pod-down-at-queue has "$out" '큐 기록 전에 slow 파드가 내려감'
+	out=$({ busy; queued; down s1 r1 evicted; up a2 ra; a2_done; abort1; } | o4)
+	check stage3-order4-before-abort has "$out" '이 그 턴이 끝나기 전에 evicted'
+	out=$({ busy; queued; st s1 t1 done "" aborted; down s1 r1 evicted; up a2 ra; a2_done; } | o4)
+	check stage3-order4-no-abort has "$out" 'turn_abort 가 없음'
+	out=$({ up s1 r1; up s2 r2; st s1 t1 running; queued; st s2 t2 running; abort1; down s1 r1 evicted; up a2 ra; a2_done; } | o4)
+	check stage3-order4-not-running-at-queue has "$out" 'running 이 아님'
+	o6() { ord 6 a r1 t2; }
+	slept() { up a r1; down a r1 idle; }
+	t2_end() { r turn_end a t2 "{}" "$1"; }
+	t2_done() { st a t2 done "" completed "Seen in this session: first | again"; }
+	out=$({ slept; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-holds eq "$out" $'ok\nexit 0'
+	out=$({ slept; st a t2 queued starting; up a r2; down a r2 gone; up a r3; t2_end r3; t2_done; } | o6)
+	check stage3-order6-run-that-ran-holds eq "$out" $'ok\nexit 0'
+	out=$({ slept; up a r2; st a t2 queued starting; t2_end r2; t2_done; } | o6)
+	check stage3-order6-started-before-ask has "$out" '다시 묻기 전에 새 파드가 뜸'
+	out=$({ slept; st a t2 queued starting; t2_end r2; t2_done; up a r2; } | o6)
+	check stage3-order6-started-after-done has "$out" '접수 뒤, turn_end 전에 뜨지 않음'
+	out=$({ slept; st a t2 queued starting; up a r2; t2_end r1; t2_done; } | o6)
+	check stage3-order6-slept-run-ran has "$out" '잠든 run r1 이 돌림'
+	out=$({ slept; st a t2 queued starting; up a r2; t2_done; t2_end r2; } | o6)
+	check stage3-order6-done-before-end has "$out" 'turn_end 뒤에 끝나지 않음'
+	out=$({ up a r1; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-no-idle has "$out" 'pod_stopped idle 이 없음'
+	out=$(printf 'not json\n' | o6)
+	check stage3-order-unread has "$out" '기록을 못 읽음'
+	check stage3-order-unread-exit has "$out" 'exit 1$'
 	rm -rf "$s3"
 fi
 if [ "$want" = stage0 ] || [ "$want" = stage3 ] || [ "$want" = "stage0 stage3" ] || [ "$want" = "stage3 stage0" ]; then # no run to bring up

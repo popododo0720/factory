@@ -11,6 +11,11 @@
 #   stage3 cluster
 #       the real cluster's column (Kata, a real StorageClass): not written
 #       yet (unit E). Prints 못함 for each item and touches nothing.
+#   stage3 order ITEM RECORDS ARG...
+#       the order item ITEM (3, 4 or 6) asks of the Follow's records (the
+#       file RECORDS, one a line, in the server's order) with that item's
+#       ARGs (order_3, order_4, order_6): "ok", or why not and exit 1.
+#       Touches nothing; selftest feeds it the orders reviews found.
 #
 # The environment's values never live in this repository: kind reads them
 # from the environment (CI's job sets them; a person sources a file kept
@@ -53,7 +58,7 @@ finish() {
 	[ "$skips" = 0 ] || exit 3
 	exit 0
 }
-usage="usage: stage3 kind | stage3 cluster"
+usage="usage: stage3 kind | stage3 cluster | stage3 order ITEM RECORDS ARG..."
 
 # The kind column's items (rationale.md §7, by row), in the order they
 # run: each has a NAME (its output line) and a function. A step that fails
@@ -231,7 +236,7 @@ connect() {
 	mkfifo "$work/ev"
 	# -q first: no .curlrc (its verbose would print the token); no proxy
 	# for a loopback port-forward.
-	curl -q -sN --noproxy '*' -H @"$work/auth" -H 'Last-Event-ID: 0' "$base/api/v1/follow?types=pod_started,pod_stopped,turn_state,turn_abort" |
+	curl -q -sN --noproxy '*' -H @"$work/auth" -H 'Last-Event-ID: 0' "$base/api/v1/follow?types=pod_started,pod_stopped,turn_state,turn_abort,turn_end" |
 		sed -un 's/^data: //p' >"$work/ev" &
 	fol=$!
 	exec 3<"$work/ev"
@@ -373,6 +378,91 @@ item_5-always-past-limit() {
 	ok "5-always-past-limit: 셋째 always 는 exit 1 always_on_limit, 같은 때 on-demand 는 만들어짐"
 }
 
+# The orders items 3, 4 and 6 ask of the records. Each reads the whole
+# Follow, all in the server's order (the record file from its start), once
+# the last record the item waits for is there: a record's place there is
+# its place on the server, where a wait's start, the lines read so far, is
+# not (review #133 r1, r2: records the server had sent before an ask were
+# counted as after it). order_N RECORDS ARG...: nothing, or why not and
+# exit 1. In jq, at(F) is the first record's index for which F holds,
+# after($i; F) the first past index $i; null if none.
+order_jq='def at(f): [$r | to_entries[] | select(.value | f) | .key] | first;
+def after($i; f): [$r | to_entries[] | select(.key > $i and (.value | f)) | .key] | first;
+def ts($t): .type == "turn_state" and .turn == $t;
+def done($t): ts($t) and .payload.state.type == "done";
+def started($a): .type == "pod_started" and .agent == $a;
+def stopped($a; $why): .type == "pod_stopped" and .agent == $a and .payload.reason == $why;
+def says($i; $text): if $r[$i].payload.state.outcome != "completed" then "\($r[$i].turn) 가 completed 가 아님: \($r[$i].payload.state.outcome)"
+	elif $r[$i].payload.state.final_text != $text then "\($r[$i].turn) 의 답이 다름: \($r[$i].payload.state.final_text | tojson)"
+	else empty end;
+'
+order() { # RECORDS PROGRAM ARGS...: the program's line, if any, fails
+	local f=$1 prog=$2 why
+	shift 2
+	why=$(jq -n --slurpfile r "$f" "$@" "$order_jq$prog" -r 2>&1) || why="기록을 못 읽음: $why"
+	[ -z "$why" ] || { echo "$why"; return 1; }
+}
+
+# order_3 RECORDS A RUNA C TC: C's turn TC was accepted (its first record),
+# then A's run RUNA was evicted, then C's first pod started, then TC was
+# done, completed, with C's answer.
+order_3() {
+	order "$1" '(at(ts($tc))) as $acc | (at(stopped($a; "evicted") and .payload.pod_run == $runa)) as $ev
+	| (at(started($c))) as $st | (at(done($tc))) as $dn
+	| if $acc == null then "c 의 턴 \($tc) 의 접수 기록이 없음"
+	elif $ev == null then "a 의 run \($runa) 의 pod_stopped evicted 가 없음"
+	elif $ev < $acc then "a 의 run \($runa) 이 c 의 턴 \($tc) 접수 전에 evicted"
+	elif $st == null or $st < $ev then "c 의 첫 pod_started 가 a 의 evicted 뒤가 아님"
+	elif $dn == null or $dn < $st then "c 의 턴 \($tc) 이 c 의 파드가 뜬 뒤에 끝나지 않음"
+	else says($dn; "Seen in this session: c") end' --arg a "$2" --arg runa "$3" --arg c "$4" --arg tc "$5"
+}
+
+# order_4 RECORDS S1 S2 T1 T2 A2 T3: T3 (A2's) queued for capacity while
+# T1 (S1's) and T2 (S2's) were running and their pods up; then the abort
+# of T1, T1 done, S1's run (its first) evicted, A2's first pod started, T3
+# done, completed.
+order_4() {
+	order "$1" '(at(started($s1))) as $p1 | (if $p1 == null then null else $r[$p1].payload.pod_run end) as $run1
+	| (at(ts($t3) and .payload.state.type == "queued" and .payload.state.reason == "capacity")) as $q
+	| (at(ts($t1) and .payload.state.type == "running")) as $rn1 | (at(ts($t2) and .payload.state.type == "running")) as $rn2
+	| (at(done($t1))) as $d1 | (at(done($t2))) as $d2
+	| (at(.type == "pod_stopped" and (.agent == $s1 or .agent == $s2))) as $down
+	| (if $q == null then null else after($q; .type == "turn_abort" and .turn == $t1) end) as $ab
+	| (at(stopped($s1; "evicted") and .payload.pod_run == $run1)) as $ev
+	| (at(started($a2))) as $st | (at(done($t3))) as $d3
+	| if $q == null then "always-2 의 턴 \($t3) 이 capacity 로 기다리지 않음"
+	elif $rn1 == null or $rn1 > $q or $rn2 == null or $rn2 > $q then "큐 기록 때 slow 턴 둘이 running 이 아님"
+	elif ($d1 != null and $d1 < $q) or ($d2 != null and $d2 < $q) then "큐 기록 전에 slow 턴이 끝남"
+	elif $down != null and $down < $q then "큐 기록 전에 slow 파드가 내려감: \($r[$down].payload.reason)"
+	elif $ab == null then "큐 기록 뒤 slow-1 의 턴 \($t1) 의 turn_abort 가 없음"
+	elif $d1 == null or $d1 < $ab then "abort 뒤 slow-1 의 턴 \($t1) 이 안 끝남"
+	elif $ev == null then "slow-1 의 run \($run1) 의 pod_stopped evicted 가 없음"
+	elif $ev < $d1 then "slow-1 의 run 이 그 턴이 끝나기 전에 evicted"
+	elif $st == null or $st < $ev then "always-2 의 첫 pod_started 가 slow-1 의 evicted 뒤가 아님"
+	elif $d3 == null or $d3 < $st then "always-2 의 턴 \($t3) 이 그 파드가 뜬 뒤에 끝나지 않음"
+	else says($d3; "Seen in this session: after room") end' \
+		--arg s1 "$2" --arg s2 "$3" --arg t1 "$4" --arg t2 "$5" --arg a2 "$6" --arg t3 "$7"
+}
+
+# order_6 RECORDS A RUN T2: A's run RUN stopped idle; then T2 was accepted
+# with no pod of A started in between; the run T2's turn_end names (the
+# run the adapter ran it in) started after that, is not RUN, and ran T2
+# (turn_end), then T2 done, completed, with the whole conversation.
+order_6() {
+	order "$1" '(at(stopped($a; "idle") and .payload.pod_run == $run)) as $sl | (at(ts($t2))) as $acc
+	| (if $sl == null then null else after($sl; started($a)) end) as $next
+	| (at(.type == "turn_end" and .turn == $t2)) as $te | (if $te == null then null else $r[$te].pod_run end) as $ran
+	| (at(started($a) and .payload.pod_run == $ran)) as $st | (at(done($t2))) as $dn
+	| if $sl == null then "run \($run) 의 pod_stopped idle 이 없음"
+	elif $acc == null or $acc < $sl then "다시 물은 턴 \($t2) 의 접수가 idle 뒤가 아님"
+	elif $next != null and $next < $acc then "다시 묻기 전에 새 파드가 뜸: \($r[$next].payload.pod_run)"
+	elif $te == null then "다시 물은 턴 \($t2) 의 turn_end 가 없음"
+	elif $ran == $run then "다시 물은 턴을 잠든 run \($run) 이 돌림"
+	elif $st == null or $st < $acc or $st > $te then "턴 \($t2) 를 돌린 run \($ran) 이 접수 뒤, turn_end 전에 뜨지 않음"
+	elif $dn == null or $dn < $te then "다시 물은 턴 \($t2) 이 turn_end 뒤에 끝나지 않음"
+	else says($dn; "Seen in this session: first | again") end' --arg a "$2" --arg run "$3" --arg t2 "$4"
+}
+
 # ask AGENT MESSAGE WANT: the agent answers MESSAGE with WANT.
 ask() {
 	local ans
@@ -385,7 +475,7 @@ ask() {
 # for a third on-demand agent evicts the longest idle (the first), then
 # its pod starts and it answers.
 item_3-full-evicts-idle() {
-	local a b c n why from out runa pa
+	local a b c n why runa pa tc
 	[ -n "$a1run" ] || { cannot 3-full-evicts-idle "1 이 파드를 못 띄움"; return; }
 	for n in a b c; do
 		eval "$n=\$(agent s3-od-$n fake on-demand)" || { bad 3-full-evicts-idle "s3-od-$n 을 못 만듦: $(cat "$work/err")"; return; }
@@ -396,13 +486,12 @@ item_3-full-evicts-idle() {
 	await 60 0 "$(started "$a")" || { bad 3-full-evicts-idle "s3-od-a 의 pod_started 가 없음"; return; }
 	runa=$(jq -r .payload.pod_run <<<"$rec") pa=$(pod "$(jq -r .payload.pod_run <<<"$rec")")
 	k -n "$agents" get pod "$pa" -o name >/dev/null 2>"$work/err" || { bad 3-full-evicts-idle "s3-od-a 의 파드 $pa 를 못 읽음: $(cat "$work/err")"; return; }
-	from=$(read_so_far)
-	why=$(ask s3-od-c "c" "Seen in this session: c") || { bad 3-full-evicts-idle "$why"; return; }
-	await 60 "$from" "$(stopped "$a" evicted) | select(.payload.pod_run == \"$runa\")" ||
-		{ bad 3-full-evicts-idle "s3-od-a 의 run $runa 의 pod_stopped evicted 가 없음"; return; }
-	out=$rec_at
-	await 60 "$from" "$(started "$c")" || { bad 3-full-evicts-idle "s3-od-c 의 pod_started 가 없음"; return; }
-	[ "$out" -lt "$rec_at" ] || { bad 3-full-evicts-idle "s3-od-c 의 pod_started 가 s3-od-a 의 evicted 보다 먼저"; return; }
+	tc=$("$factory" ask s3-od-c "c" --no-wait 2>"$work/err") || { bad 3-full-evicts-idle "factory ask --no-wait: $(cat "$work/err")"; return; }
+	await 120 0 "$(turn done "$c" "$tc")" || { evidence 0 "$a" "$c"; bad 3-full-evicts-idle "120초 안에 s3-od-c 의 턴 $tc 이 안 끝남"; return; }
+	# The order on the server: c's turn accepted, a's run evicted, c's pod
+	# started, c's turn done (review #133 r2: an eviction begun before the
+	# ask passed).
+	why=$(order_3 "$work/records" "$a" "$runa" "$c" "$tc") || { evidence 0 "$a" "$c"; bad 3-full-evicts-idle "$why"; return; }
 	# The record says the run ended; the pod must go too (review #133 r1).
 	k -n "$agents" wait --for=delete "pod/$pa" --timeout=120s >/dev/null 2>"$work/err" ||
 		{ bad 3-full-evicts-idle "evicted 뒤 120초 안에 s3-od-a 의 파드 $pa 가 안 사라짐: $(cat "$work/err")"; return; }
@@ -415,7 +504,7 @@ item_3-full-evicts-idle() {
 # agent's pod starts and answers. The always agent waits as its turn does
 # (its status, starting, is not in the API).
 item_4-all-busy-waits() {
-	local s1 s2 t1 t2 t3 from q out ended early hit
+	local s1 s2 t1 t2 t3 from why
 	[ -n "$a1run" ] || { cannot 4-all-busy-waits "1 이 파드를 못 띄움"; return; }
 	s1=$(agent s3-slow-1 slow on-demand) && s2=$(agent s3-slow-2 slow on-demand) ||
 		{ bad 4-all-busy-waits "slow 에이전트를 못 만듦: $(cat "$work/err")"; return; }
@@ -428,25 +517,12 @@ item_4-all-busy-waits() {
 	t3=$("$factory" ask s3-always-2 "after room" --no-wait 2>"$work/err") || { bad 4-all-busy-waits "factory ask --no-wait: $(cat "$work/err")"; return; }
 	await 60 "$from" "$(turn queued "$a2" "$t3" ' and .payload.state.reason == "capacity"')" ||
 		{ bad 4-all-busy-waits "s3-always-2 의 턴이 capacity 로 기다리지 않음$(seen "$from" "$(started "$a2")" | grep -q . && echo ": 파드가 떴음")"; return; }
-	q=$rec_at
-	[ -z "$(seen "$from" "$(started "$a2")")" ] || { bad 4-all-busy-waits "s3-always-2 의 파드가 자리 없이 떴음"; return; }
 	"$factory" abort "$t1" >/dev/null 2>"$work/err" || { bad 4-all-busy-waits "factory abort: $(cat "$work/err")"; return; }
-	# In this order, each past the one before (review #133 r1: records
-	# that came before the abort passed): the abort of t1, t1 done,
-	# s3-slow-1 evicted, s3-always-2 started, t3 completed; and neither the
-	# eviction nor the start came before t1 was done.
-	await 120 "$q" "select(.type == \"turn_abort\" and .turn == \"$t1\")" || { bad 4-all-busy-waits "s3-slow-1 의 턴 $t1 의 turn_abort 가 없음"; return; }
-	await 120 "$rec_at" "$(turn done "$s1" "$t1")" || { bad 4-all-busy-waits "abort 뒤 s3-slow-1 의 턴 $t1 이 안 끝남"; return; }
-	ended=$rec_at
-	await 120 "$ended" "$(stopped "$s1" evicted)" || { bad 4-all-busy-waits "s3-slow-1 의 턴이 끝난 뒤 그 pod_stopped evicted 가 없음"; return; }
-	out=$rec_at
-	for early in "$(stopped "$s1" evicted)" "$(started "$a2")"; do
-		hit=$(seen "$q" "$early")
-		[ -z "$hit" ] || [ "${hit%% *}" -gt "$ended" ] || { evidence "$q" "$s1" "$a2"; bad 4-all-busy-waits "s3-slow-1 의 턴이 끝나기 전에: $hit"; return; }
-	done
-	await 120 "$out" "$(started "$a2")" || { bad 4-all-busy-waits "s3-slow-1 의 evicted 뒤 s3-always-2 의 pod_started 가 없음"; return; }
-	await 120 "$rec_at" "$(turn done "$a2" "$t3" ' and .payload.state.outcome == "completed"')" ||
-		{ bad 4-all-busy-waits "s3-always-2 의 턴이 completed 로 안 끝남"; return; }
+	await 180 "$from" "$(turn done "$a2" "$t3")" || { evidence "$from" "$s1" "$s2" "$a2"; bad 4-all-busy-waits "abort 뒤 180초 안에 s3-always-2 의 턴 $t3 이 안 끝남"; return; }
+	# The order on the server, every record from the Follow's start (review
+	# #133 r1, r2: records past a local wait, a first start before the
+	# eviction, a slow turn already over at the queue record passed).
+	why=$(order_4 "$work/records" "$s1" "$s2" "$t1" "$t2" "$a2" "$t3") || { evidence "$from" "$s1" "$s2" "$a2"; bad 4-all-busy-waits "$why"; return; }
 	ok "4-all-busy-waits: 모두 일할 때 s3-always-2 의 턴은 capacity 로 기다리고, slow 턴 하나를 abort 하자 그 파드가 evicted, s3-always-2 가 떠서 답함"
 }
 
@@ -499,10 +575,12 @@ item_9-isolation() {
 # equal).
 volume() {
 	local claim uid
-	claim=$(k -n "$agents" get pod "$1" -o jsonpath='{.spec.volumes[*].persistentVolumeClaim.claimName}' 2>&1) && [ -n "$claim" ] && [ "${claim#* }" = "$claim" ] ||
-		{ echo "파드 $1 의 볼륨 요청 하나를 못 읽음: '$claim'"; return 1; }
-	uid=$(k -n "$agents" get pvc "$claim" -o jsonpath='{.metadata.uid}' 2>&1) && [ -n "$uid" ] ||
-		{ echo "볼륨 요청 $claim 의 uid 를 못 읽음: '$uid'"; return 1; }
+	# The values from stdout only; stderr is the why (review #133 r2: a
+	# warning on stderr was taken as the value).
+	claim=$(k -n "$agents" get pod "$1" -o jsonpath='{.spec.volumes[*].persistentVolumeClaim.claimName}' 2>"$work/err") &&
+		[[ "$claim" =~ ^[a-z0-9.-]+$ ]] || { echo "파드 $1 의 볼륨 요청 하나를 못 읽음: '$claim' $(cat "$work/err")"; return 1; }
+	uid=$(k -n "$agents" get pvc "$claim" -o jsonpath='{.metadata.uid}' 2>"$work/err") &&
+		[[ "$uid" =~ ^[0-9a-f-]+$ ]] || { echo "볼륨 요청 $claim 의 uid 를 못 읽음: '$uid' $(cat "$work/err")"; return 1; }
 	echo "$claim $uid"
 }
 
@@ -511,7 +589,7 @@ volume() {
 # starts with the same volume claim (name and UID) and the conversation
 # goes on.
 item_6-on-demand-sleeps-same-folder() {
-	local a from run p claim uid run2 p2 claim2 uid2 why slept t2 asked hit
+	local a from run p claim uid ran p2 claim2 uid2 why slept t2
 	a=$(agent s3-od-sleeps fake on-demand) || { bad 6-on-demand-sleeps-same-folder "에이전트를 못 만듦: $(cat "$work/err")"; return; }
 	why=$(ask s3-od-sleeps "first" "Seen in this session: first") || { bad 6-on-demand-sleeps-same-folder "$why"; return; }
 	await 60 0 "$(started "$a")" || { bad 6-on-demand-sleeps-same-folder "pod_started 가 없음"; return; }
@@ -523,23 +601,17 @@ item_6-on-demand-sleeps-same-folder() {
 		{ bad 6-on-demand-sleeps-same-folder "120초 안에 $run 의 pod_stopped idle 이 없음"; return; }
 	slept=$rec_at
 	k -n "$agents" wait --for=delete "pod/$p" --timeout=120s >/dev/null 2>&1 || { bad 6-on-demand-sleeps-same-folder "파드 $p 가 안 사라짐"; return; }
-	# The new pod is the second turn's: its pod_started comes after that
-	# turn is made, and none came between the sleep and it (review #133 r1:
-	# a pod that came up by itself passed).
+	# The volume compared is that of the run the second turn ran in (its
+	# turn_end's), read as it ends (the pod sleeps 20s after); the order
+	# check makes it a new run, started after the ask (review #133 r1, r2).
 	t2=$("$factory" ask s3-od-sleeps "again" --no-wait 2>"$work/err") || { bad 6-on-demand-sleeps-same-folder "factory ask --no-wait: $(cat "$work/err")"; return; }
-	await 60 "$slept" "$(turn queued "$a" "$t2")" || { bad 6-on-demand-sleeps-same-folder "다시 물은 턴 $t2 의 queued 가 없음"; return; }
-	asked=$rec_at
-	hit=$(seen "$slept" "$(started "$a")")
-	[ -z "$hit" ] || [ "${hit%% *}" -gt "$asked" ] || { bad 6-on-demand-sleeps-same-folder "다시 묻기 전에 새 파드가 뜸: $hit"; return; }
-	await 60 "$asked" "$(started "$a")" || { bad 6-on-demand-sleeps-same-folder "다시 물은 뒤 pod_started 가 없음"; return; }
-	run2=$(jq -r .payload.pod_run <<<"$rec") p2=$(pod "$(jq -r .payload.pod_run <<<"$rec")")
-	[ "$run2" != "$run" ] || { bad 6-on-demand-sleeps-same-folder "새 run 이 아님: $run2"; return; }
-	await 120 "$asked" "$(turn done "$a" "$t2" ' and .payload.state.outcome == "completed"')" ||
-		{ bad 6-on-demand-sleeps-same-folder "다시 물은 턴 $t2 가 completed 로 안 끝남"; return; }
-	[ "$(jq -r .payload.state.final_text <<<"$rec")" = "Seen in this session: first | again" ] ||
-		{ bad 6-on-demand-sleeps-same-folder "다시 물은 턴의 답이 다름: $(jq -c .payload.state.final_text <<<"$rec")"; return; }
+	await 120 "$slept" "select(.type == \"turn_end\" and .turn == \"$t2\")" || { evidence "$slept" "$a"; bad 6-on-demand-sleeps-same-folder "다시 물은 턴 $t2 의 turn_end 가 없음"; return; }
+	ran=$(jq -r '.pod_run // empty' <<<"$rec") p2=$(pod "$(jq -r '.pod_run // empty' <<<"$rec")")
+	[ -n "$ran" ] || { bad 6-on-demand-sleeps-same-folder "턴 $t2 의 turn_end 에 pod_run 이 없음"; return; }
 	why=$(volume "$p2") || { bad 6-on-demand-sleeps-same-folder "$why"; return; }
 	claim2=${why% *} uid2=${why#* }
+	await 120 "$rec_at" "$(turn done "$a" "$t2")" || { bad 6-on-demand-sleeps-same-folder "다시 물은 턴 $t2 가 안 끝남"; return; }
+	why=$(order_6 "$work/records" "$a" "$run" "$t2") || { evidence "$slept" "$a"; bad 6-on-demand-sleeps-same-folder "$why"; return; }
 	[ "$claim2 $uid2" = "$claim $uid" ] || { bad 6-on-demand-sleeps-same-folder "볼륨 요청이 다름: '$claim $uid' 뒤 '$claim2 $uid2'"; return; }
 	ok "6-on-demand-sleeps-same-folder: 쉬자 pod_stopped idle 로 파드가 사라지고, 다시 물으니 새 파드 $p2 가 같은 볼륨 요청 $claim (uid 같음) 으로 떠서 같은 대화로 답함"
 }
@@ -566,6 +638,13 @@ kind | cluster)
 	m=$1
 	shift
 	"run_$m" "$@"
+	;;
+order)
+	[[ "${2:-}" =~ ^[346]$ ]] && [ -r "${3:-}" ] || stop "$usage"
+	m=$2
+	shift 2
+	"order_$m" "$@" || exit 1
+	echo ok
 	;;
 *) stop "$usage" ;;
 esac
