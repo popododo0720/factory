@@ -789,21 +789,41 @@ func coverEnv() []string {
 	return env
 }
 
+// failed ends a test whose setup (or start) of fvrun failed: a skip
+// that says why when s.skipEMFILE and the test process had too few free
+// descriptors (it was given many), else a failure.
+func (s setup) failed(t *testing.T, what string, err error) {
+	t.Helper()
+	if s.skipEMFILE && errors.Is(err, syscall.EMFILE) {
+		var r syscall.Rlimit
+		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r)
+		t.Skipf("the test process has too few free descriptors under its limit %d for %s: %v", r.Cur, what, err)
+	}
+	t.Fatalf("%s: %v", what, err)
+}
+
+// startFv starts fvrun. Every step of its setup may fail for too few
+// descriptors, not the start only: each closes what was opened before it,
+// and the cleanup that ends fvrun is there only once fvrun was started
+// (review #176 r3: an EMFILE at the output file's open left a cleanup
+// with no command, and it panicked).
 func startFv(t *testing.T, s setup, args []string) *fv {
 	t.Helper()
 	rp, err := reportPipe(uint(s.report))
 	if err != nil {
-		t.Fatal(err)
+		s.failed(t, "the report pipe", err)
 	}
 	w := os.NewFile(uintptr(rp.w), "report")
 	f := &fv{t: t, rep: rp.r, pipe: rp.name, capacity: rp.capacity, owned: map[int]int{}}
-	t.Cleanup(func() { f.cleanup() })
 	f.out, f.errf = s.stdout, s.stderr
-	if f.out == nil {
-		f.out = tempFile(t)
-	}
-	if f.errf == nil {
-		f.errf = tempFile(t)
+	for _, out := range []**os.File{&f.out, &f.errf} {
+		if *out == nil {
+			if *out, err = newTempFile(t); err != nil {
+				w.Close()
+				syscall.Close(rp.r)
+				s.failed(t, "fvrun's output file", err)
+			}
+		}
 	}
 	role := s.role
 	if role == "" {
@@ -830,16 +850,10 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 	err = f.cmd.Start()
 	w.Close()
 	if err != nil {
-		f.exited = true
-		syscall.Close(f.rep)
-		f.rep = -1
-		var r syscall.Rlimit
-		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r)
-		if s.skipEMFILE && errors.Is(err, syscall.EMFILE) {
-			t.Skipf("the test process has too few free descriptors to start fvrun given %d under its limit %d: %v", len(f.cmd.ExtraFiles)+2, r.Cur, err)
-		}
-		t.Fatal(err)
+		syscall.Close(rp.r)
+		s.failed(t, fmt.Sprintf("the start of fvrun given %d descriptors", len(f.cmd.ExtraFiles)+3), err)
 	}
+	t.Cleanup(func() { f.cleanup() })
 	return f
 }
 
@@ -890,12 +904,20 @@ func pipeOf(p [2]int, size uint) (pipe, error) {
 }
 
 func tempFile(t *testing.T) *os.File {
-	f, err := os.CreateTemp(t.TempDir(), "out")
+	f, err := newTempFile(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { f.Close() })
 	return f
+}
+
+// newTempFile is tempFile's file, or why not: closed when the test ends.
+func newTempFile(t *testing.T) (*os.File, error) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err == nil {
+		t.Cleanup(func() { f.Close() })
+	}
+	return f, err
 }
 
 // runFv starts fvrun with args, waits for it, and returns it.
@@ -2230,6 +2252,51 @@ func TestCoverExitTakesItsOwnEnvironment(t *testing.T) {
 	}
 }
 
+// TestNofileOverTheHardLimitIsSaid run as review #176 r2 and r3 ran it:
+// the test binary under hard and soft limits of 42, given descriptors 3 to
+// 26, then 3 to 32, by its parent. With 3 to 26 each of the five cases
+// runs (review #176 r2: with what a case gave kept open to the end, the
+// last was a skip, and the run still passed). With 3 to 32 there is no
+// room for every case: each that has none is a skip that says why, none
+// fails, nothing panics (review #176 r3: an EMFILE at the output file's
+// open panicked in the cleanup, exit 2).
+func TestTheLimitCasesUnderGivenDescriptors(t *testing.T) {
+	if exe == "" {
+		t.Skip("no /proc: the test binary cannot be found")
+	}
+	for _, c := range []struct {
+		last  int  // descriptors 3 to last are given
+		skips bool // a case may be a skip, with its reason
+	}{{26, false}, {32, true}} {
+		t.Run(fmt.Sprintf("3 to %d given", c.last), func(t *testing.T) {
+			var files []*os.File
+			for range c.last - 2 {
+				f, err := os.Open(os.DevNull)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				files = append(files, f)
+			}
+			cmd := exec.Command("sh", "-c", `ulimit -n 42 && exec "$0" "$@"`, exe, "-test.run=^TestNofileOverTheHardLimitIsSaid$", "-test.v", "-test.count=1")
+			cmd.ExtraFiles = files
+			out, err := cmd.CombinedOutput()
+			text := string(out)
+			ran := strings.Count(text, "--- PASS: TestNofileOverTheHardLimitIsSaid/")
+			skipped := strings.Count(text, "--- SKIP: TestNofileOverTheHardLimitIsSaid/")
+			switch {
+			case err != nil:
+				t.Errorf("the run: %v\n%s", err, text)
+			case !c.skips && (ran != 5 || skipped != 0):
+				t.Errorf("%d cases ran and %d were skips, want 5 and 0\n%s", ran, skipped, text)
+			case c.skips && (ran+skipped != 5 || strings.Count(text, "too few free descriptors") < skipped):
+				t.Errorf("%d cases ran and %d were skips, want 5 in all, each skip with its reason\n%s", ran, skipped, text)
+			}
+			t.Logf("%d ran, %d skips", ran, skipped)
+		})
+	}
+}
+
 // Review #171 r1: a limit that, with what the coverage writer takes, is
 // over the hard limit is said, with both, and nothing runs (it was a panic
 // of Setrlimit's, EINVAL). Review #171 r2: with the numbers it found. Under
@@ -2260,7 +2327,7 @@ func TestNofileOverTheHardLimitIsSaid(t *testing.T) {
 		for _, fd := range fds {
 			f, err := os.Open(os.DevNull)
 			if err != nil {
-				t.Fatal(err)
+				setup{skipEMFILE: true}.failed(t, "a descriptor to give fvrun", err)
 			}
 			t.Cleanup(func() { f.Close() })
 			m[fd] = f
