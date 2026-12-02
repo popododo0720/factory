@@ -116,29 +116,52 @@ eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
 # (two arrays: a path may hold any character, review #140 r3: "|"), down
 # by that fv at the latest when selftest ends; one that would not go down
 # stays listed (review #140 r2: a failed check skipped down, and the run's
-# directory was deleted under its live processes).
+# directory was deleted under its live processes). Listed and taken down
+# in this shell only, never in a check: check runs its command in $(...),
+# and what a subshell lists is lost (review #152 r1: a down that failed
+# there was forgotten, and the directory deleted).
 extra_fvs=() extra_dirs=()
+# listed DIR: the run $cfv up makes (or made) in DIR goes down with
+# down_extra; listed before the up, so an up that is cut short too.
+listed() { extra_fvs+=("$cfv") extra_dirs+=("$1"); }
+# down_extra: each listed run down by its fv; a DIR up never claimed (no
+# .fv-run: refused before) has nothing to stop. Fails if one stays.
 down_extra() {
 	local i fvs=() dirs=() rc=0
 	for i in ${extra_dirs[@]+"${!extra_dirs[@]}"}; do
+		[ -e "${extra_dirs[$i]}/.fv-run" ] || continue
 		env FV_DIR="${extra_dirs[$i]}" "${extra_fvs[$i]}" down >/dev/null 2>&1 ||
 			{ fvs+=("${extra_fvs[$i]}"); dirs+=("${extra_dirs[$i]}"); rc=1; }
 	done
 	extra_fvs=(${fvs[@]+"${fvs[@]}"}) extra_dirs=(${dirs[@]+"${dirs[@]}"})
 	return $rc
 }
-# in_run OUT CHECK...: in the run fv up printed as OUT (listed for down at
-# once), CHECK; then down, whatever CHECK said. Fails with no run, or when
-# CHECK or down fails. Uses $cfv, the fv that made the run.
+# downed NAME: down_extra as the check NAME, in this shell.
+downed() {
+	if down_extra; then
+		echo "ok   $1"
+	else
+		echo "FAIL $1"
+		printf '     | kept, not down: %s\n' "${extra_dirs[@]}"
+		fails=$((fails + 1))
+	fi
+}
+# dir_of OUT: the FV_DIR in what fv up printed.
+dir_of() { [ -n "$1" ] && (unset FV_DIR && eval "$1" && [ -n "${FV_DIR:-}" ] && echo "$FV_DIR"); }
+# in_run OUT CHECK...: CHECK in the run fv up printed as OUT. Fails with
+# no run, or when CHECK fails.
 in_run() {
-	local out=$1 dir rc=0
-	shift
-	[ -n "$out" ] && dir=$(unset FV_DIR && eval "$out" && echo "${FV_DIR:-}") && [ -n "$dir" ] ||
-		{ echo "no run: up failed"; return 1; }
-	extra_fvs+=("$cfv") extra_dirs+=("$dir")
-	(eval "$out" && "$@") || rc=$?
-	down_extra || { echo "down failed: $dir kept"; rc=1; }
-	return $rc
+	dir_of "$1" >/dev/null || { echo "no run: up failed"; return 1; }
+	(eval "$1" && shift && "$@")
+}
+# run_check NAME OUT CHECK...: the run fv up printed as OUT listed, CHECK
+# in it as the check NAME, then down whatever it said (NAME-down).
+run_check() {
+	local name=$1 out=$2 dir
+	shift 2
+	dir=$(dir_of "$out") && listed "$dir"
+	check "$name" in_run "$out" "$@"
+	downed "$name-down"
 }
 # doctor_in DIR [ENV=V...]: $cfv doctor, run from DIR.
 doctor_in() { (cd "$1" && shift && env "$@" "$cfv" doctor >/dev/null); }
@@ -1447,6 +1470,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	cfv="$cl/repo/.claude/skills/verify-factory/fv"
 	g() { git -C "$cl/repo" -c user.name=selftest -c user.email=selftest@invalid "$@"; }
 	built() { env FV_DIR="$cl/run" "$cfv" doctor 2>&1 | grep -A4 '^build:'; }
+	listed "$cl/run"
 	"$cfv" up "$cl/run" >/dev/null 2>&1
 	check guard-doctor-source-as-built env FV_DIR="$cl/run" "$cfv" doctor
 	# The copy and its list of names were in the run's tmp/, gone once built.
@@ -1487,11 +1511,12 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-doctor-go-sum-hash-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
 	g checkout -q -- go.sum && rm -f "$cl/repo/go.sum.bak"
 	# A setting that differs between up and doctor is another build: rebuild
-	# (a level of the instruction set: GOAMD64, GOARM64).
-	case $(go env GOARCH) in
-	amd64) other=GOAMD64=v3 ;;
-	arm64) other=GOARM64=v9.0 ;;
-	*) other=CGO_ENABLED=$((1 - $(go env CGO_ENABLED))) ;;
+	# (a level of the instruction set: GOAMD64, GOARM64). Not the level up
+	# built with (review #152 r1: a run built with v3 was fresh at v3).
+	case $(cd "$cl/repo" && go env GOARCH) in
+	amd64) [ "$(cd "$cl/repo" && go env GOAMD64)" = v1 ] && other=GOAMD64=v2 || other=GOAMD64=v1 ;;
+	arm64) [ "$(cd "$cl/repo" && go env GOARM64)" = v8.0 ] && other=GOARM64=v8.1 || other=GOARM64=v8.0 ;;
+	*) other=CGO_ENABLED=$((1 - $(cd "$cl/repo" && go env CGO_ENABLED))) ;;
 	esac
 	check "guard-doctor-other-setting-rebuild ($other)" not env "$other" FV_DIR="$cl/run" "$cfv" doctor
 	# A main package left with only _test.go files: go says it is not stale
@@ -1539,6 +1564,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		"cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go")" \
 		'exit $rc' >"$cl/go/go"
 	chmod +x "$cl/go/go"
+	listed "$cl/run2"
 	PATH="$cl/go:$PATH" "$cfv" up "$cl/run2" >/dev/null 2>&1
 	check guard-doctor-edit-during-build env FV_DIR="$cl/run2" "$cfv" doctor
 	# The CLI ran, and said no mark (a CLI that did not run says none).
@@ -1555,23 +1581,25 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	cp "$cl/repo/go.mod" "$cl/alternate.mod" && cp "$cl/repo/go.sum" "$cl/alternate.sum"
 	go mod edit -replace=github.com/coder/websocket="$cl/ws" "$cl/alternate.mod"
 	printf 'GOFLAGS=-modfile=%s\n' "$cl/alternate.mod" >"$cl/goenv"
+	listed "$cl/run4"
 	check guard-up-ignores-saved-goflags env GOENV="$cl/goenv" "$cfv" up "$cl/run4"
 	check guard-up-ignores-saved-goflags-not-built bash -c '[ -f "$1" ] && ! grep -aq SELFTEST-MODFILE-MARK "$1"' _ "$cl/run4/bin/factoryd"
 	check guard-doctor-ignores-saved-goflags env GOENV="$cl/goenv" FV_DIR="$cl/run4" "$cfv" doctor
-	env FV_DIR="$cl/run4" "$cfv" down >/dev/null 2>&1
+	downed guard-up-ignores-saved-goflags-down
 	# A module replaced by a directory, absolute or relative, is built from
 	# outside the copy: up refuses it and starts nothing (review #131 r2).
 	mkdir -p "$cl/mod"
 	printf 'module example.invalid/m\n\ngo 1.21\n' >"$cl/mod/go.mod"
 	for to in "$cl/mod" ../mod; do
 		(cd "$cl/repo" && go mod edit -require=example.invalid/m@v0.0.0 -replace=example.invalid/m="$to")
+		listed "$cl/run-replace"
 		out=$("$cfv" up "$cl/run-replace" 2>&1) && rc=0 || rc=$?
 		check "guard-up-refuses-local-replace $to" not eq "$rc" 0
 		check "guard-up-refuses-local-replace-says $to" has "$out" "replaces a module with a directory"
-		[ "$rc" != 0 ] || env FV_DIR="$cl/run-replace" "$cfv" down >/dev/null 2>&1 # an up that should have failed
+		downed "guard-up-refuses-local-replace-down $to" # also an up that should have failed
 		check "guard-up-refuses-local-replace-nothing-runs $to" eq "$(ps -eo args | grep -F "$cl/run-replace/" | grep -v grep | grep -c .)" 0
 		g checkout -q -- go.mod
-		rm -rf "$cl/run-replace"
+		[ ${#extra_dirs[@]} != 0 ] || rm -rf "$cl/run-replace"
 	done
 	# Where up is called from does not change what it builds (review #140
 	# r1, r2): a run in the checkout's cmd/ (cmd was copied into itself), a
@@ -1579,10 +1607,10 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# in the copy), a caller in a module of a Go that is not here (go picked
 	# its toolchain there). Each run goes down whatever its check says.
 	out=$(env -u FV_DIR "$cfv" up "$cl/repo/cmd/.selftest-run" 2>/dev/null)
-	check guard-up-in-cmd in_run "$out" doctor_in "$cl/repo"
+	run_check guard-up-in-cmd "$out" doctor_in "$cl/repo"
 	mkdir "$cl/repo/cmd/user-tmp"
 	out=$(cd "$cl/repo" && env -u FV_DIR -u GOTMPDIR TMPDIR=cmd/user-tmp "$cfv" up 2>/dev/null)
-	check guard-up-tmpdir-in-cmd in_run "$out" doctor_in "$cl/repo"
+	run_check guard-up-tmpdir-in-cmd "$out" doctor_in "$cl/repo" TMPDIR=cmd/user-tmp
 	# Review #140 r3's own steps: a link in cmd/ to that TMPDIR. Refused
 	# with 2, naming the link (it is not followed).
 	refused() { # RC OUT WORDS: up's exit was 2 and it said WORDS
@@ -1590,8 +1618,9 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		has "$2" "$3"
 	}
 	ln -s user-tmp "$cl/repo/cmd/local-tmp-alias"
+	listed "$cl/run-r3"
 	out=$(cd "$cl/repo" && env -u FV_DIR -u GOTMPDIR TMPDIR=cmd/user-tmp "$cfv" up "$cl/run-r3" 2>&1) && rc=0 || rc=$?
-	[ "$rc" != 0 ] || env FV_DIR="$cl/run-r3" "$cfv" down >/dev/null 2>&1
+	downed guard-up-review-140-r3-down
 	check guard-up-review-140-r3 refused "$rc" "$out" "cannot copy cmd/local-tmp-alias: a link"
 	check guard-up-review-140-r3-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-r3/" | grep -v grep | grep -c .)" 0
 	[ ${#extra_dirs[@]} != 0 ] || rm -rf "$cl/repo/cmd/user-tmp" "$cl/repo/cmd/local-tmp-alias" "$cl/run-r3" # its runs' directories, once down
@@ -1601,47 +1630,72 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# itself a link, a FIFO named .go (bounded: a wait would be the
 	# failure), a file behind a directory that cannot be entered.
 	mkdir "$cl/user-tmp"
-	odd() { # NAME WHAT: up in $cl/run-odd says "cannot copy NAME: WHAT"
-		out=$(within 60 env -u FV_DIR -u GOTMPDIR TMPDIR="$cl/user-tmp" "$cfv" up "$cl/run-odd" 2>&1) && rc=0 || rc=$?
-		[ "$rc" != 0 ] || env FV_DIR="$cl/run-odd" "$cfv" down >/dev/null 2>&1
-		check "guard-up-refuses-$1" refused "$rc" "$out" "cannot copy $2"
-		check "guard-up-refuses-$1-nothing-runs" eq "$(ps -eo args | grep -F "$cl/run-odd/" | grep -v grep | grep -c .)" 0
-		rm -rf "$cl/run-odd"
+	# The run is listed before up and goes down whatever up did: one cut
+	# short by within may have its server up (review #152 r1).
+	odd() { # NAME WHAT [ENV=V...]: up in $cl/run-odd says "cannot copy WHAT"
+		local name=$1 what=$2
+		shift 2
+		listed "$cl/run-odd"
+		out=$(within 60 env -u FV_DIR -u GOTMPDIR TMPDIR="$cl/user-tmp" "$@" "$cfv" up "$cl/run-odd" 2>&1) && rc=0 || rc=$?
+		downed "guard-up-refuses-$name-down"
+		check "guard-up-refuses-$name" refused "$rc" "$out" "$what"
+		check "guard-up-refuses-$name-nothing-runs" eq "$(ps -eo args | grep -F "$cl/run-odd/" | grep -v grep | grep -c .)" 0
+		[ ${#extra_dirs[@]} != 0 ] || rm -rf "$cl/run-odd"
 	}
 	ln -s "$cl/user-tmp" "$cl/repo/cmd/local-tmp-alias"
-	odd link-to-tmpdir "cmd/local-tmp-alias: a link"
+	odd link-to-tmpdir "cannot copy cmd/local-tmp-alias: a link"
 	rm "$cl/repo/cmd/local-tmp-alias"
 	ln -s agent.go "$cl/repo/internal/domain/zz_link.go"
-	odd link-to-file "internal/domain/zz_link.go: a link"
+	odd link-to-file "cannot copy internal/domain/zz_link.go: a link"
 	rm "$cl/repo/internal/domain/zz_link.go"
 	ln -s ../domain "$cl/repo/internal/domain/zz_dir"
-	odd link-to-directory "internal/domain/zz_dir: a link"
+	odd link-to-directory "cannot copy internal/domain/zz_dir: a link"
 	rm "$cl/repo/internal/domain/zz_dir"
 	mv "$cl/repo/cmd" "$cl/repo/cmd.real" && ln -s cmd.real "$cl/repo/cmd"
-	odd cmd-a-link "cmd: a link"
+	odd cmd-a-link "cannot copy cmd: a link"
 	rm "$cl/repo/cmd" && mv "$cl/repo/cmd.real" "$cl/repo/cmd"
 	mkfifo "$cl/repo/internal/domain/zz_fifo.go"
-	odd fifo "internal/domain/zz_fifo.go: not a regular file"
+	odd fifo "cannot copy internal/domain/zz_fifo.go: not a regular file"
 	rm "$cl/repo/internal/domain/zz_fifo.go"
 	if [ "$(id -u)" != 0 ]; then # root enters any directory
 		mkdir "$cl/repo/internal/zznox" && echo "package zznox" >"$cl/repo/internal/zznox/v.go" && chmod 644 "$cl/repo/internal/zznox"
-		odd no-entry-directory "internal/zznox/v.go: gone or cannot be reached"
+		odd no-entry-directory "cannot copy internal/zznox/v.go: gone or cannot be reached"
 		chmod 755 "$cl/repo/internal/zznox" && rm -rf "$cl/repo/internal/zznox"
+		# What cannot be read is 2 too, however it is found (review #152
+		# r1: these were 1): a file, a directory find cannot list.
+		echo "package domain" >"$cl/repo/internal/domain/zz_noread.go" && chmod 000 "$cl/repo/internal/domain/zz_noread.go"
+		odd no-read-file "cannot copy internal/domain/zz_noread.go: cannot be read"
+		rm -f "$cl/repo/internal/domain/zz_noread.go"
+		mkdir "$cl/repo/internal/zznols" && echo "package zznols" >"$cl/repo/internal/zznols/v.go" && chmod 000 "$cl/repo/internal/zznols"
+		odd no-list-directory "cannot copy the source: find could not list all"
+		chmod 755 "$cl/repo/internal/zznols" && rm -rf "$cl/repo/internal/zznols"
 	else
-		echo "skip guard-up-refuses-no-entry-directory: uid 0 enters any directory"
+		echo "skip guard-up-refuses-no-entry-directory, -no-read-file, -no-list-directory: uid 0 enters and reads any"
 	fi
+	mv "$cl/repo/proto" "$cl/proto.held"
+	odd no-proto "cannot copy the source: find could not list all"
+	mv "$cl/proto.held" "$cl/repo/proto"
+	# Built for this host only, said before the build (review #152 r1: go
+	# install with GOBIN installs nothing for another target).
+	case $(cd "$cl/repo" && go env GOHOSTARCH) in amd64) xarch=arm64 ;; *) xarch=amd64 ;; esac
+	odd other-target "GOOS/GOARCH $(cd "$cl/repo" && go env GOHOSTOS)/$xarch is not this host's" GOARCH=$xarch CGO_ENABLED=0
 	# go's work directory is in GOTMPDIR, else TMPDIR: each relative in
 	# turn, the other unset (a caller's absolute GOTMPDIR hid TMPDIR's, and
 	# the guard passed on 772c9ff), with a source no cache has seen.
+	# doctor is given the same, from the same place (review #152 r1: it read
+	# a relative GOTMPDIR from the checkout). And one in the run, which up
+	# makes (review #152 r1: up entered it before it was made).
 	for v in TMPDIR GOTMPDIR; do
 		printf '\n// selftest %s %s %s\n' "$v" "$$" "$(date +%s%N)" >>"$cl/repo/internal/domain/agent.go"
 		out=$(cd "$cl" && env -u FV_DIR -u GOTMPDIR "$v=user-tmp" "$cfv" up 2>/dev/null)
-		check "guard-up-relative-$v" in_run "$out" doctor_in "$cl"
+		run_check "guard-up-relative-$v" "$out" doctor_in "$cl" "$v=user-tmp"
+		out=$(cd "$cl" && env -u FV_DIR -u GOTMPDIR "$v=run-$v/tmp" "$cfv" up "run-$v" 2>/dev/null)
+		run_check "guard-up-relative-$v-in-run" "$out" doctor_in "$cl" "$v=run-$v/tmp"
 		g checkout -q -- internal/domain/agent.go
 	done
 	mkdir "$cl/go99" && printf 'module other\n\ngo 1.99\n' >"$cl/go99/go.mod"
 	out=$(cd "$cl/go99" && env -u FV_DIR GOPROXY=off "$cfv" up "$cl/run-go99" 2>/dev/null)
-	check guard-up-from-another-module in_run "$out" doctor_in "$cl/go99" GOPROXY=off
+	run_check guard-up-from-another-module "$out" doctor_in "$cl/go99" GOPROXY=off
 	# A check that fails still has its run go down (review #140 r2).
 	# The run is up first (review #140 r3: an up that failed passed both).
 	out=$(env -u FV_DIR "$cfv" up "$cl/run-fails" 2>/dev/null)
@@ -1649,7 +1703,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-in-run-check-fails-running not eq "$(ps -eo args | grep -F "$cl/run-fails/" | grep -v grep | grep -c .)" 0
 	echo "// edited after up" >>"$cl/repo/internal/domain/agent.go"
 	check guard-in-run-check-fails-says has "$(env FV_DIR="$cl/run-fails" "$cfv" doctor 2>&1)" "rebuild"
-	check guard-in-run-check-fails not in_run "$out" doctor_in "$cl/repo"
+	run_check guard-in-run-check-fails "$out" not doctor_in "$cl/repo"
 	check guard-in-run-downs-anyway eq "$(ps -eo args | grep -F "$cl/run-fails/" | grep -v grep | grep -c .)" 0
 	g checkout -q -- internal/domain/agent.go
 	# A "|" in the fv's path and in the run's goes down too (review #140
@@ -1657,9 +1711,29 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	ln -s repo "$cl/copy|repo"
 	keep=$cfv cfv="$cl/copy|repo/.claude/skills/verify-factory/fv"
 	out=$(env -u FV_DIR "$cfv" up "$cl/run|pipe" 2>/dev/null)
-	check guard-in-run-any-path in_run "$out" doctor_in "$cl/repo"
+	run_check guard-in-run-any-path "$out" doctor_in "$cl/repo"
 	cfv=$keep
-	check guard-in-run-any-path-down eq "$(ps -eo args | grep -F "$cl/run|pipe/" | grep -v grep | grep -c .)" 0
+	check guard-in-run-any-path-nothing-runs eq "$(ps -eo args | grep -F "$cl/run|pipe/" | grep -v grep | grep -c .)" 0
+	# A down that fails in a check is not forgotten (review #152 r1: in_run
+	# listed its run in check's subshell; the first down failed, nothing
+	# tried again, and the directory with the server's pid was deleted). An
+	# fv whose first down fails: after the check the run is still listed
+	# here, and the next down_extra stops it.
+	printf '#!/usr/bin/env bash\nif [ "$1" = down ] && [ ! -e %q ]; then : >%q; exit 1; fi\nexec %q "$@"\n' \
+		"$cl/downed-once" "$cl/downed-once" "$cfv" >"$cl/fv-down-fails"
+	chmod +x "$cl/fv-down-fails"
+	keep=$cfv cfv=$cl/fv-down-fails
+	listed "$cl/run-retry"
+	out=$(env -u FV_DIR "$cfv" up "$cl/run-retry" 2>/dev/null)
+	check guard-down-retried-up in_run "$out" doctor_in "$cl/repo"
+	down_extra && rc=0 || rc=$?
+	cfv=$keep
+	check guard-down-retried-first-failed eq "$rc" 1
+	check guard-down-retried-still-listed eq "$(printf '%s\n' "${extra_dirs[@]}" | grep -cxF "$cl/run-retry")" 1
+	check guard-down-retried-still-runs not eq "$(ps -eo args | grep -F "$cl/run-retry/" | grep -v grep | grep -c .)" 0
+	downed guard-down-retried
+	check guard-down-retried-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-retry/" | grep -v grep | grep -c .)" 0
+	downed guard-doctor-clone-down
 	check guard-doctor-clone-nothing-runs eq "$(ps -eo args | grep -F "$cl/" | grep -v grep | grep -c .)" 0
 	# Deleted only with no run of it left up: a run's directory holds what
 	# down needs to stop it.

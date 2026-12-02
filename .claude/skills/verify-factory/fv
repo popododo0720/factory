@@ -238,22 +238,32 @@ mains='./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/fac
 # had the copy copied into itself: the copy was a walk of a tree that
 # could hold it, with a list of what to leave out).
 #
-# No name is skipped. What is listed and is not a regular file when its
-# turn comes ends up with 2: a link (not followed, at any depth: go would
-# read through it in the checkout, and the copy would not hold it; links
-# are refused, not supported), a FIFO or a socket (go would wait on it), a
-# name that is gone or behind a directory that cannot be entered.
+# No name is skipped, and a source fv cannot take all of ends up with 2
+# (review #152 r1: some ended with 1). What is listed and is not a
+# readable regular file when its turn comes: a link (not followed, at any
+# depth: go would read through it in the checkout, and the copy would not
+# hold it; links are refused, not supported), a FIFO or a socket (go would
+# wait on it), a file that cannot be read, a name that is gone or behind a
+# directory that cannot be entered. Then a tree find could not list to its
+# end (a directory that cannot be read, proto missing: find names it).
+#
+# The source is all that is under cmd internal proto. A run or a TMPDIR in
+# a directory go reads besides .go files (one a //go:embed pattern takes)
+# is in what go builds: up builds from what was there then, and doctor
+# says rebuild once the run writes in it (review #152 r1). Not refused: a
+# run belongs outside what go reads.
 copy_source() {
-	local names f why d
-	names=$(tmpfile names) || die "cannot list the source of $FV_REPO"
-	(cd -- "$FV_REPO" && find cmd internal proto go.mod go.sum ! -type d -print0) >"$names" ||
-		die "cannot list the source of $FV_REPO"
+	local names f why d listed=0
+	names=$(tmpfile names) || die "cannot make a file for the names"
+	(cd -- "$FV_REPO" && find cmd internal proto go.mod go.sum ! -type d -print0) >"$names" || listed=$?
 	up_src=$(mktemp -d "$FV_DIR/tmp/src.XXXXXX") || die "cannot make a directory for the copy"
 	while IFS= read -r -d '' f; do
 		if [ -L "$FV_REPO/$f" ]; then
 			why="a link"
-		elif [ -f "$FV_REPO/$f" ]; then
+		elif [ -f "$FV_REPO/$f" ] && [ -r "$FV_REPO/$f" ]; then
 			why=
+		elif [ -f "$FV_REPO/$f" ]; then
+			why="cannot be read"
 		elif [ -e "$FV_REPO/$f" ]; then
 			why="not a regular file"
 		else
@@ -266,6 +276,30 @@ copy_source() {
 		cp -- "$FV_REPO/$f" "$up_src/$f" || die "cannot copy $f"
 	done <"$names"
 	rm -f "$names"
+	[ "$listed" = 0 ] || refuse "cannot copy the source: find could not list all of cmd internal proto go.mod go.sum in $FV_REPO (above)"
+}
+
+# caller_dirs: a relative TMPDIR or GOTMPDIR is taken from where fv is
+# called, as written (go runs in another directory: the copy, the
+# checkout). Not entered: up may be about to make it, in the run (review
+# #152 r1: TMPDIR=run/tmp fv up run). up and doctor both (review #152 r1:
+# doctor read a relative GOTMPDIR from the checkout).
+caller_dirs() {
+	local v
+	for v in TMPDIR GOTMPDIR; do
+		case ${!v:-} in "" | /*) ;; *) export "$v=$PWD/${!v}" ;; esac
+	done
+}
+
+# host_only: the four are built for this host, where up runs them: go
+# install with GOBIN installs nothing for another GOOS or GOARCH (review
+# #152 r1). Said before the build; asked in the copy, as the install is.
+host_only() {
+	local t
+	t=$(cd "$up_src" && fvgo env GOOS GOARCH GOHOSTOS GOHOSTARCH | paste -sd ' ') || die "cannot ask go for its target"
+	# shellcheck disable=SC2086 # four words, go's
+	set -- $t
+	[ "$1/$2" = "$3/$4" ] || refuse "GOOS/GOARCH $1/$2 is not this host's ($3/$4): $me builds the four for here, where it runs them"
 }
 
 fvgo() { env GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs=false' GOBIN="$FV_DIR/bin" go "$@"; }
@@ -447,16 +481,7 @@ cmd_up() {
 	FV_REV=$(git -C "$FV_REPO" rev-parse --short HEAD)
 	[ -z "$(git -C "$FV_REPO" status --porcelain -- cmd internal proto)" ] || FV_REV="$FV_REV+dirty"
 	have setsid || have python3 || die "need setsid or python3 (each process gets a session of its own)"
-	# go builds in another directory: a relative TMPDIR or GOTMPDIR given
-	# here is taken from here (review #140 r1: a relative TMPDIR, which go
-	# could not open in the copy).
-	local v p
-	for v in TMPDIR GOTMPDIR; do
-		p=${!v:-}
-		case $p in "" | /*) continue ;; esac
-		p=$(cd -- "$p" && pwd -P) || die "cannot enter $v=${!v}"
-		export "$v=$p"
-	done
+	caller_dirs # review #140 r1: go could not open a relative TMPDIR in the copy
 	if [ $# -gt 0 ]; then
 		# Only a new or empty directory: down deletes what is in it.
 		FV_DIR=$1
@@ -490,6 +515,7 @@ cmd_up() {
 	# what it compiled). In the run's tmp/, which down deletes; the run and
 	# TMPDIR may be anywhere, in cmd/ too (review #140 r1, r2).
 	copy_source
+	host_only
 	# A module replaced by a directory would be built from outside the copy:
 	# not supported, said here and not by a build that cannot find it. Asked
 	# in the copy, as the install is: go picks its toolchain by the module
@@ -535,6 +561,7 @@ cmd_doctor() {
 	echo "api $FV_API, runner port $FV_RUNNER"
 	local now stale
 	now=$(git -C "$FV_REPO" rev-parse --short HEAD)
+	caller_dirs
 	# Up to date only when go answered, and its answer is the four fresh
 	# lines: a checkout go cannot load, a go that is not there, and any
 	# other answer are a rebuild.
