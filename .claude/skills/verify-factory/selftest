@@ -154,12 +154,14 @@ in_run() {
 	dir_of "$1" >/dev/null || { echo "no run: up failed"; return 1; }
 	(eval "$1" && shift && "$@")
 }
-# run_check NAME OUT CHECK...: the run fv up printed as OUT listed, CHECK
-# in it as the check NAME, then down whatever it said (NAME-down).
+# run_check NAME OUT CHECK...: CHECK as the check NAME in the run fv up
+# printed as OUT, then down whatever it said (NAME-down). The run was
+# listed by its caller before the up, by the path it gave up: what up
+# printed is no list (review #152 r2: an up that failed after its server
+# started printed nothing, and the run was never listed).
 run_check() {
-	local name=$1 out=$2 dir
+	local name=$1 out=$2
 	shift 2
-	dir=$(dir_of "$out") && listed "$dir"
 	check "$name" in_run "$out" "$@"
 	downed "$name-down"
 }
@@ -1606,10 +1608,12 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# TMPDIR there (the copy was), a relative TMPDIR (go could not open it
 	# in the copy), a caller in a module of a Go that is not here (go picked
 	# its toolchain there). Each run goes down whatever its check says.
+	listed "$cl/repo/cmd/.selftest-run"
 	out=$(env -u FV_DIR "$cfv" up "$cl/repo/cmd/.selftest-run" 2>/dev/null)
 	run_check guard-up-in-cmd "$out" doctor_in "$cl/repo"
 	mkdir "$cl/repo/cmd/user-tmp"
-	out=$(cd "$cl/repo" && env -u FV_DIR -u GOTMPDIR TMPDIR=cmd/user-tmp "$cfv" up 2>/dev/null)
+	listed "$cl/repo/cmd/user-tmp/run"
+	out=$(cd "$cl/repo" && env -u FV_DIR -u GOTMPDIR TMPDIR=cmd/user-tmp "$cfv" up cmd/user-tmp/run 2>/dev/null)
 	run_check guard-up-tmpdir-in-cmd "$out" doctor_in "$cl/repo" TMPDIR=cmd/user-tmp
 	# Review #140 r3's own steps: a link in cmd/ to that TMPDIR. Refused
 	# with 2, naming the link (it is not followed).
@@ -1687,17 +1691,21 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# makes (review #152 r1: up entered it before it was made).
 	for v in TMPDIR GOTMPDIR; do
 		printf '\n// selftest %s %s %s\n' "$v" "$$" "$(date +%s%N)" >>"$cl/repo/internal/domain/agent.go"
-		out=$(cd "$cl" && env -u FV_DIR -u GOTMPDIR "$v=user-tmp" "$cfv" up 2>/dev/null)
+		listed "$cl/user-tmp/run-$v"
+		out=$(cd "$cl" && env -u FV_DIR -u GOTMPDIR "$v=user-tmp" "$cfv" up "user-tmp/run-$v" 2>/dev/null)
 		run_check "guard-up-relative-$v" "$out" doctor_in "$cl" "$v=user-tmp"
+		listed "$cl/run-$v"
 		out=$(cd "$cl" && env -u FV_DIR -u GOTMPDIR "$v=run-$v/tmp" "$cfv" up "run-$v" 2>/dev/null)
 		run_check "guard-up-relative-$v-in-run" "$out" doctor_in "$cl" "$v=run-$v/tmp"
 		g checkout -q -- internal/domain/agent.go
 	done
 	mkdir "$cl/go99" && printf 'module other\n\ngo 1.99\n' >"$cl/go99/go.mod"
+	listed "$cl/run-go99"
 	out=$(cd "$cl/go99" && env -u FV_DIR GOPROXY=off "$cfv" up "$cl/run-go99" 2>/dev/null)
 	run_check guard-up-from-another-module "$out" doctor_in "$cl/go99" GOPROXY=off
 	# A check that fails still has its run go down (review #140 r2).
 	# The run is up first (review #140 r3: an up that failed passed both).
+	listed "$cl/run-fails"
 	out=$(env -u FV_DIR "$cfv" up "$cl/run-fails" 2>/dev/null)
 	check guard-in-run-check-fails-up bash -c '[ -n "$1" ] && eval "$1" && "$2" doctor' _ "$out" "$cfv"
 	check guard-in-run-check-fails-running not eq "$(ps -eo args | grep -F "$cl/run-fails/" | grep -v grep | grep -c .)" 0
@@ -1710,10 +1718,34 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# r3: a clone at copy|repo kept its server up).
 	ln -s repo "$cl/copy|repo"
 	keep=$cfv cfv="$cl/copy|repo/.claude/skills/verify-factory/fv"
+	listed "$cl/run|pipe"
 	out=$(env -u FV_DIR "$cfv" up "$cl/run|pipe" 2>/dev/null)
 	run_check guard-in-run-any-path "$out" doctor_in "$cl/repo"
 	cfv=$keep
 	check guard-in-run-any-path-nothing-runs eq "$(ps -eo args | grep -F "$cl/run|pipe/" | grep -v grep | grep -c .)" 0
+	# An up that fails after its server started, prints nothing, and whose
+	# own cleanup fails: the run was listed by its path before the up, so it
+	# goes down here, before $cl is deleted (review #152 r2: listed from
+	# what up printed, it was never listed, and its factoryd outlived the
+	# clone). A port lister that answers only its first call (pairing) makes
+	# up fail after the server started; a flock that refuses the exclusive
+	# serve lock makes up's own down fail.
+	quiet=$(mktemp -d)
+	printf '#!/usr/bin/env bash\nn=$(( $(cat "%s/n" 2>/dev/null || echo 0) + 1 )); echo $n >"%s/n"\n[ $n = 1 ] && exec "%s" "$@"\nexit 0\n' \
+		"$quiet" "$quiet" "$(command -v $lister)" >"$quiet/$lister"
+	if command -v flock >/dev/null; then
+		printf '#!/usr/bin/env bash\n[ "$1 $4" = "-x 8" ] && exit 1\nexec %q "$@"\n' "$(command -v flock)" >"$quiet/flock"
+		chmod +x "$quiet"/*
+		listed "$cl/run-quiet"
+		out=$(env -u FV_DIR PATH="$quiet:$PATH" "$cfv" up "$cl/run-quiet" 2>/dev/null) && rc=0 || rc=$?
+		check guard-listed-quiet-up-failed bash -c '[ "$1" != 0 ] && [ -z "$2" ]' _ "$rc" "$out"
+		check guard-listed-quiet-server-left not eq "$(ps -eo args | grep -F "$cl/run-quiet/" | grep -v grep | grep -c .)" 0
+		downed guard-listed-quiet-down
+		check guard-listed-quiet-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-quiet/" | grep -v grep | grep -c .)" 0
+	else
+		echo "skip guard-listed-quiet-*: no flock to make up's own down fail (the python3 lock is not shimmed)"
+	fi
+	rm -rf "$quiet"
 	# A down that fails in a check is not forgotten (review #152 r1: in_run
 	# listed its run in check's subshell; the first down failed, nothing
 	# tried again, and the directory with the server's pid was deleted). An
