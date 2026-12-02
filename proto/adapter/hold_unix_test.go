@@ -319,14 +319,18 @@ func TestAdaptersThatSignalTheirGroupPass(t *testing.T) {
 //
 //   - The adapter writes a bad line before it exits: judged, line.json.
 //   - A child writes one after the checker has seen the adapter's exit
-//     (SetExitSeen makes the mark seen), and before the group ends (the
-//     holder ends it only once the child made the mark wrote): judged
-//     (review #157 r2: SPEC said it was not). Only the first process has
-//     the child. The order is the marks', so the case is not parallel: the
-//     hook is the package's.
-//   - A child that would write only once the test lets it, after the run
-//     (it waits to open the FIFO $1 for reading): the group ended before,
-//     so it writes nothing, and nothing reads $1 any more.
+//     (SetExitSeen makes the mark seen), twice ExitGrace later, and before
+//     the group ends (the holder ends it only once the child made the mark
+//     wrote): judged (review #157 r2: SPEC said it was not; #187 r1: a
+//     grace from the exit ended the reading first). Only the first process
+//     has the child. The order is the marks'; the wait is only the gap
+//     past the old grace. Not parallel: the hook is the package's.
+//   - A child that would write only once the test lets it, after the run:
+//     it holds the FIFO $1 open for reading (<>: open now, on Linux and the
+//     BSDs) and waits on it; the adapter exits only once the child made the
+//     mark $2 after that open (review #187 r1: with no such mark, a child
+//     not yet there passed too). The group ended before, so it writes
+//     nothing, and nothing reads $1 any more.
 func TestLinesOnceTheAdapterExits(t *testing.T) {
 	t.Run("the adapter's line", func(t *testing.T) {
 		t.Parallel()
@@ -341,8 +345,9 @@ func TestLinesOnceTheAdapterExits(t *testing.T) {
 		opt := testOptions(t)
 		opt.Hold = []string{hold[0], holdExitedArg + dir}
 		script := `if [ -e "$1/first" ]; then exec "$0"; fi; : >"$1/first"
-"$0"; (while [ ! -e "$1/seen" ]; do :; done; echo '{bad'; : >"$1/wrote") & exit 0`
-		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, dir}, opt)
+"$0"; (while [ ! -e "$1/seen" ]; do :; done; sleep "$2"; echo '{bad'; : >"$1/wrote") & exit 0`
+		gap := strconv.FormatFloat((2 * adapter.ExitGrace).Seconds(), 'f', 3, 64)
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, dir, gap}, opt)
 		if _, err := os.Stat(filepath.Join(dir, "wrote")); err != nil {
 			t.Fatalf("the child did not write its line: %v (violations %v)", err, vs)
 		}
@@ -352,17 +357,23 @@ func TestLinesOnceTheAdapterExits(t *testing.T) {
 	})
 	t.Run("a child's line after the run", func(t *testing.T) {
 		t.Parallel()
-		gate := filepath.Join(t.TempDir(), "gate")
+		dir := t.TempDir()
+		gate, ready := filepath.Join(dir, "gate"), filepath.Join(dir, "ready")
 		mkfifo(t, gate)
-		script := `"$0"; (exec 3<"$1"; echo '{bad') & exit 0`
-		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, gate}, testOptions(t))
+		script := `"$0"; (exec 3<>"$1"; : >"$2"; read x <&3; echo '{bad') &
+while [ ! -e "$2" ]; do :; done; exit 0`
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, gate, ready}, testOptions(t))
 		if len(vs) > 0 {
 			t.Errorf("violations %v, want none", vs)
 		}
-		// A reader, waiting in open or not, takes a writer; none: ENXIO.
+		if _, err := os.Stat(ready); err != nil {
+			t.Fatalf("the child did not hold the FIFO before the adapter exited: %v", err)
+		}
+		// A reader takes a writer; none: ENXIO.
 		w, err := os.OpenFile(gate, os.O_WRONLY|syscall.O_NONBLOCK, 0)
 		if err == nil {
-			w.Close() // lets it go
+			w.Write([]byte("\n")) // lets it go
+			w.Close()
 			t.Fatal("the child still waits after the run: the group was not ended")
 		}
 		if !errors.Is(err, syscall.ENXIO) {
@@ -545,23 +556,29 @@ func TestEveryProcessIsCleanedUp(t *testing.T) {
 	t.Run("the second fails a turn", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		mark, gate := filepath.Join(dir, "first"), filepath.Join(dir, "gate")
+		mark, gate, ready := filepath.Join(dir, "first"), filepath.Join(dir, "gate"), filepath.Join(dir, "ready")
 		mkfifo(t, gate)
-		// The second's group has a child that waits to open the FIFO $2 for
-		// reading (not holding stdout), and the adapter closes its stdout in
-		// its first turn and stays: the run ends there (a bad line would end
-		// it through cleanup).
-		script := `if [ -e "$1" ]; then (exec >/dev/null; exec 3<"$2") & exec "$0" -break close-stdout; fi; : >"$1"; exec "$0"`
-		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, mark, gate}, testOptions(t))
+		// The second's group has a child that holds the FIFO $2 open for
+		// reading (<>, not holding stdout) and waits on it; the adapter goes
+		// on only once the child made the mark $3 after that open (review
+		// #187 r1), then closes its stdout in its first turn and stays: the
+		// run ends there (a bad line would end it through cleanup).
+		script := `if [ -e "$1" ]; then (exec >/dev/null; exec 3<>"$2"; : >"$3"; read x <&3) &
+while [ ! -e "$3" ]; do :; done; exec "$0" -break close-stdout; fi; : >"$1"; exec "$0"`
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, mark, gate, ready}, testOptions(t))
 		if !slices.ContainsFunc(vs, func(v adapter.Violation) bool {
 			return v.Rule == adapter.RuleProcessExit && strings.Contains(v.Detail, "turn-4: adapter stopped during the turn")
 		}) {
 			t.Fatalf("violations %v, want a %s one for turn-4: the second process did not end its turn", vs, adapter.RuleProcessExit)
 		}
-		// A reader, waiting in open or not, takes a writer; none: ENXIO.
+		if _, err := os.Stat(ready); err != nil {
+			t.Fatalf("the child did not hold the FIFO before the adapter went on: %v", err)
+		}
+		// A reader takes a writer; none: ENXIO.
 		w, err := os.OpenFile(gate, os.O_WRONLY|syscall.O_NONBLOCK, 0)
 		if err == nil {
-			w.Close() // lets it go
+			w.Write([]byte("\n")) // lets it go
+			w.Close()
 			t.Fatal("the second process's child still waits after the run: its group was not ended")
 		}
 		if !errors.Is(err, syscall.ENXIO) {

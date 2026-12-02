@@ -4,6 +4,7 @@ package adapter
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // The holder's two descriptors, after stdin, stdout and stderr (which are
@@ -284,4 +286,30 @@ func endGroup(adapter *os.Process) {
 	adapter.Kill()
 	syscall.Kill(0, syscall.SIGKILL)
 	os.Exit(1) // not reached: the signal has ended this process
+}
+
+// readNow reads what is on f's pipe without waiting for more: io.EOF once
+// it is empty. f's read deadline has passed (stdoutUntilGone): it is
+// cleared, as a raw read checks it too, and f.Read is not called again.
+// The checker's stdoutPipe calls it; it is here, where the package's
+// syscalls are (TestOnlyHoldSignals).
+func readNow(f *os.File, b []byte) (int, error) {
+	if err := f.SetReadDeadline(time.Time{}); err != nil {
+		return 0, err
+	}
+	sc, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	if rerr := sc.Read(func(fd uintptr) bool {
+		n, err = syscall.Read(int(fd), b)
+		return true // the pipe is non-blocking: EAGAIN when empty
+	}); rerr != nil {
+		return 0, rerr
+	}
+	if n <= 0 { // empty (EAGAIN) or ended
+		return 0, io.EOF
+	}
+	return n, nil
 }

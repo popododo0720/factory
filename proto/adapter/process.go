@@ -41,6 +41,7 @@ type proc struct {
 	quit     chan struct{} // closed by cleanup: readers stop delivering
 	broken   bool          // a fatal stream violation was already recorded
 	exitedAt time.Time     // when the exit was first seen by next
+	cut      bool          // stdout's pipe takes a deadline: its reading ends with the group (stdoutUntilGone)
 	done     bool          // cleanup ran
 
 	// launch's (launch_unix.go, launch_other.go): how this adapter process
@@ -99,8 +100,10 @@ func (c *checker) start(argv []string) (*proc, bool) {
 		p.cleanup()
 		return nil, false
 	}
+	p.cut = p.outR.SetReadDeadline(time.Time{}) == nil
 	go p.readStdout()
 	go p.readStderr()
+	go p.stdoutUntilGone()
 
 	// Handshake: the first line is ready.
 	ev, raw, st := p.next(c.opt.ReadyTimeout)
@@ -126,7 +129,7 @@ func (c *checker) start(argv []string) (*proc, bool) {
 
 func (p *proc) readStdout() {
 	defer close(p.lines)
-	r := bufio.NewReaderSize(p.outR, 64<<10)
+	r := bufio.NewReaderSize(&stdoutPipe{f: p.outR}, 64<<10)
 	for {
 		var line []byte
 		var err error
@@ -152,6 +155,43 @@ func (p *proc) readStdout() {
 		if err != nil {
 			return
 		}
+	}
+}
+
+// stdoutPipe reads stdout's pipe. Once stdoutUntilGone has put a past
+// deadline on it, it reads what is still on the pipe without waiting
+// (readNow), then ends.
+type stdoutPipe struct {
+	f   *os.File
+	cut bool
+}
+
+func (s *stdoutPipe) Read(b []byte) (int, error) {
+	if !s.cut {
+		n, err := s.f.Read(b)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return n, err
+		}
+		s.cut = true
+	}
+	return readNow(s.f, b)
+}
+
+// stdoutUntilGone ends the reading of stdout once the adapter's process
+// group has ended (gone): what is on the pipe then is read and judged
+// (stdoutPipe), and nothing after (SPEC 1). A line that a process of the group wrote after the
+// adapter exited and before the group ended is judged, however long after
+// the exit (review #187 r1: one 800ms after it was not, as a grace of 500ms
+// after the exit ended the reading). Without a deadline on the pipe
+// (p.cut false), next ends the reading exitGrace after the exit.
+func (p *proc) stdoutUntilGone() {
+	if !p.cut {
+		return
+	}
+	select {
+	case <-p.gone:
+		p.outR.SetReadDeadline(time.Now())
+	case <-p.quit:
 	}
 }
 
@@ -256,13 +296,15 @@ const (
 // in this package's tests (SetExitSeen).
 var exitSeen = func() {}
 
-// exitGrace is how long lines may still arrive after the adapter exited.
-// A child of the adapter may keep stdout open; do not wait for it.
+// exitGrace is how long lines may still arrive after the adapter exited,
+// where stdout's pipe takes no deadline (p.cut false). A child of the
+// adapter may keep stdout open; do not wait for it.
 const exitGrace = 500 * time.Millisecond
 
 // next reads one line and applies the single-line rules. It returns
-// gotStop when stdout ends, or when the adapter has exited and no line came
-// within exitGrace.
+// gotStop when stdout ends: at its end, or once the group has ended and what
+// was on the pipe is read (stdoutUntilGone); or, without that, when the
+// adapter has exited and no line came within exitGrace.
 func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
 	if timeout <= 0 {
 		return Event{}, nil, gotTimeout
@@ -289,10 +331,14 @@ func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
 }
 
 // exitWatch returns the channel that reports the exit (until it has been
-// seen) and, after it, the end of the grace period.
+// seen) and, after it, the end of the grace period where stdout's pipe
+// takes no deadline (else stdout ends with the group: none).
 func (p *proc) exitWatch() (<-chan struct{}, <-chan time.Time) {
-	if p.exitedAt.IsZero() {
+	switch {
+	case p.exitedAt.IsZero():
 		return p.exited, nil
+	case p.cut: // stdout ends with the group
+		return nil, nil
 	}
 	return nil, time.After(time.Until(p.exitedAt.Add(exitGrace)))
 }
@@ -342,7 +388,7 @@ func (c *checker) stop(p *proc) {
 }
 
 // drainUntil checks late lines until the adapter has exited and its stdout
-// is drained (or exitGrace passed), or until deadline. It reports whether
+// has ended (next), or until deadline. It reports whether
 // the adapter exited.
 func (c *checker) drainUntil(p *proc, deadline time.Time) bool {
 	for {
