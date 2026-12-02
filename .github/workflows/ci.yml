@@ -132,6 +132,7 @@ jobs:
           STAGE3_RUNTIME_CLASS=runtime-missing contrast "pods that never run" \
             "FAIL 1-always-up: 파드 run-[0-9a-f]{32} 가 Ready 가 안 됨: .*" \
             "못함 9-isolation: 1 이 파드를 못 띄움" "못함 2-pod-deleted-comes-back: 1 이 파드를 못 띄움" \
+            "못함 3-full-evicts-idle: 1 이 파드를 못 띄움" "못함 4-all-busy-waits: 1 이 파드를 못 띄움" \
             "ok   5-always-past-limit: .*" "못함 6-on-demand-sleeps-same-folder: 1 이 파드를 못 띄움"
           # mutate FILE PERL: the change must change FILE.
           mutate() {
@@ -146,17 +147,18 @@ jobs:
             "FAIL 9-isolation: 에이전트 파드에서: runner open factory-api open api closed internet closed \(기대: .*"
           git checkout -- charts/factory/templates/agents-namespace.yaml
           # A server that never sees a pod gone, lets always agents past the
-          # limit, never sleeps an idle pod; a chart whose
+          # limit, never evicts and never sleeps an idle pod; a chart whose
           # agents' namespace has no NetworkPolicy.
           mutate internal/compute/judge.go 's{gone\[run\] = GonePod}{_ = GonePod}'
           mutate internal/domain/spawn.go 's{w.AlwaysOnPods >= w.Limits.MaxAlwaysOnPods}{w.AlwaysOnPods > w.Limits.MaxAlwaysOnPods}'
-          mutate internal/domain/schedule.go 's{if idleOnDemand\(id\) && s.Now.Sub}{if false && idleOnDemand(id) && s.Now.Sub}'
+          mutate internal/domain/schedule.go 's{if evictable\(id\) &&}{if false && evictable(id) &&}; s{if idleOnDemand\(id\) && s.Now.Sub}{if false && idleOnDemand(id) && s.Now.Sub}'
           mutate charts/factory/templates/agents-namespace.yaml 's{\n---\n# Default deny.*}{\n}s'
           docker build -f build/factoryd.Dockerfile -t factoryd:mutant .
           git checkout -- internal/compute/judge.go internal/domain/spawn.go internal/domain/schedule.go
           kind load docker-image factoryd:mutant
-          STAGE3_SERVER_IMAGE=factoryd:mutant contrast "a server blind to gone pods, past the always limit, never sleeping; no NetworkPolicy" \
+          STAGE3_SERVER_IMAGE=factoryd:mutant contrast "a server blind to gone pods, past the always limit, never evicting or sleeping; no NetworkPolicy" \
             "ok   1-always-up: .*" "FAIL 2-pod-deleted-comes-back: 120초 안에 pr_[^ ]+ 의 pod_stopped pod_gone 이 없음" \
+            "FAIL 3-full-evicts-idle: 120초 안에 s3-od-c 의 턴 [^ ]+ 이 안 끝남" "FAIL 4-all-busy-waits: 120초 안에 slow 턴 둘이 running 이 안 됨" \
             "FAIL 5-always-past-limit: 셋째 always: exit 0, 'ag_[^ ]+ s3-always-3" \
             "FAIL 9-isolation: 에이전트 파드에서: runner open factory-api open api open internet (open|closed) \(기대: .*" \
             "FAIL 6-on-demand-sleeps-same-folder: 120초 안에 [^ ]+ 의 pod_stopped idle 이 없음"

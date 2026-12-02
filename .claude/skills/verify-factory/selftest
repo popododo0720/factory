@@ -781,9 +781,9 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	check stage3-cluster-placeholder eq "$(grep -c '^못함 ' <<<"$out") $(grep -c '^ok \|^FAIL ' <<<"$out")" "5 0"
 	check stage3-cluster-placeholder-exit has "$out" 'exit 3$'
 	check stage3-cluster-placeholder-no-call eq "$(wc -c <"$s3/log")" 0
-	# The order item 6 asks of the Follow's records (stage3 order; 3 and 4
-	# are S7b′b's): the order that holds, and those reviews #133 r1, r2 and
-	# #142 r1 and r2 found passing. A record a line, at second $T and a
+	# The orders items 3, 4 and 6 ask of the Follow's records (stage3
+	# order). Item 6: the order that holds, and those reviews #133 r1, r2
+	# and #142 r1 and r2 found passing. A record a line, at second $T and a
 	# half (or at the time AT): r TYPE AGENT TURN [PAYLOAD-JQ] [POD_RUN].
 	T=0
 	r() { jq -nc --arg t "$1" --arg a "$2" --arg u "$3" --arg run "${5:-}" --argjson at "$T" --arg at2 "${AT:-}" "{type: \$t, agent: \$a, turn: (if \$u == \"\" then null else \$u end), payload: (${4:-{\}}), pod_run: (if \$run == \"\" then null else \$run end), at: (if \$at2 != \"\" then \$at2 else \$at | todate | sub(\"Z\$\"; \".5Z\") end)}"; }
@@ -797,6 +797,36 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 		out=$("$here/stage3" order "$item" "$s3/rec" "$@" 2>&1) || rc=$?
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
+	# Items 3 and 4 count rooms and follow turns over the whole record
+	# file. Their streams are stage3-streams.tsv: a line is a story the
+	# control loop and the store really write (stage3-BASE.jsonl; go test
+	# ./internal/control keeps them so) with one thing changed
+	# (stage3-streams.jq), and what stage3 order must say of it. Reviews
+	# #133 r1 to r3 are lines there.
+	refuses() { [ "$2" = 1 ] && has "$1" "$3"; } # OUT RC WANT: exit 1, and for that reason
+	# OUT RC WANT: exit 3, one line, "못함: " and that reason (WANT is
+	# "못함: " and a part of it)
+	cannot_tell() { [ "$2" = 3 ] && [ "$(printf '%s\n' "$1" | wc -l)" = 1 ] && has "$1" "^못함: .*${3#못함: }"; }
+	streams=0
+	while IFS=$'\t' read -r name item base args ids want edit what; do
+		streams=$((streams + 1))
+		new='to_entries[] | .value + {id: (.key + 100)}' # the server numbers what it writes
+		[ "$ids" = new ] || new='.[]'
+		rc=0
+		jq -c --slurp "$(cat "$here/stage3-streams.jq") $edit | $new" "$here/stage3-$base.jsonl" >"$s3/rec" 2>/dev/null || rc=$?
+		check "stage3-order$item-$name-stream" eq "$rc" 0
+		rc=0
+		# shellcheck disable=SC2086 # ARGS is the words after the records
+		out=$("$here/stage3" order "$item" "$s3/rec" $args 2>&1) || rc=$?
+		if [ "$want" = ok ]; then
+			check "stage3-order$item-$name" eq "$out exit $rc" "ok exit 0"
+		elif [ "${want#못함: }" != "$want" ]; then
+			check "stage3-order$item-$name" cannot_tell "$out" "$rc" "$want"
+		else
+			check "stage3-order$item-$name" refuses "$out" "$rc" "$want"
+		fi
+	done < <(grep -v '^#' "$here/stage3-streams.tsv")
+	check stage3-order-streams-read test "$streams" -ge 4
 	o6() { ord 6 a r1 t1 t2 20; }
 	# t1_done [ENDED_AT [ANSWER]]: t1's done record, the turn ended at
 	# ENDED_AT (second 1 of the records' day; "" for none).

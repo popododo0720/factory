@@ -1,0 +1,20 @@
+{"agent":"ag_always","at":"2026-01-02T03:05:06Z","id":7,"payload":{"pod_run":"pr_s1","harness":"pi","image":"img"},"source":"server","type":"pod_started"}
+{"agent":"ag_a","id":9,"payload":{"state":{"type":"queued","reason":""}},"source":"server","turn":"tu_a","type":"turn_state"}
+{"agent":"ag_b","id":11,"payload":{"state":{"type":"queued","reason":""}},"source":"server","turn":"tu_b","type":"turn_state"}
+{"agent":"ag_a","id":12,"payload":{"state":{"type":"queued","reason":"pod_starting"}},"source":"server","turn":"tu_a","type":"turn_state"}
+{"agent":"ag_b","id":13,"payload":{"state":{"type":"queued","reason":"pod_starting"}},"source":"server","turn":"tu_b","type":"turn_state"}
+{"agent":"ag_a","at":"2026-01-02T03:05:08Z","id":14,"payload":{"pod_run":"pr_s2","harness":"pi","image":"img"},"source":"server","type":"pod_started"}
+{"agent":"ag_b","at":"2026-01-02T03:05:08Z","id":15,"payload":{"pod_run":"pr_s3","harness":"pi","image":"img"},"source":"server","type":"pod_started"}
+{"agent":"ag_a","id":16,"payload":{"state":{"type":"running","started_at":"2026-01-02T03:05:09Z"}},"source":"server","turn":"tu_a","type":"turn_state"}
+{"agent":"ag_b","id":17,"payload":{"state":{"type":"running","started_at":"2026-01-02T03:05:09Z"}},"source":"server","turn":"tu_b","type":"turn_state"}
+{"agent":"ag_a","id":18,"payload":{"type":"turn_end","turn_id":"tu_a","outcome":"completed","final_text":"Seen in this session: a"},"pod_run":"pr_s2","seq":1,"source":"adapter","turn":"tu_a","type":"turn_end"}
+{"agent":"ag_a","id":19,"payload":{"state":{"type":"done","outcome":"completed","final_text":"Seen in this session: a","error":"","ended_at":"2026-01-02T03:05:29Z"}},"source":"server","turn":"tu_a","type":"turn_state"}
+{"agent":"ag_b","id":20,"payload":{"type":"turn_end","turn_id":"tu_b","outcome":"completed","final_text":"Seen in this session: b"},"pod_run":"pr_s3","seq":1,"source":"adapter","turn":"tu_b","type":"turn_end"}
+{"agent":"ag_b","id":21,"payload":{"state":{"type":"done","outcome":"completed","final_text":"Seen in this session: b","error":"","ended_at":"2026-01-02T03:05:19Z"}},"source":"server","turn":"tu_b","type":"turn_state"}
+{"agent":"ag_c","id":23,"payload":{"state":{"type":"queued","reason":""}},"source":"server","turn":"tu_c","type":"turn_state"}
+{"agent":"ag_c","id":24,"payload":{"state":{"type":"queued","reason":"pod_starting"}},"source":"server","turn":"tu_c","type":"turn_state"}
+{"agent":"ag_b","id":25,"payload":{"pod_run":"pr_s3","reason":"evicted"},"source":"server","type":"pod_stopped"}
+{"agent":"ag_c","at":"2026-01-02T03:06:42Z","id":26,"payload":{"pod_run":"pr_s4","harness":"pi","image":"img"},"source":"server","type":"pod_started"}
+{"agent":"ag_c","id":27,"payload":{"state":{"type":"running","started_at":"2026-01-02T03:06:43Z"}},"source":"server","turn":"tu_c","type":"turn_state"}
+{"agent":"ag_c","id":28,"payload":{"type":"turn_end","turn_id":"tu_c","outcome":"completed","final_text":"Seen in this session: c"},"pod_run":"pr_s4","seq":1,"source":"adapter","turn":"tu_c","type":"turn_end"}
+{"agent":"ag_c","id":29,"payload":{"state":{"type":"done","outcome":"completed","final_text":"Seen in this session: c","error":"","ended_at":"2026-01-02T03:06:43Z"}},"source":"server","turn":"tu_c","type":"turn_state"}
