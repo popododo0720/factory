@@ -67,6 +67,17 @@ func TestMain(m *testing.M) {
 			syscall.Close(n)
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		case "hardnofile":
+			// fvrun started with RLIMIT_NOFILE FVRUN_TEST_HARDNOFILE, soft and
+			// hard (a hard limit lowered is not raised again: the test
+			// process's own stays).
+			n, _ := strconv.ParseUint(os.Getenv("FVRUN_TEST_HARDNOFILE"), 10, 64)
+			if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: n, Max: n}); err != nil {
+				fmt.Fprintln(os.Stderr, "hardnofile:", err)
+				os.Exit(99)
+			}
+			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
+			os.Exit(98)
 		case "coverexit":
 			// See coverExit.
 			n, _ := strconv.Atoi(os.Args[2])
@@ -2199,17 +2210,17 @@ func TestCoverExitTakesItsOwnEnvironment(t *testing.T) {
 
 // Review #171 r1: a limit that, with what the coverage writer takes, is
 // over the hard limit is said, with both, and nothing runs (it was a panic
-// of Setrlimit's, EINVAL).
+// of Setrlimit's, EINVAL). Review #171 r2: with the numbers it found. Under
+// a hard limit of 42 (hardnofile), 40 asked for: whatever is open below 40,
+// 40, 41 and 42 are free (none can be 42 or over, and fvrun holds 40 or 41
+// only when 40 are open), so the 3 more the writer takes need a
+// soft limit of 43.
 func TestNofileOverTheHardLimitIsSaid(t *testing.T) {
-	var r syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
-		t.Fatal(err)
-	}
-	env := []string{"FVRUN_TEST_NOFILE=" + strconv.FormatUint(r.Max, 10), coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
-	f := runFv(t, setup{only: true, env: env}, fvrunArgs(nil, fixtureArgv("pid")...))
+	env := []string{"FVRUN_TEST_HARDNOFILE=42", "FVRUN_TEST_NOFILE=40", coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
+	f := runFv(t, setup{only: true, role: "hardnofile", env: env}, fvrunArgs(nil, fixtureArgv("pid")...))
 	f.wantCode(nofileOverHard)
-	if want := fmt.Sprintf("test: FVRUN_TEST_NOFILE=%d and the 3 free descriptors", r.Max); !strings.HasPrefix(f.stderr(), want) || !strings.HasSuffix(f.stderr(), fmt.Sprintf(", over the hard limit %d\n", r.Max)) {
-		t.Errorf("stderr %q, want %q ... over the hard limit %d", f.stderr(), want, r.Max)
+	if got, want := f.stderr(), "test: FVRUN_TEST_NOFILE=40 and the 3 free descriptors the coverage writer takes at exit need a soft limit of 43, over the hard limit 42\n"; got != want {
+		t.Errorf("stderr %q, want %q", got, want)
 	}
 	if len(f.all) != 0 {
 		t.Errorf("CMD ran: %q", f.all)
