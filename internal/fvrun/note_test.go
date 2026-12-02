@@ -81,6 +81,21 @@ func TestTranscript(t *testing.T) { // row 19
 			"echo first >&2; printf %s " + long[600:] + " >&2", nil, 0, "cli g: exact -> exit 0: " + long[600:], "", "first\n" + long[600:]},
 		{"5017 empty lines after the last (review #95 r1)", []string{"-note", "cli g: blank", "-tail", "stderr"},
 			`echo last >&2; head -c 5017 /dev/zero | tr '\0' '\n' >&2`, nil, 0, "cli g: blank -> exit 0: last", "", ""},
+		// CR LF (review #126 r1): the blank lines at the end are skipped like
+		// LF ones, and the stream is shown as it was, byte for byte.
+		{"a blank CR LF line after the last", []string{"-note", "cli g: crlf", "-tail", "stderr"},
+			`printf 'last\r\n\r\n' >&2`, nil, 0, "cli g: crlf -> exit 0: last", "", "last\r\n\r\n"},
+		{"a CR LF last line", []string{"-note", "cli g: crlf", "-tail", "stderr"},
+			`printf 'first\r\nlast\r\n' >&2`, nil, 0, "cli g: crlf -> exit 0: last", "", "first\r\nlast\r\n"},
+		{"a blank CR LF line in the middle", []string{"-note", "cli g: crlf", "-tail", "stderr"},
+			`printf 'first\r\n\r\nlast\r\n' >&2`, nil, 0, "cli g: crlf -> exit 0: last", "", "first\r\n\r\nlast\r\n"},
+		{"CR LF and LF blank lines mixed after the last", []string{"-note", "cli g: mixed", "-tail", "stdout"},
+			`printf 'first\nlast\r\n\n\r\n\n\r\r\n'`, nil, 0, "cli g: mixed -> exit 0: last", "first\nlast\r\n\n\r\n\n\r\r\n", ""},
+		{"3000 blank CR LF lines after the last: more than one look back", []string{"-note", "cli g: crlf", "-tail", "stderr"},
+			`printf 'last\r\n' >&2; awk 'BEGIN { for (i = 0; i < 3000; i++) printf "\r\n" }' >&2`, nil,
+			0, "cli g: crlf -> exit 0: last", "", "last\r\n" + strings.Repeat("\r\n", 3000)},
+		{"a CR inside the last line is written as \\r", []string{"-note", "cli g: cr", "-tail", "stderr"},
+			`printf 'step 1\rstep 2\r\n' >&2`, nil, 0, `cli g: cr -> exit 0: step 1\rstep 2`, "", "step 1\rstep 2\r\n"},
 		{"FV_NOTE=0 is fv's: fvrun writes the line it is told to", []string{"-note", "cli g: told"}, `exit 0`, []string{"FV_NOTE=0"},
 			0, "cli g: told -> exit 0", "", ""},
 	} {
@@ -107,7 +122,7 @@ func TestTranscript(t *testing.T) { // row 19
 		if f.stderr() != msg+"\ndone\r\n" {
 			t.Errorf("CMD's stderr %q: its argument did not come through as it was", f.stderr())
 		}
-		transcript(t, dir, `cli g: factory ask s2 first\nsecond -> exit 0: done\r`)
+		transcript(t, dir, `cli g: factory ask s2 first\nsecond -> exit 0: done`)
 	})
 	t.Run("lines are appended", func(t *testing.T) {
 		dir := runDir(t)

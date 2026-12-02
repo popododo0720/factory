@@ -60,10 +60,12 @@ func record(o options, p *plan, code int) {
 	}
 }
 
-// show copies kept to fvrun's own stream and returns its last line that is
-// not empty, at most lastBytes of its end, without its "\n". It goes back
-// over the newlines at the end however many there are (review #95 r1: 5017
-// of them hid the line before them). A write that fails (the stream is
+// show copies kept to fvrun's own stream, byte for byte, and returns its
+// last line that is not empty, at most lastBytes of its end, without its
+// "\n" or "\r\n". It goes back over the line ends at the end however many
+// there are (review #95 r1: 5017 of them hid the line before them), CR LF
+// ones too (review #126 r1: "last\r\n\r\n" gave a lone "\r"); a line of
+// nothing but CRs is empty. A write that fails (the stream is
 // closed) is dropped: SIGPIPE does not end fvrun (main), and the line is
 // still written.
 func show(kept, to *os.File) (lastLine string) {
@@ -72,7 +74,7 @@ func show(kept, to *os.File) (lastLine string) {
 	for n > 0 {
 		k := min(n, int64(len(b)))
 		kept.ReadAt(b[:k], n-k)
-		if i := len(strings.TrimRight(string(b[:k]), "\n")); i > 0 {
+		if i := len(strings.TrimRight(string(b[:k]), "\r\n")); i > 0 {
 			n += int64(i) - k
 			break
 		}
