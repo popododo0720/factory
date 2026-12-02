@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -272,12 +273,113 @@ func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
 		// covered fvrun at limit 5 exits 2 (too few descriptors).
 		skip += "|TestArgsUnderEveryDescriptorLimit"
 	}
-	run := exec.Command(exe, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
 	// The pad is the run's own (TestMain): it starts with no more than
 	// coverage's directory, as fvrun does under only.
-	run.Env = append(coverEnv(), padEnv+"=1")
-	if out, err := run.CombinedOutput(); err != nil {
-		t.Errorf("the -args tests, in a test process with 7 MB more of environment: %v\n%s", err, out)
+	limit := padLimit(t.Deadline())
+	out, verdict := padRun(limit, append(coverEnv(), padEnv+"=1"), "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
+	if verdict != "" {
+		t.Errorf("the -args tests, in a test process with 7 MB more of environment: %s\n%s", verdict, out)
+	}
+}
+
+// padLimit: the padded run's own limit, under go test's (review #155 r1):
+// bound, or half the time go test has left (t.Deadline's), so that the
+// run, the wait for its output (padRun) and the words on it all come before
+// go test's own end.
+func padLimit(deadline time.Time, ok bool) time.Duration {
+	if left := time.Until(deadline) / 2; ok && left < bound {
+		return left
+	}
+	return bound
+}
+
+// padRun runs the test binary with args and the environment env (only it)
+// for at most limit; then it is sent KILL, and what still holds its output
+// is waited for at most limit more (WaitDelay). out: what it wrote;
+// verdict: padVerdict's.
+func padRun(limit time.Duration, env []string, args ...string) (out []byte, verdict string) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	run := exec.CommandContext(ctx, exe, args...)
+	run.Env = append([]string{}, env...) // not nil: nil is the test's environment
+	run.WaitDelay = limit
+	out, err := run.CombinedOutput()
+	return out, padVerdict(err, ctx.Err() != nil, limit)
+}
+
+// padVerdict: what the end of the padded run says, "" if it passed. A pass
+// stays a pass when the limit came after it (review #150 r3: "killed
+// (<nil>)" beside the run's PASS).
+func padVerdict(err error, late bool, limit time.Duration) string {
+	switch {
+	case err == nil:
+		return ""
+	case late:
+		return fmt.Sprintf("did not end within %v (%v)", limit, err)
+	default:
+		return err.Error()
+	}
+}
+
+func TestPadVerdictKeepsAPass(t *testing.T) {
+	failed := exec.Command("/bin/sh", "-c", "exit 1").Run()
+	for _, c := range []struct {
+		err  error
+		late bool
+		want string
+	}{
+		{nil, false, ""},
+		{nil, true, ""}, // passed, and the limit came after
+		{failed, false, "exit status 1"},
+		{failed, true, "did not end within 1s (exit status 1)"},
+	} {
+		if got := padVerdict(c.err, c.late, time.Second); got != c.want {
+			t.Errorf("padVerdict(%v, %v) = %q, want %q", c.err, c.late, got, c.want)
+		}
+	}
+}
+
+// Review #155 r1: the padded run's limit is its own, under go test's.
+func TestPadLimit(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		name     string
+		deadline time.Time
+		ok       bool
+		lo, hi   time.Duration
+	}{
+		{"no -timeout", time.Time{}, false, bound, bound},
+		{"go test ends in 10s", now.Add(10 * time.Second), true, 4 * time.Second, 5 * time.Second},
+		{"go test ends long after", now.Add(10 * bound), true, bound, bound},
+		{"go test is past its end", now.Add(-time.Second), true, -time.Hour, 0},
+	} {
+		if got := padLimit(c.deadline, c.ok); got < c.lo || got > c.hi {
+			t.Errorf("%s: padLimit = %v, want %v to %v", c.name, got, c.lo, c.hi)
+		}
+	}
+}
+
+// Review #155 r1: a padded run that does not end is ended at its limit,
+// and said to be so.
+func TestPadRunEndsAtItsLimit(t *testing.T) {
+	const limit = 300 * time.Millisecond
+	type result struct {
+		verdict string
+		took    time.Duration
+	}
+	done := make(chan result, 1)
+	go func() {
+		start := time.Now()
+		_, v := padRun(limit, coverEnv(), "fixture", "hang")
+		done <- result{v, time.Since(start)}
+	}()
+	select {
+	case r := <-done:
+		if want := fmt.Sprintf("did not end within %v (signal: killed)", limit); r.verdict != want {
+			t.Errorf("a run that hangs: %q after %v, want %q", r.verdict, r.took, want)
+		}
+	case <-time.After(bound):
+		t.Fatalf("a run that hangs, with a limit of %v: not ended after %v", limit, bound)
 	}
 }
 
