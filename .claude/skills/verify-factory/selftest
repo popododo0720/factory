@@ -872,6 +872,13 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	check stage3-order6-no-ended-at has "$out" '언제부터 쉬었는지 기록으로 못 셈'
 	out=$(slept_at 1970-01-01T00:00:02Z 22 | o6)
 	check stage3-order6-stop-time-unread has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	# A date not on the calendar is refused, not carried over: 2026-02-30
+	# read as March 2 made this 20 s rest pass, and 1970-02-29 (no leap
+	# year) a stop on March 1 (review #142 r3).
+	out=$(slept_at 2026-02-30T00:00:02Z 2026-03-02T00:00:22Z | o6)
+	check stage3-order6-ended-at-off-the-calendar has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	out=$(slept_at 1970-01-01T00:00:02Z 1970-02-29T00:00:22Z | o6)
+	check stage3-order6-stop-time-off-the-calendar has "$out" '언제부터 쉬었는지 기록으로 못 셈'
 	# A later start of the run counts (LastBusy is the later of the two).
 	out=$({ st a t1 queued starting; T=10 up a r1; T=0 r turn_end a t1 "{}" r1; t1_done; idle_at 29; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
 	check stage3-order6-from-the-run-start has "$out" '쉰 지 19초 만에 잠듦'
