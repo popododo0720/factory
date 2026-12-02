@@ -1374,7 +1374,7 @@ if on guards; then
 	# python3 they run writing down its arguments (review #138 r3).
 	mkdir "$tdir/argv"
 	for c in grep sed cat cmp tr head tail awk jq python3; do
-		printf '#!/bin/sh\nprintf "%%s\\n" "$0" "$@" >>%q\nexec %q "$@"\n' "$tdir/argv.log" "$(command -v "$c")" >"$tdir/argv/$c"
+		printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$0" "$@" >>%q || exit 23\nexec %q "$@"\n' "$tdir/argv.log" "$(command -v "$c")" >"$tdir/argv/$c"
 		chmod +x "$tdir/argv/$c"
 	done
 	printf '%s' "${dtok%?}Q" >"$tdir/synthetic.token"
@@ -1420,7 +1420,7 @@ if on guards; then
 	# evidence, which gets the status only, and tmp/ keeps nothing of it
 	# (review #138 r3, #143 r3).
 	mkdir "$tdir/curl"
-	printf '%s\n' '#!/usr/bin/env bash' 'while [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done' 'cat >/dev/null' 'cat "$FAKE_ANSWER" >"$o"' 'echo "curl: said $FAKE_SAID" >&2' 'printf %s "$FAKE_STATUS"' >"$tdir/curl/curl"
+	printf '%s\n' '#!/usr/bin/env bash' 'while [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done' 'cat >/dev/null' 'cat "$FAKE_ANSWER" >"$o" || exit 23' 'echo "curl: said $FAKE_SAID" >&2' 'printf %s "$FAKE_STATUS"' >"$tdir/curl/curl"
 	chmod +x "$tdir/curl/curl"
 	printf '{"error":{"code":"pairing_code_invalid","message":"no such code"}}' >"$tdir/refused"
 	{ cat "$tdir/refused"; printf '\0'; } >"$tdir/refused-nul"
@@ -1488,9 +1488,9 @@ if on guards; then
 	# alone passed as an empty 200 with nothing noted; an answer file that
 	# could not be opened left it and the token's file).
 	mkdir "$tdir/tr"
-	printf '#!/bin/sh
+	printf '#!/usr/bin/env bash
 [ "$1 $2" = "-d \\0" ] && exit 23
-exec %s "$@"
+exec %q "$@"
 ' "$(command -v tr)" >"$tdir/tr/tr"
 	chmod +x "$tdir/tr/tr"
 	unread_call() { # PATHDIR WHY [ENV=V...]: fv call with PATHDIR first fails saying WHY, noted, tmp/ clean
@@ -1505,7 +1505,7 @@ exec %s "$@"
 	check guard-http-body-unread unread_call "$tdir/tr" "the answer could not be read"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
 		mkdir "$tdir/curl-noread"
-		sed 's/^cat "$FAKE_ANSWER" >"$o"$/cat "$FAKE_ANSWER" >"$o"; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
+		sed 's/^cat "$FAKE_ANSWER" >"$o" || exit 23$/cat "$FAKE_ANSWER" >"$o" || exit 23; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
 		chmod +x "$tdir/curl-noread/curl"
 		check guard-http-answer-unopened unread_call "$tdir/curl-noread" "the answer could not be read"
 		# The same with the call's own token file (doctor's way) and bash in
@@ -1519,7 +1519,7 @@ exec %s "$@"
 	# caller tests it (doctor's if, pair's ||): doctor says why and exits 1,
 	# pair writes no token (review #154 r1: token works, an empty token).
 	mkdir "$tdir/cat"
-	printf '#!/bin/sh\n[ $# = 0 ] && exit 23\nexec %s "$@"\n' "$(command -v cat)" >"$tdir/cat/cat"
+	printf '#!/usr/bin/env bash\n[ $# = 0 ] && exit 23\nexec %q "$@"\n' "$(command -v cat)" >"$tdir/cat/cat"
 	chmod +x "$tdir/cat/cat"
 	out=$(PATH=$tdir/cat:$PATH "$fv" doctor 2>&1) && rc=0 || rc=$?
 	check guard-http-not-given-out-doctor-exit eq "$rc" 1
@@ -1539,22 +1539,40 @@ exec %s "$@"
 	# is the pairing's 201, and the cat writes fixed words to its own file
 	# once it has given out an answer that holds a device and a token-shaped
 	# token, then fails.
-	mkdir "$tdir/cat-all"
+	# The cat marks only what it did: the mark comes after it read the
+	# answer and gave it out, so a cat that could do neither leaves none and
+	# does not end with its 23 (review #159 r1: its body sent to /dev/full,
+	# all seven passed). The programs it runs go in by quoted paths, under
+	# a directory with a space (review #159 r1: jq's path went in unquoted).
+	cad="$tdir/cat all"
+	mkdir "$cad"
+	ln -s "$(command -v jq)" "$cad/jq"
 	printf '#!/usr/bin/env bash
-[ $# = 0 ] || exec %s "$@"
-a=$(%s; echo x) && a=${a%%x}
-printf %%s "$a"
-if %s -e %s <<<"$a" >/dev/null 2>&1; then w="gave out a paired answer"; else w="gave out another answer"; fi
-echo "$w, then failed" >>%s
+[ $# = 0 ] || exec %q "$@"
+a=$(%q && echo x) || exit 22
+a=${a%%x}
+printf %%s "$a" || exit 22
+if %q -e %q <<<"$a" >/dev/null 2>&1; then w="gave out a paired answer"; else w="gave out another answer"; fi
+echo "$w, then failed" >>%q || exit 22
 exit 23
-' "$(command -v cat)" "$(command -v cat)" "$(command -v jq)" \
-		"$(printf %q '(.token | type == "string" and test("^[A-Za-z0-9_-]{43,}$")) and (.device.id | type == "string")')" \
-		"$(printf %q "$tdir/cat-all.mark")" >"$tdir/cat-all/cat"
-	chmod +x "$tdir/cat-all/cat"
-	out=$(PATH=$tdir/cat-all:$PATH "$fv" pair cat-all-fails 2>&1 >/dev/null) && rc=0 || rc=$?
+' "$(command -v cat)" "$(command -v cat)" "$cad/jq" \
+		'(.token | type == "string" and test("^[A-Za-z0-9_-]{43,}$")) and (.device.id | type == "string")' \
+		"$cad/mark" >"$cad/cat"
+	chmod +x "$cad/cat"
+	"$cad/cat" <<<'{}' >/dev/null 2>&1 && rc=0 || rc=$?
+	check guard-http-given-then-failed-double-marks bash -c '[ "$1" = 23 ] && [ "$(cat "$2")" = "gave out another answer, then failed" ]' _ "$rc" "$cad/mark"
+	rm -f "$cad/mark"
+	# (a read-only stdout and a directory as stdin: closed descriptors get
+	# reused by bash's own pipes, so the cat would still read and write)
+	: >"$tdir/read-only"
+	"$cad/cat" <<<'{}' 1<"$tdir/read-only" 2>/dev/null && rc=0 || rc=$?
+	check guard-http-given-then-failed-double-unwritten bash -c '[ "$1" != 0 ] && [ "$1" != 23 ] && [ ! -e "$2" ]' _ "$rc" "$cad/mark"
+	"$cad/cat" <"$cad" >/dev/null 2>&1 && rc=0 || rc=$?
+	check guard-http-given-then-failed-double-unread bash -c '[ "$1" != 0 ] && [ "$1" != 23 ] && [ ! -e "$2" ]' _ "$rc" "$cad/mark"
+	out=$(PATH=$cad:$PATH "$fv" pair cat-all-fails 2>&1 >/dev/null) && rc=0 || rc=$?
 	check guard-http-given-then-failed-pair-reached-201 has "$(tail -n 1 "$FV_DIR/evidence/transcript.md")" "POST /api/v1/pair .*-> 201"
-	check guard-http-given-then-failed-pair-reached-copy-failed eq "$(cat "$tdir/cat-all.mark" 2>&1)" "gave out a paired answer, then failed"
-	check guard-http-given-then-failed-pair-mark-no-token lacks "$(cat "$tdir/cat-all.mark" 2>&1)" '[A-Za-z0-9_-]\{43,\}'
+	check guard-http-given-then-failed-pair-reached-copy-failed eq "$(cat "$cad/mark" 2>&1)" "gave out a paired answer, then failed"
+	check guard-http-given-then-failed-pair-mark-no-token lacks "$(cat "$cad/mark" 2>&1)" '[A-Za-z0-9_-]\{43,\}'
 	check guard-http-given-then-failed-pair-fails not eq "$rc" 0
 	check guard-http-given-then-failed-pair-says has "$out" "pair: POST /api/v1/pair failed; its answer is not shown"
 	check guard-http-given-then-failed-pair-no-token lacks "$out" '[A-Za-z0-9_-]\{43,\}'
@@ -1721,8 +1739,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	lister=lsof
 	command -v ss >/dev/null && lister=ss
 	shim=$(mktemp -d)
-	printf '#!/usr/bin/env bash\nn=$(( $(cat "%s/n" 2>/dev/null || echo 0) + 1 )); echo $n >"%s/n"\n[ $n = 1 ] && exec "%s" "$@"\nexit 0\n' \
-		"$shim" "$shim" "$(command -v $lister)" >"$shim/$lister"
+	printf '#!/usr/bin/env bash\nn=$(( $(cat %q 2>/dev/null || echo 0) + 1 )); echo $n >%q\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
+		"$shim/n" "$shim/n" "$(command -v $lister)" >"$shim/$lister"
 	chmod +x "$shim/$lister"
 	d=$(mktemp -d)/run
 	rc=0 t0=$(now)
@@ -1872,8 +1890,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	mkdir "$cl/go"
 	cp "$cl/repo/cmd/factory/main.go" "$cl/main.go"
 	printf '%s\n' '#!/usr/bin/env bash' \
-		"printf '\\nfunc init() { println(\"SELFTEST-MARK\") }\\n' >>$(printf %q "$cl/repo/cmd/factory/main.go")" \
-		"printf 'TEXT ·zzDuring(SB),4,\$0\\n\\tRET\\n' >$(printf %q "$cl/repo/internal/domain/zz_during.s")" \
+		"printf '\\nfunc init() { println(\"SELFTEST-MARK\") }\\n' >>$(printf %q "$cl/repo/cmd/factory/main.go") || exit 23" \
+		"printf 'TEXT ·zzDuring(SB),4,\$0\\n\\tRET\\n' >$(printf %q "$cl/repo/internal/domain/zz_during.s") || exit 23" \
 		'rc=0' \
 		"$(printf %q "$(command -v go)") \"\$@\" || rc=\$?" \
 		"cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go")" \
@@ -2020,7 +2038,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# awk fails in the copy, where up asks and builds, and works elsewhere:
 	# an up that builds anyway still goes down (an awk failing everywhere
 	# left an old fv's server running, its pid file gone).
-	mkdir "$cl/awk-fails" && printf '#!/bin/sh\ncase $PWD in */tmp/src.*) exit 23 ;; esac\nexec %s "$@"\n' "$(command -v awk)" >"$cl/awk-fails/awk" && chmod +x "$cl/awk-fails/awk"
+	mkdir "$cl/awk-fails" && printf '#!/usr/bin/env bash\ncase $PWD in */tmp/src.*) exit 23 ;; esac\nexec %q "$@"\n' "$(command -v awk)" >"$cl/awk-fails/awk" && chmod +x "$cl/awk-fails/awk"
 	odd assembly-awk-fails "not Go: [^ ]*/internal/domain: zz_selftest.s: " PATH="$cl/awk-fails:$PATH"
 	rm -rf "$cl/awk-fails"
 	# And by what bash 3.2 (macOS) has: fv's bash without bash 4's array
@@ -2087,8 +2105,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# up fail after the server started; a flock that refuses the exclusive
 	# serve lock makes up's own down fail.
 	quiet=$(mktemp -d)
-	printf '#!/usr/bin/env bash\nn=$(( $(cat "%s/n" 2>/dev/null || echo 0) + 1 )); echo $n >"%s/n"\n[ $n = 1 ] && exec "%s" "$@"\nexit 0\n' \
-		"$quiet" "$quiet" "$(command -v $lister)" >"$quiet/$lister"
+	printf '#!/usr/bin/env bash\nn=$(( $(cat %q 2>/dev/null || echo 0) + 1 )); echo $n >%q\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
+		"$quiet/n" "$quiet/n" "$(command -v $lister)" >"$quiet/$lister"
 	if command -v flock >/dev/null; then
 		printf '#!/usr/bin/env bash\n[ "$1 $4" = "-x 8" ] && exit 1\nexec %q "$@"\n' "$(command -v flock)" >"$quiet/flock"
 		chmod +x "$quiet"/*
