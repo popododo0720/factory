@@ -498,14 +498,21 @@ def heldbut($T; $i; $j; $always; $others): ([$always] + $others | sort) as $all
 	| select($k == $j - 1 or ($in | length) != $cap - 1 or $in != ($others | sort))
 	| "id \(id($k)) 뒤 자리 \($in | length)/\($cap): \($in | join(" ")) (id \(id($i)) 부터 id \(id($j)) 전까지 \($all | join(" ")) 로 꽉 차 있어야\(if $k == $j - 1 then "" else ", 비면 \($always) 의 자리 하나만" end))");
 # alwaysgap(T; i; j; $always; others): 못함 and why, if held does not hold
-# (heldbut did, before it); but a FAIL if the always run missing in the
-# interval had ended for another reason than pod_gone: the pod lost is the one case an honest
-# server writes, an always pod evicted is a fault (review #146 r1).
+# (heldbut did, before it), and only for a gap a record explains: an always
+# run that ended pod_gone, restarted inside the interval. The pod lost is
+# the one case an honest server writes; an always run that ended for
+# another reason (evicted) is a FAIL (review #146 r1), and so is a gap no
+# end of an always run explains: the records of its run before are missing
+# (review #146 r2: with them dropped, always first came up inside the
+# interval, and it said 못함).
 def alwaysgap($T; $i; $j; $always; $others): held($T; $i; $j; [$always] + $others) as $why
-	| ([range(0; $j) as $k | select($r[$k].type == "pod_stopped" and $r[$k].agent == $always)
-		| select((after($k; started($always)) // $j) > $i) | $r[$k] | select(.payload.reason != "pod_gone")] | first) as $x
+	| [range(0; $j) as $k | select($r[$k].type == "pod_stopped" and $r[$k].agent == $always)
+		| select((after($k; started($always)) // $j) > $i) | $r[$k]] as $gaps
+	| ($gaps | map(select(.payload.reason != "pod_gone")) | first) as $x
+	| ($gaps | map(select(.payload.reason == "pod_gone")) | first) as $g
 	| if $x != null then "\($why): always \($always) 의 run 이 pod_gone 이 아니라 \($x.payload.reason) 로 끝나 구간에 빠짐 (id \($x.id))"
-	else "못함: \($why): always \($always) 의 run 이 구간 안에서 내려갔다 퇴거 전에 다시 떴음. 빈자리는 always 가 먼저 갖지만, 서버가 퇴거를 정할 때 자리가 비어 있었는지는 기록에 없어 가릴 수 없음" end;
+	elif $g == null then "\($why): always \($always) 의 자리가 구간에 비었는데 그것을 설명할 그 run 의 종료(pod_stopped) 기록이 없음: 앞 run 의 시작·종료 기록이 빠짐"
+	else "못함: \($why): always \($always) 의 run 이 구간 안에서 pod_gone 으로 내려갔다 (id \($g.id)) 퇴거 전에 다시 떴음. 빈자리는 always 가 먼저 갖지만, 서버가 퇴거를 정할 때 자리가 비어 있었는지는 기록에 없어 가릴 수 없음" end;
 # over(T): why not, if more runs than rooms were ever live.
 def over($T): first(range(0; $r | length) as $k | select(($T.at[$k] | length) > $cap)
 	| "id \(id($k)) 뒤 살아 있는 run 이 \($T.at[$k] | length) 개: maxRunningPods \($cap) 를 넘음");
@@ -516,11 +523,16 @@ def quiet($i; $j): first(range($i + 1; $j) as $k | select($r[$k].type == "pod_st
 # i to before record j.
 def works($T; $t; $i; $j): all(range($i; $j); $T.open[.][$t].type == "running");
 # firstrun($t; $st; who): why not, if turn $t first runs before record
-# $st, the new pod of its agent, or never. With $st after the eviction,
-# the turn waited, queued, until then: it cannot be done unless it ran
-# (review #146 r1: the turn ran in the full rooms, and passed).
+# $st, the new pod of its agent, or never, or after that run ended. With
+# $st after the eviction, the turn waited, queued, until then: it cannot
+# be done unless it ran (review #146 r1: the turn ran in the full rooms,
+# and passed), and it runs in that run (review #146 r2: the run ended
+# start_failed before the first running of the turn, and passed).
 def firstrun($t; $st; $who): (at(ts($t) and .payload.state.type == "running")) as $u
-	| if $u == null then "\($who) 의 턴 \($t) 이 running 이 된 적 없음" elif $u < $st then "\($who) 의 턴 \($t) 이 그 파드가 뜨기 전에 running (id \(id($u)))" else empty end;
+	| if $u == null then "\($who) 의 턴 \($t) 이 running 이 된 적 없음" elif $u < $st then "\($who) 의 턴 \($t) 이 그 파드가 뜨기 전에 running (id \(id($u)))"
+	else last(range($st; $u) as $k | select($r[$k].type == "pod_started" and $r[$k].agent == $r[$st].agent) | $k) as $s
+		| first(range($s + 1; $u) as $k | select($r[$k].type == "pod_stopped" and $r[$k].agent == $r[$st].agent)
+		| "\($who) 의 턴 \($t) 이 running 이 되기 전에 그 run 이 \($r[$k].payload.reason) 로 끝남 (id \(id($k))): 첫 running 때 살아 있는 run 이 없음") end;
 # rests(T; $a; i; j): agent $a has no open turn (queued or running) in any
 # state from after record i to before record j.
 def rests($T; $a; $i; $j): all(range($i; $j); all($T.open[.][]; .agent != $a));

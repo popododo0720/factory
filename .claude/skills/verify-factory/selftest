@@ -115,12 +115,26 @@ eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
-all="pairing ask follow abort change records cli stage2 adapter guards restarts stage0 stage3"
-want=${*:-$all}
-for w in $want; do
-	[[ " $all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $all)" >&2; exit 2; }
+features_all="pairing ask follow abort change records cli stage2 adapter guards restarts stage0 stage3"
+features=${*:-$features_all}
+for w in $features; do
+	[[ " $features_all " == *" $w "* ]] || { echo "selftest: no feature $w (have: $features_all)" >&2; exit 2; }
 done
-on() { [[ " $want " == *" $1 "* ]]; }
+# The choice is read once and cannot change (readonly, and a name no
+# check uses): a variable named want further down (a loop's read) emptied
+# it, and the features chosen did not run, with "all checks held" (review
+# #146 r1, r2). Each feature chosen must also have run (chosen_ran, at the
+# end).
+readonly features_all features
+entered=""
+on() { [[ " $features " == *" $1 "* ]] || return 1; entered="$entered $1"; }
+# chosen_ran: a failure for each feature chosen whose block did not run.
+chosen_ran() {
+	local w
+	for w in $features; do
+		[[ " $entered " == *" $w "* ]] || { echo "FAIL selftest: $w was chosen and did not run"; fails=$((fails + 1)); }
+	done
+}
 # python3 holds ports and counts connections in the checks (fv itself
 # needs it only where there is no setsid or flock): without it the checks
 # would not run, so there is no selftest.
@@ -900,8 +914,9 @@ fi
 # #146 r1: a loop variable named want emptied the choice, and stage3 went
 # on to fv up).
 run_wanted=""
-for w in $want; do case $w in stage0 | stage3) ;; *) run_wanted=1 ;; esac; done
+for w in $features; do case $w in stage0 | stage3) ;; *) run_wanted=1 ;; esac; done
 if [ -z "$run_wanted" ]; then
+	chosen_ran
 	fails=$((fails + $(wc -l <"$musts")))
 	rm -f "$musts"
 	[ "$fails" = 0 ] && echo "selftest: all checks held" || echo "selftest: $fails check(s) failed"
@@ -1944,6 +1959,7 @@ PYT
 	check server-sigterm-follow-closed has "$(must "$fv" follow-show open)" '(closed'
 fi
 
+chosen_ran
 fails=$((fails + $(wc -l <"$musts")))
 rm -f "$musts"
 echo "evidence: $FV_DIR/evidence"
