@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -271,32 +273,39 @@ func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
 	// The pad is the run's own (TestMain): it starts with no more than
 	// coverage's directory, as fvrun does under only.
 	limit := padLimit(t.Deadline())
-	out, verdict := padRun(limit, append(coverEnv(), padEnv+"=1"), "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
+	out, verdict := padRun(limit, append(coverEnv(), padEnv+"=1"), nil, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
 	if verdict != "" {
 		t.Errorf("the -args tests, in a test process with 7 MB more of environment: %s\n%s", verdict, out)
 	}
 }
 
-// padLimit: the padded run's own limit, under go test's (review #155 r1):
-// bound, or half the time go test has left (t.Deadline's), so that the
-// run, the wait for its output (padRun) and the words on it all come before
-// go test's own end.
+// padShares: the time go test has left is cut in so many shares, one for
+// the padded run, one for the wait for what still holds its output after
+// its KILL (padRun), and the rest for the words on it and the test's end
+// (review #155 r1; #174 r1: halves for the first two left none, and go
+// test's timeout ended the test before it said why).
+const padShares = 3
+
+// padLimit: the padded run's own limit, under go test's: bound, or one
+// share of the time go test has left (t.Deadline's).
 func padLimit(deadline time.Time, ok bool) time.Duration {
-	if left := time.Until(deadline) / 2; ok && left < bound {
-		return left
+	if share := time.Until(deadline) / padShares; ok && share < bound {
+		return share
 	}
 	return bound
 }
 
-// padRun runs the test binary with args and the environment env (only it)
-// for at most limit; then it is sent KILL, and what still holds its output
-// is waited for at most limit more (WaitDelay). out: what it wrote;
-// verdict: padVerdict's.
-func padRun(limit time.Duration, env []string, args ...string) (out []byte, verdict string) {
+// padRun runs the test binary with args, the environment env (only it) and
+// files from descriptor 3 on, for at most limit; then it is sent KILL, and
+// what still holds its output is waited for at most limit more
+// (WaitDelay): with padLimit's limit, two of the padShares. out: what it
+// wrote; verdict: padVerdict's.
+func padRun(limit time.Duration, env []string, files []*os.File, args ...string) (out []byte, verdict string) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	run := exec.CommandContext(ctx, exe, args...)
 	run.Env = append([]string{}, env...) // not nil: nil is the test's environment
+	run.ExtraFiles = files
 	run.WaitDelay = limit
 	out, err := run.CombinedOutput()
 	return out, padVerdict(err, ctx.Err() != nil, limit)
@@ -334,8 +343,13 @@ func TestPadVerdictKeepsAPass(t *testing.T) {
 	}
 }
 
-// Review #155 r1: the padded run's limit is its own, under go test's.
+// Review #155 r1: the padded run's limit is its own, under go test's; #174
+// r1: the run and the wait for its output (padRun: twice the limit) leave
+// go test's last share for the words and the test's end.
 func TestPadLimit(t *testing.T) {
+	if padShares < 3 {
+		t.Fatalf("padShares %d: the run and the wait for its output take two shares, and the test's end needs one more", padShares)
+	}
 	now := time.Now()
 	for _, c := range []struct {
 		name     string
@@ -344,7 +358,7 @@ func TestPadLimit(t *testing.T) {
 		lo, hi   time.Duration
 	}{
 		{"no -timeout", time.Time{}, false, bound, bound},
-		{"go test ends in 10s", now.Add(10 * time.Second), true, 4 * time.Second, 5 * time.Second},
+		{"go test ends in 9s", now.Add(9 * time.Second), true, 2 * time.Second, 3 * time.Second},
 		{"go test ends long after", now.Add(10 * bound), true, bound, bound},
 		{"go test is past its end", now.Add(-time.Second), true, -time.Hour, 0},
 	} {
@@ -365,7 +379,7 @@ func TestPadRunEndsAtItsLimit(t *testing.T) {
 	done := make(chan result, 1)
 	go func() {
 		start := time.Now()
-		_, v := padRun(limit, coverEnv(), "fixture", "hang")
+		_, v := padRun(limit, coverEnv(), nil, "fixture", "hang")
 		done <- result{v, time.Since(start)}
 	}()
 	select {
@@ -375,6 +389,47 @@ func TestPadRunEndsAtItsLimit(t *testing.T) {
 		}
 	case <-time.After(bound):
 		t.Fatalf("a run that hangs, with a limit of %v: not ended after %v", limit, bound)
+	}
+}
+
+// Review #174 r1: a process below the padded run, in a session of its own,
+// holds the run's output after the run's KILL. padRun says so after its
+// wait for the output (the limit again), not at the end of go test. That
+// one waits for a file, which the test then makes, and reports its pid on
+// descriptor 9, a pipe of the test's: when the pipe's read end sees its
+// end, it is gone.
+func TestPadRunEndsWhenItsOutputIsHeld(t *testing.T) {
+	const limit = 300 * time.Millisecond
+	file := filepath.Join(t.TempDir(), "go")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	files := make([]*os.File, reportFD-2)
+	files[reportFD-3] = w
+	t.Cleanup(func() { os.WriteFile(file, nil, 0o600) }) // what is left ends
+	done := make(chan string, 1)
+	go func() {
+		_, v := padRun(limit, coverEnv(), files, "fixture", "spawn", "session-stderr", "{", "pid", "waitfile", file, "}", "hang")
+		done <- v
+	}()
+	select {
+	case v := <-done:
+		if want := fmt.Sprintf("did not end within %v (signal: killed)", limit); v != want {
+			t.Errorf("a run whose output is held: %q, want %q", v, want)
+		}
+	case <-time.After(bound):
+		t.Fatalf("a run whose output is held, with a limit of %v: no verdict after %v", limit, bound)
+	}
+	w.Close()
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.SetReadDeadline(time.Now().Add(bound))
+	b, err := io.ReadAll(r)
+	if err != nil || !strings.HasPrefix(string(b), "pid ") {
+		t.Errorf("the one that held the output: reported %q, and %v after its file it holds descriptor 9 (%v)", b, bound, err)
 	}
 }
 
