@@ -1159,6 +1159,147 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-relative-down-elsewhere env -u FV_DIR bash -c '[ -n "$1" ] && eval "$1" && cd / && "$2" down' _ "$out" "$fv"
 	check guard-relative-nothing-runs eq "$(ps -eo args | grep -F "$base/" | grep -v grep | grep -c .)" 0
 	rm -rf "$base"
+	# doctor's build line is go's answer: it says up to date only when go
+	# says it would install nothing again (go list's Stale), each of the four
+	# to this run's bin/ (rationale 2026-12-02-fv-build-id; reviews #131
+	# r1 to r3: a fingerprint of a list fv kept missed a file git ignores, a
+	# replaced module, a saved -modfile, and said "the same" each time). In
+	# a clone of this checkout, with this fv. F4: a commit of the same files
+	# is not a build input.
+	cl=$(mktemp -d)
+	git clone -q --shared "$root" "$cl/repo" && cp "$fv" "$cl/repo/.claude/skills/verify-factory/fv"
+	cfv="$cl/repo/.claude/skills/verify-factory/fv"
+	g() { git -C "$cl/repo" -c user.name=selftest -c user.email=selftest@invalid "$@"; }
+	built() { env FV_DIR="$cl/run" "$cfv" doctor 2>&1 | grep -A4 '^build:'; }
+	"$cfv" up "$cl/run" >/dev/null 2>&1
+	check guard-doctor-source-as-built env FV_DIR="$cl/run" "$cfv" doctor
+	g commit -q --allow-empty -m "same source"
+	check guard-doctor-commit-same-source env FV_DIR="$cl/run" "$cfv" doctor
+	check guard-doctor-commit-same-source-line has "$(built)" "what go would build from the checkout now"
+	# The same bytes: the four installed again from the checkout itself,
+	# elsewhere, are the four in bin/ (go's ID stands for the binary, and
+	# up's copy builds what the checkout builds).
+	(cd "$cl/repo" && env GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs=false' GOBIN="$cl/again" \
+		go install ./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/factory) >/dev/null 2>&1
+	same=0
+	for b in factoryd factory-runner fakeadapter factory; do
+		cmp -s "$cl/run/bin/$b" "$cl/again/$b" && same=$((same + 1))
+	done
+	check guard-doctor-same-bytes eq "$same" 4
+	echo "// edited" >>"$cl/repo/internal/domain/agent.go"
+	check guard-doctor-edit-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	check guard-doctor-edit-rebuild-line has "$(built)" "go would not build these binaries.*rebuild"
+	# go's reason shows, naming the package that changed.
+	check guard-doctor-edit-rebuild-why has "$(built)" "go: .*internal/domain"
+	g commit -q -m "edited" -- internal/domain/agent.go # not -a: this fv stays as copied
+	check guard-doctor-edit-committed-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	g reset -q HEAD~1 && g checkout -q -- internal/domain/agent.go
+	check guard-doctor-undone env FV_DIR="$cl/run" "$cfv" doctor
+	echo "package domain" >"$cl/repo/internal/domain/zz_untracked.go"
+	check guard-doctor-untracked-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	rm "$cl/repo/internal/domain/zz_untracked.go"
+	# go.sum: a blank line builds the same; a hash go cannot verify for a
+	# module the four use is go failing, and that is a rebuild.
+	echo >>"$cl/repo/go.sum"
+	check guard-doctor-go-sum-blank-same env FV_DIR="$cl/run" "$cfv" doctor
+	g checkout -q -- go.sum
+	sed -i.bak -E 's#^(github.com/coder/websocket v[^ ]+ h1:)[A-Za-z0-9+/]{4}#\1AAAA#' "$cl/repo/go.sum"
+	check guard-doctor-go-sum-hash-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	g checkout -q -- go.sum && rm -f "$cl/repo/go.sum.bak"
+	# A setting that differs between up and doctor is another build: rebuild
+	# (a level of the instruction set: GOAMD64, GOARM64).
+	case $(go env GOARCH) in
+	amd64) other=GOAMD64=v3 ;;
+	arm64) other=GOARM64=v9.0 ;;
+	*) other=CGO_ENABLED=$((1 - $(go env CGO_ENABLED))) ;;
+	esac
+	check "guard-doctor-other-setting-rebuild ($other)" not env "$other" FV_DIR="$cl/run" "$cfv" doctor
+	# A main package left with only _test.go files: go says it is not stale
+	# and would not install it; that is not up to date (rationale 6, B).
+	mkdir "$cl/held"
+	for f in "$cl/repo/cmd/factory/"*.go; do case $f in *_test.go) ;; *) mv "$f" "$cl/held/" ;; esac; done
+	check guard-doctor-only-tests-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	mv "$cl/held/"*.go "$cl/repo/cmd/factory/"
+	# A relative FV_DIR: the same answer as the absolute one (go is run in
+	# the checkout, where a relative bin/ is another directory: rationale
+	# 6, A). Changed, and then not.
+	echo "// edited" >>"$cl/repo/internal/domain/agent.go"
+	rel_doctor() { (cd "$cl" && FV_DIR=run "$cfv" doctor); }
+	check guard-doctor-relative-dir-rebuild not rel_doctor
+	g checkout -q -- internal/domain/agent.go
+	check guard-doctor-relative-dir rel_doctor
+	# A file git ignores is built all the same (review #131 r1).
+	echo "cmd/factory/zz_ignored.go" >>"$cl/repo/.git/info/exclude"
+	echo "package main" >"$cl/repo/cmd/factory/zz_ignored.go"
+	check guard-doctor-ignored-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	rm "$cl/repo/cmd/factory/zz_ignored.go"
+	# The run answers from what it saved (review #131 r3): the checkout it
+	# asks is its own, not the caller's FV_REPO; a state.env without FV_REPO
+	# has none to ask, whatever the environment holds (FV_SRC, a clean
+	# checkout of the same source).
+	git clone -q --shared "$cl/repo" "$cl/other"
+	echo "// edited" >>"$cl/repo/internal/domain/agent.go"
+	check guard-doctor-env-repo-ignored not env FV_REPO="$cl/other" FV_SRC=x FV_DIR="$cl/run" "$cfv" doctor
+	g checkout -q -- internal/domain/agent.go
+	cp "$cl/run/state.env" "$cl/state.env"
+	sed -i.bak '/^FV_REPO=/d' "$cl/run/state.env"
+	check guard-doctor-unsaved-repo-rebuild not env FV_REPO="$cl/other" FV_SRC=x FV_DIR="$cl/run" "$cfv" doctor
+	cp "$cl/state.env" "$cl/run/state.env"
+	check guard-doctor-down env FV_DIR="$cl/run" "$cfv" down
+	# An edit made while go builds and undone after: up builds from a copy,
+	# so the CLI has no trace of it and doctor says up to date (review #131
+	# r1: the CLI had it and doctor said as built). go is a wrapper that
+	# edits the checkout, runs go, and puts the bytes back.
+	mkdir "$cl/go"
+	cp "$cl/repo/cmd/factory/main.go" "$cl/main.go"
+	printf '%s\n' '#!/usr/bin/env bash' \
+		"printf '\\nfunc init() { println(\"SELFTEST-MARK\") }\\n' >>$(printf %q "$cl/repo/cmd/factory/main.go")" \
+		'rc=0' \
+		"$(printf %q "$(command -v go)") \"\$@\" || rc=\$?" \
+		"cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go")" \
+		'exit $rc' >"$cl/go/go"
+	chmod +x "$cl/go/go"
+	PATH="$cl/go:$PATH" "$cfv" up "$cl/run2" >/dev/null 2>&1
+	check guard-doctor-edit-during-build env FV_DIR="$cl/run2" "$cfv" doctor
+	# The CLI ran, and said no mark (a CLI that did not run says none).
+	out=$("$cl/run2/bin/factory" help 2>&1) && rc=0 || rc=$?
+	check guard-doctor-edit-during-build-cli-ran eq "$rc" 0
+	check guard-doctor-edit-during-build-not-built not has "$out" SELFTEST-MARK
+	check guard-doctor-edit-during-build-down env FV_DIR="$cl/run2" "$cfv" down
+	# What go env -w saved in GOFLAGS (a -modfile of a go.mod that swaps a
+	# module the four use for a marked one) reaches neither the build nor
+	# doctor's question (review #131 r3).
+	ws=$(cd "$cl/repo" && go list -m -f '{{.Dir}}' github.com/coder/websocket)
+	cp -R "$ws" "$cl/ws" && chmod -R u+w "$cl/ws"
+	printf '\nfunc init() { println("SELFTEST-MODFILE-MARK") }\n' >>"$cl/ws/accept.go"
+	cp "$cl/repo/go.mod" "$cl/alternate.mod" && cp "$cl/repo/go.sum" "$cl/alternate.sum"
+	go mod edit -replace=github.com/coder/websocket="$cl/ws" "$cl/alternate.mod"
+	printf 'GOFLAGS=-modfile=%s\n' "$cl/alternate.mod" >"$cl/goenv"
+	check guard-up-ignores-saved-goflags env GOENV="$cl/goenv" "$cfv" up "$cl/run4"
+	check guard-up-ignores-saved-goflags-not-built bash -c '[ -f "$1" ] && ! grep -aq SELFTEST-MODFILE-MARK "$1"' _ "$cl/run4/bin/factoryd"
+	check guard-doctor-ignores-saved-goflags env GOENV="$cl/goenv" FV_DIR="$cl/run4" "$cfv" doctor
+	env FV_DIR="$cl/run4" "$cfv" down >/dev/null 2>&1
+	# A module replaced by a directory, absolute or relative, is built from
+	# outside the copy: up refuses it and starts nothing (review #131 r2).
+	mkdir -p "$cl/mod"
+	printf 'module example.invalid/m\n\ngo 1.21\n' >"$cl/mod/go.mod"
+	for to in "$cl/mod" ../mod; do
+		(cd "$cl/repo" && go mod edit -require=example.invalid/m@v0.0.0 -replace=example.invalid/m="$to")
+		out=$("$cfv" up "$cl/run-replace" 2>&1) && rc=0 || rc=$?
+		check "guard-up-refuses-local-replace $to" not eq "$rc" 0
+		check "guard-up-refuses-local-replace-says $to" has "$out" "replaces a module with a directory"
+		[ "$rc" != 0 ] || env FV_DIR="$cl/run-replace" "$cfv" down >/dev/null 2>&1 # an up that should have failed
+		check "guard-up-refuses-local-replace-nothing-runs $to" eq "$(ps -eo args | grep -F "$cl/run-replace/" | grep -v grep | grep -c .)" 0
+		g checkout -q -- go.mod
+		rm -rf "$cl/run-replace"
+	done
+	check guard-doctor-clone-nothing-runs eq "$(ps -eo args | grep -F "$cl/" | grep -v grep | grep -c .)" 0
+	rm -rf "$cl"
+	# Go only: no assembly, C or cgo under cmd internal proto. go does not
+	# count a header an .s includes from elsewhere, or cgo's, as a build
+	# input, so doctor could say up to date over one (rationale 6, limit 1).
+	# Not a proof: when this fails, look at that limit again before going on.
+	check guard-go-only eq "$(cd "$root" && { find cmd internal proto -type f \( -name '*.s' -o -name '*.S' -o -name '*.c' -o -name '*.h' -o -name '*.syso' \); grep -rlE '^import "C"|^[[:space:]]*"C"$' --include='*.go' cmd internal proto; } | grep -c .)" 0
 	# Two ups on one empty directory: one claims it and runs; the other
 	# stops before it touches anything of the winner's.
 	d=$(mktemp -d)
@@ -1190,7 +1331,9 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	d="$(mktemp -d)/a run"
 	out=$("$fv" up "$d" 2>/dev/null) && (
 		eval "$out"
-		[ "$FV_DIR" = "$d" ] || exit 1
+		# The same directory, both resolved: a TMPDIR may hold .. (up
+		# prints it resolved).
+		[ "$FV_DIR" = "$(cd -- "$d" && pwd -P)" ] || exit 1
 		ag=$("$fv" spawn spaced)
 		"$fv" runner "$ag" >/dev/null || exit 1
 		"$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" >/dev/null || exit 1
@@ -1198,7 +1341,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		"$fv" down 2>/dev/null
 	) >/dev/null 2>&1
 	check guard-space-path-up-to-down eq "$?" 0
-	check guard-space-path-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	check guard-space-path-nothing-runs eq "$(ps -eo args | grep -F "$(cd -- "$d" && pwd -P)/" | grep -v grep | grep -c .)" 0
 	rm -rf "$(dirname "$d")"
 	# Two streams of one turn at once, from different cursors: a capture each,
 	# and each prints what it prints alone.
