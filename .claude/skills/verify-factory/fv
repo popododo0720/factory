@@ -43,13 +43,26 @@ need_run() { # FV_DIR is a run `up` finished
 # fd 9, or python3's fcntl.flock on the same fd where there is no flock
 # (macOS): the lock belongs to the open file, so it holds until this fv
 # exits, however it exits. What fv starts does not get fd 9 (launch).
-lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
+# A file is opened on a group, never by exec itself: with POSIXLY_CORRECT
+# a redirection exec cannot make ends the shell before any || (review
+# #154 r1, #166 r3); one on a group fails and goes on, and exec only
+# copies it. Not `command exec`: Bash 3.2 to 4.1 then drop the function's
+# frame (B32-doctor). selftest's exec_opens holds fv to it. One that
+# fails ends fv: a caller in an if or before || is not ended by set -e,
+# and would go on without the lock.
+lock() {
+	{ exec 9>&1; } >>"$FV_DIR/.lock" || die "cannot open $FV_DIR/.lock"
+	flock_fd 9 ex "$FV_DIR/.lock"
+}
 
 # serve_lock sh|ex: fd 8 on .serve.lock. A request takes it shared from
 # the check that the server is ours until it is connected; stopping
 # factoryd (server-stop, server-restart, down) takes it alone. So no request
 # checks the old server and then connects to whatever took its port.
-serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.lock"; }
+serve_lock() {
+	{ exec 8>&1; } >>"$FV_DIR/.serve.lock" || die "cannot open $FV_DIR/.serve.lock"
+	flock_fd 8 "$1" "$FV_DIR/.serve.lock"
+}
 serve_unlock() { exec 8>&-; }
 
 # FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
@@ -187,9 +200,16 @@ launch() {
 	# deletes the try's directory either way. A wrapper this shell gave up
 	# on wrote late into pids/ and over the record of the next start of
 	# the same name, and down left that one running (review #173 r1).
+	# A gate that cannot be made or opened takes its directory with it
+	# (review #173 r2: a .try.* was left). Not `! { ... } <FILE`: bash does
+	# not apply the ! when the group's redirection fails.
 	local try
-	try=$(mktemp -d "$FV_DIR/pids/.try.XXXXXX") && mkfifo "$try/gate" || die "cannot make the start record of $name"
-	exec 5<>"$try/gate" 6<"$try/gate"
+	try=$(mktemp -d "$FV_DIR/pids/.try.XXXXXX") || die "cannot make the start record of $name"
+	mkfifo "$try/gate" && { exec 5<&0; } <>"$try/gate" && { exec 6<&0; } <"$try/gate" || {
+		exec 5>&- 6<&-
+		rm -rf "$try"
+		die "cannot make the start gate of $name"
+	}
 	rm -f "$try/gate"
 	local wrap='s=$(ps -o lstart= -p $$ | sed "s/^ *//") && [ -n "$s" ] && printf "%s\n" "$s" >"$FV_TRY/start" && echo $$ >"$FV_TRY/pid" || exit 125; IFS= read -r go <&6 && [ "$go" = go ] || exit 125; exec 6<&-; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
