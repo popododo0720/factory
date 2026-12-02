@@ -175,7 +175,8 @@ down_extra() {
 	extra_fvs=(${fvs[@]+"${fvs[@]}"}) extra_dirs=(${dirs[@]+"${dirs[@]}"})
 	return $rc
 }
-# downed NAME: down_extra as the check NAME, in this shell.
+# downed NAME: down_extra as the check NAME, in this shell; fails as it
+# does (review #167 r2: "downed && rm -rf" deleted a run it kept).
 downed() {
 	if down_extra; then
 		echo "ok   $1"
@@ -183,6 +184,7 @@ downed() {
 		echo "FAIL $1"
 		printf '     | kept, not down: %s\n' "${extra_dirs[@]}"
 		fails=$((fails + 1))
+		return 1
 	fi
 }
 # dir_of OUT: the FV_DIR in what fv up printed.
@@ -208,6 +210,21 @@ run_check() {
 doctor_in() { (cd "$1" && shift && env "$@" "$cfv" doctor >/dev/null); }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
+# lock_now FILE ex|sh: "free" if that lock on FILE can be taken now, "held"
+# if another's lock stops it. Any other end (no python3, a file it cannot
+# open) prints neither and fails: a check that wants one of the two fails.
+# The one probe of a lock here (guard-lock-probes-through-lock-now): an
+# observation that fails is not a lock (review #156 r2, #128 r1).
+lock_now() {
+	python3 -c 'import fcntl, sys
+f = open(sys.argv[1], "a")
+try:
+    fcntl.flock(f, {"ex": fcntl.LOCK_EX, "sh": fcntl.LOCK_SH}[sys.argv[2]] | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("held")
+else:
+    print("free")' "$1" "$2"
+}
 
 features_all="pairing ask follow abort change records cli stage2 adapter guards restarts stage0 stage3"
 features=${*:-$features_all}
@@ -1914,7 +1931,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-relative-nothing-runs eq "$(ps -eo args | grep -F "$base/" | grep -v grep | grep -c .)" 0
 	rm -rf "$base"
 	# doctor's build line is go's answer: it says up to date only when go
-	# says it would install nothing again (go list's Stale), each of the four
+	# says it would install nothing again (go list's Stale), each of the mains
 	# to this run's bin/ (rationale 2026-12-02-fv-build-id; reviews #131
 	# r1 to r3: a fingerprint of a list fv kept missed a file git ignores, a
 	# replaced module, a saved -modfile, and said "the same" each time). In
@@ -1933,18 +1950,19 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	g commit -q --allow-empty -m "same source"
 	check guard-doctor-commit-same-source env FV_DIR="$cl/run" "$cfv" doctor
 	check guard-doctor-commit-same-source-line has "$(built)" "what go would build from the checkout now"
-	# The same bytes: the four installed again from the checkout itself,
-	# elsewhere, are the four in bin/ (go's ID stands for the binary, and
+	# The same bytes: the mains installed again from the checkout itself,
+	# elsewhere, are the ones in bin/ (go's ID stands for the binary, and
 	# up's copy builds what the checkout builds).
 	# With fv's own fvgo and mains, taken from its text (no copy of its
 	# flags here), installing into $cl/again/bin.
+	# The names that are the same; fvrun is one of them on Linux.
 	# shellcheck disable=SC2086
-	(eval "$(grep -E '^(fvgo\(\)|mains=)' "$cfv")" && cd "$cl/repo" && FV_DIR=$cl/again fvgo install $mains) >/dev/null 2>&1
-	same=0
-	for b in factoryd factory-runner fakeadapter factory; do
-		cmp -s "$cl/run/bin/$b" "$cl/again/bin/$b" && same=$((same + 1))
-	done
-	check guard-doctor-same-bytes eq "$same" 4
+	same=$(eval "$(sed -n '/^fvgo() /p; /^mains=/p; /^die() /p; /^host_mains() {/,/^}/p' "$cfv")" && host_mains && cd "$cl/repo" &&
+		FV_DIR=$cl/again fvgo install $mains >/dev/null 2>&1 &&
+		for m in $mains; do cmp -s "$cl/run/bin/${m##*/}" "$cl/again/bin/${m##*/}" && echo "${m##*/}"; done | paste -sd ' ')
+	made='factoryd factory-runner fakeadapter factory'
+	[ "$(uname -s)" != Linux ] || made="$made fvrun"
+	check guard-doctor-same-bytes eq "$same" "$made"
 	echo "// edited" >>"$cl/repo/internal/domain/agent.go"
 	check guard-doctor-edit-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
 	check guard-doctor-edit-rebuild-line has "$(built)" "go would not build these binaries.*rebuild"
@@ -2346,6 +2364,13 @@ print(p.returncode, p.stdout.decode().strip())
 	listed "$cl/run-retry"
 	out=$(env -u FV_DIR "$cfv" up "$cl/run-retry" 2>/dev/null)
 	check guard-down-retried-up in_run "$out" doctor_in "$cl/repo"
+	# downed fails as down_extra does (review #167 r2: "downed && rm -rf"
+	# deleted a run it kept). In a subshell: what it counts and lists there
+	# is not this shell's. The first down is failed again after it.
+	rc=0
+	(downed guard-down-retried-downed >/dev/null) || rc=$?
+	rm -f "$cl/downed-once"
+	check guard-downed-fails-as-down-does eq "$rc" 1
 	down_extra && rc=0 || rc=$?
 	cfv=$keep
 	check guard-down-retried-first-failed eq "$rc" 1
@@ -2512,6 +2537,117 @@ b"
 	rm -f "$FV_DIR/.taken"
 	"$fv" server-restart TERM 0 >/dev/null 2>&1
 	check guard-server-back "$fv" doctor
+	# ---- the run's side of the foreground commands (Shared fv-foreground
+	# rationale 5 and 11 U2; module-map rules 2 and 3): up builds fvrun, one
+	# of fv's mains. down does not take its locks yet, and fv cli and fv
+	# adapter-test do not go through fvrun yet.
+	# fn_naming FV REGEX: the functions of fv FV with a line (not a comment;
+	# continued lines joined) that matches REGEX; "top" outside any.
+	fn_naming() {
+		RE=$2 awk '{ while (/\\$/ && (getline n) > 0) { sub(/\\$/, ""); $0 = $0 n } }
+		/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { f = $1; sub(/\(\)$/, "", f) }
+		/^\}/ { f = ""; next }
+		/^[ \t]*#/ { next }
+		$0 ~ ENVIRON["RE"] { print (f == "" ? "top" : f) }' "$1" | sort -u | paste -sd ' '
+	}
+	# fv names fvrun once, where it joins the mains (host_mains): up builds
+	# it and doctor asks go about it as about the others, with no build of
+	# its own.
+	check guard-fvrun-only-in-mains eq "$(fn_naming "$fv" 'fvrun')" "host_mains"
+	# up builds fvrun on Linux only (fvrun is Linux's): elsewhere the guards
+	# that run it do not run, and the others do (review #156 r1).
+	linux=false
+	[ "$(uname -s)" = Linux ] && linux=true
+	if $linux; then
+		check guard-up-builds-fvrun test -x "$FV_DIR/bin/fvrun"
+	else
+		check guard-up-builds-no-fvrun test ! -e "$FV_DIR/bin/fvrun"
+	fi
+	# whole RUN: what down deletes is all there.
+	whole() { test -x "$1/bin/factory" -a -d "$1/data" -a -d "$1/devices" && { ! $linux || test -x "$1/bin/fvrun"; }; }
+	upto() { # SECONDS CMD...: until CMD holds, polled; 1 if not by then
+		local end
+		end=$(awk -v a="$(now)" -v s="$1" 'BEGIN{printf "%.3f\n", a+s}')
+		shift
+		until "$@"; do lt "$(now)" "$end" || return 1; sleep 0.05; done
+	}
+	check guard-lock-probes-through-lock-now eq "$(fn_naming "$here/selftest" 'LOCK''_NB')" "lock_now"
+	# An observation holds only when lock_now both said the word and ended
+	# well: a word from a probe that failed is not a lock (review #156 r3).
+	fg_free() { local o; o=$(lock_now "$1/.fg.lock" ex) && [ "$o" = free ]; }
+	fg_held() { local o; o=$(lock_now "$1/.fg.lock" ex) && [ "$o" = held ]; }
+	# A wait flock cannot set a timer for (2^63 s) is refused as a bad
+	# FV_LOCK_WAIT, not taken for a held lock, and down deletes nothing.
+	rc=0
+	err=$(FV_LOCK_WAIT=9223372036854775808 "$fv" down 2>&1) || rc=$?
+	check guard-lock-wait-too-long-fails eq "$rc" 1
+	check guard-lock-wait-too-long-says has "$err" 'FV_LOCK_WAIT=9223372036854775808: not a whole number'
+	check guard-lock-wait-too-long-deletes-nothing whole "$FV_DIR"
+	# A bad FV_LOCK_WAIT is refused before up makes anything (review #156
+	# r1: up made the run and then failed at its first lock).
+	# The run's path is in a directory made here (review #156 r2: a name
+	# from mktemp -u is no one's, and rm -rf took another's).
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX")
+	bad=$bp/run
+	rc=0
+	err=$(FV_LOCK_WAIT=0 "$fv" up "$bad" 2>&1) || rc=$?
+	check guard-lock-wait-zero-up-fails eq "$rc" 1
+	check guard-lock-wait-zero-up-says has "$err" 'FV_LOCK_WAIT=0: not a whole number'
+	check guard-lock-wait-zero-up-makes-nothing test ! -e "$bad"
+	rm -rf "$bp"
+	# A bad FV_LOCK_WAIT is refused in any locale: "1" and a fullwidth 2 is
+	# not a number, where a range [0-9] took it (review #167 r1), in each
+	# UTF-8 locale this system has.
+	for loc in C $(locale -a 2>/dev/null | grep -iE 'utf-?8$'); do
+		bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX")
+		extra_fvs+=("$fv") extra_dirs+=("$bp/run") # down, should up make it
+		rc=0
+		err=$(LC_ALL=$loc FV_LOCK_WAIT=$(printf '1\357\274\222') "$fv" up "$bp/run" 2>&1) || rc=$?
+		check "guard-lock-wait-wide-digit-$loc-fails" eq "$rc" 1
+		check "guard-lock-wait-wide-digit-$loc-says" has "$err" 'FV_LOCK_WAIT=.*: not a whole number'
+		check "guard-lock-wait-wide-digit-$loc-makes-nothing" test ! -e "$bp/run"
+		# kept, with its listing, if it would not go down (review #167 r2)
+		downed "guard-lock-wait-wide-digit-$loc-downed" && rm -rf "$bp"
+	done
+	# An uname that fails is not another system: up and doctor, which ask,
+	# do nothing (review #167 r1: up built no fvrun on Linux, and doctor
+	# said up to date); down, which goes by the run's records, still stops
+	# a run (review #167 r2).
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-uname.XXXXXX")
+	mkdir "$bp/bin" && printf '#!/bin/sh\nexit 71\n' >"$bp/bin/uname" && chmod +x "$bp/bin/uname"
+	extra_fvs+=("$fv" "$fv") extra_dirs+=("$bp/run" "$bp/up") # down, should up make it
+	rc=0
+	err=$(PATH="$bp/bin:$PATH" "$fv" up "$bp/run" 2>&1) || rc=$?
+	check guard-uname-fails-up-fails eq "$rc" 1
+	check guard-uname-fails-up-says has "$err" 'uname -s failed'
+	check guard-uname-fails-up-makes-nothing test ! -e "$bp/run"
+	check guard-uname-fails-doctor-fails not env PATH="$bp/bin:$PATH" "$fv" doctor
+	out=$(env -u FV_DIR "$fv" up "$bp/up" 2>/dev/null)
+	check guard-uname-fails-down-up-there test -e "$bp/up/.fv-run" -a "$(dir_of "$out")" -ef "$bp/up"
+	check guard-uname-fails-down-stops env -u FV_DIR PATH="$bp/bin:$PATH" FV_DIR="$bp/up" "$fv" down
+	check guard-uname-fails-down-deleted test ! -e "$bp/up/bin"
+	downed guard-uname-fails-downed && rm -rf "$bp"
+	# The fvrun up built, run as itself: its command starts (a mark with
+	# its pid), it holds this run's .fg.lock while the command runs, and
+	# TERM ends both, with 130, and lets the lock go (review #167 r1: a
+	# stand-in that held the lock and gave 130 passed the pid alone).
+	if $linux; then
+		mk=$(mktemp -d "${TMPDIR:-/tmp}/fv-mark.XXXXXX")
+		check guard-fvrun-free-before fg_free "$FV_DIR"
+		"$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" &
+		h=$!
+		check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
+		cmd=$(cat "$mk/cmd" 2>/dev/null)
+		check guard-fvrun-holds fg_held "$FV_DIR"
+		check guard-fvrun-command-runs kill -0 "${cmd:-none}"
+		kill -TERM "$h"
+		rc=0
+		wait "$h" || rc=$?
+		check guard-fvrun-term-130 eq "$rc" 130
+		check guard-fvrun-term-ends-its-command upto 10 not kill -0 "${cmd:-none}"
+		check guard-fvrun-then-free fg_free "$FV_DIR"
+		rm -rf "$mk"
+	fi
 fi
 
 if on cli; then
