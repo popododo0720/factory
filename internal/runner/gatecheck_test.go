@@ -105,11 +105,13 @@ func channelWaits(t *testing.T, src map[string]string, zone string, imp gotypes.
 	if err != nil {
 		t.Fatal(err)
 	}
-	fileOf := func(obj gotypes.Object) string { return fset.Position(obj.Pos()).Filename }
+	// The file on disk, not what a //line directive says (review #124 r3).
+	at := func(pos token.Pos) token.Position { return fset.PositionFor(pos, false) }
+	fileOf := func(obj gotypes.Object) string { return at(obj.Pos()).Filename }
 	var out []chanWait
 	for _, is := range z.Imports {
 		if path, _ := strconv.Unquote(is.Path.Value); !slices.Contains(gateImports, path) {
-			out = append(out, chanWait{fset.Position(is.Pos()).String(), "the imports", "imports " + path, anImport})
+			out = append(out, chanWait{at(is.Pos()).String(), "the imports", "imports " + path, anImport})
 		}
 	}
 	for _, d := range z.Decls {
@@ -120,7 +122,7 @@ func channelWaits(t *testing.T, src map[string]string, zone string, imp gotypes.
 		}
 		found := func(n ast.Node, what string, kind waitKind) {
 			if kind != aWait || !mayWait {
-				out = append(out, chanWait{fset.Position(n.Pos()).String(), fn, what, kind})
+				out = append(out, chanWait{at(n.Pos()).String(), fn, what, kind})
 			}
 		}
 		ast.Inspect(d, func(n ast.Node) bool {
@@ -151,13 +153,14 @@ func channelWaits(t *testing.T, src map[string]string, zone string, imp gotypes.
 	return out
 }
 
-// constOfOthers: obj is a constant whose type is not of pkg.
+// constOfOthers: obj is a constant whose type is not of pkg, under any
+// alias (review #124 r3).
 func constOfOthers(obj gotypes.Object, pkg *gotypes.Package) bool {
 	c, ok := obj.(*gotypes.Const)
 	if !ok {
 		return false
 	}
-	n, ok := c.Type().(*gotypes.Named)
+	n, ok := gotypes.Unalias(c.Type()).(*gotypes.Named)
 	return !ok || n.Obj().Pkg() != pkg
 }
 
@@ -311,7 +314,7 @@ const otherConst = "x"
 	}
 }
 
-// The waits review #124 r1 and r2 added to the real files, each of which
+// The waits review #124 r1, r2 and r3 added to the real files, each of which
 // the check of that round let through and the test it was in hung on, are
 // found in this package as it is.
 func TestTheRunnersFilesCatchReview124(t *testing.T) {
@@ -333,6 +336,8 @@ func reviewCallsTyped(c chan struct{}) {
 	var w interface{ reviewWait(chan struct{}) } = reviewTypedWaiter[struct{}]{}
 	w.reviewWait(c)
 }
+func reviewCallsLined(c chan struct{})  { reviewLined(c) }
+func reviewReadsAliased()               { io.Copy(io.Discard, reviewTypedConst) }
 `
 	src["fake_test.go"] += `
 var reviewIndirectWait = func(c <-chan struct{}) { <-c }
@@ -342,6 +347,17 @@ var reviewCleanup = func() { <-reviewNever }
 type reviewTypedWaiter[T any] struct{}
 
 func (reviewTypedWaiter[T]) reviewWait(c chan T) { <-c }
+
+//line gate_test.go:1
+func reviewLined(c chan struct{}) { <-c }
+
+type reviewReader int
+
+func (reviewReader) Read([]byte) (int, error) { <-reviewNever; return 0, nil }
+
+type reviewReaderAlias = reviewReader
+
+const reviewTypedConst reviewReaderAlias = 1
 `
 	var got []string
 	for _, w := range channelWaits(t, src, "gate_test.go", exportImporter(t)) {
@@ -353,6 +369,8 @@ func (reviewTypedWaiter[T]) reviewWait(c chan T) { <-c }
 		"reviewRecvValue: uses reflect.ValueOf", "reviewRecvValue: uses reflect.Recv",
 		"reviewRegisters: uses reviewCleanup from fake_test.go",
 		"reviewCallsTyped: uses reviewTypedWaiter from fake_test.go",
+		"reviewCallsLined: uses reviewLined from fake_test.go",
+		"reviewReadsAliased: uses reviewTypedConst from fake_test.go",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("found\n%q\nwant\n%q", got, want)
