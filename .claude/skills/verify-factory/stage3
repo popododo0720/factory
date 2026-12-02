@@ -188,7 +188,9 @@ up() {
 	k -n "$agents" wait --for=create "pod/$p" --timeout=60s >/dev/null 2>&1 || { echo "파드 $p 가 안 생김"; return 1; }
 	k -n "$agents" wait --for=condition=Ready "pod/$p" --timeout=120s >/dev/null 2>&1 ||
 		{ echo "파드 $p 가 Ready 가 안 됨: $(k -n "$agents" get pod "$p" -o jsonpath='{.status.phase} {.status.containerStatuses[*].state}' 2>&1)"; return 1; }
-	ans=$(timeout 120 "$factory" ask "$1" "hello from stage3" 2>&1) || { echo "factory ask (120초 한도): $ans"; return 1; }
+	# stdout is the answer alone; the stream's lines go to stderr.
+	ans=$(timeout 120 "$factory" ask "$1" "hello from stage3" 2>"$work/ask") ||
+		{ echo "factory ask (120초 한도): $(tail -n 3 "$work/ask")"; return 1; }
 	[ "$ans" = "Seen in this session: hello from stage3" ] || { echo "답이 다름: $ans"; return 1; }
 }
 
