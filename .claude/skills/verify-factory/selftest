@@ -1329,9 +1329,11 @@ b"
 	check guard-fg-locks-only-in-down eq "$(fn_naming "$fv" '\.fg\.(gate|lock)')" "cmd_down"
 	check guard-fg-cli-ends-in-fg has "$(fn_body "$fv" cmd_cli | tail -n 1)" '^fg '
 	check guard-fg-adapter-test-ends-in-fg has "$(fn_body "$fv" cmd_adapter_test | tail -n 1)" '^fg '
-	# fg's exec is one line, and only the failure exit comes after it.
+	# fg's exec is one line, a failed exec is 125 on it (set -e would end fv
+	# with bash's 126 before a next line), and nothing comes after it.
 	check guard-fg-exec-one-line eq "$(fn_body "$fv" fg | grep -c '^exec ')" 1
-	check guard-fg-nothing-after-exec eq "$(fn_body "$fv" fg | sed -n '/^exec /,$p' | tail -n +2)" "exit 125"
+	check guard-fg-exec-fails-125 has "$(fn_body "$fv" fg | grep '^exec ')" ' || exit 125$'
+	check guard-fg-nothing-after-exec eq "$(fn_body "$fv" fg | sed -n '/^exec /,$p' | tail -n +2)" ""
 	# The run itself: a CLI d and an agent with no runner (a turn to it stays
 	# queued: factory ask waits for ever). The factory processes are known
 	# by this run's path at the start of their command line.
@@ -1402,8 +1404,29 @@ b"
 	rc=0
 	FV_CLI_MAX=2 "$fv" cli fg adapter-test -ready-timeout=1h -- sh -c 'echo $$ >"$0"; exec sleep 300' "$pidf" >/dev/null 2>&1 || rc=$?
 	check guard-fg-adapter-limit-124 eq "$rc" 124
+	check guard-fg-adapter-started test -s "$pidf"
 	check guard-fg-adapter-ended not alive_pid "$(cat "$pidf")"
 	rm -f "$pidf"
+	# fv adapter-test (the fake adapter) at its own limit: 124.
+	rc=0
+	FV_ADAPTER_TEST_MAX=.2 "$fv" adapter-test -- -break=no-ready >/dev/null 2>&1 || rc=$?
+	check guard-fg-fv-adapter-test-124 eq "$rc" 124
+	# Arguments CMD can take, the transcript's line too long for one (two of
+	# 70,000 bytes: one note of both was over the system's 128 KiB): it
+	# runs, and the line is cut (review #141 r1).
+	long1=$(head -c 70000 /dev/zero | tr '\0' a) long2=$(head -c 70000 /dev/zero | tr '\0' b)
+	rc=0
+	"$fv" cli fg adapter-test -env "A=$long1" -env "B=$long2" -- "$FV_DIR/bin/fakeadapter" >/dev/null 2>&1 || rc=$?
+	check guard-fg-long-args-0 eq "$rc" 0
+	check guard-fg-long-args-cut lt "$(tail -n 1 "$FV_DIR/evidence/transcript.md" | wc -c)" 8192
+	# A failed exec of fvrun: 125, not bash's 126 (a directory there).
+	mv "$FV_DIR/bin/fvrun" "$FV_DIR/bin/fvrun.off"
+	mkdir "$FV_DIR/bin/fvrun"
+	rc=0
+	"$fv" cli fg --help >/dev/null 2>&1 || rc=$?
+	rmdir "$FV_DIR/bin/fvrun"
+	mv "$FV_DIR/bin/fvrun.off" "$FV_DIR/bin/fvrun"
+	check guard-fg-exec-failed-125 eq "$rc" 125
 	# No bin/fvrun (as on a system that is not Linux): 125, nothing ran,
 	# nothing noted.
 	mv "$FV_DIR/bin/fvrun" "$FV_DIR/bin/fvrun.off"
@@ -1442,8 +1465,13 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_SH); print("held", flush=T
 	eval "exec ${HOLD[1]}>&-"
 	wait "$HOLD_PID"
 	# down and the foreground commands, on a run of their own (down ends it).
+	# d2 is removed only once its down has held; until then the EXIT trap
+	# downs it (review #141 r1: a down that failed must not lose a run that
+	# still runs).
 	d2=$(mktemp -d)/run
 	gen=$(mktemp -d)
+	extra=$d2
+	trap 'rc=$?; rm -f "$musts"; "$fv" down || rc=1; [ -z "$extra" ] || FV_DIR=$extra "$fv" down || rc=1; exit $rc' EXIT
 	if "$fv" up "$d2" >/dev/null 2>&1; then
 		fv2() { FV_DIR=$d2 "$fv" "$@"; }
 		api2="http://$(. "$d2/state.env" && echo "$FV_API")"
@@ -1480,10 +1508,13 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_SH); print("held", flush=T
 		check guard-down-then-cli-125 eq "$rc" 125
 		check guard-down-then-cli-at-once lt "$(since "$t0")" 1
 		check guard-down-run-nothing-runs eq "$(ps -eo args | grep -F "$d2/" | grep -v grep | grep -c .)" 0
+		[ ! -d "$d2/bin" ] && extra= # down held (it removes bin/)
 	else
 		check guard-down-run-up false
+		extra= # a failed up cleans itself
 	fi
-	rm -rf "$(dirname "$d2")" "$gen"
+	[ -n "$extra" ] || rm -rf "$(dirname "$d2")"
+	rm -rf "$gen"
 fi
 
 if on cli; then
