@@ -53,8 +53,8 @@ const (
 	// exitInterrupted: SIGINT or SIGTERM came while a command ran (run), or
 	// a test ended the command's context. What the command had done by
 	// then stays done; its output may be cut. Before a command runs (help,
-	// usage, an unknown command) and in adapter-test the signal ends the
-	// process as the OS does.
+	// usage, an unknown command) the signal ends the process as the OS
+	// does.
 	exitInterrupted = 130
 )
 

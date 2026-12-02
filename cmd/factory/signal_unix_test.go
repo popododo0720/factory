@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -102,79 +101,148 @@ func TestCtrlCWhileAFileIsRead(t *testing.T) {
 
 // P1 (fv-foreground rationale 8): SIGINT (a terminal's Ctrl-C, sent to
 // adapter-test's process group) and SIGTERM end adapter-test with 130 and
-// leave no adapter process. The adapter here never says ready and does not
-// end when its stdin closes; it is in a process group of its own with a
-// child. Each of them holds the write end of a FIFO: the test's read end
-// sees EOF once the last one has gone (a pid may be a zombie or reused).
+// leave no adapter process. The adapter is in a process group of its own
+// with a child, and does not end when its stdin closes:
+//
+//   - it never says ready;
+//   - it says ready and exits, its child goes on, and the run is held on
+//     its output when the signal comes (-v, a stderr pipe the test has
+//     filled and nobody reads: the transcript's first line blocks): the
+//     group outlives its leader (review #136 r1).
+//
+// The child holds the write end of a FIFO and says "up" on it itself
+// (review #136 r1); the test's read end sees EOF once the last process
+// holding it has gone (a pid may be a zombie or reused). Every process of
+// the fixture reads the test's "life" FIFO and ends when the test closes
+// it, however the test ends.
 func TestCtrlCDuringAdapterTest(t *testing.T) {
 	factory := build(t, ".")
-	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
-		t.Run(sig.String(), func(t *testing.T) {
-			fifo := filepath.Join(t.TempDir(), "held")
-			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			pgid, up, gone := make(chan int, 1), make(chan struct{}, 1), make(chan struct{})
-			go func() {
-				defer close(gone)
-				f, err := os.Open(fifo) // until the adapter opens it
+	adapters := []struct {
+		name    string
+		flags   []string
+		script  string
+		blocked bool // adapter-test's stderr is a full pipe nobody reads
+	}{
+		{"never ready", nil, `exec 3>"$0" 4<"$1"
+( echo up >&3; exec cat <&4 >/dev/null ) &
+wait`, false},
+		{"leader gone, run held on its output", []string{"-v"}, `exec 3>"$0" 4<"$1"
+( while [ -e /proc/$$ ]; do sleep 0.01; done; echo up >&3; exec cat <&4 >/dev/null ) &
+echo "a line of the adapter's stderr" >&2
+echo '{"type":"ready","protocol":1}'`, true},
+	}
+	for _, a := range adapters {
+		for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+			t.Run(a.name+"/"+sig.String(), func(t *testing.T) {
+				dir := t.TempDir()
+				held, life := filepath.Join(dir, "held"), filepath.Join(dir, "life")
+				for _, f := range []string{held, life} {
+					if err := syscall.Mkfifo(f, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				lifeW, err := os.OpenFile(life, os.O_RDWR, 0) // the fixture's only writer
 				if err != nil {
-					return
+					t.Fatal(err)
 				}
-				defer f.Close()
-				r := bufio.NewReader(f)
-				line, _ := r.ReadString('\n')
-				if n, err := strconv.Atoi(strings.TrimSpace(line)); err == nil {
-					pgid <- n
+				t.Cleanup(func() { lifeW.Close() })
+				up, gone := make(chan error, 1), make(chan struct{})
+				go func() {
+					defer close(gone)
+					f, err := os.Open(held) // until the fixture opens it
+					if err != nil {
+						up <- err
+						return
+					}
+					defer f.Close()
+					r := bufio.NewReader(f)
+					if line, err := r.ReadString('\n'); line != "up\n" {
+						up <- fmt.Errorf("the fixture said %q (%v), want up", line, err)
+						return
+					}
+					up <- nil
+					io.Copy(io.Discard, r)
+				}()
+				t.Cleanup(func() { // a reader still in open: a writer lets it go
+					if w, err := os.OpenFile(held, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+						w.Close()
+					}
+				})
+				args := append(append([]string{"adapter-test", "-ready-timeout=1h"}, a.flags...), "--", "sh", "-c", a.script, held, life)
+				cmd := exec.Command(factory, args...)
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				var stdout, stderr strings.Builder
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				if a.blocked {
+					r, w, err := os.Pipe()
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { r.Close() })
+					defer w.Close()
+					fill(t, w)
+					cmd.Stderr = w
 				}
-				tell(up)
-				io.Copy(io.Discard, r)
-			}()
-			cmd := exec.Command(factory, "adapter-test", "-ready-timeout=1h", "--",
-				"sh", "-c", `exec 3>"$0"; echo $$ >&3; sleep 3600 & wait`, fifo)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			var stdout, stderr strings.Builder
-			cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			ended := make(chan error, 1)
-			go func() { ended <- cmd.Wait() }()
-			ctx, missed := cancelOnSignal(t, up)
-			<-ctx.Done()
-			if missed() {
-				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				<-ended
-				if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-					w.Close() // the reader, if it still waits, ends
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
 				}
-				t.Fatalf("the adapter did not start in %v (stderr:\n%s)", signalBound, stderr.String())
-			}
-			pg := <-pgid
-			if sig == syscall.SIGINT {
-				syscall.Kill(-cmd.Process.Pid, sig)
-			} else {
-				syscall.Kill(cmd.Process.Pid, sig)
-			}
-			select {
-			case err := <-ended:
-				wantInterrupted(t, sig.String(), err)
-			case <-time.After(signalBound):
-				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				syscall.Kill(-pg, syscall.SIGKILL)
-				<-ended
-				t.Fatalf("adapter-test still runs %v after %v", signalBound, sig)
-			}
-			select {
-			case <-gone:
-			case <-time.After(signalBound):
-				syscall.Kill(-pg, syscall.SIGKILL)
-				t.Fatalf("the adapter's processes were left: not gone %v after adapter-test ended (stderr:\n%s)", signalBound, stderr.String())
-			}
-			if stdout.Len() > 0 {
-				t.Errorf("stdout %q, want nothing: a stopped run says nothing about the adapter", stdout.String())
-			}
-		})
+				ended := make(chan error, 1)
+				go func() { ended <- cmd.Wait() }()
+				t.Cleanup(func() { // adapter-test, if a failure left it running
+					select {
+					case <-ended:
+					default:
+						syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+						<-ended
+					}
+				})
+				select {
+				case err := <-up:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(signalBound):
+					t.Fatalf("the adapter's child did not say up in %v (stderr:\n%s)", signalBound, stderr.String())
+				}
+				if sig == syscall.SIGINT {
+					syscall.Kill(-cmd.Process.Pid, sig)
+				} else {
+					syscall.Kill(cmd.Process.Pid, sig)
+				}
+				select {
+				case err := <-ended:
+					ended <- err // for the cleanup
+					wantInterrupted(t, sig.String(), err)
+				case <-time.After(signalBound):
+					t.Fatalf("adapter-test still runs %v after %v", signalBound, sig)
+				}
+				select {
+				case <-gone:
+				case <-time.After(signalBound):
+					t.Fatalf("the adapter's processes were left: not gone %v after adapter-test ended (stderr:\n%s)", signalBound, stderr.String())
+				}
+				if stdout.Len() > 0 {
+					t.Errorf("stdout %q, want nothing: a stopped run says nothing about the adapter", stdout.String())
+				}
+			})
+		}
+	}
+}
+
+// fill writes to w until the pipe holds no more, and leaves it blocking.
+func fill(t *testing.T, w *os.File) {
+	fd := int(w.Fd())
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.SetNonblock(fd, false)
+	buf := make([]byte, 4096)
+	for {
+		if _, err := syscall.Write(fd, buf); err == syscall.EAGAIN {
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

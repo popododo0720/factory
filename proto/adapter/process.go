@@ -60,6 +60,11 @@ func resolveCommand(argv0 string) (string, error) {
 }
 
 func (c *checker) start(argv []string) (*proc, bool) {
+	select {
+	case <-c.opt.Stop: // stopped: no adapter starts (review #136 r1)
+		return nil, false
+	default:
+	}
 	cmd := exec.Command(c.bin, argv[1:]...)
 	cmd.Dir = c.dirs[EnvWorkspace]
 	cmd.Env = c.env
@@ -95,11 +100,14 @@ func (c *checker) start(argv []string) (*proc, bool) {
 		cmd.Wait()
 		close(p.exited)
 	}()
-	go func() { // Options.Stop: the waits below then end as for a killed adapter
+	// Options.Stop kills the adapter's group, until cleanup has: the group
+	// may outlive its leader (review #136 r1), and the checker may be held
+	// on its output then. The waits below end as for a killed adapter.
+	go func() {
 		select {
 		case <-c.opt.Stop:
 			killProcessTree(cmd)
-		case <-p.exited:
+		case <-p.quit:
 		}
 	}()
 	go p.readStdout()
