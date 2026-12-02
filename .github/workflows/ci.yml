@@ -20,10 +20,12 @@ jobs:
       - run: scripts/check-fmt.sh
       - run: scripts/check-no-env-test.sh
       - run: scripts/check-no-env.sh
-      # The gate check first: a wait it refuses would hang the runner's
-      # tests before their own failure says why (review #137 r1, r2).
-      - run: go test -count=1 ./internal/runner/gatecheck
-      - run: go test -count=1 ./...
+      # The tests run one way, scripts/go-test.sh: the runner's gate check
+      # in the build the tests run in, then go test with the same flags
+      # (review #137 r1-r3). go-test-test.sh: the builds the check once
+      # missed, each refused before a test runs.
+      - run: scripts/go-test-test.sh
+      - run: scripts/go-test.sh
       - name: TestChart and TestChartAgents ran on charts/factory (a skip is a failure)
         shell: bash   # -eo pipefail: a failing go test fails the step through tee
         run: |
