@@ -82,6 +82,63 @@ X
 }
 read_in() { echo "has its method Read in $1"; }
 
+# ---- review #153 r1: the entry signals nothing, reads no job number and
+# never becomes another program; fvrun does the signalling. Its own
+# kill, jobs and exec of fvrun broke it (reused numbers, stopped jobs, a
+# signal lost during the exec: Shared go-test-fvrun). signals_nothing
+# FILE: the lines of FILE, comments aside and continued lines joined, with
+# a kill or jobs word, or an exec of anything but descriptors (exec 8>&-).
+signals_nothing() {
+	awk '
+	function flag() { printf "%d ", start; bad = 1 }
+	cont { line = line " " $0 }
+	!cont { line = $0; start = FNR }
+	/\\$/ { sub(/\\$/, "", line); cont = 1; next }
+	{
+		cont = 0
+		if (line ~ /^[[:space:]]*#/) next
+		if (line ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); next }
+		rest = line
+		while (match(rest, /(^|[^[:alnum:]_-])exec([^[:alnum:]_-]|$)/)) {
+			at = substr(rest, RSTART, 4) == "exec" ? RSTART : RSTART + 1
+			rest = substr(rest, at + 4)
+			n = split(rest, w, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) {
+				if (w[i] == "") continue
+				if (w[i] ~ /^(;|&&|\|\||\||&)/) break
+				if (w[i] !~ /^[0-9]*(<>|<&|>&|>>|<|>)/) { flag(); next }
+			}
+		}
+	}
+	END { exit bad }' "$1"
+}
+bad=$(signals_nothing "$root/scripts/go-test.sh") && echo "ok   entry-signals-nothing" || {
+	echo "FAIL entry-signals-nothing: scripts/go-test.sh has a kill, jobs or exec of a program in its lines $bad (the signalling is fvrun's)" >&2
+	fails=$((fails + 1))
+}
+cat >"$tmp/signals.sh" <<'X'
+kill -TERM "$pid"
+x=$(jobs -p)
+exec "$tmp/fvrun" -- go test
+exec 8>&- 7<&-
+# kill, jobs and exec fvrun in a comment
+/bin/kill 0
+exec \
+	bash
+command exec go
+echo killed skill execs
+{ exec 8<>"$f" ; kill 0; }
+bash -c 'kill $$'
+exec 8<>"$tmp/stop" 7<"$tmp/stop"
+X
+bad=$(signals_nothing "$tmp/signals.sh") || :
+if [ "$bad" = "1 2 3 6 7 9 11 12 " ]; then
+	echo "ok   entry-signals-nothing-catches"
+else
+	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 '" >&2
+	fails=$((fails + 1))
+fi
+
 # ---- review #137 r3: files go picks that a tag check missed
 tree r3-plus-build
 gate_reads
@@ -279,12 +336,35 @@ start() {
 	shift
 	rm -rf "$s"
 	mkdir -p "$s/tmp"
+	ready=
 	set -m
 	env --default-signal=HUP,INT,QUIT,TERM TMPDIR="$s/tmp" REVIEW_MARK="$s/mark" REVIEW_SLEEP=60s "$@" scripts/go-test.sh ./proto/api >"$s/out" 2>&1 &
 	pid=$!
 	set +m
 }
-started() { for _ in $(seq 1200); do [ -s "$s/mark.pid" ] && return; alive "$pid" || return 1; sleep 0.1; done; return 1; }
+# started [COMMAND...]: waits while the entry lives, ready_max times 20 ms
+# (120 s), until COMMAND holds; by default until the test wrote MARK.pid
+# (it is under way). A wait that ends otherwise fails the case whatever
+# the case does next: ready says why and verdict reads it (review #153 r3:
+# a case went on to signal the check after its wait ran out, and said ok).
+ready_max=6000
+started() {
+	[ "$#" != 0 ] || set -- test -s "$s/mark.pid"
+	for _ in $(seq "$ready_max"); do
+		if "$@"; then
+			ready=yes
+			return 0
+		fi
+		alive "$pid" || break
+		sleep 0.02
+	done
+	if alive "$pid"; then
+		ready="not under way in $((ready_max / 50)) s ($*)"
+	else
+		ready="the entry ended before it was under way ($*)"
+	fi
+	return 1
+}
 everything() { all="$(tree_of "$pid" | tr '\n' ' ') $(cat "$s/mark.pid" 2>/dev/null)"; }
 # ended: the entry's exit within 40 s (got), or "hung" and all of it KILLed.
 ended() {
@@ -302,7 +382,8 @@ ended() {
 # running, nothing in the TMPDIR, and whether the test reached its end.
 verdict() {
 	why= left=
-	[ "$got" = "$2" ] || why="exit $got, want $2"
+	case $ready in "" | yes) ;; *) why=$ready ;; esac
+	[ "$got" = "$2" ] || why="${why:+$why; }exit $got, want $2"
 	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "$p")"; done
 	[ -z "$left" ] || why="${why:+$why; }still running when it returned:$left"
 	chmod -R u+rwX "$s/tmp" 2>/dev/null
@@ -390,17 +471,11 @@ fi
 # runs (its tool waiting), and while the tests run. go leaves its work
 # directory when a signal ends it; nothing is left in the caller's TMPDIR.
 start group-INT-check REVIEW_VET_WAIT="$tmp/sig-group-INT-check/vet"
-for _ in $(seq 1200); do [ -e "$s/vet" ] && break; alive "$pid" || break; sleep 0.1; done
+started test -e "$s/vet"
 everything
-if [ -e "$s/vet" ]; then
-	kill -INT -- "-$pid"
-	ended
-	verdict group-INT-check 130
-else
-	echo "FAIL group-INT-check: the check's tool never waited" >&2
-	fails=$((fails + 1))
-	ended
-fi
+kill -INT -- "-$pid"
+ended
+verdict group-INT-check 130
 start group-INT-tests REVIEW_FILES=20000
 started
 everything
@@ -474,10 +549,14 @@ for _ in $(seq 150); do
 	[ -n "$left" ] || break
 	sleep 0.1
 done
-if [ -z "$left" ] && [ ! -e "$s/mark.end" ]; then
+if [ "$ready" = yes ] && [ -z "$left" ] && [ ! -e "$s/mark.end" ]; then
 	echo "ok   kill-entry"
 else
-	echo "FAIL kill-entry: 15 s after the KILL still running:$left" >&2
+	why=
+	[ "$ready" = yes ] || why=$ready
+	[ -z "$left" ] || why="${why:+$why; }15 s after the KILL still running:$left"
+	[ ! -e "$s/mark.end" ] || why="${why:+$why; }the test went on to its end"
+	echo "FAIL kill-entry: $why" >&2
 	fails=$((fails + 1))
 fi
 for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
@@ -485,6 +564,7 @@ for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
 # the check and in the tests alike, the run goes on to its end.
 for when in check tests; do
 	s=$tmp/sig-ignored-$when
+	ready=
 	mkdir -p "$s/tmp"
 	(
 		trap '' INT
@@ -492,7 +572,7 @@ for when in check tests; do
 	) &
 	pid=$!
 	if [ "$when" = check ]; then
-		for _ in $(seq 600); do pgrep -P "$pid" -f 'go vet' >/dev/null && break; sleep 0.02; done
+		started pgrep -P "$pid" -f 'go vet'
 	else
 		started
 	fi
@@ -510,6 +590,98 @@ all=
 start fvrun-not-fvrun PATH="$tmp/sig-bin:$PATH" REVIEW_SLEEP=0s
 ended
 verdict fvrun-not-fvrun 2
+# The windows: a signal at a moment the cases above do not choose (review
+# #153 r1-r2, Shared go-test-fvrun 6). Each round is a fresh entry as
+# above, signalled by windows.py, and is right when the entry ends 130
+# (or 143 having made nothing: a TERM before its traps stand), nothing of
+# it runs when it returns, and its TMPDIR is empty.
+#   two-close   TERM, then INT 0-400 us later, while the test runs
+#   end-window  TERM 150-700 us after the entry reaped fvrun, the test
+#               passing in 1 s (exit 0 is right too: it may come too late)
+#   early       TERM at the i-th of N even steps of the first 120 ms
+#   anytime     the same over the first 3.6 s
+# Few rounds, so that CI runs the four in under 2 minutes: a round can
+# miss a wrong entry, never fail a right one.
+cat >"$tmp/windows.py" <<'X'
+import os, random, shutil, signal, subprocess, sys, time
+name, n, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def alive(pid):
+    try: return open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[0] not in "ZX"
+    except OSError: return False
+def runs(t):  # the processes whose command line names t, and the test's
+    found = []
+    for p in os.listdir("/proc"):
+        try: found += [int(p)] if p.isdigit() and t.encode() in open("/proc/%s/cmdline" % p, "rb").read() else []
+        except OSError: pass
+    return found
+def spin(us):
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < us / 1e6: pass
+def mark(t, p):  # the test is under way, within 120 s while the entry lives
+    for _ in range(6000):
+        try: return int(open(t + "/mark.pid").read())
+        except (OSError, ValueError): pass
+        if p.poll() is not None: return None
+        time.sleep(0.02)
+    return None
+start, bad = time.time(), []
+for i in range(n):
+    t = os.path.join(out, name)
+    subprocess.run(["chmod", "-R", "u+rwX", t], stderr=subprocess.DEVNULL)
+    shutil.rmtree(t, ignore_errors=True)
+    os.makedirs(t + "/tmp")
+    e = dict(os.environ, TMPDIR=t + "/tmp", REVIEW_MARK=t + "/mark", REVIEW_SLEEP="1s" if name == "end-window" else "60s")
+    p = subprocess.Popen(["env", "--default-signal=HUP,INT,QUIT,TERM", "scripts/go-test.sh", "./proto/api"], env=e,
+                         stdout=open(t + "/out", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+    test, want, why = None, (130,), ""
+    if name in ("early", "anytime"):
+        time.sleep(i * (0.12 if name == "early" else 3.6) / n)
+        os.kill(p.pid, signal.SIGTERM)
+        want = (130, 143)
+    else:
+        test = mark(t, p)
+        if test is None:
+            why = "the test was never under way"
+        elif name == "two-close":
+            os.kill(p.pid, signal.SIGTERM)
+            spin(random.uniform(0, 400))
+            os.kill(p.pid, signal.SIGINT)
+        else:
+            want = (0, 130)
+            try: fv = int(open("/proc/%d/task/%d/children" % (p.pid, p.pid)).read().split()[0])
+            except (OSError, IndexError, ValueError): fv, why = None, "no fvrun below the entry"
+            t0 = time.time()
+            while fv and os.path.exists("/proc/%d" % fv) and time.time() - t0 < 60: pass
+            spin(random.uniform(150, 700))
+            try: os.kill(p.pid, signal.SIGTERM)
+            except ProcessLookupError: pass
+    try: rc = p.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL); rc = "hung"
+    if isinstance(rc, int) and rc < 0: rc = 128 - rc  # ended by that signal, as a shell says it
+    if test is None: test = mark(t, p)
+    left, running = os.listdir(t + "/tmp"), [q for q in runs(t + "/tmp/") + [test or 0] if q and alive(q)]
+    if rc == 143 and left: why += " exit 143 having made something;"
+    elif rc not in want: why += " exit %s;" % rc
+    if left: why += " left in its TMPDIR: %s;" % " ".join(sorted(left)[:3])
+    if running: why += " still running: %d;" % len(running)
+    for q in running:
+        try: os.kill(q, signal.SIGKILL)
+        except OSError: pass
+    if why: bad.append("round %d:%s" % (i, why.rstrip(";")))
+took = "%d of %d, %.0f s" % (n - len(bad), n, time.time() - start)
+if bad: print("FAIL %s (%s): %s" % (name, took, "; ".join(bad[:3])))
+else: print("ok   %s (%s)" % (name, took))
+sys.exit(1 if bad else 0)
+X
+for w in two-close:15 end-window:15 early:60 anytime:20; do
+	if python3 -I "$tmp/windows.py" "${w%:*}" "${w#*:}" "$tmp/sig-windows" >"$tmp/window.out" 2>&1; then
+		cat "$tmp/window.out"
+	else
+		cat "$tmp/window.out" >&2
+		fails=$((fails + 1))
+	fi
+done
 set -e
 # This tree's fvrun turns every status into 0: its own tests fail below
 # it, and the entry must not say 0.
