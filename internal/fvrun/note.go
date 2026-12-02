@@ -60,27 +60,51 @@ func record(o options, p *plan, code int) {
 	}
 }
 
-// show copies kept to fvrun's own stream and returns its last line that is
-// not empty, at most lastBytes of its end, without its "\n". It goes back
-// over the newlines at the end however many there are (review #95 r1: 5017
-// of them hid the line before them). A write that fails (the stream is
-// closed) is dropped: SIGPIPE does not end fvrun (main), and the line is
-// still written.
+// show copies kept to fvrun's own stream, byte for byte, and returns its
+// last line that is not empty, at most lastBytes of its end, without its
+// "\n" or "\r\n". It goes back over the line ends at the end however many
+// there are (review #95 r1: 5017 of them hid the line before them), CR LF
+// ones too (review #126 r1: "last\r\n\r\n" gave a lone "\r"); a line of
+// nothing but CRs is empty. Of the line it finds, only the CR of its CR LF
+// goes: a CR with no LF after it, or one more before the CR LF, is the
+// line's (review #127 r1: "last\r" and "last\r\r\n" lost theirs). A write
+// that fails (the stream is closed) is dropped: SIGPIPE does not end fvrun
+// (main), and the line is still written.
 func show(kept, to *os.File) (lastLine string) {
-	n, _ := kept.Seek(0, io.SeekEnd)
+	size, _ := kept.Seek(0, io.SeekEnd)
+	n := size
 	b := make([]byte, 4096)
 	for n > 0 {
 		k := min(n, int64(len(b)))
 		kept.ReadAt(b[:k], n-k)
-		if i := len(strings.TrimRight(string(b[:k]), "\n")); i > 0 {
+		if i := len(strings.TrimRight(string(b[:k]), "\r\n")); i > 0 {
 			n += int64(i) - k
 			break
 		}
 		n -= k
 	}
 	if n > 0 {
-		k := min(n, lastBytes)
-		kept.ReadAt(b[:k], n-k)
+		// n is just after the line's last byte that is no CR or LF; the CRs
+		// after it are the line's up to its LF, but for the one right before
+		// it, and all of them when no LF comes.
+		end := size
+		for m := n; m < size; {
+			k, _ := kept.ReadAt(b, m)
+			i := 0
+			for i < k && b[i] == '\r' {
+				i++
+			}
+			if i < k { // b[i] is the line's LF
+				end = max(n, m+int64(i)-1)
+				break
+			}
+			if k == 0 {
+				break
+			}
+			m += int64(k)
+		}
+		k := min(end, lastBytes)
+		kept.ReadAt(b[:k], end-k)
 		lastLine = string(b[:k])
 		lastLine = lastLine[strings.LastIndexByte(lastLine, '\n')+1:]
 	}
