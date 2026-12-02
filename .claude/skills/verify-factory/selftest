@@ -1574,10 +1574,13 @@ b"
 	check guard-fg-locks-only-in-down eq "$(fn_naming "$fv" '\.fg\.(gate|lock)')" "cmd_down"
 	check guard-fg-cli-ends-in-fg has "$(fn_body "$fv" cmd_cli | tail -n 1)" '^fg '
 	check guard-fg-adapter-test-ends-in-fg has "$(fn_body "$fv" cmd_adapter_test | tail -n 1)" '^fg '
-	# fg's exec is one line, a failed exec is 125 on it (set -e would end fv
-	# with bash's 126 before a next line), and nothing comes after it.
+	# fg's exec is one line, of fvrun with -args 5 (everything else is in the
+	# file on 5), a failed exec is 125 on it, set -e off before it (set -e
+	# would end fv with bash's 126 or 127 before ||), and nothing comes
+	# after it.
 	check guard-fg-exec-one-line eq "$(fn_body "$fv" fg | grep -c '^exec ')" 1
-	check guard-fg-exec-fails-125 has "$(fn_body "$fv" fg | grep '^exec ')" ' || exit 125$'
+	check guard-fg-exec-fails-125 eq "$(fn_body "$fv" fg | grep '^exec ')" 'exec "$FV_DIR/bin/fvrun" -args 5 || exit 125'
+	check guard-fg-set-e-off-before-exec eq "$(fn_body "$fv" fg | sed '/^exec /q' | grep -cx 'set +e')" 1
 	check guard-fg-nothing-after-exec eq "$(fn_body "$fv" fg | sed -n '/^exec /,$p' | tail -n +2)" ""
 	# The run itself: a CLI d and an agent with no runner (a turn to it stays
 	# queued: factory ask waits for ever). The factory processes are known
@@ -1677,6 +1680,72 @@ b"
 	rmdir "$FV_DIR/bin/fvrun"
 	mv "$FV_DIR/bin/fvrun.off" "$FV_DIR/bin/fvrun"
 	check guard-fg-exec-failed-125 eq "$rc" 125
+	# An exec of fvrun that fails where set -e would make it 126: the file
+	# held open for writing (text file busy).
+	exec {busy}>>"$FV_DIR/bin/fvrun"
+	rc=0
+	"$fv" cli fg --help >/dev/null 2>&1 || rc=$?
+	exec {busy}>&-
+	check guard-fg-exec-busy-125 eq "$rc" 125
+	# The edges of what the system runs, measured here (they move with the
+	# environment): the most bytes of arguments, or of environment, with
+	# which the command runs under FV_NOTE=0, and one byte more. FV_NOTE=1
+	# (the transcript's line) gives the same code on both sides (review #141
+	# r2: it was 126 where FV_NOTE=0 ran). fv is called by a short name
+	# (bash f, in a directory of its own) so that its own start is not the
+	# edge: the command's line is longer than fv's.
+	short=$(mktemp -d)
+	ln -s "$fv" "$short/f"
+	zpiece=$(head -c 100000 /dev/zero | tr '\0' z)
+	zs() { # BYTES: pad, that many bytes of z in arguments of 100,000
+		local t=$1
+		pad=()
+		while [ "$t" -gt 100000 ]; do pad+=("$zpiece"); t=$((t - 100000)); done
+		pad+=("${zpiece:0:t}")
+	}
+	by_args() { # FV_NOTE BYTES WHAT...: fv WHAT... with BYTES of arguments after it; prints its code
+		local note=$1 rc=0
+		zs "$2"
+		shift 2
+		(cd "$short" && FV_NOTE=$note exec bash f "$@" "${pad[@]}") >/dev/null 2>"$short/err" || rc=$?
+		echo $rc
+	}
+	by_env() { # FV_NOTE BYTES WHAT...: fv WHAT... with BYTES more of environment; prints its code
+		local note=$1 rc=0 i=0 v
+		zs "$2"
+		shift 2
+		(cd "$short" && for v in "${pad[@]}"; do i=$((i + 1)); export "FV_PAD$i=$v"; done && FV_NOTE=$note exec bash f "$@") >/dev/null 2>"$short/err" || rc=$?
+		echo $rc
+	}
+	edge() { # CODE WAY WHAT...: the most bytes with which WAY's code under FV_NOTE=0 is CODE (the command's own)
+		local lo=0 hi=7000000 mid
+		while [ $((hi - lo)) -gt 1 ]; do
+			mid=$(((lo + hi) / 2))
+			if [ "$("$2" 0 "$mid" "${@:3}")" = "$1" ]; then lo=$mid; else hi=$mid; fi
+		done
+		echo "$lo"
+	}
+	# fv cli desk --help as r2 ran it: by arguments, by environment.
+	for way in by_args by_env; do
+		at=$(edge 0 "$way" cli fg --help)
+		check "guard-fg-$way-edge-0" eq "$("$way" 0 "$at" cli fg --help)" 0
+		check "guard-fg-$way-edge-noted-0" eq "$("$way" 1 "$at" cli fg --help)" 0
+		over=$("$way" 0 $((at + 1)) cli fg --help)
+		check "guard-fg-$way-over-fails" not eq "$over" 0
+		check "guard-fg-$way-over-noted-same" eq "$("$way" 1 $((at + 1)) cli fg --help)" "$over"
+	done
+	# A command that is the longest line of the three (fv, fvrun, factory
+	# adapter-test with its two paths) over the edge of the environment:
+	# fvrun's 125, ran nothing, noted or not; at the edge it runs (and
+	# refuses the flag, 2: no adapter is started).
+	at=$(edge 2 by_env adapter-test -fv-no-such-flag)
+	check guard-fg-adapter-edge-runs eq "$(by_env 1 "$at" adapter-test -fv-no-such-flag)" 2
+	check guard-fg-adapter-over-125 eq "$(by_env 0 $((at + 1)) adapter-test -fv-no-such-flag)" 125
+	check guard-fg-adapter-over-says has "$(cat "$short/err")" 'argument list too long: ran nothing'
+	check guard-fg-adapter-over-noted-125 eq "$(by_env 1 $((at + 1)) adapter-test -fv-no-such-flag)" 125
+	rm -rf "$short"
+	# fg leaves no file of the command it handed over.
+	check guard-fg-no-args-file-left eq "$(find "$FV_DIR/tmp" -name 'fg.*' 2>/dev/null)" ""
 	# No bin/fvrun (as on a system that is not Linux): 125, nothing ran,
 	# nothing noted.
 	mv "$FV_DIR/bin/fvrun" "$FV_DIR/bin/fvrun.off"

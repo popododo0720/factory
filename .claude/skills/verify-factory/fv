@@ -737,24 +737,33 @@ cmd_server_stop() { # [TERM|KILL]: stop factoryd; prints how long it took
 # (.fg.lock, shared) is held while CMD runs: down waits for it, and a
 # command after down does not run (125). This fv BECOMES fvrun (exec): no
 # shell is left between the caller and it, so a signal to the pid the
-# caller holds is a signal to fvrun, and there is no trap. Nothing comes
-# after the exec line; a failed exec (down removed bin/ just now, or an
-# argument list over the system's limit) is 125 on that line (set -e would
-# make it bash's 126 before any next line ran). NOTE, with the last line of
-# TAIL (stderr or stdout: that stream is shown once CMD has ended), is the
-# transcript's line, unless FV_NOTE=0 (noting); cut to 4096 characters, so
-# the line never makes fvrun's arguments too long where CMD's are not
-# (review #141 r1). On a system that is not Linux there is no bin/fvrun:
-# 125, nothing ran.
+# caller holds is a signal to fvrun, and there is no trap. Everything
+# fvrun gets (its flags, the note, CMD) goes in a file, each argument ended
+# by a NUL, on descriptor 5 (fvrun -args 5; 6 to 9 are fv's): the exec of
+# fvrun is then smaller than CMD's, so it cannot fail for CMD's size, and a
+# CMD too long for the system is fvrun's to say (125, ran nothing). The
+# file's name is gone once 5 is open; one left by a fv killed between the
+# two goes with down's tmp/. Nothing comes after the exec line; a failed
+# exec (down removed bin/ just now) is 125 there: set +e first, or set -e
+# makes a failed exec bash's 126 or 127 before || runs. NOTE, with the
+# last line of TAIL (stderr or stdout: that stream is shown once CMD has
+# ended), is the transcript's line, unless FV_NOTE=0 (noting); cut to 4096
+# characters, so the line stays one to read. On a system that is not Linux
+# there is no bin/fvrun: 125, nothing ran.
 fg() {
-	local note=$1 tail=$2 max=$3
+	local note=$1 tail=$2 max=$3 args=
 	shift 3
 	local -a noted=()
 	[ ${#note} -le 4096 ] || note="${note:0:4096} ... (cut)"
 	noting && noted=(-note "$note" -tail "$tail")
 	[ -x "$FV_DIR/bin/fvrun" ] || { echo "$me: $FV_DIR is down, or this is not Linux (no bin/fvrun): ran nothing" >&2; exit 125; }
+	args=$(tmpfile fg) &&
+		printf '%s\0' -run "$FV_DIR" -max "$max" ${noted[@]+"${noted[@]}"} -- "$@" >"$args" && exec 5<"$args" &&
+		rm -f "$args" ||
+		{ rm -f "$args"; echo "$me: cannot hand the command to fvrun: ran nothing" >&2; exit 125; }
+	set +e
 	shopt -s execfail # a failed exec returns, to the || below
-	exec "$FV_DIR/bin/fvrun" -run "$FV_DIR" -max "$max" ${noted[@]+"${noted[@]}"} -- "$@" || exit 125
+	exec "$FV_DIR/bin/fvrun" -args 5 || exit 125
 }
 
 cmd_adapter_test() { # [FLAGS] -- [FAKEADAPTER FLAGS]: factory adapter-test on the fake adapter
