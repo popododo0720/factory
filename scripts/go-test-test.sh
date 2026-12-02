@@ -97,7 +97,13 @@ read_in() { echo "has its method Read in $1"; }
 # unquoted), and a backslash in it continues nothing (# note \ then jobs:
 # #175 r3). After exec, a word is a redirection (its target attached or
 # next) up to a ; | or & of its own, which ends the command (exec 8>&-;
-# echo ok is descriptors only).
+# echo ok is descriptors only). Its scope is words, not commands: a kill
+# or jobs word is flagged wherever it is, in a string too (printf 'jobs'),
+# since it cannot tell a command from an argument; and it does not follow
+# what the shell makes of a variable, eval or a function. The two forms
+# that make a word it cannot read are refused outright (the entry uses
+# neither; #184 r1): ANSI-C quoting ($'...', where \x6a is a j), and a
+# substitution among exec's words (exec 8> >(cmd) runs cmd: a ( ) or `).
 signals_nothing() {
 	awk '
 	function flag() { printf "%d ", start; bad = 1 }
@@ -106,9 +112,11 @@ signals_nothing() {
 	# ; | & is "_" (a letter), a quoted or escaped blank "\001" (not a
 	# blank, and not a letter of the word kill).
 	function words(s,   out, i, c, q, prev) {
-		out = ""; q = ""; cont = 0; prev = " "
+		out = ""; q = ""; cont = 0; ansic = 0; prev = " "
 		for (i = 1; i <= length(s); i++) {
 			c = substr(s, i, 1)
+			if (q == "" && c == "$" && substr(s, i + 1, 1) == "\047") ansic = 1
+			if (q == "" && c == "$" && substr(s, i + 1, 1) ~ /["\047]/) continue
 			if (q != "\047" && c == "\\") {
 				if (i == length(s)) { cont = 1; break }
 				i++; c = substr(s, i, 1)
@@ -129,7 +137,7 @@ signals_nothing() {
 		line = words(raw)
 		if (cont) { sub(/\\$/, "", raw); pending = 1; next }
 		pending = 0
-		if (line ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); next }
+		if (ansic || line ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); next }
 		rest = line
 		while (match(rest, /(^|[^[:alnum:]_-])exec([^[:alnum:]_-]|$)/)) {
 			at = substr(rest, RSTART, 4) == "exec" ? RSTART : RSTART + 1
@@ -141,6 +149,7 @@ signals_nothing() {
 				if (!match(w[i], /^[0-9]*(<>|<&|>&|>>|<|>)/)) { flag(); next }
 				target = substr(w[i], RLENGTH + 1)
 				if (target == "") { i++; target = w[i] }
+				if (w[i] ~ /[()`]/) { flag(); next }
 				if (target ~ /[;|&]/) break
 			}
 		}
@@ -183,12 +192,16 @@ jobs
 exec 8>two\ words 7<&-
 echo ok # a note \
 exec /bin/true
+exec 8> >(:;:) /bin/true
+$'\x6aobs'
+printf 'jobs\n'
+echo $"a note"
 X
 bad=$(signals_nothing "$tmp/signals.sh") || :
-if [ "$bad" = "1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 " ]; then
+if [ "$bad" = "1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 32 33 34 " ]; then
 	echo "ok   entry-signals-nothing-catches"
 else
-	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 '" >&2
+	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 32 33 34 '" >&2
 	fails=$((fails + 1))
 fi
 
@@ -301,10 +314,24 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+// withStart: "PID START", the pid and its start time (/proc stat field
+// 22). The driver signals the process only while that pid has that start.
+func withStart(pid int) []byte {
+	s := strconv.Itoa(pid)
+	b, err := os.ReadFile("/proc/" + s + "/stat")
+	if i := strings.LastIndexByte(string(b), ')'); err == nil && i >= 0 {
+		if f := strings.Fields(string(b[i+1:])); len(f) > 19 {
+			return []byte(s + " " + f[19])
+		}
+	}
+	return []byte(s)
+}
 
 var held *os.File // REVIEW_PIPE=hold: open for the life of the test binary
 
@@ -350,9 +377,9 @@ func TestReviewSignal(t *testing.T) {
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
-		os.WriteFile(mark+".left", []byte(strconv.Itoa(c.Process.Pid)), 0o600)
+		os.WriteFile(mark+".left", withStart(c.Process.Pid), 0o600)
 	}
-	os.WriteFile(mark+".pid", []byte(strconv.Itoa(os.Getpid())), 0o600)
+	os.WriteFile(mark+".pid", withStart(os.Getpid()), 0o600)
 	d, _ := time.ParseDuration(os.Getenv("REVIEW_SLEEP"))
 	time.Sleep(d)
 	os.WriteFile(mark+".end", nil, 0o600)
@@ -381,25 +408,153 @@ func init() {
 }
 X
 set +e
-alive() { [ -r "/proc/$1/stat" ] && ! sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | grep -q '^[ZX]'; }
-tree_of() { local p=$1 c; echo "$p"; for c in $(ps -o pid= --ppid "$p"); do tree_of "$c"; done; }
-# start NAME [ENV=VALUE...]: the entry on ./proto/api, as a job; s, pid.
+# The driver signals only what it owns (review #184 r1, #153 r1, #175 r2:
+# a case whose readiness wait ran out still sent its INT and TERM, to a
+# group and a pid already reaped). own.py:
+#   sup [--ignore-int] IN OUT CMD...: the entry is CMD, the child of this
+#     supervisor in a process group of its own; the supervisor says its pid
+#     on OUT, then signals it (sig NAME) or its group (pg NAME) as asked on
+#     IN, and reaps it only when told (reap), with its status for its own.
+#     Unreaped, neither the pid nor the group can be another's; once the
+#     entry has ended it says "gone" and signals nothing.
+#   tree PID: PID and its descendants as PID:START (start time, /proc stat
+#     field 22), from one reading of /proc.
+#   send NAME TOKEN...: NAME to each PID:START through a pidfd opened on
+#     that pid, only if its start time is still START (another process
+#     that got the number is not signalled); 1 if none was.
+cat >"$tmp/own.py" <<'X'
+import os, signal, subprocess, sys
+
+def stat(pid):
+    try:
+        with open("/proc/%s/stat" % pid) as f:
+            s = f.read()
+    except (OSError, ValueError):
+        return None
+    f = s.rsplit(")", 1)[1].split()
+    return f[0], int(f[1]), f[19]
+
+def sup(args):
+    ignore = args[0] == "--ignore-int"
+    if ignore:
+        args = args[1:]
+    ctl_in, ctl_out, argv = args[0], args[1], args[2:]
+    def pre():
+        os.setpgid(0, 0)
+        if ignore:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+    rd = open(ctl_in)
+    wr = open(ctl_out, "w", buffering=1)
+    try:
+        p = subprocess.Popen(argv, preexec_fn=pre)
+    except OSError as e:
+        wr.write("none\n")
+        sys.exit("own.py: " + str(e))
+    wr.write("%d\n" % p.pid)
+    while True:
+        w = rd.readline().split()
+        if not w or w[0] == "reap":
+            break
+        if os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            wr.write("gone\n")
+            continue
+        (os.kill if w[0] == "sig" else os.killpg)(p.pid, getattr(signal, "SIG" + w[1]))
+        wr.write("ok\n")
+    rc = p.wait()
+    sys.exit(rc if rc >= 0 else 128 - rc)
+
+def tree(root):
+    kids = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            st = stat(d)
+            if st:
+                kids.setdefault(st[1], []).append("%s:%s" % (d, st[2]))
+    st = stat(root)
+    if not st or st[0] in "ZX":
+        return
+    out, todo = ["%s:%s" % (root, st[2])], [int(root)]
+    while todo:
+        for t in kids.get(todo.pop(), []):
+            out.append(t)
+            todo.append(int(t.split(":")[0]))
+    print(" ".join(out))
+
+def send(name, toks):
+    n = 0
+    for t in toks:
+        pid, _, start = t.partition(":")
+        try:
+            fd = os.pidfd_open(int(pid))
+        except (OSError, ValueError):
+            continue
+        try:
+            st = stat(pid)
+            if start and st and st[2] == start and st[0] not in "ZX":
+                signal.pidfd_send_signal(fd, getattr(signal, "SIG" + name))
+                n += 1
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    sys.exit(0 if n else 1)
+
+cmd, args = sys.argv[1], sys.argv[2:]
+if cmd == "sup":
+    sup(args)
+elif cmd == "tree":
+    tree(args[0])
+elif cmd == "send":
+    send(args[0], args[1:])
+else:
+    sys.exit("own.py: " + cmd)
+X
+own() { python3 -I "$tmp/own.py" "$@"; }
+# alive PID[:START]: running (not a zombie), and with that start time.
+alive() {
+	local st
+	st=$(sed 's/.*) //' "/proc/${1%%:*}/stat" 2>/dev/null) || return 1
+	case $st in "" | [ZX]*) return 1 ;; esac
+	case $1 in *:*) [ "$(echo "$st" | awk '{print $20}')" = "${1#*:}" ] ;; esac
+}
+# mark FILE: the PID:START the test wrote to FILE ("PID START").
+mark() { local p t; read -r p t <"$1" 2>/dev/null && [ -n "$t" ] && echo "$p:$t"; }
+# start [-i] NAME [ENV=VALUE...]: the entry on ./proto/api under its
+# supervisor (-i: with INT ignored, and no signal set to its default);
+# s, pid (the entry's), sup (the supervisor's), and 6 and 7 to talk to it.
 start() {
+	local ig= dflt=--default-signal=HUP,INT,QUIT,TERM
+	[ "$1" != -i ] || { ig=--ignore-int dflt=; shift; }
 	s=$tmp/sig-$1
 	shift
+	exec 6<&- 7>&-
 	rm -rf "$s"
 	mkdir -p "$s/tmp"
-	ready=
+	mkfifo "$s/ctl.in" "$s/ctl.out"
+	ready= all= pid=
 	set -m
-	env --default-signal=HUP,INT,QUIT,TERM TMPDIR="$s/tmp" REVIEW_MARK="$s/mark" REVIEW_SLEEP=60s "$@" scripts/go-test.sh ./proto/api >"$s/out" 2>&1 &
-	pid=$!
+	# shellcheck disable=SC2086
+	python3 -I "$tmp/own.py" sup $ig "$s/ctl.in" "$s/ctl.out" env $dflt TMPDIR="$s/tmp" REVIEW_MARK="$s/mark" REVIEW_SLEEP=60s "$@" scripts/go-test.sh ./proto/api >"$s/out" 2>&1 &
+	sup=$!
 	set +m
+	exec 6<>"$s/ctl.out" 7<>"$s/ctl.in"
+	read -t 30 -r pid <&6 || pid=
+	[ "$pid" != none ] || pid=
 }
+# sig NAME, pg NAME: NAME to the entry, or to its process group, by its
+# supervisor; false when it has ended (nothing is sent then).
+tell() { echo "$1 $2" >&7 && read -t 30 -r ans <&6 && [ "$ans" = ok ]; }
+sig() { tell sig "$1"; }
+pg() { tell pg "$1"; }
+# if_ready CMD...: CMD only when the case is under way (started said yes).
+if_ready() { [ "$ready" != yes ] || "$@"; }
 # started [COMMAND...]: waits while the entry lives, ready_max times 20 ms
 # (120 s), until COMMAND holds; by default until the test wrote MARK.pid
 # (it is under way). A wait that ends otherwise fails the case whatever
-# the case does next: ready says why and verdict reads it (review #153 r3:
-# a case went on to signal the check after its wait ran out, and said ok).
+# the case does next, and the case sends nothing (its signals go through
+# if_ready): ready says why and verdict reads it (review #153 r3: a case went
+# on to signal the check after its wait ran out, and said ok; #184 r1: it
+# still signalled).
 ready_max=6000
 started() {
 	[ "$#" != 0 ] || set -- test -s "$s/mark.pid"
@@ -418,18 +573,28 @@ started() {
 	fi
 	return 1
 }
-everything() { all="$(tree_of "$pid" | tr '\n' ' ') $(cat "$s/mark.pid" 2>/dev/null)"; }
+everything() { all="$(own tree "$pid") $(mark "$s/mark.pid")"; }
+# reap: the entry's exit (got), from its supervisor.
+reap() {
+	echo reap >&7
+	got=0
+	wait "$sup" || got=$?
+	exec 6<&- 7>&-
+}
 # ended: the entry's exit within 40 s (got), or "hung" and all of it KILLed.
+# A case that was not under way is KILLed by its supervisor at once.
 ended() {
+	case $ready in "" | yes) ;; *) pg KILL ;; esac
 	for _ in $(seq 400); do alive "$pid" || break; sleep 0.1; done
 	if alive "$pid"; then
-		for p in $(tree_of "$pid") $all; do kill -KILL "$p" 2>/dev/null; done
-		wait "$pid" 2>/dev/null
+		# shellcheck disable=SC2046,SC2086
+		own send KILL $(own tree "$pid") $all
+		pg KILL
+		reap
 		got=hung
 		return
 	fi
-	got=0
-	wait "$pid" 2>/dev/null || got=$?
+	reap
 }
 # verdict NAME WANT [may-end|must-end]: the exit, nothing of $all left
 # running, nothing in the TMPDIR, and whether the test reached its end.
@@ -437,7 +602,7 @@ verdict() {
 	why= left=
 	case $ready in "" | yes) ;; *) why=$ready ;; esac
 	[ "$got" = "$2" ] || why="${why:+$why; }exit $got, want $2"
-	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "$p")"; done
+	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "${p%%:*}")"; done
 	[ -z "$left" ] || why="${why:+$why; }still running when it returned:$left"
 	chmod -R u+rwX "$s/tmp" 2>/dev/null
 	[ -z "$(ls -A "$s/tmp")" ] || why="${why:+$why; }left in its TMPDIR: $(cd "$s/tmp" && find . -mindepth 1 -maxdepth 2 | head -n 3 | tr '\n' ' ')"
@@ -453,62 +618,78 @@ verdict() {
 	else
 		echo "ok   $1"
 	fi
-	for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
+	# shellcheck disable=SC2086
+	[ -z "$all" ] || own send KILL $all
 }
-# shellcheck disable=SC2086
-go_test_of() { ps -o pid=,args= -p $all 2>/dev/null | awk '$2 ~ /(^|\/)go$/ && $3 == "test" {print $1; exit}'; }
-# stopped NAME PID: PID is go test's and a STOP stopped it (state T), or
-# the case fails here: a STOP that reached nothing proves nothing (#153 r2).
+# go_test_of: go test's PID:START in $all.
+go_test_of() {
+	local t
+	for t in $all; do
+		ps -o args= -p "${t%%:*}" 2>/dev/null | awk '$1 ~ /(^|\/)go$/ && $2 == "test" {f = 1} END {exit !f}' && alive "$t" && { echo "$t"; return; }
+	done
+}
+# stopped NAME PID:START: go test, and a STOP stopped it (state T), or the
+# case fails here: a STOP that reached nothing proves nothing (#153 r2).
 stopped() {
-	if [ -n "$2" ] && kill -STOP "$2" && for _ in $(seq 50); do sed 's/.*) //' "/proc/$2/stat" 2>/dev/null | grep -q '^T' && break; sleep 0.1; done && sed 's/.*) //' "/proc/$2/stat" | grep -q '^T'; then
+	if [ -n "$2" ] && own send STOP "$2" && for _ in $(seq 50); do sed 's/.*) //' "/proc/${2%%:*}/stat" 2>/dev/null | grep -q '^T' && break; sleep 0.1; done && sed 's/.*) //' "/proc/${2%%:*}/stat" | grep -q '^T'; then
 		return 0
 	fi
-	echo "FAIL $1: go test (pid '${2}') was not stopped" >&2
+	echo "FAIL $1: go test ('${2}') was not stopped" >&2
 	fails=$((fails + 1))
 	return 1
 }
-for sig in TERM INT HUP QUIT; do
-	start "signal-$sig" REVIEW_FILES=20000
+for signame in TERM INT HUP QUIT; do
+	start "signal-$signame" REVIEW_FILES=20000
 	started
 	everything
-	kill "-$sig" "$pid"
+	if_ready sig "$signame"
 	ended
-	verdict "signal-$sig" 130
+	verdict "signal-$signame" 130
 done
 # A second TERM while the entry is on its way out does not cut it short.
 start two-signals REVIEW_FILES=20000
 started
 everything
-for d in 0 0.002 0.01 0.03 0.08; do sleep "$d"; kill -TERM "$pid" 2>/dev/null || break; done
+if [ "$ready" = yes ]; then
+	for d in 0 0.002 0.01 0.03 0.08; do sleep "$d"; sig TERM || break; done
+fi
 ended
 verdict two-signals 130
 # A test that ignores TERM is KILLed by fvrun; the entry returns after.
 start test-ignores-term REVIEW_IGNORE_TERM=1
 started
 everything
-kill -TERM "$pid"
+if_ready sig TERM
 ended
 verdict test-ignores-term 130
 # go test stopped (SIGSTOP): a TERM still ends it (#153 r1).
 start go-stopped
 started
 everything
-if stopped go-stopped "$(go_test_of)"; then
-	kill -TERM "$pid"
+if [ "$ready" != yes ]; then
+	ended
+	verdict go-stopped 130
+elif stopped go-stopped "$(go_test_of)"; then
+	sig TERM
 	ended
 	verdict go-stopped 130
 else
-	kill -TERM "$pid"
+	sig TERM
 	ended
+	# shellcheck disable=SC2086
+	[ -z "$all" ] || own send KILL $all
 fi
 # Stopped for a second and continued: the run goes on to its end.
 start stop-cont REVIEW_SLEEP=3s
 started
 everything
 g=$(go_test_of)
-if stopped stop-cont "$g"; then
+if [ "$ready" != yes ]; then
+	ended
+	verdict stop-cont 0 must-end
+elif stopped stop-cont "$g"; then
 	sleep 1
-	if kill -CONT "$g"; then
+	if own send CONT "$g"; then
 		ended
 		verdict stop-cont 0 must-end
 	else
@@ -526,25 +707,20 @@ fi
 start group-INT-check REVIEW_VET_WAIT="$tmp/sig-group-INT-check/vet"
 started test -e "$s/vet"
 everything
-kill -INT -- "-$pid"
+if_ready pg INT
 ended
 verdict group-INT-check 130
 start group-INT-tests REVIEW_FILES=20000
 started
 everything
-kill -INT -- "-$pid"
+if_ready pg INT
 ended
 verdict group-INT-tests 130
-start limit GO_TEST_MAX=3
-started
-everything
-ended
-verdict limit 124
 # A process the test started in a session of its own is ended too.
 start left-session REVIEW_LEAVE=1 REVIEW_SLEEP=1s
 started
 ended
-all=$(cat "$s/mark.left" 2>/dev/null)
+all=$(mark "$s/mark.left")
 [ -n "$all" ] || all=no-left-pid
 verdict left-session 0 must-end
 all=
@@ -557,14 +733,22 @@ verdict fail 1
 start pass-posix REVIEW_SLEEP=0s POSIXLY_CORRECT=1
 ended
 verdict pass-posix 0 must-end
+# GO_TEST_MAX counts from fvrun's start, so go test's link and start are in
+# it: the limit comes after the cases above built the package, and gives
+# the test 6 s to be under way (review #184 r1: 3 s, and a slow start
+# failed the case before the limit could be seen).
+start limit GO_TEST_MAX=6
+started
+everything
+ended
+verdict limit 124
 # A directory the test left that nobody can read is removed too.
 start locked-term REVIEW_LOCK=1
 started
 everything
-kill -TERM "$pid"
+if_ready sig TERM
 ended
 verdict locked-term 130
-all=
 start locked-fail REVIEW_LOCK=1 REVIEW_FAIL=1
 ended
 verdict locked-fail 1
@@ -573,20 +757,19 @@ verdict locked-fail 1
 start gotmpdir GOTMPDIR="$tmp/sig-gotmpdir/tmp"
 started
 everything
-kill -TERM "$pid"
+if_ready sig TERM
 ended
 verdict gotmpdir 130
 # The pipe that tells the tests to stop has no name a test can open: one
 # that wrote a line to it, then failed, does not make the entry say 0; one
 # that held it open does not keep a TERM from ending it.
-all=
 start pipe-write REVIEW_PIPE=write REVIEW_SLEEP=2s REVIEW_FAIL_END=1
 ended
 verdict pipe-write 1 must-end
 start pipe-hold REVIEW_PIPE=hold REVIEW_SLEEP=20s
 started
 everything
-kill -TERM "$pid"
+if_ready sig TERM
 ended
 verdict pipe-hold 130
 # KILL of the entry: the tests end too (its directory stays: nothing is
@@ -594,11 +777,10 @@ verdict pipe-hold 130
 start kill-entry
 started
 everything
-kill -KILL "$pid"
-wait "$pid" 2>/dev/null
+if_ready sig KILL
 for _ in $(seq 150); do
 	left=
-	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "$p")"; done
+	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "${p%%:*}")"; done
 	[ -n "$left" ] || break
 	sleep 0.1
 done
@@ -612,25 +794,20 @@ else
 	echo "FAIL kill-entry: $why" >&2
 	fails=$((fails + 1))
 fi
-for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
+[ "$ready" = yes ] || pg KILL
+reap
+# shellcheck disable=SC2086
+[ -z "$all" ] || own send KILL $all
 # INT ignored when the entry starts (as under a script's &): ignored in
 # the check and in the tests alike, the run goes on to its end.
 for when in check tests; do
-	s=$tmp/sig-ignored-$when
-	ready=
-	mkdir -p "$s/tmp"
-	(
-		trap '' INT
-		exec env TMPDIR="$s/tmp" REVIEW_MARK="$s/mark" REVIEW_SLEEP=3s scripts/go-test.sh ./proto/api >"$s/out" 2>&1
-	) &
-	pid=$!
+	start -i "ignored-$when" REVIEW_SLEEP=3s
 	if [ "$when" = check ]; then
 		started pgrep -P "$pid" -f 'go vet'
 	else
 		started
 	fi
-	kill -INT "$pid"
-	all=
+	if_ready sig INT
 	ended
 	verdict "ignored-on-entry-$when" 0 must-end
 done
@@ -639,22 +816,23 @@ done
 mkdir -p "$tmp/sig-bin"
 printf '#!/bin/sh\nif [ "$1" = build ] && [ "${4:-}" = ./internal/fvrun ]; then echo "echo this is not fvrun" >"$3"; chmod 755 "$3"; exit 0; fi\nexec %q "$@"\n' "$(command -v go)" >"$tmp/sig-bin/go"
 chmod +x "$tmp/sig-bin/go"
-all=
 start fvrun-not-fvrun PATH="$tmp/sig-bin:$PATH" REVIEW_SLEEP=0s
 ended
 verdict fvrun-not-fvrun 2
-# A TERM while the entry makes its directory (mktemp held open for a
-# second by a double that has made it): the traps stand before mktemp
-# runs, so the directory goes and the exit is 130. A TERM at even steps
-# of the first 120 ms hit this moment in 1 of 3 runs of an entry that set
-# its traps after mktemp (F2d2b1b); held, it always does.
+# A TERM while the entry makes its directory: a double of mktemp has made
+# it and holds until the TERM was sent (it is told by MARK.go; 30 s at
+# most), so the TERM always comes while mktemp runs (review #184 r1: a
+# double that slept a second could be done before the TERM came). The
+# traps stand before mktemp runs, so the directory goes and the exit is
+# 130; an entry that set them after mktemp ends by the TERM (143).
 mkdir -p "$tmp/sig-mktemp"
-printf '#!/bin/sh\nd=$(%q "$@") || exit\necho "$d"\n: >"$REVIEW_MARK.made"\nsleep 1\n' "$(command -v mktemp)" >"$tmp/sig-mktemp/mktemp"
+printf '#!/bin/sh\nd=$(%q "$@") || exit\necho "$d"\n: >"$REVIEW_MARK.made"\nn=0\nwhile [ ! -e "$REVIEW_MARK.go" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\n' "$(command -v mktemp)" >"$tmp/sig-mktemp/mktemp"
 chmod +x "$tmp/sig-mktemp/mktemp"
 start held-in-mktemp PATH="$tmp/sig-mktemp:$PATH"
 started test -e "$s/mark.made"
 everything
-kill -TERM "$pid"
+if_ready sig TERM
+: >"$s/mark.go"
 ended
 verdict held-in-mktemp 130
 set -e
