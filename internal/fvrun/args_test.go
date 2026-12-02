@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -298,20 +299,28 @@ func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
 
 // padVerdict: what the end of the padded run says, "" if it passed. A pass
 // stays a pass when the limit came after it (review #150 r3: "killed
-// (<nil>)" beside the run's PASS).
+// (<nil>)" beside the run's PASS). Past the limit, all below it were ended
+// only when subreap says so (subreapTERM; review #160 r2: its exit 4 was
+// told as all ended).
 func padVerdict(err error, late bool, limit time.Duration) string {
+	var ee *exec.ExitError
 	switch {
 	case err == nil:
 		return ""
-	case late:
+	case late && errors.As(err, &ee) && ee.ExitCode() == subreapTERM:
 		return fmt.Sprintf("did not end within %v: it and all below it were ended (%v)", limit, err)
+	case late:
+		return fmt.Sprintf("did not end within %v, and not all below it are known to be ended (%v)", limit, err)
 	default:
 		return err.Error()
 	}
 }
 
 func TestPadVerdictKeepsAPass(t *testing.T) {
-	failed := errors.New("exit status 1")
+	exit := func(code int) error {
+		return exec.Command("/bin/sh", "-c", fmt.Sprintf("exit %d", code)).Run()
+	}
+	termed, left, failed := exit(subreapTERM), exit(subreapLeft), exit(1)
 	for _, c := range []struct {
 		err  error
 		late bool
@@ -320,7 +329,9 @@ func TestPadVerdictKeepsAPass(t *testing.T) {
 		{nil, false, ""},
 		{nil, true, ""}, // passed, and the limit came after
 		{failed, false, "exit status 1"},
-		{failed, true, "did not end within 1s: it and all below it were ended (exit status 1)"},
+		{termed, true, "did not end within 1s: it and all below it were ended (exit status 3)"},
+		{left, true, "did not end within 1s, and not all below it are known to be ended (exit status 4)"},
+		{failed, true, "did not end within 1s, and not all below it are known to be ended (exit status 1)"},
 	} {
 		if got := padVerdict(c.err, c.late, time.Second); got != c.want {
 			t.Errorf("padVerdict(%v, %v) = %q, want %q", c.err, c.late, got, c.want)
@@ -411,36 +422,65 @@ func TestSubreapOutlivesItsTest(t *testing.T) {
 	}
 }
 
-// Review #160 r1: subreap says it ended them only when it did. A process
-// below it that it cannot open (pidfd_open) or signal (pidfd_send_signal)
-// is not waited for: subreap ends with subreapLeft and what failed, at
-// once. Its children it cannot list: it starts nothing (subreapNoList).
-// The process left waits for a file; the test makes it, and then waits for
-// that process to be gone (the pipe's end), before its directory goes.
+// Review #160 r1, r2: subreap says it ended them only when it did. A
+// process it cannot open (pidfd_open) or signal (KILL) is not ended: the
+// fault is made before the call, which is not made, so the process is
+// there. subreap then ends with subreapLeft and what failed, at once; and
+// the others are ended, also one that comes to it when another ends (r2: a
+// failed one stopped the sweep, and the stopped grandchild was left). The
+// run is one of them (r2: its KILL's error was dropped, and subreap waited
+// for it with no end). Its children it cannot list: it starts nothing
+// (subreapNoList).
+//
+// The run: "run" in a group of its own; "a", a child in a group of its own
+// that waits for a file; and, but where the run is the one that fails, "b",
+// a child that stops a sleep ("kid") and hangs. The one that fails is
+// alive after subreap ended, and the others gone. Then the test makes the
+// file and waits for all to be gone (the pipe's end), before its
+// directory goes.
 func TestSubreapSaysWhatItCouldNotEnd(t *testing.T) {
 	for _, c := range []struct {
-		fail string
-		code int
-		says string
-		runs bool
+		name, fail, who string // who: the one that fails
+		code            int
+		says            string
 	}{
-		{"open", subreapLeft, "pidfd_open: operation not permitted", true},
-		{"kill", subreapLeft, "KILL: operation not permitted", true},
-		{"list", subreapNoList, "cannot be listed, so nothing is started", false},
+		{"open", "open", "a", subreapLeft, "pidfd_open: operation not permitted"},
+		{"kill", "kill", "a", subreapLeft, "KILL: operation not permitted"},
+		{"the run's kill", "kill", "run", subreapLeft, "(the run): KILL: operation not permitted"},
+		{"list", "list", "", subreapNoList, "cannot be listed, so nothing is started"},
 	} {
-		t.Run(c.fail, func(t *testing.T) {
-			file := filepath.Join(t.TempDir(), "go")
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file, target := filepath.Join(dir, "go"), filepath.Join(dir, "target")
 			r, w := reportPipe(t)
 			t.Cleanup(func() { // before the directory's: what is left ends
+				w.Close()
 				os.WriteFile(file, nil, 0o600)
 				allGone(t, r)
 			})
-			var out strings.Builder
+			// A file, not a pipe: a run that is left holds it, and Wait would
+			// wait for its end.
+			outf, err := os.Create(filepath.Join(dir, "out"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer outf.Close()
 			ctx, limit := context.WithTimeout(context.Background(), bound)
 			defer limit()
-			argv := append([]string{"-fail=" + c.fail}, fixtureArgv("spawn", "group", "{", "pid", "waitfile", file, "}", "pid", "waitfile", file)...)
-			run := reaped(ctx, coverEnv(), argv...)
-			run.Stdout, run.Stderr = &out, &out
+			// HUP ignored, as under nohup: a stopped one that is left is not
+			// ended by the kernel's HUP to its orphaned group.
+			steps := []string{"ignhup", "me", "run", "spawn", "group", "{", "me", "a", "waitfile", file, "}"}
+			labels := []string{"run", "a"}
+			if c.who != "run" {
+				steps = append(steps, "spawn", "group", "{", "me", "b", "stopkid", "hang", "}")
+				labels = append(labels, "b", "kid")
+			}
+			fail := "-fail=" + c.fail + ":" + target
+			if c.fail == "list" {
+				fail, labels = "-fail=list", nil
+			}
+			run := reaped(ctx, stopkidEnv(), append([]string{fail}, fixtureArgv(append(steps, "waitfile", file)...)...)...)
+			run.Stdout, run.Stderr = outf, outf
 			run.ExtraFiles = make([]*os.File, reportFD-2)
 			run.ExtraFiles[reportFD-3] = w
 			if err := run.Start(); err != nil {
@@ -449,32 +489,55 @@ func TestSubreapSaysWhatItCouldNotEnd(t *testing.T) {
 			w.Close()
 			br := bufio.NewReader(r)
 			r.SetReadDeadline(time.Now().Add(bound))
-			for n := 0; c.runs && n < 2; n++ { // the child's pid and its child's
-				if l, err := br.ReadString('\n'); !strings.HasPrefix(l, "pid ") {
+			pids := map[string]int{}
+			for len(pids) < len(labels) {
+				l, err := br.ReadString('\n')
+				label, n, _ := strings.Cut(strings.TrimSpace(l), " ")
+				pid, aerr := strconv.Atoi(n)
+				if err != nil || aerr != nil || !slices.Contains(labels, label) {
 					limit()
 					run.Wait()
-					t.Fatalf("got %q (%v), want a pid", l, err)
+					t.Fatalf("got %q (%v), want one of %q and its pid", l, err, labels)
 				}
+				pids[label] = pid
 			}
-			if c.runs {
+			if c.who != "" {
+				if err := os.WriteFile(target, []byte(strconv.Itoa(pids[c.who])), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				limit()
 			}
 			start := time.Now()
-			err := run.Wait()
+			err = run.Wait()
+			said := fileText(t, outf)
 			var ee *exec.ExitError
 			if !errors.As(err, &ee) || ee.ExitCode() != c.code {
-				t.Errorf("subreap ended %v after %v, want exit %d; it said:\n%s", err, time.Since(start), c.code, out.String())
+				t.Errorf("subreap ended %v after %v, want exit %d; it said:\n%s", err, time.Since(start), c.code, said)
 			}
-			if !strings.Contains(out.String(), c.says) || strings.Contains(out.String(), "left below the run, ended") {
-				t.Errorf("subreap said:\n%s\nwant %q, and no word of all ended", out.String(), c.says)
+			if !strings.Contains(said, c.says) || strings.Contains(said, "ended\n") {
+				t.Errorf("subreap said:\n%s\nwant %q, and no word of all ended", said, c.says)
 			}
-			if !c.runs {
+			for label, pid := range pids {
+				// The one that failed, and what it holds: the run holds a.
+				want := label == c.who || c.who == "run" && label == "a"
+				if live := alive(pid); live != want {
+					t.Errorf("%s (%d) alive after subreap: %v, want %v", label, pid, live, want)
+				}
+			}
+			if c.fail == "list" {
 				if b, _ := br.Peek(1); len(b) > 0 {
 					t.Errorf("the run started: it reported %q", b)
 				}
 			}
 		})
 	}
+}
+
+// alive: pid is there and has not ended (no zombie).
+func alive(pid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	i := strings.LastIndexByte(string(b), ')')
+	return err == nil && i > 0 && len(b) > i+2 && b[i+2] != 'Z' && b[i+2] != 'X'
 }
 
 // reportPipe: a pipe for descriptor 9 of what the test starts.

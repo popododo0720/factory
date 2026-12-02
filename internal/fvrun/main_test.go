@@ -111,19 +111,19 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// subreap's own codes: a TERM ended it, and every process below it was
-// ended and waited for (subreapTERM); a process below it could not be
-// ended or waited for, or not found (subreapLeft); its children cannot be
-// listed here, so it started nothing (subreapNoList).
+// subreap's own codes: a TERM ended it, and the run and every process
+// below it were ended and waited for (subreapTERM); a process below it, the
+// run too, could not be ended or waited for (subreapLeft); its children
+// cannot be listed here, so it started nothing (subreapNoList).
 const (
 	subreapTERM   = 3
 	subreapLeft   = 4
 	subreapNoList = 5
 )
 
-// subreap [-fail=open|kill|list] ARGV: runs ARGV and, when that ends or a
-// TERM comes, ends every process below this one. The TERM is the limit of
-// the test that started subreap, or that test's own end (reaped:
+// subreap [-fail=open:FILE|kill:FILE|list] ARGV: runs ARGV and, when that
+// ends or a TERM comes, ends every process below this one. The TERM is the
+// limit of the test that started subreap, or that test's own end (reaped:
 // Pdeathsig). This process is the subreaper of all of them
 // (PR_SET_CHILD_SUBREAPER): a process whose parent ends comes to it,
 // whatever group or session it is in, so every process left below it is
@@ -133,15 +133,20 @@ const (
 //
 // What it says comes after the ends, and a stderr nobody reads does not end
 // it (SIGPIPE ignored): when the test that started it is gone, so is the
-// reader of its stderr (review #160 r1). It says it ended them only when
-// it did; else subreapLeft, and what failed. -fail makes pidfd_open,
-// pidfd_send_signal or the list of children fail (EPERM, EPERM, ENOENT),
-// for the tests of those ends.
+// reader of its stderr (review #160 r1). It says they were ended only when
+// they were: the run too is sent KILL and waited for at most bound (review
+// #160 r2). Else it exits subreapLeft and says what failed.
+//
+// -fail is for the tests of those ends. open and kill: pidfd_open, or the
+// KILL, of the process whose number is in FILE (read when it is ended)
+// fails with EPERM, and is not made. list: the list of children fails
+// (ENOENT).
 func subreap(argv []string) int {
 	signal.Ignore(syscall.SIGPIPE)
-	var fail string
+	var f faults
 	if len(argv) > 0 && strings.HasPrefix(argv[0], "-fail=") {
-		fail, argv = strings.TrimPrefix(argv[0], "-fail="), argv[1:]
+		f.op, f.file, _ = strings.Cut(strings.TrimPrefix(argv[0], "-fail="), ":")
+		argv = argv[1:]
 	}
 	const prSetChildSubreaper = 36
 	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0); e != 0 {
@@ -149,7 +154,7 @@ func subreap(argv []string) int {
 		return subreapNoList
 	}
 	// What ends them needs the list: looked at before anything starts.
-	if _, err := children(fail); err != nil {
+	if _, err := children(f); err != nil {
 		fmt.Fprintln(os.Stderr, "subreap: its children cannot be listed, so nothing is started:", err)
 		return subreapNoList
 	}
@@ -164,7 +169,8 @@ func subreap(argv []string) int {
 	ended := make(chan struct{})
 	go func() { c.Wait(); close(ended) }()
 	var code int
-	termed := false
+	var errs []error
+	failed := map[int]bool{} // not ended: not tried again
 	select {
 	case <-ended:
 		code = c.ProcessState.ExitCode()
@@ -172,68 +178,101 @@ func subreap(argv []string) int {
 			code = 128 + int(ws.Signal())
 		}
 	case <-term:
-		c.Process.Kill()
-		<-ended
-		code, termed = subreapTERM, true
+		code = subreapTERM
+		// The run is waited for by c.Wait, so it is never on endBelow's
+		// way: a run not ended is failed here.
+		if err := endRun(f, c.Process, ended); err != nil {
+			failed[c.Process.Pid] = true
+			errs = append(errs, err)
+		}
 	}
-	n, err := endBelow(fail)
-	if termed {
-		fmt.Fprintln(os.Stderr, "subreap: TERM: the run is ended")
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "subreap: %d process(es) below the run ended; not all: %v\n", n, err)
+	n, more := endBelow(f, failed)
+	if errs = append(errs, more...); errs != nil {
+		fmt.Fprintf(os.Stderr, "subreap: %d process(es) below the run ended; not all: %v\n", n, errors.Join(errs...))
 		return subreapLeft
 	}
-	if n > 0 {
+	if code == subreapTERM {
+		fmt.Fprintln(os.Stderr, "subreap: TERM: the run and all below it are ended")
+	} else if n > 0 {
 		fmt.Fprintf(os.Stderr, "subreap: %d process(es) left below the run, ended\n", n)
 	}
 	return code
 }
 
+// faults: what subreap's -fail makes fail.
+type faults struct{ op, file string }
+
+// at: the op on pid fails.
+func (f faults) at(op string, pid int) bool {
+	if f.op != op {
+		return false
+	}
+	b, err := os.ReadFile(f.file)
+	return err == nil && strings.TrimSpace(string(b)) == strconv.Itoa(pid)
+}
+
+// endRun sends the run KILL and waits for its end (ended) at most bound.
+func endRun(f faults, p *os.Process, ended <-chan struct{}) error {
+	err := error(syscall.EPERM)
+	if !f.at("kill", p.Pid) {
+		err = p.Kill()
+	}
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("%d (the run): KILL: %v", p.Pid, err)
+	}
+	select {
+	case <-ended:
+		return nil
+	case <-time.After(bound):
+		return fmt.Errorf("%d (the run): not gone %v after its KILL", p.Pid, bound)
+	}
+}
+
 // endBelow ends this process's children with KILL and waits for each, until
-// it has none: each one ended leaves its own children to this process, the
-// subreaper. A child not yet waited for keeps its number, so the handle
-// opened to a number on the list is to that child. A child it cannot open
-// or signal is not waited for, and nor is one that is not gone within bound
-// of its KILL: what is left is the error.
-func endBelow(fail string) (int, error) {
-	n := 0
+// none is left but the failed: each one ended leaves its own children to
+// this process, the subreaper, and those are ended in turn, however many
+// failed before (review #160 r2). A child not yet waited for keeps its
+// number, so the handle opened to a number on the list is to that child. A
+// child it cannot open or signal, or that is not gone within bound of its
+// KILL, is failed: what failed is the errors.
+func endBelow(f faults, failed map[int]bool) (n int, errs []error) {
+	fails := func(pid int, err error) {
+		failed[pid] = true
+		errs = append(errs, err)
+	}
 	for {
-		pids, err := children(fail)
+		pids, err := children(f)
 		if err != nil {
-			return n, err
+			return n, append(errs, err)
 		}
+		pids = slices.DeleteFunc(pids, func(pid int) bool { return failed[pid] })
 		if len(pids) == 0 {
-			return n, nil
+			return n, errs
 		}
-		var errs []error
 		for _, pid := range pids {
-			fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
-			if fail == "open" {
-				syscall.Close(int(fd))
-				e = syscall.EPERM
-			}
-			if e != 0 {
-				errs = append(errs, fmt.Errorf("%d: pidfd_open: %v", pid, e))
+			if f.at("open", pid) {
+				fails(pid, fmt.Errorf("%d: pidfd_open: %v", pid, syscall.EPERM))
 				continue
 			}
-			_, _, e = syscall.RawSyscall6(sysPidfdSendSignal, fd, uintptr(syscall.SIGKILL), 0, 0, 0, 0)
-			syscall.Close(int(fd))
-			if fail == "kill" {
-				e = syscall.EPERM
-			}
+			fd, _, e := syscall.RawSyscall(sysPidfdOpen, uintptr(pid), 0, 0)
 			if e != 0 {
-				errs = append(errs, fmt.Errorf("%d: KILL: %v", pid, e))
+				fails(pid, fmt.Errorf("%d: pidfd_open: %v", pid, e))
+				continue
+			}
+			e = syscall.EPERM
+			if !f.at("kill", pid) {
+				_, _, e = syscall.RawSyscall6(sysPidfdSendSignal, fd, uintptr(syscall.SIGKILL), 0, 0, 0, 0)
+			}
+			syscall.Close(int(fd))
+			if e != 0 {
+				fails(pid, fmt.Errorf("%d: KILL: %v", pid, e))
 				continue
 			}
 			if err := waitGone(pid); err != nil {
-				errs = append(errs, err)
+				fails(pid, err)
 				continue
 			}
 			n++
-		}
-		if errs != nil {
-			return n, errors.Join(errs...)
 		}
 	}
 }
@@ -262,8 +301,8 @@ func waitGone(pid int) error {
 // children: this process's children, from every thread's list
 // (/proc/self/task/T/children). A thread that ended since the directory was
 // read has none; the main thread's list must be there.
-func children(fail string) ([]int, error) {
-	if fail == "list" {
+func children(f faults) ([]int, error) {
+	if f.op == "list" {
 		return nil, &os.PathError{Op: "stat", Path: "/proc/self/task/children", Err: syscall.ENOENT}
 	}
 	if _, err := os.Stat(fmt.Sprintf("/proc/self/task/%d/children", os.Getpid())); err != nil {
