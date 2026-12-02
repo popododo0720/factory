@@ -223,7 +223,8 @@ func playFvrun(args []string) {
 //	out TEXT, err TEXT  a line to stdout or stderr
 //	spawn MODE { ... }  start a fixture with the steps in braces: MODE same, group (its own), session (its own), session-stderr (and our stderr)
 //	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own; report "kid N" for each
-//	stopkid             start a `sleep 60` and stop it; report "kid N"
+//	stopkid             start a `sleep 60` and stop it; report "started N", and "kid N" once it is stopped
+//	unready             from now on no child of many or stopkid is ready: each is a failed start
 //	sleep D             sleep for the duration D
 //	hang                sleep 2 minutes
 //	mainexit            only the main thread exits; another lives 2 minutes, then exits 0
@@ -309,6 +310,8 @@ func fixture(steps []string) {
 		case "ignterm":
 			signal.Ignore(syscall.SIGTERM)
 			ignoreTERM = true
+		case "unready":
+			neverReady = true
 		case "forkchain":
 			stop, _ := syscall.BytePtrFromString(arg())
 			n, _ := strconv.Atoi(arg())
@@ -344,13 +347,18 @@ func fixture(steps []string) {
 				}
 			}
 		case "stopkid":
+			// Reported when it starts, and as a kid once it is stopped.
 			c := exec.Command("sleep", "60")
 			if err := c.Start(); err != nil {
 				report("stopkid: %v", err)
-			} else {
-				report("kid %d", c.Process.Pid)
-				c.Process.Signal(syscall.SIGSTOP)
+				break
 			}
+			report("started %d", c.Process.Pid)
+			if err := c.Process.Signal(syscall.SIGSTOP); err != nil {
+				report("stopkid: %v", err)
+				break
+			}
+			kids(report, "stopkid", []int{c.Process.Pid}, "", 'T', 0)
 		case "sleep":
 			d, _ := time.ParseDuration(arg())
 			time.Sleep(d)
@@ -484,6 +492,129 @@ func fixtureArgv(steps ...string) []string { return append([]string{exe, "fixtur
 func fvrunArgs(opts []string, cmd ...string) []string {
 	return append(append(append([]string(nil), opts...), "--"), cmd...)
 }
+
+// kids reports as "kid N" each of the fixture's children that is what a
+// test of the cleanup needs (review #151 r1, r2: reported at once, a sleep
+// that ended at once was counted). Each must be past start (its command
+// line is another: the exec the test asked for is done, whatever program
+// it ran: sleep or a wrapper of it; "" for none), in state (0: any), with
+// every signal in ignored (a SigIgn mask) ignored, within bound; and still
+// there once all were. Any other is said as "WHAT: why".
+func kids(report func(string, ...any), what string, pids []int, start string, state byte, ignored uint64) {
+	if neverReady {
+		for _, pid := range pids {
+			report("%s: pid %d: not ready (unready)", what, pid)
+		}
+		return
+	}
+	var ok []int
+	for _, pid := range pids {
+		if err := ready(pid, start, state, ignored); err != nil {
+			report("%s: %v", what, err)
+		} else {
+			ok = append(ok, pid)
+		}
+	}
+	for _, pid := range ok {
+		if err := ready(pid, start, state, ignored); err != nil {
+			report("%s: %v", what, err)
+		} else {
+			report("kid %d", pid)
+		}
+	}
+}
+
+// neverReady: the fixture step unready (a test of a child that is started
+// and never ready).
+var neverReady bool
+
+// ready: see kids. An end (a zombie) is an error at once.
+func ready(pid int, start string, state byte, ignored uint64) error {
+	for until := time.Now().Add(bound); ; time.Sleep(time.Millisecond) {
+		why, err := notReady(pid, start, state, ignored)
+		if err != nil || why == "" {
+			return err
+		}
+		if time.Now().After(until) {
+			return fmt.Errorf("pid %d: %s", pid, why)
+		}
+	}
+}
+
+// notReady: why pid is not ready yet ("" when it is); an error when it
+// ended or cannot be read. What it reads after the stat is of the process
+// it read the stat of only if that is still so after it: one that ended
+// since reads as an empty command line with its SigIgn kept (review #151
+// r3), and one stopped may go on (review #163 r1). So its state is looked
+// at again at the end.
+func notReady(pid int, start string, state byte, ignored uint64) (string, error) {
+	if why, err := inState(pid, state); why != "" || err != nil {
+		return why, err
+	}
+	if statRead != nil {
+		statRead(pid)
+	}
+	if start != "" {
+		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil {
+			return "", err
+		}
+		if string(cmdline) == start {
+			return fmt.Sprintf("still %q", cmdline), nil
+		}
+	}
+	if ignored != 0 {
+		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			return "", err
+		}
+		var ign uint64
+		for _, l := range strings.Split(string(status), "\n") {
+			if v, ok := strings.CutPrefix(l, "SigIgn:"); ok {
+				ign, _ = strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			}
+		}
+		if ign&ignored != ignored {
+			return fmt.Sprintf("SigIgn %x, want %x in it", ign, ignored), nil
+		}
+	}
+	return inState(pid, state)
+}
+
+// inState: why pid is not in state yet ("" when it is, or when state is 0
+// and it is there); an error when it ended or cannot be read.
+func inState(pid int, state byte) (string, error) {
+	st, err := procState(pid)
+	if err != nil || state == 0 || st == state {
+		return "", err
+	}
+	return fmt.Sprintf("state %c, want %c", st, state), nil
+}
+
+// statRead, when set, runs in notReady right after pid's stat was read
+// (a test of what ends then).
+var statRead func(pid int)
+
+// procState: pid's state in /proc/PID/stat; an error when it ended (a
+// zombie) or cannot be read.
+func procState(pid int) (byte, error) {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, err
+	}
+	i := bytes.LastIndexByte(stat, ')')
+	if i < 0 || i+2 >= len(stat) {
+		return 0, fmt.Errorf("pid %d: stat %q", pid, stat)
+	}
+	if st := stat[i+2]; st != 'Z' && st != 'X' {
+		return st, nil
+	}
+	return 0, fmt.Errorf("pid %d ended", pid)
+}
+
+// pathEnv: PATH for fvrun, for a test whose CMD or fixture runs a program
+// by its name (sleep).
+var pathEnv = "PATH=" + os.Getenv("PATH")
 
 type setup struct {
 	env    []string // FVRUN_TEST_* and others for fvrun
@@ -1153,9 +1284,9 @@ func TestOthersAreLeftAlone(t *testing.T) { // row 17
 				t.Fatal(err)
 			}
 			defer func() { c.Process.Kill(); c.Wait() }()
-			var env []string
+			env := []string{pathEnv}
 			if listed {
-				env = []string{"FVRUN_TEST_STRANGER=" + strconv.Itoa(c.Process.Pid)}
+				env = append(env, "FVRUN_TEST_STRANGER="+strconv.Itoa(c.Process.Pid))
 			}
 			f := runFv(t, setup{env: env}, fvrunArgs([]string{"-max", "0.3"}, "sleep", "60"))
 			f.wantCode(exitLimit)
@@ -1803,13 +1934,84 @@ func TestFvrunIsOne(t *testing.T) {
 // child that CMD started is reported, owned, killed, and the report ends
 // (review #95 r2: it stayed stopped after the test).
 func TestCleanupEndsWhatFvrunLeft(t *testing.T) {
-	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms"}},
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms", pathEnv}},
 		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("stopkid", "hang")...))
 	f.wantCode(exitLeft)
 	kid := f.next("kid ")
 	f.cleanup() // fails the test if the report does not end
 	if !t.Failed() && len(f.owned) != 0 {
 		t.Errorf("kid %s: still owned after cleanup", kid)
+	}
+}
+
+// A child that changes right after its stat was read is not ready (review
+// #151 r3, #163 r1). One that ends: its command line then reads "" and its
+// SigIgn stays, which looked like a child past its start that ignores TERM.
+// One stopped that goes on: its state was read once. The child is this
+// test binary's fixture, no program found by PATH (review #163 r1: a
+// wrapper's sleep was left).
+func TestAChildThatChangesAfterItsStatIsNotReady(t *testing.T) {
+	term := uint64(1) << (syscall.SIGTERM - 1)
+	for _, c := range []struct {
+		name   string
+		argv   []string
+		start  bool // its start is the shell's exec, looked at
+		state  byte
+		change func(p *os.Process) // after the stat
+		done   func(st byte, err error) bool
+	}{
+		{"ends", append([]string{"/bin/sh", "-c", `exec "$0" "$@"`}, fixtureArgv("ignterm", "hang")...), true, 0,
+			func(p *os.Process) { p.Kill() }, // not waited for: a zombie, as the fixture's are
+			func(_ byte, err error) bool { return err != nil }},
+		{"goes on", fixtureArgv("hang"), false, 'T',
+			func(p *os.Process) { p.Signal(syscall.SIGCONT) },
+			func(st byte, err error) bool { return err == nil && st != 'T' }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command(c.argv[0], c.argv[1:]...)
+			cmd.Env = coverEnv()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { cmd.Process.Kill(); cmd.Wait() }()
+			pid, start, ignored := cmd.Process.Pid, "", uint64(0)
+			if c.start {
+				start, ignored = strings.Join(c.argv, "\x00")+"\x00", term
+			}
+			if c.state == 'T' {
+				cmd.Process.Signal(syscall.SIGSTOP)
+			}
+			if err := ready(pid, start, c.state, ignored); err != nil {
+				t.Fatalf("before the change: %v", err)
+			}
+			statRead = func(int) {
+				c.change(cmd.Process)
+				for until := time.Now().Add(bound); time.Now().Before(until); time.Sleep(time.Millisecond) {
+					if c.done(procState(pid)) {
+						return
+					}
+				}
+				t.Fatalf("pid %d did not change in %v", pid, bound)
+			}
+			defer func() { statRead = nil }()
+			if why, err := notReady(pid, start, c.state, ignored); why == "" && err == nil {
+				t.Errorf("changed after its stat: notReady says it is ready")
+			}
+		})
+	}
+}
+
+// A child that is started and never ready is the test's still: it was
+// reported when it started (review #151 r2, #163 r1: reported only once
+// ready, it was left stopped after the test).
+func TestCleanupEndsAChildThatIsNeverReady(t *testing.T) {
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms", pathEnv}},
+		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("unready", "stopkid", "hang")...))
+	f.wantCode(exitLeft)
+	f.next("stopkid: ")
+	f.cleanup() // fails the test if the report does not end
+	if !t.Failed() && len(f.owned) != 0 {
+		t.Errorf("still owned after cleanup: %v", f.owned)
 	}
 }
 
