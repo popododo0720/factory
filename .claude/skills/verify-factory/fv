@@ -428,18 +428,37 @@ http() {
 		status=$(curl "${args[@]}" "http://$host$path") || status=000
 	fi
 	# Read first, judged after the file is gone: a read that fails must not
-	# end fv (set -e) with the answer left in tmp/ (review #149 r2).
-	out=$(tr -d '\0' <"$resp") || out=
-	last=$(tail -c 1 "$resp" | od -An -tu1 | tr -d ' \n') || last=unread # a number: a NUL is 0, not ""
-	exec 7<"$resp"
+	# end fv (set -e) with the answer or a token left in tmp/ (review #149
+	# r2). It fails the call, said on stderr and in the transcript, and
+	# returns: a caller (doctor) reports it and cleans its own files
+	# (review #149 r3: a die skipped doctor's report and left tmp/status.*;
+	# a body tr could not read passed as an empty 200).
+	local unread=
+	out=$(tr -d '\0' <"$resp") || { out= unread="the answer could not be read"; }
+	last=$(tail -c 1 "$resp" | od -An -tu1 | tr -d ' \n') || unread=${unread:-"the answer's last byte could not be read"} # a number: a NUL is 0, not ""
+	# command: with POSIXLY_CORRECT a redirection exec cannot make ends the
+	# shell before the || (review #154 r1).
+	command exec 7<"$resp" || unread=${unread:-"the answer could not be opened"}
 	rm -f "$resp"
 	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
 	serve_unlock # only now: a down deletes tmp/
-	note "- $(stamp) as ${FV_AS:-verify}: $method $path $(shown "$path" "$body")-> $status $(shown "$path" "$out")"
-	[ "$last" != unread ] || { exec 7<&-; die "$method $path: could not read the answer's last byte"; }
+	note "- $(stamp) as ${FV_AS:-verify}: $method $path $(shown "$path" "$body")-> $status $(shown "$path" "$out")${unread:+"($unread) "}"
+	if [ -n "$unread" ]; then
+		exec 7<&-
+		echo "$me: $method $path: HTTP $status, but $unread" >&2
+		return 1
+	fi
 	echo "HTTP $status" >&2 # before the answer: callers read its last line
-	cat <&7
+	# The copy out is judged too: in a caller's if or || set -e does not
+	# act, and a copy that failed passed as the status (review #154 r1:
+	# doctor said the token works, pair wrote an empty token).
+	local copied=0
+	cat <&7 || copied=$?
 	exec 7<&-
+	if [ "$copied" != 0 ]; then
+		echo "$me: $method $path: HTTP $status, but the answer could not be given out (cat: exit $copied)" >&2
+		return 1
+	fi
 	[ "$last" = 10 ] || echo
 	[ "${status:0:1}" = 2 ]
 }
@@ -612,7 +631,8 @@ pair_device() { # NAME: a code from `factoryd pair`, then POST /api/v1/pair
 	code=$(printf '%s\n' "$out" | sed -n 's/^code: *//p')
 	note "- $(stamp) factoryd pair -> a code (not written)"
 	# The code goes to jq on stdin, never on a command line.
-	paired=$(FV_AS=none http POST /api/v1/pair "$(printf '%s' "$code" | jq -Rc --arg n "$name" '{code: ., name: $n}')" 2>/dev/null) || die "pair: $paired"
+	paired=$(FV_AS=none http POST /api/v1/pair "$(printf '%s' "$code" | jq -Rc --arg n "$name" '{code: ., name: $n}')" 2>/dev/null) ||
+		die "pair: POST /api/v1/pair failed; its answer is not shown (it may hold a token)" # review #154 r2: a copy that failed after the token was given showed it
 	(umask 077 && printf '%s' "$(jq -r .token <<<"$paired")" >"$FV_DIR/devices/$name.token")
 	jq -r .device.id <<<"$paired" >"$FV_DIR/devices/$name.id"
 	cat "$FV_DIR/devices/$name.id"
