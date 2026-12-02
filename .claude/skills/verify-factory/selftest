@@ -1042,7 +1042,19 @@ fi
 unset FV_DIR
 run=$("$fv" up) || { rm -f "$musts"; exit 1; } # a failed up cleans itself and prints nothing
 eval "$run"
-trap 'rc=$?; rm -f "$musts"; down_extra || rc=1; "$fv" down || rc=1; exit $rc' EXIT
+# fvrun_bg ARGS...: this run's bin/fvrun in the background, its pid (this
+# shell's child until waited for) in fvrun_pid. end_fvrun ends it and waits:
+# the EXIT trap does so before down, however selftest ends (review #167
+# r1: a selftest TERMed while its fvrun held .fg.lock left it running).
+fvrun_pid=
+fvrun_bg() { "$FV_DIR/bin/fvrun" "$@" & fvrun_pid=$!; }
+end_fvrun() {
+	[ -n "$fvrun_pid" ] || return 0
+	kill -TERM "$fvrun_pid" 2>/dev/null
+	wait "$fvrun_pid" 2>/dev/null
+	fvrun_pid=
+}
+trap 'rc=$?; rm -f "$musts"; end_fvrun; down_extra || rc=1; "$fv" down || rc=1; exit $rc' EXIT
 
 if on pairing; then
 	echo "== pairing-devices"
@@ -1817,7 +1829,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# flags here), installing into $cl/again/bin.
 	# The names that are the same; fvrun is one of them on Linux.
 	# shellcheck disable=SC2086
-	same=$(eval "$(grep -E '^(fvgo\(\)|mains=|\[ .*\] \|\| mains=)' "$cfv")" && cd "$cl/repo" &&
+	same=$(eval "$(grep -E '^(fvgo\(\)|mains=|host_os=|\[ .*\] \|\| mains=)' "$cfv")" && cd "$cl/repo" &&
 		FV_DIR=$cl/again fvgo install $mains >/dev/null 2>&1 &&
 		for m in $mains; do cmp -s "$cl/run/bin/${m##*/}" "$cl/again/bin/${m##*/}" && echo "${m##*/}"; done | paste -sd ' ')
 	made='factoryd factory-runner fakeadapter factory'
@@ -2371,19 +2383,83 @@ b"
 	check guard-lock-wait-zero-up-says has "$err" 'FV_LOCK_WAIT=0: not a whole number'
 	check guard-lock-wait-zero-up-makes-nothing test ! -e "$bad"
 	rm -rf "$bp"
-	# The fvrun up built, run as itself: it holds this run's .fg.lock while
-	# its command runs, and TERM ends it with 130 and lets the lock go.
-	if $linux; then
-		check guard-fvrun-free-before fg_free "$FV_DIR"
-		"$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- sleep 300 &
-		h=$!
-		check guard-fvrun-holds upto 10 fg_held "$FV_DIR"
-		check guard-fvrun-runs kill -0 $h
-		kill -TERM $h
+	# A bad FV_LOCK_WAIT is refused in any locale: "1" and a fullwidth 2 is
+	# not a number, where a range [0-9] took it (review #167 r1), in each
+	# UTF-8 locale this system has.
+	for loc in C $(locale -a 2>/dev/null | grep -iE 'utf-?8$'); do
+		bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX")
 		rc=0
-		wait $h || rc=$?
+		err=$(LC_ALL=$loc FV_LOCK_WAIT=$(printf '1\357\274\222') "$fv" up "$bp/run" 2>&1) || rc=$?
+		check "guard-lock-wait-wide-digit-$loc-fails" eq "$rc" 1
+		check "guard-lock-wait-wide-digit-$loc-says" has "$err" 'FV_LOCK_WAIT=.*: not a whole number'
+		check "guard-lock-wait-wide-digit-$loc-makes-nothing" test ! -e "$bp/run"
+		rm -rf "$bp"
+	done
+	# An uname that fails is not another system: fv does nothing (review
+	# #167 r1: up built no fvrun on Linux, and doctor said up to date).
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-uname.XXXXXX")
+	mkdir "$bp/bin" && printf '#!/bin/sh\nexit 71\n' >"$bp/bin/uname" && chmod +x "$bp/bin/uname"
+	rc=0
+	err=$(PATH="$bp/bin:$PATH" "$fv" up "$bp/run" 2>&1) || rc=$?
+	check guard-uname-fails-up-fails eq "$rc" 1
+	check guard-uname-fails-up-says has "$err" 'uname -s failed'
+	check guard-uname-fails-up-makes-nothing test ! -e "$bp/run"
+	check guard-uname-fails-doctor-fails not env PATH="$bp/bin:$PATH" "$fv" doctor
+	rm -rf "$bp"
+	# The fvrun up built, run as itself: its command starts (a mark with
+	# its pid), it holds this run's .fg.lock while the command runs, and
+	# TERM ends both, with 130, and lets the lock go (review #167 r1: a
+	# stand-in that held the lock and gave 130 passed the pid alone).
+	if $linux; then
+		mk=$(mktemp -d "${TMPDIR:-/tmp}/fv-mark.XXXXXX")
+		check guard-fvrun-free-before fg_free "$FV_DIR"
+		fvrun_bg -run "$FV_DIR" -max 60 -- sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd"
+		check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
+		cmd=$(cat "$mk/cmd" 2>/dev/null)
+		check guard-fvrun-holds fg_held "$FV_DIR"
+		check guard-fvrun-command-runs kill -0 "${cmd:-none}"
+		h=$fvrun_pid
+		kill -TERM "$h"
+		rc=0
+		wait "$h" || rc=$?
+		fvrun_pid=
 		check guard-fvrun-term-130 eq "$rc" 130
+		check guard-fvrun-term-ends-its-command upto 10 not kill -0 "${cmd:-none}"
 		check guard-fvrun-then-free fg_free "$FV_DIR"
+		rm -rf "$mk"
+		# selftest TERMed while a fvrun of its runs, at its start and
+		# while it holds the lock: its EXIT trap ends that fvrun and waits
+		# before down (review #167 r1). A shell with this selftest's
+		# fvrun_bg, end_fvrun and EXIT trap, on a run of its own.
+		for when in start held; do
+			bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-termed.XXXXXX")
+			extra_fvs+=("$fv") extra_dirs+=("$bp/run")
+			out=$("$fv" up "$bp/run" 2>/dev/null)
+			rc=0
+			bash -c '
+				eval "$(sed -n "/^fvrun_bg() {/p; /^end_fvrun() {/,/^}/p; /^trap .* EXIT\$/p" "$1")"
+				eval "$2"
+				fv=$3 musts= fvrun_pid=
+				down_extra() { :; }
+				fvrun_bg -run "$FV_DIR" -max 60 -- sh -c "echo \$\$ >\"\$0.new\" && mv \"\$0.new\" \"\$0\" && exec sleep 300" "$4/cmd"
+				echo "$fvrun_pid" >"$4/fvrun"
+				if [ "$5" = held ]; then
+					i=0
+					until [ -s "$4/cmd" ] || [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done
+				fi
+				kill -TERM $$
+				sleep 30
+			' _ "$here/selftest" "$out" "$fv" "$bp" "$when" >/dev/null 2>&1 || rc=$?
+			p=$(cat "$bp/fvrun" 2>/dev/null)
+			cmd=$(cat "$bp/cmd" 2>/dev/null)
+			check "guard-termed-at-$when-selftest-143" eq "$rc" 143
+			check "guard-termed-at-$when-no-fvrun" not kill -0 "${p:-none}"
+			check "guard-termed-at-$when-no-command" not kill -0 "${cmd:-none}"
+			check "guard-termed-at-$when-down" test ! -e "$bp/run/bin"
+			check "guard-termed-at-$when-lock-free" fg_free "$bp/run"
+			down_extra
+			rm -rf "$bp"
+		done
 	fi
 fi
 

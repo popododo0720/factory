@@ -232,7 +232,9 @@ mains='./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/fac
 # fvrun (internal/fvrun) is Linux's only: elsewhere it is not built. It is
 # one of the mains, so it is built from up's one copy by the one go command,
 # and doctor asks about it as about the others.
-[ "$(uname -s)" != Linux ] || mains="$mains ./internal/fvrun"
+# An uname that fails is not taken for another system (review #167 r1).
+host_os=$(uname -s) || die "uname -s failed: cannot tell whether this is Linux, where fvrun is built"
+[ "$host_os" != Linux ] || mains="$mains ./internal/fvrun"
 # copy_source: the checkout's source, copied for go to build from, into a
 # new directory in the run's tmp/ ($up_src). Ends up when it cannot.
 #
@@ -1040,8 +1042,10 @@ usage() {
 # FV_LOCK_WAIT, before any command makes or changes anything (review #156
 # r1: up refused it at its first lock, with the run already made). At most
 # nine digits: flock cannot set a timer from 2^63 s on, nor python3's alarm
-# from 2^31 s on, and either failed as if the lock were held.
-[[ ${FV_LOCK_WAIT:-120} =~ ^[1-9][0-9]{0,8}$ ]] ||
+# from 2^31 s on, and either failed as if the lock were held. The digits
+# are named: a range such as 0-9 follows the locale's collation, where it
+# can take other digits (review #167 r1: "1２" under en_US.utf8).
+[[ ${FV_LOCK_WAIT:-120} =~ ^[123456789][0123456789]{0,8}$ ]] ||
 	die "FV_LOCK_WAIT=$FV_LOCK_WAIT: not a whole number of seconds from 1 to 999999999"
 # --as NAME | pod:AGENT  and  --runner-port  may come first.
 while [ $# -gt 0 ]; do
