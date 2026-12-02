@@ -454,9 +454,12 @@ http() {
 	local unread=
 	out=$(tr -d '\0' <"$resp") || { out= unread="the answer could not be read"; }
 	last=$(tail -c 1 "$resp" | od -An -tu1 | tr -d ' \n') || unread=${unread:-"the answer's last byte could not be read"} # a number: a NUL is 0, not ""
-	# command: with POSIXLY_CORRECT a redirection exec cannot make ends the
-	# shell before the || (review #154 r1).
-	command exec 7<"$resp" || unread=${unread:-"the answer could not be opened"}
+	# Opened on a group: with POSIXLY_CORRECT a redirection exec cannot make
+	# ends the shell before the || (review #154 r1); one on a group fails
+	# and goes on, and exec only copies it to 7. Not `command exec`: Bash
+	# 3.2 to 4.1 (macOS's /bin/bash) then drop the function's frame, and a
+	# later return segfaults (B32-doctor).
+	{ exec 7<&0; } <"$resp" || unread=${unread:-"the answer could not be opened"}
 	rm -f "$resp"
 	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
 	serve_unlock # only now: a down deletes tmp/

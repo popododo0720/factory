@@ -1614,6 +1614,17 @@ exec %q "$@"
 			eq "$(count find "$FV_DIR/tmp" \( -name 'http.*' -o -name 'auth.*' \))" 0
 	}
 	check guard-http-body-unread unread_call "$tdir/tr" "the answer could not be read"
+	# No `command exec` in these scripts: Bash 3.2 to 4.1 (macOS's
+	# /bin/bash is 3.2.57) drop the frame of the function it runs in, so
+	# that function's locals stay and a later return jumps into a frame that
+	# is gone (B32-doctor: doctor exited 139, after http's open of the
+	# answer). Open with `{ exec N<&0; } <FILE`: a redirection on a group
+	# that fails is a failure, in POSIX mode too.
+	command_exec() { awk '/^[[:space:]]*#/ { next } /(^|[^[:alnum:]_])command[[:space:]]+exec([[:space:]]|$)/ { print FILENAME ":" FNR ": " $0 " (use { exec N<&0; } <FILE)" }' "$@"; }
+	check guard-no-command-exec eq "$(command_exec "$here"/fv "$here"/selftest "$here"/stage0 "$here"/stage3 "$here"/../../../scripts/*.sh)" ""
+	c=command
+	printf '%s\n' "$c exec 7<f" "	x=1; $c  exec 3>>l || :" "# $c exec 7<f" "commander exec 7<f" "$c execute" "{ exec 7<&0; } <f" "if $c exec 4<f; then :; fi" >"$tdir/command-exec"
+	check guard-no-command-exec-catches eq "$(command_exec "$tdir/command-exec" | cut -d: -f2 | paste -sd ' ')" "1 2 7"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
 		mkdir "$tdir/curl-noread"
 		sed 's/^cat "$FAKE_ANSWER" >"$o" || exit 23$/cat "$FAKE_ANSWER" >"$o" || exit 23; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
