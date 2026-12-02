@@ -224,6 +224,7 @@ func playFvrun(args []string) {
 //	spawn MODE { ... }  start a fixture with the steps in braces: MODE same, group (its own), session (its own), session-stderr (and our stderr)
 //	many N              start N `sh` that ignore TERM and sleep 60s, every second one in a group of its own; report "kid N" for each
 //	stopkid             start a `sleep 60` and stop it; report "started N", and "kid N" once it is stopped
+//	unready             from now on no child of many or stopkid is ready: each is a failed start
 //	sleep D             sleep for the duration D
 //	hang                sleep 2 minutes
 //	mainexit            only the main thread exits; another lives 2 minutes, then exits 0
@@ -309,6 +310,8 @@ func fixture(steps []string) {
 		case "ignterm":
 			signal.Ignore(syscall.SIGTERM)
 			ignoreTERM = true
+		case "unready":
+			neverReady = true
 		case "forkchain":
 			stop, _ := syscall.BytePtrFromString(arg())
 			n, _ := strconv.Atoi(arg())
@@ -498,6 +501,12 @@ func fvrunArgs(opts []string, cmd ...string) []string {
 // every signal in ignored (a SigIgn mask) ignored, within bound; and still
 // there once all were. Any other is said as "WHAT: why".
 func kids(report func(string, ...any), what string, pids []int, start string, state byte, ignored uint64) {
+	if neverReady {
+		for _, pid := range pids {
+			report("%s: pid %d: not ready (unready)", what, pid)
+		}
+		return
+	}
 	var ok []int
 	for _, pid := range pids {
 		if err := ready(pid, start, state, ignored); err != nil {
@@ -515,6 +524,10 @@ func kids(report func(string, ...any), what string, pids []int, start string, st
 	}
 }
 
+// neverReady: the fixture step unready (a test of a child that is started
+// and never ready).
+var neverReady bool
+
 // ready: see kids. An end (a zombie) is an error at once.
 func ready(pid int, start string, state byte, ignored uint64) error {
 	for until := time.Now().Add(bound); ; time.Sleep(time.Millisecond) {
@@ -529,17 +542,14 @@ func ready(pid int, start string, state byte, ignored uint64) error {
 }
 
 // notReady: why pid is not ready yet ("" when it is); an error when it
-// ended or cannot be read. What it reads after the stat is of a live
-// process only if pid is still there after it: one that ended since reads
-// as an empty command line with its SigIgn kept (review #151 r3), so pid
-// is looked at again at the end.
+// ended or cannot be read. What it reads after the stat is of the process
+// it read the stat of only if that is still so after it: one that ended
+// since reads as an empty command line with its SigIgn kept (review #151
+// r3), and one stopped may go on (review #163 r1). So its state is looked
+// at again at the end.
 func notReady(pid int, start string, state byte, ignored uint64) (string, error) {
-	st, err := procState(pid)
-	if err != nil {
-		return "", err
-	}
-	if state != 0 && st != state {
-		return fmt.Sprintf("state %c, want %c", st, state), nil
+	if why, err := inState(pid, state); why != "" || err != nil {
+		return why, err
 	}
 	if statRead != nil {
 		statRead(pid)
@@ -568,10 +578,17 @@ func notReady(pid int, start string, state byte, ignored uint64) (string, error)
 			return fmt.Sprintf("SigIgn %x, want %x in it", ign, ignored), nil
 		}
 	}
-	if _, err := procState(pid); err != nil {
+	return inState(pid, state)
+}
+
+// inState: why pid is not in state yet ("" when it is, or when state is 0
+// and it is there); an error when it ended or cannot be read.
+func inState(pid int, state byte) (string, error) {
+	st, err := procState(pid)
+	if err != nil || state == 0 || st == state {
 		return "", err
 	}
-	return "", nil
+	return fmt.Sprintf("state %c, want %c", st, state), nil
 }
 
 // statRead, when set, runs in notReady right after pid's stat was read
@@ -1927,33 +1944,74 @@ func TestCleanupEndsWhatFvrunLeft(t *testing.T) {
 	}
 }
 
-// A child that ends right after its stat was read is not ready: its
-// command line then reads "" and its SigIgn stays, which looked like a
-// child past its start that ignores TERM (review #151 r3).
-func TestAChildThatEndsAfterItsStatIsNotReady(t *testing.T) {
-	argv := []string{"/bin/sh", "-c", "trap '' TERM; exec sleep 60"}
-	c := exec.Command(argv[0], argv[1:]...)
-	c.Env = []string{pathEnv}
-	if err := c.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { c.Process.Kill(); c.Wait() }()
-	pid, start, term := c.Process.Pid, strings.Join(argv, "\x00")+"\x00", uint64(1)<<(syscall.SIGTERM-1)
-	if err := ready(pid, start, 0, term); err != nil {
-		t.Fatalf("before the end: %v", err)
-	}
-	statRead = func(int) {
-		c.Process.Kill() // not waited for: a zombie, as the fixture's are
-		for until := time.Now().Add(bound); time.Now().Before(until); time.Sleep(time.Millisecond) {
-			if _, err := procState(pid); err != nil {
-				return
+// A child that changes right after its stat was read is not ready (review
+// #151 r3, #163 r1). One that ends: its command line then reads "" and its
+// SigIgn stays, which looked like a child past its start that ignores TERM.
+// One stopped that goes on: its state was read once. The child is this
+// test binary's fixture, no program found by PATH (review #163 r1: a
+// wrapper's sleep was left).
+func TestAChildThatChangesAfterItsStatIsNotReady(t *testing.T) {
+	term := uint64(1) << (syscall.SIGTERM - 1)
+	for _, c := range []struct {
+		name   string
+		argv   []string
+		start  bool // its start is the shell's exec, looked at
+		state  byte
+		change func(p *os.Process) // after the stat
+		done   func(st byte, err error) bool
+	}{
+		{"ends", append([]string{"/bin/sh", "-c", `exec "$0" "$@"`}, fixtureArgv("ignterm", "hang")...), true, 0,
+			func(p *os.Process) { p.Kill() }, // not waited for: a zombie, as the fixture's are
+			func(_ byte, err error) bool { return err != nil }},
+		{"goes on", fixtureArgv("hang"), false, 'T',
+			func(p *os.Process) { p.Signal(syscall.SIGCONT) },
+			func(st byte, err error) bool { return err == nil && st != 'T' }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command(c.argv[0], c.argv[1:]...)
+			cmd.Env = coverEnv()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
 			}
-		}
-		t.Fatalf("pid %d did not end in %v after KILL", pid, bound)
+			defer func() { cmd.Process.Kill(); cmd.Wait() }()
+			pid, start, ignored := cmd.Process.Pid, "", uint64(0)
+			if c.start {
+				start, ignored = strings.Join(c.argv, "\x00")+"\x00", term
+			}
+			if c.state == 'T' {
+				cmd.Process.Signal(syscall.SIGSTOP)
+			}
+			if err := ready(pid, start, c.state, ignored); err != nil {
+				t.Fatalf("before the change: %v", err)
+			}
+			statRead = func(int) {
+				c.change(cmd.Process)
+				for until := time.Now().Add(bound); time.Now().Before(until); time.Sleep(time.Millisecond) {
+					if c.done(procState(pid)) {
+						return
+					}
+				}
+				t.Fatalf("pid %d did not change in %v", pid, bound)
+			}
+			defer func() { statRead = nil }()
+			if why, err := notReady(pid, start, c.state, ignored); why == "" && err == nil {
+				t.Errorf("changed after its stat: notReady says it is ready")
+			}
+		})
 	}
-	defer func() { statRead = nil }()
-	if why, err := notReady(pid, start, 0, term); err == nil {
-		t.Errorf("ended after its stat: notReady says %q and no error, want an end", why)
+}
+
+// A child that is started and never ready is the test's still: it was
+// reported when it started (review #151 r2, #163 r1: reported only once
+// ready, it was left stopped after the test).
+func TestCleanupEndsAChildThatIsNeverReady(t *testing.T) {
+	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms", pathEnv}},
+		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("unready", "stopkid", "hang")...))
+	f.wantCode(exitLeft)
+	f.next("stopkid: ")
+	f.cleanup() // fails the test if the report does not end
+	if !t.Failed() && len(f.owned) != 0 {
+		t.Errorf("still owned after cleanup: %v", f.owned)
 	}
 }
 
