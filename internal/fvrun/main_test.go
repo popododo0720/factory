@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -476,21 +477,22 @@ func forkChain(stop *byte, n int, ignoreTERM bool) {
 
 // fv is one fvrun, started by a test.
 type fv struct {
-	t       *testing.T
-	cmd     *exec.Cmd
-	rep     int         // the report's read end, non-blocking
-	pipe    string      // the report as /proc names it: pipe:[INODE]
-	owned   map[int]int // pid -> a handle to it, got by own
-	buf     []byte      // read, not yet a whole line
-	lines   []string    // read, not yet taken by next
-	all     []string    // every line read
-	out     *os.File    // fvrun's stdout and stderr, files: a leftover holding them must not hold the test up
-	errf    *os.File
-	began   time.Time
-	exited  bool
-	code    int            // fvrun's exit code; -1 if a signal ended it
-	sig     syscall.Signal // that signal
-	elapsed time.Duration
+	t        *testing.T
+	cmd      *exec.Cmd
+	rep      int         // the report's read end, non-blocking
+	pipe     string      // the report as /proc names it: pipe:[INODE]
+	capacity int         // what the report's pipe holds, in bytes
+	owned    map[int]int // pid -> a handle to it, got by own
+	buf      []byte      // read, not yet a whole line
+	lines    []string    // read, not yet taken by next
+	all      []string    // every line read
+	out      *os.File    // fvrun's stdout and stderr, files: a leftover holding them must not hold the test up
+	errf     *os.File
+	began    time.Time
+	exited   bool
+	code     int            // fvrun's exit code; -1 if a signal ended it
+	sig      syscall.Signal // that signal
+	elapsed  time.Duration
 }
 
 // exe is the test binary ("" under an empty /proc, where only fvrun runs).
@@ -655,25 +657,12 @@ func coverEnv() []string {
 
 func startFv(t *testing.T, s setup, args []string) *fv {
 	t.Helper()
-	var p [2]int
-	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC); err != nil {
+	rp, err := reportPipe(uint(s.report))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.SetNonblock(p[0], true); err != nil {
-		t.Fatal(err)
-	}
-	if s.report > 0 {
-		const fSetpipeSz = 1031
-		if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, uintptr(p[0]), fSetpipeSz, uintptr(s.report)); e != 0 {
-			t.Fatalf("F_SETPIPE_SZ %d: %v", s.report, e)
-		}
-	}
-	w := os.NewFile(uintptr(p[1]), "report")
-	var st syscall.Stat_t
-	if err := syscall.Fstat(p[0], &st); err != nil {
-		t.Fatal(err)
-	}
-	f := &fv{t: t, rep: p[0], pipe: fmt.Sprintf("pipe:[%d]", st.Ino), owned: map[int]int{}}
+	w := os.NewFile(uintptr(rp.w), "report")
+	f := &fv{t: t, rep: rp.r, pipe: rp.name, capacity: rp.capacity, owned: map[int]int{}}
 	t.Cleanup(func() { f.cleanup() })
 	f.out, f.errf = s.stdout, s.stderr
 	if f.out == nil {
@@ -704,7 +693,7 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		f.cmd.SysProcAttr = s.sys
 	}
 	f.began = time.Now()
-	err := f.cmd.Start()
+	err = f.cmd.Start()
 	w.Close()
 	if err != nil {
 		f.exited = true
@@ -713,6 +702,52 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// pipe is a report pipe: its read end (non-blocking), its write end, its
+// name in /proc, and what it holds.
+type pipe struct {
+	r, w     int
+	name     string // pipe:[INODE]
+	capacity int    // bytes, as the kernel made it
+}
+
+// reportPipe makes a report pipe of size bytes (F_SETPIPE_SZ; 0: the
+// system's). The kernel may round size up: capacity is what it says it made
+// (review #165 r1: a page bigger than 8 KiB makes the pipe bigger). On an
+// error both ends are closed (review #165 r1: a failed F_SETPIPE_SZ left
+// them open).
+func reportPipe(size uint) (pipe, error) {
+	var p [2]int
+	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC); err != nil {
+		return pipe{}, err
+	}
+	rp, err := pipeOf(p, size)
+	if err != nil {
+		syscall.Close(p[0])
+		syscall.Close(p[1])
+	}
+	return rp, err
+}
+
+func pipeOf(p [2]int, size uint) (pipe, error) {
+	if err := syscall.SetNonblock(p[0], true); err != nil {
+		return pipe{}, err
+	}
+	const fSetpipeSz, fGetpipeSz = 1031, 1032
+	op, what := uintptr(fGetpipeSz), "F_GETPIPE_SZ"
+	if size > 0 {
+		op, what = fSetpipeSz, fmt.Sprintf("F_SETPIPE_SZ %d", size)
+	}
+	n, _, e := syscall.Syscall(syscall.SYS_FCNTL, uintptr(p[0]), op, uintptr(size))
+	if e != 0 {
+		return pipe{}, fmt.Errorf("%s: %w", what, e)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(p[0], &st); err != nil {
+		return pipe{}, err
+	}
+	return pipe{r: p[0], w: p[1], name: fmt.Sprintf("pipe:[%d]", st.Ino), capacity: int(n)}, nil
 }
 
 func tempFile(t *testing.T) *os.File {
@@ -1764,9 +1799,20 @@ func TestStdio(t *testing.T) { // row 28
 
 // 300 children that ignore TERM (half in groups of their own) and a stopped
 // one: all started, all ready, and all ended. Each is reported twice
-// (started, kid) 7 digits wide, on a report pipe of 8 KiB: 8,428 bytes,
-// which fvrun's wait must read while fvrun runs (review #151 r3).
+// (started, kid), on a report pipe of 8 KiB, with pids wide enough that the
+// report is more than the pipe holds (7 digits: 8,428 bytes), which fvrun's
+// wait must read while fvrun runs (review #151 r3). The pipe is what the
+// kernel made of 8 KiB (review #165 r1: on a bigger page it is bigger).
 func TestManyLeft(t *testing.T) {
+	const size = 8 << 10
+	probe, err := reportPipe(size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syscall.Close(probe.r)
+	syscall.Close(probe.w)
+	// 301 lines "started N" and 301 "kid N", N width digits at least.
+	width := (probe.capacity/301-len("started \nkid \n"))/2 + 1
 	for _, c := range []struct {
 		name  string
 		max   string
@@ -1777,27 +1823,90 @@ func TestManyLeft(t *testing.T) {
 		{"CMD stays, the limit", "1", []string{"many", "300", "stopkid", "hang"}, exitLimit},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s := setup{env: []string{"FVRUN_TEST_GRACE=300ms,5s", pathEnv}, report: 8 << 10}
-			f := runFv(t, s, fvrunArgs([]string{"-max", c.max}, fixtureArgv(append([]string{"width", "7"}, c.steps...)...)...))
+			s := setup{env: []string{"FVRUN_TEST_GRACE=300ms,5s", pathEnv}, report: size}
+			f := runFv(t, s, fvrunArgs([]string{"-max", c.max}, fixtureArgv(append([]string{"width", strconv.Itoa(width)}, c.steps...)...)...))
 			f.wantCode(c.code)
 			f.nothingLeft()
-			// All 301 started and ready, the stopped one too (review #148
-			// r3: with no PATH its sleep did not start, and the test passed;
-			// #151 r1: a sleep that ended at once was counted).
-			kids, failed := 0, []string(nil)
+			// 301 pids reported when they started, each once, and the same
+			// 301 once ready, the stopped one too (review #148 r3: with no
+			// PATH its sleep did not start, and the test passed; #151 r1: a
+			// sleep that ended at once was counted; #165 r1: with no
+			// "started" line the count passed, and cleanup lost what it
+			// was to own).
+			// A pid is a positive number (review #169 r1: "123x" is no one,
+			// and nothing owns it).
+			started, ready, bytes := map[int]int{}, map[int]int{}, 0
+			var failed []string
 			for _, l := range f.all {
-				switch {
-				case strings.HasPrefix(l, "kid "):
-					kids++
-				case strings.HasPrefix(l, "many: "), strings.HasPrefix(l, "stopkid: "):
+				bytes += len(l) + 1
+				if p, ok := strings.CutPrefix(l, "started "); ok {
+					count(started, p, &failed, l)
+				} else if p, ok := strings.CutPrefix(l, "kid "); ok {
+					count(ready, p, &failed, l)
+				} else if strings.HasPrefix(l, "many: ") || strings.HasPrefix(l, "stopkid: ") {
 					failed = append(failed, l)
 				}
 			}
-			if kids != 301 || failed != nil {
-				t.Errorf("%d children started, want 301; failed: %q", kids, failed)
+			if !onceEach(started, 301) || !onceEach(ready, 301) || !maps.Equal(started, ready) || failed != nil {
+				t.Errorf("started %d pids (%d lines), ready %d (%d lines), the same: %v; want 301 each, once, the same; failed: %q",
+					len(started), sum(started), len(ready), sum(ready), maps.Equal(started, ready), failed)
+			}
+			if bytes <= f.capacity {
+				t.Errorf("the report is %d bytes, not more than its pipe holds (%d): fvrun's wait is not made to read while fvrun runs", bytes, f.capacity)
 			}
 		})
 	}
+}
+
+// count counts pid p in m when it is a positive number; else line is failed.
+func count(m map[int]int, p string, failed *[]string, line string) {
+	if pid, err := strconv.Atoi(p); err == nil && pid > 0 {
+		m[pid]++
+	} else {
+		*failed = append(*failed, line)
+	}
+}
+
+// onceEach: n keys, each counted once.
+func onceEach(m map[int]int, n int) bool {
+	return len(m) == n && sum(m) == n
+}
+
+func sum(m map[int]int) int {
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
+}
+
+// A report pipe that cannot be made as asked leaves no descriptor open
+// (review #165 r1): 2^31+1 bytes is more than any pipe, and F_SETPIPE_SZ
+// says EINVAL, after the pipe was made (review #169 r1: a failure before
+// it, as of pipe2, made the same check pass).
+func TestAReportPipeThatFailsLeavesNothingOpen(t *testing.T) {
+	before := pipesOpen(t)
+	if _, err := reportPipe(1<<31 + 1); !errors.Is(err, syscall.EINVAL) || !strings.HasPrefix(err.Error(), "F_SETPIPE_SZ ") {
+		t.Fatalf("a report pipe of 2^31+1 bytes: %v, want F_SETPIPE_SZ's EINVAL", err)
+	}
+	if after := pipesOpen(t); !maps.Equal(before, after) {
+		t.Errorf("pipes open before %v, after %v", before, after)
+	}
+}
+
+// pipesOpen: this process's descriptors on pipes, by number.
+func pipesOpen(t *testing.T) map[string]string {
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]string{}
+	for _, e := range ents {
+		if l, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil && strings.HasPrefix(l, "pipe:") {
+			m[e.Name()] = l
+		}
+	}
+	return m
 }
 
 // --- reviews #95 r1-r3, rationale 13-4 ---
@@ -2065,15 +2174,19 @@ func TestAChildThatChangesAfterItsStatIsNotReady(t *testing.T) {
 
 // A child that is started and never ready is the test's still: it was
 // reported when it started (review #151 r2, #163 r1: reported only once
-// ready, it was left stopped after the test).
+// ready, it was left stopped after the test). many's too (review #165 r1).
 func TestCleanupEndsAChildThatIsNeverReady(t *testing.T) {
-	f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms", pathEnv}},
-		fvrunArgs([]string{"-max", "0.3"}, fixtureArgv("unready", "stopkid", "hang")...))
-	f.wantCode(exitLeft)
-	f.next("stopkid: ")
-	f.cleanup() // fails the test if the report does not end
-	if !t.Failed() && len(f.owned) != 0 {
-		t.Errorf("still owned after cleanup: %v", f.owned)
+	for _, steps := range [][]string{{"stopkid"}, {"many", "3"}} {
+		t.Run(steps[0], func(t *testing.T) {
+			f := runFv(t, setup{env: []string{"FVRUN_TEST_MISS_TABLE=1", "FVRUN_TEST_NO_GROUP=1", "FVRUN_TEST_GRACE=100ms,100ms", pathEnv}},
+				fvrunArgs([]string{"-max", "0.3"}, fixtureArgv(append(append([]string{"unready"}, steps...), "hang")...)...))
+			f.wantCode(exitLeft)
+			f.next(steps[0] + ": ")
+			f.cleanup() // fails the test if the report does not end
+			if !t.Failed() && len(f.owned) != 0 {
+				t.Errorf("still owned after cleanup: %v", f.owned)
+			}
+		})
 	}
 }
 
