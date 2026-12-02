@@ -24,8 +24,10 @@ tree() {
 
 # entry WANT-EXIT WANT-LINE [ENV=VALUE...] -- ARGS...: go-test.sh in this
 # copy; its exit must be WANT-EXIT and a line of its output match
-# WANT-LINE (grep -E). A refusal (exit 1 or 2) must run no test. The case
-# is named by the copy, or by $label when it is set.
+# WANT-LINE (grep -E). A refusal (exit 1 or 2) must run no test; a pass
+# must have run ./proto/api's tests (review #144 r1: a pass that ran
+# nothing passed). Either way go-test.sh leaves nothing in its TMPDIR. The
+# case is named by the copy, or by $label when it is set.
 entry() {
 	want=$1 line=$2 name=${label:-$(basename "$PWD")}
 	shift 2
@@ -35,16 +37,22 @@ entry() {
 		shift
 	done
 	shift
+	mkdir "$tmp/$name.tmp"
 	set +e
 	# shellcheck disable=SC2086
-	env $envs scripts/go-test.sh "$@" >"$tmp/$name.out" 2>&1
+	env TMPDIR="$tmp/$name.tmp" $envs scripts/go-test.sh "$@" >"$tmp/$name.out" 2>&1
 	got=$?
 	set -e
 	why=
+	[ -z "$(ls -A "$tmp/$name.tmp")" ] || why="left in its TMPDIR: $(ls -A "$tmp/$name.tmp" | tr '\n' ' ')"
+	rm -rf "$tmp/$name.tmp"
 	[ "$got" = "$want" ] || why="exit $got, want $want"
 	grep -Eq -- "$line" "$tmp/$name.out" || why="${why:+$why; }no line matching '$line'"
 	if [ "$want" != 0 ] && grep -Eq '^(ok|FAIL|---|panic:)' "$tmp/$name.out"; then
 		why="${why:+$why; }a test ran"
+	fi
+	if [ "$want" = 0 ] && ! grep -Eq '^ok[[:space:]]+[^[:space:]]+/proto/api([[:space:]]|$)' "$tmp/$name.out"; then
+		why="${why:+$why; }./proto/api's tests did not run"
 	fi
 	if [ -n "$why" ]; then
 		echo "FAIL $name ($*): $why" >&2
@@ -96,7 +104,46 @@ mkdir _ov
 cp internal/runner/gate_test.go _ov/gate_test.go
 printf '\n%s\n\nfunc TestReviewRead(t *testing.T) { <-quenchNever }\n' "$never" >>_ov/gate_test.go
 printf '{"Replace":{"%s":"%s"}}\n' "$PWD/internal/runner/gate_test.go" "$PWD/_ov/gate_test.go" >_ov/overlay.json
-entry 1 'did not read internal/runner/gate_test.go in this build' -- -overlay=_ov/overlay.json ./proto/api
+entry 2 'replaces internal/runner/gate_test.go' -- -overlay=_ov/overlay.json ./proto/api
+
+# ---- review #144 r1: the overlay's names are not where go vet's bytes are
+tree overlay-renames-zone
+mkdir _ov
+cp internal/runner/gate_test.go _ov/gate_test.go
+printf '\n%s\n\nfunc TestReviewRead(t *testing.T) { <-quenchNever }\n' "$never" >>_ov/gate_test.go
+printf '{"Replace":{"internal/runner/gate_test.go":"_ov/gate_test.go","internal/runner/review_original_test.go":"internal/runner/gate_test.go"}}\n' >_ov/overlay.json
+entry 2 'replaces internal/runner/gate_test.go' -- -overlay=_ov/overlay.json ./proto/api
+grep -q 'puts internal/runner/gate_test.go in as internal/runner/review_original_test.go' "$tmp/overlay-renames-zone.out" || {
+	echo "FAIL overlay-renames-zone: the second name is not refused too" >&2
+	fails=$((fails + 1))
+}
+
+tree overlay-zone-renamed
+printf '{"Replace":{"internal/runner/review_original_test.go":"%s"}}\n' "$PWD/internal/runner/gate_test.go" >overlay.json
+entry 2 'puts internal/runner/gate_test.go in as internal/runner/review_original_test.go' -- -overlay=overlay.json ./proto/api
+
+tree overlay-zone-by-another-path
+printf '{"Replace":{"internal/runner/review_dir/../gate_test.go":""}}\n' >overlay.json
+entry 2 'replaces internal/runner/gate_test.go' -- -overlay=overlay.json ./proto/api
+
+# ---- review #144 r1: a file given as a package is a package of its own
+tree go-file-argument
+printf '//go:build gateReview\n\npackage runner\n\nimport "testing"\n\nfunc TestQuenchFile(t *testing.T) { <-make(chan int) }\n' >internal/runner/quench_file_test.go
+entry 2 '^scripts/go-test.sh: internal/runner/quench_file_test.go is a file' -- internal/runner/quench_file_test.go
+
+# ---- review #144 r1: cgo, which go vet hands over as cgo's Go files with
+# "C" only in the import map. Needs a C compiler (CI has one).
+tree cgo
+printf 'package runner\n\n// static int quench(void) { return 1; }\nimport "C"\n\nvar _ = C.quench\n' >internal/runner/review_cgo.go
+cc=$(go env CC)
+if command -v "${cc%% *}" >/dev/null 2>&1; then
+	entry 1 'cgo \(import "C"\)' CGO_ENABLED=1 -- ./proto/api
+elif [ -n "${CI:-}" ]; then
+	echo "FAIL cgo: no C compiler ($(go env CC)) in CI" >&2
+	fails=$((fails + 1))
+else
+	echo "skip cgo: no C compiler ($(go env CC)) here; CI runs it"
+fi
 
 tree r3-overlay-adds-a-file
 gate_reads
@@ -150,19 +197,17 @@ gate_reads
 printf '\n%s\n\n%s\n' "$never" "$read_method" >>internal/runner/fake_test.go
 entry 1 "$(read_in fake_test.go)" -- ./proto/api
 
-# ---- what go vet keeps: the same bytes, first through an overlay (not
-# read: refused), then on disk (read: ok). A result kept of the first must
-# not answer the second (Kiln's prototype, rationale 3-4).
-tree kept-results
-mkdir -p _ov
-cp internal/runner/gate_test.go _ov/gate_test.go
-printf '\nfunc TestReviewHarmless(t *testing.T) {}\n' >>_ov/gate_test.go
-printf '{"Replace":{"%s":"%s"}}\n' "$PWD/internal/runner/gate_test.go" "$PWD/_ov/gate_test.go" >_ov/overlay.json
-entry 1 'did not read internal/runner/gate_test.go in this build' -- -overlay=_ov/overlay.json ./proto/api
-cp _ov/gate_test.go internal/runner/gate_test.go
-# In the same directory: go vet keys what it keeps by the files' paths
-# and bytes, and a copy elsewhere would be another key.
-label=kept-results-on-disk
+# ---- no "ok", no tests: a build without the zone (here its own build
+# constraint) runs nothing; the same files, the zone built, run (rationale
+# 3-4, 6 item 7). In one directory: what go vet would keep is keyed by
+# the files' paths and bytes (that it keeps nothing of the runner:
+# TestNoFactsForTheRunner).
+tree zone-not-built
+sed -i.orig '1s#^//go:build unix$#//go:build unix \&\& !gateReviewOff#' internal/runner/gate_test.go
+rm internal/runner/gate_test.go.orig
+grep -q '^//go:build unix && !gateReviewOff$' internal/runner/gate_test.go
+entry 1 'did not read internal/runner/gate_test.go in this build' -- -tags=gateReviewOff ./proto/api
+label=zone-built
 entry 0 '^gate check: ok' -- ./proto/api
 label=
 

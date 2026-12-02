@@ -30,8 +30,10 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -62,6 +64,13 @@ type unit struct {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "-overlay" { // scripts/go-test.sh, before go vet
+		if err := overlayKeepsTheZone(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "-flags" { // go vet asks which flags the tool has
 		fmt.Println("[]")
 		return
@@ -118,6 +127,12 @@ func check(cfgFile string) error {
 	zone := filepath.Join(u.Dir, "gate_test.go")
 	if u.VetxOnly || !has(u.GoFiles, zone) {
 		return nil
+	}
+	// cgo: go vet hands over the Go files cgo made in place of the ones
+	// written, and the import "C" only in ImportMap (review #144 r1: a
+	// refusal in the importer never saw it).
+	if _, ok := u.ImportMap["C"]; ok {
+		return errors.New(`gate check: cgo (import "C"): what cgo makes of a file is not source the check reads: keep cgo out of the runner`)
 	}
 	if u.Compiler != "gc" {
 		return fmt.Errorf("gate check: the compiler is %s: the check reads gc's export data", u.Compiler)
@@ -182,9 +197,6 @@ func imports(u unit) gotypes.Importer {
 		if path == "unsafe" {
 			return gotypes.Unsafe, nil
 		}
-		if path == "C" { // review #139 r1
-			return nil, errors.New(`cgo (import "C"): what cgo makes of a file is not source the check reads: keep cgo out of the runner`)
-		}
 		to, ok := u.ImportMap[path]
 		if !ok {
 			return nil, errors.New("go vet named no package for the import " + path)
@@ -196,3 +208,64 @@ func imports(u unit) gotypes.Importer {
 type importerFunc func(string) (*gotypes.Package, error)
 
 func (f importerFunc) Import(path string) (*gotypes.Package, error) { return f(path) }
+
+// zonePath is the zone as the go command names it: run from the module's
+// root (scripts/go-test.sh is), whose working directory go reads as this
+// does.
+const zonePath = "internal/runner/gate_test.go"
+
+// overlayKeepsTheZone refuses an overlay file (go's -overlay) that changes
+// which bytes the build compiles as the zone: one that replaces or deletes
+// gate_test.go, or puts gate_test.go's file under another name. go vet
+// hands the tool each file's bytes by where they are, not by the name the
+// build gives them: a zone replaced and the original under another name
+// read as the zone, and the tests ran the replacement (review #144 r1).
+// Read with go's own reader of the file (encoding/json into Replace, keys
+// made absolute and cleaned as go does), so that it is the file go reads.
+// Any other overlay is go's to apply and the check's to read.
+func overlayKeepsTheZone(file string) error {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return fmt.Errorf("gate check: -overlay: %v", err)
+	}
+	var o struct{ Replace map[string]string }
+	if err := json.Unmarshal(b, &o); err != nil {
+		return fmt.Errorf("gate check: -overlay %s: %v", file, err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("gate check: -overlay: %v", err)
+	}
+	abs := func(p string) string {
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p)
+		}
+		return filepath.Join(wd, p)
+	}
+	zone := abs(zonePath)
+	zst, err := os.Stat(zone)
+	if err != nil {
+		return fmt.Errorf("gate check: -overlay: %v", err)
+	}
+	isZone := func(p string) bool {
+		if abs(p) == zone {
+			return true
+		}
+		st, err := os.Stat(abs(p))
+		return err == nil && os.SameFile(st, zst)
+	}
+	var refused []string // each, in the order of the names: the same answer every run
+	for _, from := range slices.Sorted(maps.Keys(o.Replace)) {
+		to := o.Replace[from]
+		if isZone(from) {
+			refused = append(refused, fmt.Sprintf("gate check: -overlay %s replaces %s (with %q): the zone is built from disk, where the check reads it", file, zonePath, to))
+		}
+		if to != "" && isZone(to) {
+			refused = append(refused, fmt.Sprintf("gate check: -overlay %s puts %s in as %s: the zone is built under its own name", file, zonePath, from))
+		}
+	}
+	if len(refused) > 0 {
+		return errors.New(strings.Join(refused, "\n"))
+	}
+	return nil
+}

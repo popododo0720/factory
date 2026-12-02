@@ -7,6 +7,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/importer"
@@ -73,13 +74,61 @@ func TestTheWaitersArePinned(t *testing.T) {
 	}
 }
 
-// The check's imports are the ones go vet names; cgo is refused by name
-// (review #139 r1: what cgo makes of a file is not source the check reads).
-func TestImportsRefuseCgo(t *testing.T) {
-	_, err := imports(unit{ImportMap: map[string]string{"C": "C"}}).Import("C")
-	if err == nil || !strings.Contains(err.Error(), "cgo") {
-		t.Errorf("import \"C\": %v, want a cgo refusal", err)
+// The runner's unit with cgo in it: go vet names the import "C" only in
+// ImportMap, with cgo's Go files in GoFiles. Refused (review #144 r1: a
+// refusal in the importer never ran).
+func TestCheckRefusesCgo(t *testing.T) {
+	dir := t.TempDir()
+	zone := filepath.Join(dir, "gate_test.go")
+	if err := os.WriteFile(zone, []byte("package runner\n"), 0o666); err != nil {
+		t.Fatal(err)
 	}
+	err := check(writeUnit(t, unit{Compiler: "gc", Dir: dir, ImportPath: runner, GoFiles: []string{zone},
+		ImportMap: map[string]string{"C": "C"}, VetxOutput: filepath.Join(dir, "vetx")}))
+	if err == nil || !strings.Contains(err.Error(), "cgo") {
+		t.Errorf("the runner with import \"C\": %v, want a cgo refusal", err)
+	}
+}
+
+// go vet keeps no result of the runner: whatever its unit, the check
+// writes no facts for it, so that go vet asks again each time (a kept
+// "nothing to read" was given back for a build that had the zone).
+func TestNoFactsForTheRunner(t *testing.T) {
+	dir := t.TempDir()
+	vetx := filepath.Join(dir, "vetx")
+	for _, u := range []unit{
+		{Compiler: "gc", Dir: dir, ImportPath: runner, VetxOutput: vetx},                 // the zone not among its files
+		{Compiler: "gc", Dir: dir, ImportPath: runner, VetxOnly: true, VetxOutput: vetx}, // asked for facts only
+	} {
+		if err := check(writeUnit(t, u)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(vetx); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%+v: facts written (%v): go vet would keep the runner's result", u, err)
+		}
+	}
+	// Another package's: its facts are written, so that go vet does not
+	// ask again (the contrast).
+	if err := check(writeUnit(t, unit{Compiler: "gc", Dir: dir, ImportPath: "example.com/other", VetxOutput: vetx})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(vetx); err != nil {
+		t.Errorf("another package's facts: %v", err)
+	}
+}
+
+// writeUnit writes u as go vet writes a unit's .cfg file; its name.
+func writeUnit(t *testing.T, u unit) string {
+	t.Helper()
+	b, err := json.Marshal(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(t.TempDir(), "vet.cfg")
+	if err := os.WriteFile(f, b, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
 
 // exportImporter imports this package's dependencies, its tests' too, from

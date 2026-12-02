@@ -20,6 +20,11 @@
 # not on the list. Flags come as arguments only: with a GOFLAGS set, in the
 # environment or with go env -w, nothing runs.
 #
+# go vet hands the check each file by where its bytes are, not by the name
+# the build gives it: an -overlay that replaces the zone, or puts its file
+# in under another name, is refused, as is a .go file given as a package
+# (go test makes a package of those files) (review #144 r1).
+#
 # FILE is as the go command reads it from the repo's root: this cd's there.
 set -eu
 cd "$(dirname "$0")/.."
@@ -38,6 +43,7 @@ for a; do
 		[ "$packages" = 0 ] || refuse "$a comes after a package"
 		nflags=$((nflags + 1))
 		;;
+	*.go) refuse "$a is a file: go test makes a package of the files it is given, not the one the check reads (review #144 r1)" ;;
 	-*) refuse "$a is not a flag this takes (-tags=LIST, -overlay=FILE, -modfile=FILE): the gate check is not known to see what it changes" ;;
 	*) packages=$((packages + 1)) ;;
 	esac
@@ -48,6 +54,14 @@ goflags="$(go env GOFLAGS)" || refuse "go env GOFLAGS failed"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 go build -o "$tmp/gatecheck" ./internal/runner/gatecheck
+# An overlay may not change which bytes are built as the zone: go vet
+# hands the check each file by where its bytes are, not by its name in the
+# build (review #144 r1).
+for a; do
+	case "$a" in
+	-overlay=*) "$tmp/gatecheck" -overlay "${a#-overlay=}" || refuse "$a" ;;
+	esac
+done
 : >"$tmp/said"
 
 # checked FLAGS-COUNT ARGS...: the gate check, with the first FLAGS-COUNT of
@@ -74,4 +88,6 @@ checked "$nflags" "$@" || {
 echo "gate check: ok, in the build of: go test $*"
 
 [ "$packages" != 0 ] || set -- "$@" ./...
+rm -rf "$tmp" # exec ends this shell before its EXIT trap (review #144 r1)
+trap - EXIT
 exec go test -count=1 "$@"
