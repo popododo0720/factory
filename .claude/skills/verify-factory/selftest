@@ -561,7 +561,12 @@ if on stage3; then
 	# with FAKE_AGENTS_THERE (the agents' one is there). A namespace's UID is
 	# uid-NAME, the agents' one's uid-NAME-2 with FAKE_REPLACED (deleted and
 	# made again since); delete --raw deletes it only if the precondition
-	# names that UID ("deleted NAME", else "kept NAME"). With FAKE_PF_PORT
+	# names that UID ("deleted NAME", else "kept NAME" and Conflict); with
+	# FAKE_GONE the run's namespace is gone already (NotFound), with
+	# FAKE_DELETE_REFUSED every delete is Forbidden, with FAKE_CONFLICT_SAME
+	# every delete is a Conflict though the UID is the same. get namespace
+	# prints the current UID (NotFound with FAKE_GONE, Forbidden with
+	# FAKE_GET_REFUSED). With FAKE_PF_PORT
 	# the port-forward listens there (a local server) and exec prints a
 	# made-up code. Every other call fails. helm exits $FAKE_HELM_RC
 	# (default 1). Every call goes to the log with its KUBECONFIG.
@@ -580,12 +585,29 @@ case " $* " in
 *" delete --raw /api/v1/namespaces/"*)
 	name=${3##*/} cur=uid-${3##*/}
 	[ -z "${FAKE_REPLACED:-}" ] || [ "${name%-agents}" = "$name" ] || cur=$cur-2
-	if [ "$(jq -r .preconditions.uid "$5")" = "$cur" ]; then
+	if [ -n "${FAKE_DELETE_REFUSED:-}" ]; then
+		echo "${KUBECONFIG:-}|kept $name" >>"$FAKE_LOG"
+		echo "Error from server (Forbidden): namespaces \"$name\" is forbidden" >&2
+		exit 1
+	elif [ -n "${FAKE_GONE:-}" ] && [ "${name%-agents}" = "$name" ]; then
+		echo "Error from server (NotFound): namespaces \"$name\" not found" >&2
+		exit 1
+	elif [ -z "${FAKE_CONFLICT_SAME:-}" ] && [ "$(jq -r .preconditions.uid "$5")" = "$cur" ]; then
 		echo "${KUBECONFIG:-}|deleted $name" >>"$FAKE_LOG"
 	else
 		echo "${KUBECONFIG:-}|kept $name" >>"$FAKE_LOG"
+		echo "Error from server (Conflict): Operation cannot be fulfilled on namespaces \"$name\": Precondition failed" >&2
 		exit 1
 	fi ;;
+*" get namespace "*)
+	name=$3 cur=uid-$3
+	[ -z "${FAKE_REPLACED:-}" ] || [ "${name%-agents}" = "$name" ] || cur=$cur-2
+	[ -z "${FAKE_GET_REFUSED:-}" ] || { echo "Error from server (Forbidden): namespaces \"$name\" is forbidden" >&2; exit 1; }
+	if [ -n "${FAKE_GONE:-}" ] && [ "${name%-agents}" = "$name" ]; then
+		echo "Error from server (NotFound): namespaces \"$name\" not found" >&2
+		exit 1
+	fi
+	printf '%s' "$cur" ;;
 *" port-forward "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "Forwarding from 127.0.0.1:$FAKE_PF_PORT -> 8080"; exec sleep 60 ;;
 *" exec "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "code: ABCD-EFGH" ;;
 *) exit 1 ;;
@@ -606,7 +628,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2 ${3:-}" in
 "connect "*) printf '{"server":"%s","token":"SYNTHETIC-stage3-token-7f3a"}' "$2" >"$FACTORY_CONFIG"; exit 0 ;;
-"agent create s3-always-2" | "agent create s3-on-demand") exit 0 ;;
+"agent create s3-always-2" | "agent create s3-on-demand") printf '{"id":"ag_%s","name":"%s"}\n' "$3" "$3"; exit 0 ;;
 "agent create s3-always-3") echo "factory: the server refused: always_on_limit" >&2; exit 1 ;;
 "agent ls --json")
 	for n in ${FAKE_LS:-}; do printf '{"id":"ag_%s","name":"%s"}\n' "$n" "$n"; done
@@ -692,6 +714,32 @@ deleted NS"
 	out=$(st3 "${ok3[@]}" FAKE_REPLACED=1 -- kind)
 	check stage3-replaced-kept eq "$(removed)" "kept NS-agents
 deleted NS"
+	check stage3-replaced-not-a-failure lacks "$out" 'FAIL cleanup\|를 못 지움'
+	# The run's namespace is gone already: not a failure either.
+	out=$(st3 "${ok3[@]}" FAKE_GONE=1 -- kind)
+	check stage3-gone-not-a-failure lacks "$out" 'FAIL cleanup\|를 못 지움'
+	# A delete of what is still this run's is refused (review #125 r3): said
+	# with the namespace and the server's answer, a FAIL in the count; after
+	# a stop the exit stays 2 and it is said too.
+	out=$(st3 "${ok3[@]}" FAKE_DELETE_REFUSED=1 -- kind)
+	check stage3-refused-said has "$out" '^stage3: 네임스페이스 stage3-[0-9a-f]*-agents (uid uid-stage3-[0-9a-f]*-agents) 를 못 지움: Error from server (Forbidden)'
+	check stage3-refused-said-both has "$out" '^stage3: 네임스페이스 stage3-[0-9a-f]* (uid uid-stage3-[0-9a-f]*) 를 못 지움'
+	check stage3-refused-fail has "$out" '^FAIL cleanup: 이번 실행이 만든 네임스페이스를 못 지움'
+	check stage3-refused-counted has "$out" '(FAIL 2, 못함 0)'
+	check stage3-refused-exit has "$out" 'exit 1$'
+	# A Conflict whose namespace still has this run's UID is a refusal too,
+	# and so is one that cannot be read back (review #133 r1).
+	out=$(st3 "${ok3[@]}" FAKE_CONFLICT_SAME=1 -- kind)
+	check stage3-conflict-same-said has "$out" "^stage3: 네임스페이스 stage3-[0-9a-f]*-agents (uid uid-stage3-[0-9a-f]*-agents) 를 못 지움: Conflict 인데 uid 가 그대로"
+	check stage3-conflict-same-fail has "$out" '^FAIL cleanup'
+	check stage3-conflict-same-exit has "$out" 'exit 1$'
+	out=$(st3 "${ok3[@]}" FAKE_CONFLICT_SAME=1 FAKE_GET_REFUSED=1 -- kind)
+	check stage3-conflict-unread-said has "$out" "를 못 지움: Conflict 뒤 다시 못 읽음 (Error from server (Forbidden)"
+	check stage3-conflict-unread-exit has "$out" 'exit 1$'
+	out=$(st3 "${ok3[@]}" FAKE_AGENTS_THERE=1 FAKE_DELETE_REFUSED=1 -- kind)
+	check stage3-refused-at-stop has "$out" '^stage3: 네임스페이스 stage3-[0-9a-f]* (uid uid-stage3-[0-9a-f]*) 를 못 지움: Error from server (Forbidden)'
+	check stage3-refused-at-stop-exit has "$out" 'exit 2$'
+
 	# The Follow's curl reads no .curlrc and uses no proxy (review #125 r1):
 	# a caller's verbose and a proxy that points nowhere; real curl to a
 	# local server; the made-up token is nowhere in the output.
@@ -714,25 +762,101 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	# that holds.
 	pf3=(FAKE_HELM_RC=0 FAKE_PF_PORT="$(cat "$s3/port")")
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RC=7 -- kind)
-	check stage3-list-failed has "$out" '^FAIL 3-always-past-limit: agent ls'
+	check stage3-list-failed has "$out" '^FAIL 5-always-past-limit: agent ls'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="" -- kind)
-	check stage3-list-empty has "$out" '^FAIL 3-always-past-limit: .*s3-on-demand 가 없음'
+	check stage3-list-empty has "$out" '^FAIL 5-always-past-limit: .*s3-on-demand 가 없음'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand s3-always-3" -- kind)
-	check stage3-list-has-refused has "$out" '^FAIL 3-always-past-limit: 거절된 s3-always-3'
+	check stage3-list-has-refused has "$out" '^FAIL 5-always-past-limit: 거절된 s3-always-3'
 	# A row that is not an agent between them (review #125 r2), and a list
 	# that is not JSON.
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RAW='"row"\n{"name":"s3-always-3"}\n' -- kind)
-	check stage3-list-not-agents has "$out" '^FAIL 3-always-past-limit: agent ls --json 의 줄이 에이전트가 아님'
+	check stage3-list-not-agents has "$out" '^FAIL 5-always-past-limit: agent ls --json 의 줄이 에이전트가 아님'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RAW='{\n' -- kind)
-	check stage3-list-not-json has "$out" '^FAIL 3-always-past-limit: agent ls --json 을 못 읽음'
+	check stage3-list-not-json has "$out" '^FAIL 5-always-past-limit: agent ls --json 을 못 읽음'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" -- kind)
-	check stage3-list-holds has "$out" '^ok   3-always-past-limit'
+	check stage3-list-holds has "$out" '^ok   5-always-past-limit'
 	kill "$srv3" 2>/dev/null
 	wait "$srv3" 2>/dev/null
 	out=$(st3 -- cluster)
 	check stage3-cluster-placeholder eq "$(grep -c '^못함 ' <<<"$out") $(grep -c '^ok \|^FAIL ' <<<"$out")" "5 0"
 	check stage3-cluster-placeholder-exit has "$out" 'exit 3$'
 	check stage3-cluster-placeholder-no-call eq "$(wc -c <"$s3/log")" 0
+	# The order item 6 asks of the Follow's records (stage3 order; 3 and 4
+	# are S7b′b's): the order that holds, and those reviews #133 r1, r2 and
+	# #142 r1 and r2 found passing. A record a line, at second $T and a
+	# half (or at the time AT): r TYPE AGENT TURN [PAYLOAD-JQ] [POD_RUN].
+	T=0
+	r() { jq -nc --arg t "$1" --arg a "$2" --arg u "$3" --arg run "${5:-}" --argjson at "$T" --arg at2 "${AT:-}" "{type: \$t, agent: \$a, turn: (if \$u == \"\" then null else \$u end), payload: (${4:-{\}}), pod_run: (if \$run == \"\" then null else \$run end), at: (if \$at2 != \"\" then \$at2 else \$at | todate | sub(\"Z\$\"; \".5Z\") end)}"; }
+	st() { r turn_state "$1" "$2" "{state: {type: \"$3\", reason: \"${4:-}\", outcome: \"${5:-}\", final_text: \"${6:-}\"}}"; }
+	up() { r pod_started "$1" "" "{pod_run: \"$2\"}"; }
+	down() { r pod_stopped "$1" "" "{pod_run: \"$2\", reason: \"$3\"}"; }
+	ord() { # ITEM ARGS... (the records on stdin): the output and "exit N"
+		local item=$1 rc=0 out
+		shift
+		cat >"$s3/rec"
+		out=$("$here/stage3" order "$item" "$s3/rec" "$@" 2>&1) || rc=$?
+		printf '%s\nexit %s\n' "$out" "$rc"
+	}
+	o6() { ord 6 a r1 t1 t2 20; }
+	# t1_done [ENDED_AT [ANSWER]]: t1's done record, the turn ended at
+	# ENDED_AT (second 1 of the records' day; "" for none).
+	t1_done() { r turn_state a t1 "{state: {type: \"done\", outcome: \"completed\", final_text: \"${2:-Seen in this session: first}\", error: \"\"} + (if \"${1-1970-01-01T00:00:01Z}\" == \"\" then {} else {ended_at: \"${1-1970-01-01T00:00:01Z}\"} end)}"; }
+	t1_ran() { st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; t1_done "$@"; }
+	idle_at() { T=$1 AT=${2:-} down a r1 idle; }
+	slept() { t1_ran; idle_at 21; }
+	t2_end() { r turn_end a t2 "{}" "$1"; }
+	t2_done() { st a t2 done "" completed "Seen in this session: first | again"; }
+	out=$({ slept; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-holds eq "$out" $'ok\nexit 0'
+	out=$({ slept; st a t2 queued starting; up a r2; down a r2 gone; up a r3; t2_end r3; t2_done; } | o6)
+	check stage3-order6-run-that-ran-holds eq "$out" $'ok\nexit 0'
+	out=$({ slept; up a r2; st a t2 queued starting; t2_end r2; t2_done; } | o6)
+	check stage3-order6-started-before-ask has "$out" '다시 묻기 전에 새 파드가 뜸'
+	out=$({ slept; st a t2 queued starting; t2_end r2; t2_done; up a r2; } | o6)
+	check stage3-order6-started-after-done has "$out" '접수 뒤, turn_end 전에 뜨지 않음'
+	out=$({ slept; st a t2 queued starting; up a r2; t2_end r1; t2_done; } | o6)
+	check stage3-order6-slept-run-ran has "$out" '잠든 run r1 이 돌림'
+	out=$({ slept; st a t2 queued starting; up a r2; t2_done; t2_end r2; } | o6)
+	check stage3-order6-done-before-end has "$out" 'turn_end 뒤에 끝나지 않음'
+	out=$({ t1_ran; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-no-idle has "$out" 'pod_stopped idle 이 없음'
+	# The first turn (review #142 r1): its pod is the agent's first and
+	# woke for it; it slept no sooner than sleepAfterIdle after the turn.
+	out=$({ up a r1; st a t1 queued starting; r turn_end a t1 "{}" r1; t1_done; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-pod-before-first-ask has "$out" '첫 턴 t1 접수 전에 파드가 뜸'
+	slept_at() { t1_ran "$1"; idle_at 21 "$2"; st a t2 queued starting; up a r2; t2_end r2; t2_done; } # ENDED_AT IDLE_AT
+	out=$({ t1_ran; idle_at 1; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-slept-at-once has "$out" '쉰 지 0.5초 만에 잠듦'
+	# The idle time is the scheduler's: from the turn's ended_at, to the
+	# nanosecond (review #142 r2: from the done record's at, a turn_end
+	# stored late failed, and a fraction dropped passed 18 s).
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; T=5 t1_done 1970-01-01T00:00:02.1Z; idle_at 22 1970-01-01T00:00:22.2Z; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-done-stored-late-holds eq "$out" $'ok\nexit 0'
+	out=$(slept_at 1970-01-01T00:00:03.99Z 1970-01-01T00:00:22.01Z | o6)
+	check stage3-order6-slept-at-18s has "$out" '쉰 지 18.02초 만에 잠듦'
+	out=$(slept_at 1970-01-01T00:00:02.000000001Z 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-slept-a-nanosecond-early has "$out" '쉰 지 19.999999999초 만에 잠듦'
+	out=$(slept_at 1970-01-01T00:00:02Z 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-slept-at-20s-holds eq "$out" $'ok\nexit 0'
+	out=$(slept_at "" 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-no-ended-at has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	out=$(slept_at 1970-01-01T00:00:02Z 22 | o6)
+	check stage3-order6-stop-time-unread has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	# A later start of the run counts (LastBusy is the later of the two).
+	out=$({ st a t1 queued starting; T=10 up a r1; T=0 r turn_end a t1 "{}" r1; t1_done; idle_at 29; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-from-the-run-start has "$out" '쉰 지 19초 만에 잠듦'
+	# No other run of the agent from its first to the second ask (review
+	# #142 r2: one started before the idle stop passed).
+	out=$({ t1_ran; up a r5; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-another-run-before-idle has "$out" '다시 묻기 전에 새 파드가 뜸: r5'
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r9; t1_done; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-first-ran-elsewhere has "$out" '첫 턴 t1 을 run r1 이 돌리지 않음'
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; t1_done 1970-01-01T00:00:01Z other; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-first-answer has "$out" 't1 의 답이 다름'
+	T=0
+	out=$(printf 'not json\n' | o6)
+	check stage3-order-unread has "$out" '기록을 못 읽음'
+	check stage3-order-unread-exit has "$out" 'exit 1$'
 	rm -rf "$s3"
 fi
 if [ "$want" = stage0 ] || [ "$want" = stage3 ] || [ "$want" = "stage0 stage3" ] || [ "$want" = "stage3 stage0" ]; then # no run to bring up
