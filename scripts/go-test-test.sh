@@ -82,6 +82,116 @@ X
 }
 read_in() { echo "has its method Read in $1"; }
 
+# ---- review #153 r1: the entry signals nothing, reads no job number and
+# never becomes another program; fvrun does the signalling. Its own
+# kill, jobs and exec of fvrun broke it (reused numbers, stopped jobs, a
+# signal lost during the exec: Shared go-test-fvrun). signals_nothing
+# FILE: the lines of FILE, comments aside and continued lines joined, with
+# a kill or jobs word, or an exec of anything but descriptors (exec 8>&-).
+# A line is read as the shell reads its words: a backslash-newline is
+# nothing (k\<newline>ill is kill), quotes and backslashes go (k'ill',
+# 'ex'ec: review #175 r1), and a ; | & quoted or escaped is a letter, not
+# the end of a command (exec 8>"a;b" /bin/true: #175 r2), and a space
+# quoted or escaped is part of its word (exec 8>"two words": #175 r3). A
+# comment ends the line where the shell starts one (a # that begins a word,
+# unquoted), and a backslash in it continues nothing (# note \ then jobs:
+# #175 r3). After exec, a word is a redirection (its target attached or
+# next) up to a ; | or & of its own, which ends the command (exec 8>&-;
+# echo ok is descriptors only).
+signals_nothing() {
+	awk '
+	function flag() { printf "%d ", start; bad = 1 }
+	# words(s): s as the shell reads it, up to a comment; cont = 1 when it
+	# ends in an unquoted backslash (the line goes on). A quoted or escaped
+	# ; | & is "_" (a letter), a quoted or escaped blank "\001" (not a
+	# blank, and not a letter of the word kill).
+	function words(s,   out, i, c, q, prev) {
+		out = ""; q = ""; cont = 0; prev = " "
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			if (q != "\047" && c == "\\") {
+				if (i == length(s)) { cont = 1; break }
+				i++; c = substr(s, i, 1)
+				c = c ~ /[;|&]/ ? "_" : c ~ /[[:space:]]/ ? "\001" : c
+				out = out c; prev = c; continue
+			}
+			if (q == "" && c == "#" && prev ~ /[[:space:];|&()]/) break
+			if (q == "" && (c == "\047" || c == "\"")) { q = c; prev = "_"; continue }
+			if (q != "" && c == q) { q = ""; prev = "_"; continue }
+			if (q != "") c = c ~ /[;|&]/ ? "_" : c ~ /[[:space:]]/ ? "\001" : c
+			out = out c; prev = c
+		}
+		return out
+	}
+	{
+		if (!pending) { raw = ""; start = FNR }
+		raw = raw $0
+		line = words(raw)
+		if (cont) { sub(/\\$/, "", raw); pending = 1; next }
+		pending = 0
+		if (line ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); next }
+		rest = line
+		while (match(rest, /(^|[^[:alnum:]_-])exec([^[:alnum:]_-]|$)/)) {
+			at = substr(rest, RSTART, 4) == "exec" ? RSTART : RSTART + 1
+			rest = substr(rest, at + 4)
+			n = split(rest, w, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) {
+				if (w[i] == "") continue
+				if (w[i] ~ /^[;|&]/) break
+				if (!match(w[i], /^[0-9]*(<>|<&|>&|>>|<|>)/)) { flag(); next }
+				target = substr(w[i], RLENGTH + 1)
+				if (target == "") { i++; target = w[i] }
+				if (target ~ /[;|&]/) break
+			}
+		}
+	}
+	END { exit bad }' "$1"
+}
+bad=$(signals_nothing "$root/scripts/go-test.sh") && echo "ok   entry-signals-nothing" || {
+	echo "FAIL entry-signals-nothing: scripts/go-test.sh has a kill, jobs or exec of a program in its lines $bad (the signalling is fvrun's)" >&2
+	fails=$((fails + 1))
+}
+cat >"$tmp/signals.sh" <<'X'
+kill -TERM "$pid"
+x=$(jobs -p)
+exec "$tmp/fvrun" -- go test
+exec 8>&- 7<&-
+# kill, jobs and exec fvrun in a comment
+/bin/kill 0
+exec \
+	bash
+command exec go
+echo killed skill execs
+{ exec 8<>"$f" ; kill 0; }
+bash -c 'kill $$'
+exec 8<>"$tmp/stop" 7<"$tmp/stop"
+k'ill' -TERM x
+'ex'ec /bin/true
+exec 8>&-; echo ok
+exec 3> "$log" || exit 1
+k\ill 0
+"jobs"
+exec 8>&-;exec go
+exec 8>"file;name" /bin/true
+k\
+ill -TERM x
+exec 8>'a|b' 7<&-
+echo "a;b" ; exec 3>&-
+exec 8>"two words"
+# a note that ends in a backslash \
+jobs
+exec 8>two\ words 7<&-
+echo ok # a note \
+exec /bin/true
+X
+bad=$(signals_nothing "$tmp/signals.sh") || :
+if [ "$bad" = "1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 " ]; then
+	echo "ok   entry-signals-nothing-catches"
+else
+	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 '" >&2
+	fails=$((fails + 1))
+fi
+
 # ---- review #137 r3: files go picks that a tag check missed
 tree r3-plus-build
 gate_reads
@@ -279,12 +389,35 @@ start() {
 	shift
 	rm -rf "$s"
 	mkdir -p "$s/tmp"
+	ready=
 	set -m
 	env --default-signal=HUP,INT,QUIT,TERM TMPDIR="$s/tmp" REVIEW_MARK="$s/mark" REVIEW_SLEEP=60s "$@" scripts/go-test.sh ./proto/api >"$s/out" 2>&1 &
 	pid=$!
 	set +m
 }
-started() { for _ in $(seq 1200); do [ -s "$s/mark.pid" ] && return; alive "$pid" || return 1; sleep 0.1; done; return 1; }
+# started [COMMAND...]: waits while the entry lives, ready_max times 20 ms
+# (120 s), until COMMAND holds; by default until the test wrote MARK.pid
+# (it is under way). A wait that ends otherwise fails the case whatever
+# the case does next: ready says why and verdict reads it (review #153 r3:
+# a case went on to signal the check after its wait ran out, and said ok).
+ready_max=6000
+started() {
+	[ "$#" != 0 ] || set -- test -s "$s/mark.pid"
+	for _ in $(seq "$ready_max"); do
+		if "$@"; then
+			ready=yes
+			return 0
+		fi
+		alive "$pid" || break
+		sleep 0.02
+	done
+	if alive "$pid"; then
+		ready="not under way in $((ready_max / 50)) s ($*)"
+	else
+		ready="the entry ended before it was under way ($*)"
+	fi
+	return 1
+}
 everything() { all="$(tree_of "$pid" | tr '\n' ' ') $(cat "$s/mark.pid" 2>/dev/null)"; }
 # ended: the entry's exit within 40 s (got), or "hung" and all of it KILLed.
 ended() {
@@ -302,7 +435,8 @@ ended() {
 # running, nothing in the TMPDIR, and whether the test reached its end.
 verdict() {
 	why= left=
-	[ "$got" = "$2" ] || why="exit $got, want $2"
+	case $ready in "" | yes) ;; *) why=$ready ;; esac
+	[ "$got" = "$2" ] || why="${why:+$why; }exit $got, want $2"
 	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "$p")"; done
 	[ -z "$left" ] || why="${why:+$why; }still running when it returned:$left"
 	chmod -R u+rwX "$s/tmp" 2>/dev/null
@@ -390,17 +524,11 @@ fi
 # runs (its tool waiting), and while the tests run. go leaves its work
 # directory when a signal ends it; nothing is left in the caller's TMPDIR.
 start group-INT-check REVIEW_VET_WAIT="$tmp/sig-group-INT-check/vet"
-for _ in $(seq 1200); do [ -e "$s/vet" ] && break; alive "$pid" || break; sleep 0.1; done
+started test -e "$s/vet"
 everything
-if [ -e "$s/vet" ]; then
-	kill -INT -- "-$pid"
-	ended
-	verdict group-INT-check 130
-else
-	echo "FAIL group-INT-check: the check's tool never waited" >&2
-	fails=$((fails + 1))
-	ended
-fi
+kill -INT -- "-$pid"
+ended
+verdict group-INT-check 130
 start group-INT-tests REVIEW_FILES=20000
 started
 everything
@@ -474,10 +602,14 @@ for _ in $(seq 150); do
 	[ -n "$left" ] || break
 	sleep 0.1
 done
-if [ -z "$left" ] && [ ! -e "$s/mark.end" ]; then
+if [ "$ready" = yes ] && [ -z "$left" ] && [ ! -e "$s/mark.end" ]; then
 	echo "ok   kill-entry"
 else
-	echo "FAIL kill-entry: 15 s after the KILL still running:$left" >&2
+	why=
+	[ "$ready" = yes ] || why=$ready
+	[ -z "$left" ] || why="${why:+$why; }15 s after the KILL still running:$left"
+	[ ! -e "$s/mark.end" ] || why="${why:+$why; }the test went on to its end"
+	echo "FAIL kill-entry: $why" >&2
 	fails=$((fails + 1))
 fi
 for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
@@ -485,6 +617,7 @@ for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
 # the check and in the tests alike, the run goes on to its end.
 for when in check tests; do
 	s=$tmp/sig-ignored-$when
+	ready=
 	mkdir -p "$s/tmp"
 	(
 		trap '' INT
@@ -492,7 +625,7 @@ for when in check tests; do
 	) &
 	pid=$!
 	if [ "$when" = check ]; then
-		for _ in $(seq 600); do pgrep -P "$pid" -f 'go vet' >/dev/null && break; sleep 0.02; done
+		started pgrep -P "$pid" -f 'go vet'
 	else
 		started
 	fi
@@ -510,6 +643,20 @@ all=
 start fvrun-not-fvrun PATH="$tmp/sig-bin:$PATH" REVIEW_SLEEP=0s
 ended
 verdict fvrun-not-fvrun 2
+# A TERM while the entry makes its directory (mktemp held open for a
+# second by a double that has made it): the traps stand before mktemp
+# runs, so the directory goes and the exit is 130. A TERM at even steps
+# of the first 120 ms hit this moment in 1 of 3 runs of an entry that set
+# its traps after mktemp (F2d2b1b); held, it always does.
+mkdir -p "$tmp/sig-mktemp"
+printf '#!/bin/sh\nd=$(%q "$@") || exit\necho "$d"\n: >"$REVIEW_MARK.made"\nsleep 1\n' "$(command -v mktemp)" >"$tmp/sig-mktemp/mktemp"
+chmod +x "$tmp/sig-mktemp/mktemp"
+start held-in-mktemp PATH="$tmp/sig-mktemp:$PATH"
+started test -e "$s/mark.made"
+everything
+kill -TERM "$pid"
+ended
+verdict held-in-mktemp 130
 set -e
 # This tree's fvrun turns every status into 0: its own tests fail below
 # it, and the entry must not say 0.

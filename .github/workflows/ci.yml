@@ -23,7 +23,9 @@ jobs:
       # The tests run one way, scripts/go-test.sh: the runner's gate check
       # in the build the tests run in, then go test with the same flags
       # (review #137 r1-r3). go-test-test.sh: the builds the check once
-      # missed, each refused before a test runs.
+      # missed, each refused before a test runs; the entry's signals (its
+      # lines have no kill, jobs or exec of a program; a readiness wait that
+      # runs out fails its case: review #153 r3).
       - run: scripts/go-test-test.sh
       - run: scripts/go-test.sh
       # The order streams of stage3-streams.tsv, and the guards of stage3
