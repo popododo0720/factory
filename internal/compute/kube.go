@@ -48,8 +48,11 @@ type Kube struct {
 // full. The control loop is one goroutine and calls Start and Sync in its
 // pass: a request that never ends would stop every pass after it, the
 // turns' dispatch and deadlines too (review #120 r1). One that runs out is
-// an error like any other: Start's run ends, Sync's pass deletes nothing,
-// and the next pass tries again.
+// an error like any other, and the next pass tries again:
+//   - Start: its run ends.
+//   - Sync, a listing: nothing is judged or deleted, gone is nil.
+//   - Sync, a delete: the other deletes still go, and gone (judged from the
+//     complete listing) is returned with the error.
 const callWithin = 10 * time.Second
 
 // ServiceAccountDir is where Kubernetes mounts a pod's service account: its

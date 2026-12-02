@@ -50,6 +50,88 @@ jobs:
           kind load docker-image factoryd:ci
       - run: go build -o "$RUNNER_TEMP/factory" ./cmd/factory
       - run: build/chart-test.sh factoryd:ci "$RUNNER_TEMP/factory"
+  stage3:
+    # Stage 3's kind column (.claude/skills/verify-factory/stage3 kind): the
+    # server starts and stops the agents' pods on a kind cluster. kind has
+    # no Kata: the RuntimeClass under test points at runc, the same server
+    # code. Then the contrasts: each mutation must fail its own items.
+    runs-on: ubuntu-latest
+    env:
+      STAGE3_SERVER_IMAGE: factoryd:ci
+      STAGE3_RUNNER_IMAGE: factory-runner:ci
+      STAGE3_HARNESS_IMAGE: factory-fakeadapter:ci
+      STAGE3_RUNTIME_CLASS: runtime-under-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: helm, kind, kubectl, pinned
+        run: |
+          scripts/ci-tools.sh "$RUNNER_TEMP/bin" helm kind kubectl
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: the three images
+        run: |
+          docker build -f build/factoryd.Dockerfile -t factoryd:ci .
+          docker build -f build/runner.Dockerfile -t factory-runner:ci .
+          docker build -f build/fakeadapter.Dockerfile -t factory-fakeadapter:ci .
+      - name: kind cluster with the images, a RuntimeClass on runc and one on no handler
+        run: |
+          kind create cluster --wait 120s \
+            --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          kind load docker-image factoryd:ci factory-runner:ci factory-fakeadapter:ci
+          kubectl apply -f - <<'EOF'
+          apiVersion: node.k8s.io/v1
+          kind: RuntimeClass
+          metadata:
+            name: runtime-under-test
+          handler: runc
+          ---
+          apiVersion: node.k8s.io/v1
+          kind: RuntimeClass
+          metadata:
+            name: runtime-missing
+          handler: no-such-handler
+          EOF
+          echo "KUBECONFIG=$HOME/.kube/config" >>"$GITHUB_ENV"
+      - run: go build -o "$RUNNER_TEMP/factory" ./cmd/factory && echo "STAGE3_FACTORY=$RUNNER_TEMP/factory" >>"$GITHUB_ENV"
+      - run: .claude/skills/verify-factory/stage3 kind
+      - name: contrasts
+        run: |
+          # contrast NAME WANT... (env assignments before it): stage3 kind
+          # exits 1 and prints each WANT line.
+          contrast() {
+            echo "::group::contrast: $1"
+            local name=$1 rc=0
+            shift
+            .claude/skills/verify-factory/stage3 kind >"$RUNNER_TEMP/out" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/out"
+            [ "$rc" = 1 ] || { echo "contrast '$name': exit $rc, want 1"; exit 1; }
+            for w in "$@"; do
+              grep -q -- "^$w" "$RUNNER_TEMP/out" || { echo "contrast '$name': no line '$w'"; exit 1; }
+            done
+            echo "::endgroup::"
+          }
+          STAGE3_RUNTIME_CLASS=runtime-missing contrast "pods that never run" \
+            "FAIL 1-always-up: 파드 run-[0-9a-f]* 가 Ready 가 안 됨" "못함 2-pod-deleted-comes-back" "ok   3-always-past-limit"
+          # A server that never sees a pod gone, and lets always agents past
+          # the limit.
+          perl -0pi -e 's{gone\[run\] = GonePod}{_ = GonePod}' internal/compute/judge.go
+          perl -0pi -e 's{w.AlwaysOnPods >= w.Limits.MaxAlwaysOnPods}{w.AlwaysOnPods > w.Limits.MaxAlwaysOnPods}' internal/domain/spawn.go
+          git diff --stat --exit-code -- internal/compute/judge.go internal/domain/spawn.go && { echo "the mutation changed nothing"; exit 1; }
+          git diff -- internal/compute/judge.go internal/domain/spawn.go
+          docker build -f build/factoryd.Dockerfile -t factoryd:mutant .
+          git checkout -- internal/compute/judge.go internal/domain/spawn.go
+          kind load docker-image factoryd:mutant
+          STAGE3_SERVER_IMAGE=factoryd:mutant contrast "a server blind to gone pods, past the always limit" \
+            "ok   1-always-up" "FAIL 2-pod-deleted-comes-back: 120초 안에 [^ ]* 의 pod_stopped pod_gone 이 없음" "FAIL 3-always-past-limit: 셋째 always"
+      - name: the runs deleted what they made
+        run: |
+          # Each run deletes its two namespaces by the UID it made them with:
+          # none of them is left standing.
+          left=$(kubectl get namespaces -o json | jq -r '.items[] | select(.metadata.name | startswith("stage3-")) | select(.metadata.deletionTimestamp == null) | .metadata.name')
+          [ -z "$left" ] || { echo "left: $left"; exit 1; }
+          kubectl get namespaces
   harness-pi:
     runs-on: ubuntu-latest
     defaults:
