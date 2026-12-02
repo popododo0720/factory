@@ -170,13 +170,22 @@ is_listed() {
 	for d in ${extra_dirs[@]+"${extra_dirs[@]}"}; do [ "$d" = "$1" ] && return 0; done
 	return 1
 }
-# down_extra: each listed run down by its fv; a DIR up never claimed (no
-# .fv-run: refused before) has nothing to stop. Fails if one stays.
+# down_extra [exit]: each listed run down by its fv; a DIR up never
+# claimed (no .fv-run: refused before) has nothing to stop. Fails if one
+# stays. At exit (selftest's EXIT trap) an up may still be on its way to
+# its claim, under a selftest that a signal ended: this shell claims such
+# a DIR first, so that up refuses it and starts nothing (review #179 r2:
+# its server came after the EXIT); one that claimed it already goes down.
 down_extra() {
-	local i fvs=() dirs=() rc=0
+	local i d fvs=() dirs=() rc=0
 	for i in ${extra_dirs[@]+"${!extra_dirs[@]}"}; do
-		[ -e "${extra_dirs[$i]}/.fv-run" ] || continue
-		env FV_DIR="${extra_dirs[$i]}" "${extra_fvs[$i]}" down >/dev/null 2>&1 ||
+		d=${extra_dirs[$i]}
+		if [ ! -e "$d/.fv-run" ]; then
+			[ "${1:-}" = exit ] || continue
+			{ mkdir -p "$d" && (set -C && echo "claimed by selftest's exit: no up may take it" >"$d/.fv-run"); } 2>/dev/null && continue
+			[ -e "$d/.fv-run" ] || continue
+		fi
+		env FV_DIR="$d" "${extra_fvs[$i]}" down >/dev/null 2>&1 ||
 			{ fvs+=("${extra_fvs[$i]}"); dirs+=("${extra_dirs[$i]}"); rc=1; }
 	done
 	extra_fvs=(${fvs[@]+"${fvs[@]}"}) extra_dirs=(${dirs[@]+"${dirs[@]}"})
@@ -569,13 +578,15 @@ EOF
 	# The calling shell is set up for a real cluster, with a talosctl on its
 	# PATH: the case gets none of it (#90 r2).
 	mkdir "$s0/state" "$s0/py"
-	# Paths go in as shell words (%q): in double quotes a $ in TMPDIR was
-	# expanded by the double (review #179 r1).
-	printf '#!/bin/sh\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/talos.log" >"$s0/py/talosctl"
+	# Paths go in as shell words (%q), and the doubles are bash, which reads
+	# all of %q's forms: in double quotes a $ in TMPDIR was expanded by the
+	# double (review #179 r1), and sh does not read the $'...' %q gives for
+	# a tab (r2).
+	printf '#!/usr/bin/env bash\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/talos.log" >"$s0/py/talosctl"
 	printf '#!/bin/sh\necho 401\n' >"$s0/py/curl"
 	printf '#!/bin/sh\necho 0\n' >"$s0/py/id"
-	printf '#!/bin/sh\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/ip.log" >"$s0/py/ip"
-	printf '#!/bin/sh\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" %q 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state/ip.log" >"$s0/py/python3"
+	printf '#!/usr/bin/env bash\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/ip.log" >"$s0/py/ip"
+	printf '#!/usr/bin/env bash\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" %q 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state/ip.log" >"$s0/py/python3"
 	chmod +x "$s0/py/"*
 	out=$(export STAGE0_PV=caller-pv STAGE0_PV_SIZE=1Gi STAGE0_TALOS_VOLUME=caller-volume TALOSCONFIG="$s0/talosconfig" STAGE0_NAMESPACE=caller-ns; FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
 	check stage0-pod-anew-no-caller-talos unused "$s0/py/talosctl" "$s0/state/talos.log" 0
@@ -664,7 +675,7 @@ route del 198.51.100.8/32 via 192.0.2.10"
 	check stage0-render-no-helm has "$out" 'helm 없음'
 	# The calling shell names its own helm: the case uses the stand-in
 	# (#90 r3).
-	printf '#!/bin/sh\necho "$*" >>%q || exit 97\nexit 1\n' "$s0/caller-helm.log" >"$s0/caller-helm"
+	printf '#!/usr/bin/env bash\necho "$*" >>%q || exit 97\nexit 1\n' "$s0/caller-helm.log" >"$s0/caller-helm"
 	chmod +x "$s0/caller-helm"
 	out=$(export FACTORY_HELM="$s0/caller-helm"; st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-ok has "$out" 'ok   3-and-4ga-render'
@@ -1170,7 +1181,7 @@ fi
 unset FV_DIR
 run=$("$fv" up) || { rm -f "$musts"; exit 1; } # a failed up cleans itself and prints nothing
 eval "$run"
-trap 'rc=$?; rm -f "$musts"; down_extra || rc=1; "$fv" down || rc=1; exit $rc' EXIT
+trap 'rc=$?; rm -f "$musts"; down_extra exit || rc=1; "$fv" down || rc=1; exit $rc' EXIT
 
 if on pairing; then
 	echo "== pairing-devices"
@@ -2071,6 +2082,12 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		chmod +x "$cl/fails-$t/$t"
 		PATH="$cl/fails-$t:$PATH" "$cl/go/go" version >/dev/null 2>&1 && rc=0 || rc=$?
 		check "guard-go-wrapper-$t-fails" eq "$rc" 24
+		# The step that did not fail ran all the same (review #179 r2: one
+		# that ended 24 at the cp's failure, before the rm, passed).
+		case $t in
+		cp) check guard-go-wrapper-cp-fails-rm-ran test ! -e "$cl/repo/internal/domain/zz_during.s" ;;
+		rm) check guard-go-wrapper-rm-fails-cp-ran cmp -s "$cl/main.go" "$cl/repo/cmd/factory/main.go" ;;
+		esac
 		cp "$cl/main.go" "$cl/repo/cmd/factory/main.go" && rm -f "$cl/repo/internal/domain/zz_during.s"
 		check "guard-go-wrapper-$t-fails-put-back" bash -c 'cmp -s "$1" "$2" && [ ! -e "$3" ]' _ "$cl/main.go" "$cl/repo/cmd/factory/main.go" "$cl/repo/internal/domain/zz_during.s"
 		rm -rf "$cl/fails-$t"
