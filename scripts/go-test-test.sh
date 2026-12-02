@@ -590,6 +590,20 @@ all=
 start fvrun-not-fvrun PATH="$tmp/sig-bin:$PATH" REVIEW_SLEEP=0s
 ended
 verdict fvrun-not-fvrun 2
+# A TERM while the entry makes its directory (mktemp held open for a
+# second by a double that has made it): the traps stand before mktemp
+# runs, so the directory goes and the exit is 130. The windows' early
+# guard aims at this moment and, at its counts, hit it in 1 of 3 runs of
+# an entry that set its traps after mktemp (F2d2b1b); held, it always does.
+mkdir -p "$tmp/sig-mktemp"
+printf '#!/bin/sh\nd=$(%q "$@") || exit\necho "$d"\n: >"$REVIEW_MARK.made"\nsleep 1\n' "$(command -v mktemp)" >"$tmp/sig-mktemp/mktemp"
+chmod +x "$tmp/sig-mktemp/mktemp"
+start held-in-mktemp PATH="$tmp/sig-mktemp:$PATH"
+started test -e "$s/mark.made"
+everything
+kill -TERM "$pid"
+ended
+verdict held-in-mktemp 130
 # The windows: a signal at a moment the cases above do not choose (review
 # #153 r1-r2, Shared go-test-fvrun 6). Each round is a fresh entry as
 # above, signalled by windows.py, and is right when the entry ends 130
