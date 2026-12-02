@@ -768,6 +768,10 @@ type setup struct {
 	role   string           // "" is fvrun
 	files  map[int]*os.File // more descriptors for fvrun, by number from 3, not 9
 	report int              // the report pipe's size (F_SETPIPE_SZ); 0: the system's
+	// skipEMFILE: a start that fails for too few free descriptors in the
+	// test process (it was given many) is a skip that says so, not a
+	// failure (review #176 r2).
+	skipEMFILE bool
 }
 
 // coverEnv: the coverage directory of a go test -cover run and what its
@@ -829,6 +833,11 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		f.exited = true
 		syscall.Close(f.rep)
 		f.rep = -1
+		var r syscall.Rlimit
+		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r)
+		if s.skipEMFILE && errors.Is(err, syscall.EMFILE) {
+			t.Skipf("the test process has too few free descriptors to start fvrun given %d under its limit %d: %v", len(f.cmd.ExtraFiles)+2, r.Cur, err)
+		}
 		t.Fatal(err)
 	}
 	return f
@@ -2243,7 +2252,10 @@ func TestNofileOverTheHardLimitIsSaid(t *testing.T) {
 		// fvrun needs 0 to 2 and 9 open, and the case 10 and over free.
 		t.Skipf("the test's hard limit is %d: this case needs 29 or more (H, 13 at least, and 16 above it to fork)", r.Max)
 	}
-	given := func(fds ...int) map[int]*os.File {
+	// given opens what a case gives fvrun; each is closed when that case
+	// ends (review #176 r2: kept open to the end of the test, they took
+	// the room the last case needs to fork).
+	given := func(t *testing.T, fds ...int) map[int]*os.File {
 		m := map[int]*os.File{}
 		for _, fd := range fds {
 			f, err := os.Open(os.DevNull)
@@ -2269,7 +2281,7 @@ func TestNofileOverTheHardLimitIsSaid(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			env := []string{"FVRUN_TEST_HARDNOFILE=" + strconv.Itoa(hard), "FVRUN_TEST_NOFILE=" + strconv.Itoa(hard-2), coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
-			f := runFv(t, setup{only: true, role: "hardnofile", env: env, files: given(c.slots...)}, fvrunArgs(nil, fixtureArgv("pid")...))
+			f := runFv(t, setup{only: true, role: "hardnofile", env: env, files: given(t, c.slots...), skipEMFILE: true}, fvrunArgs(nil, fixtureArgv("pid")...))
 			f.wantCode(nofileOverHard)
 			want := fmt.Sprintf("test: FVRUN_TEST_NOFILE=%d and the 3 free descriptors the coverage writer takes at exit need a soft limit of %d, over the hard limit %d\n", hard-2, hard+1, hard)
 			if got := f.stderr(); got != want {
