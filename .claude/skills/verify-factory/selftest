@@ -898,12 +898,15 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	cat >"$s3/pf-test.c" <<'EOF'
 // selftest stage3: what happens to opens of a name ending in "/pf".
 // PF_TEST=eio: the first such open in each process fails with EIO.
-// PF_TEST=hold: a read-only one (the tail) leaves PF_TEST_DIR/tried. One
-//   that writes, in a process forked from the one that loaded this (the
-//   background job, not stage3 itself), leaves PF_TEST_DIR/held and then
-//   waits until tried is there: the job opens the file only after the tail
-//   tried to, as under load. At most PF_TEST_MAX seconds (default 20);
-//   with PF_TEST_NEVER set, all of them.
+// PF_TEST=hold: a read-only one (the tail) leaves PF_TEST_DIR/tried once
+//   it has returned, whatever it returned (its result and errno are kept):
+//   a mark left before the open let the job go first when the tail was
+//   rescheduled in between (review #170 r2). One that writes, in a process
+//   forked from the one that loaded this (the background job, not stage3
+//   itself), leaves PF_TEST_DIR/held and then waits until tried is there:
+//   the job opens the file only after the tail's open is over, as under
+//   load. At most PF_TEST_MAX seconds (default 20); with PF_TEST_NEVER
+//   set, all of them.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -932,6 +935,11 @@ static int there(const char *name) {
 	char b[4096];
 	return path(b, sizeof b, name) && access(b, F_OK) == 0;
 }
+static int pf(const char *p, const char *want) {
+	const char *mode = getenv("PF_TEST");
+	size_t n = p ? strlen(p) : 0;
+	return mode && strcmp(mode, want) == 0 && n >= 3 && strcmp(p + n - 3, "/pf") == 0;
+}
 static int fail(const char *p, int fl) {
 	const char *mode = getenv("PF_TEST");
 	size_t n = p ? strlen(p) : 0;
@@ -943,11 +951,7 @@ static int fail(const char *p, int fl) {
 		return 1;
 	}
 	if (strcmp(mode, "hold") != 0) return 0;
-	if ((fl & O_ACCMODE) == O_RDONLY) {
-		mark("tried");
-		return 0;
-	}
-	if (getpid() == root) return 0;
+	if ((fl & O_ACCMODE) == O_RDONLY || getpid() == root) return 0;
 	mark("held");
 	const char *m = getenv("PF_TEST_MAX");
 	int max = m ? atoi(m) : 20, never = getenv("PF_TEST_NEVER") != NULL;
@@ -955,18 +959,25 @@ static int fail(const char *p, int fl) {
 	for (int i = 0; i < max * 100 && (never || !there("tried")); i++) nanosleep(&t, NULL);
 	return 0;
 }
+// after: the read-only open of the file has returned; mark it, keep its result.
+static int after(const char *p, int fl, int r) {
+	int e = errno;
+	if ((fl & O_ACCMODE) == O_RDONLY && pf(p, "hold")) mark("tried");
+	errno = e;
+	return r;
+}
 #define MODE mode_t m = 0; if (fl & O_CREAT) { va_list a; va_start(a, fl); m = va_arg(a, int); va_end(a); }
-int open(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(p, fl, m); }
-int open64(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64"))(p, fl, m); }
-int openat(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(d, p, fl, m); }
-int openat64(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64"))(d, p, fl, m); }
+int open(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(p, fl, m)); }
+int open64(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64"))(p, fl, m)); }
+int openat(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(d, p, fl, m)); }
+int openat64(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64"))(d, p, fl, m)); }
 EOF
 	# shellcheck disable=SC2086 # CC may be a command with flags
 	if ${CC:-cc} -shared -fPIC -o "$s3/pf-test.so" "$s3/pf-test.c" -ldl >"$s3/cc.out" 2>&1; then
 		pft=(LD_PRELOAD="$s3/pf-test.so" PF_TEST_DIR="$s3/pft")
-		# Made late: the job opens the file only after the tail tried to
-		# open it. connect holds; without the line that makes it first,
-		# the tail finds no file.
+		# Made late: the job opens the file only after the tail's open of
+		# it returned. connect holds; without the line that makes it first,
+		# the tail finds no file, however the two are scheduled.
 		rm -rf "$s3/pft" && mkdir "$s3/pft"
 		out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" "${pft[@]}" PF_TEST=hold -- kind)
 		check stage3-pf-late-connects has "$out" '^ok   connect'
