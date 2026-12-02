@@ -392,7 +392,13 @@ def ts($t): .type == "turn_state" and .turn == $t;
 def done($t): ts($t) and .payload.state.type == "done";
 def started($a): .type == "pod_started" and .agent == $a;
 def stopped($a; $why): .type == "pod_stopped" and .agent == $a and .payload.reason == $why;
-def secs: .at | sub("\\.[0-9]+"; "") | fromdateiso8601;
+# time: a time of the server as [seconds, nanoseconds] (what the store
+# keeps, and Go writes it whole), or null for anything else.
+def time: if type != "string" then null else (try ([capture("^(?<s>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.](?<f>[0-9]{1,9}))?Z$")] | .[0]) catch null) as $m
+	| if $m == null then null else ($m.s + "Z" | try fromdateiso8601 catch null) as $s
+	| if $s == null then null else [$s, (($m.f // "") + "000000000" | .[:9] | tonumber)] end end end;
+# since($a; $b): nanoseconds from time $a to time $b (both [s, ns]).
+def since($a; $b): ($b[0] - $a[0]) * 1000000000 + ($b[1] - $a[1]);
 def says($i; $text): if $r[$i].payload.state.outcome != "completed" then "\($r[$i].turn) 가 completed 가 아님: \($r[$i].payload.state.outcome)"
 	elif $r[$i].payload.state.final_text != $text then "\($r[$i].turn) 의 답이 다름: \($r[$i].payload.state.final_text | tojson)"
 	else empty end;
@@ -406,19 +412,24 @@ order() { # RECORDS PROGRAM ARGS...: the program's line, if any, fails
 
 # order_6 RECORDS A RUN T1 T2 SLEEP: A had no pod until T1 was accepted;
 # then RUN started, ran T1 (turn_end), T1 done, completed; RUN stopped idle
-# no sooner than SLEEP seconds after that (the records' at, to the second);
-# then T2 was accepted with no pod of A started in between; the run T2's
-# turn_end names (the run the adapter ran it in) started after that, is
-# not RUN, and ran T2, then T2 done, completed, with the whole
-# conversation (review #142 r1: a pod up before the first ask, and an idle
-# stop a second after the turn, passed).
+# no sooner than SLEEP seconds after A last worked, as the scheduler reads
+# it (PodInfo.LastBusy: the later of the run's start, its pod_started at,
+# and the ended_at of A's done turns; to the nanosecond, against the
+# pod_stopped's at, the time of the stop): not the place or the at of the
+# done record, which the server stores when the turn_end arrives (review
+# #142 r2); then T2 was accepted with no other pod of A started since RUN;
+# the run T2's turn_end names (the run the adapter ran it in) started
+# after that, is not RUN, and ran T2, then T2 done, completed, with the
+# whole conversation (review #142 r1: a pod up before the first ask, and
+# an idle stop a second after the turn, passed).
 order_6() {
 	order "$1" '(at(ts($t1))) as $acc1 | (at(started($a))) as $first
 	| (at(.type == "turn_end" and .turn == $t1)) as $te1 | (at(done($t1))) as $dn1
 	| (at(stopped($a; "idle") and .payload.pod_run == $run)) as $sl | (at(ts($t2))) as $acc
-	| (if $sl == null then null else after($sl; started($a)) end) as $next
+	| (if $first == null then null else after($first; started($a)) end) as $next
 	| (at(.type == "turn_end" and .turn == $t2)) as $te | (if $te == null then null else $r[$te].pod_run end) as $ran
 	| (at(started($a) and .payload.pod_run == $ran)) as $st | (at(done($t2))) as $dn
+	| (if $sl == null or $first == null then null else [$r[$first].at, ($r[:$sl][] | select(.type == "turn_state" and .agent == $a and .payload.state.type == "done") | .payload.state.ended_at)] | map(time) end) as $busy
 	| if $acc1 == null then "첫 턴 \($t1) 의 접수가 없음"
 	elif $first == null or $first < $acc1 then "첫 턴 \($t1) 접수 전에 파드가 뜸"
 	elif $r[$first].payload.pod_run != $run then "첫 파드가 run \($run) 이 아님: \($r[$first].payload.pod_run)"
@@ -426,7 +437,8 @@ order_6() {
 	elif $dn1 == null or $dn1 < $te1 then "첫 턴 \($t1) 이 turn_end 뒤에 끝나지 않음"
 	elif $sl == null then "run \($run) 의 pod_stopped idle 이 없음"
 	elif $sl < $dn1 then "run \($run) 이 첫 턴이 끝나기 전에 잠듦"
-	elif ($r[$sl] | secs) - ($r[$dn1] | secs) < ($sleep | tonumber) - 1 then "run \($run) 이 첫 턴이 끝나고 \(($r[$sl] | secs) - ($r[$dn1] | secs))초 만에 잠듦 (sleepAfterIdle \($sleep)초)"
+	elif any($busy[]; . == null) or ($r[$sl].at | time) == null then "run \($run) 이 언제부터 쉬었는지 기록으로 못 셈 (pod_started 의 at, 끝난 턴의 ended_at, pod_stopped 의 at 이 서버의 시각이어야)"
+	elif since($busy | max; $r[$sl].at | time) < ($sleep | tonumber) * 1000000000 then "run \($run) 이 쉰 지 \(since($busy | max; $r[$sl].at | time) / 1000000000)초 만에 잠듦 (sleepAfterIdle \($sleep)초, 쉰 때는 run 의 시작과 끝난 턴의 ended_at 가운데 늦은 것)"
 	elif $acc == null or $acc < $sl then "다시 물은 턴 \($t2) 의 접수가 idle 뒤가 아님"
 	elif $next != null and $next < $acc then "다시 묻기 전에 새 파드가 뜸: \($r[$next].payload.pod_run)"
 	elif $te == null then "다시 물은 턴 \($t2) 의 turn_end 가 없음"

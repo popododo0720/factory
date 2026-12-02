@@ -728,10 +728,10 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	check stage3-cluster-placeholder-no-call eq "$(wc -c <"$s3/log")" 0
 	# The order item 6 asks of the Follow's records (stage3 order; 3 and 4
 	# are S7b′b's): the order that holds, and those reviews #133 r1, r2 and
-	# #142 r1 found passing. A record a line, at second $T: r TYPE AGENT
-	# TURN [PAYLOAD-JQ] [POD_RUN].
+	# #142 r1 and r2 found passing. A record a line, at second $T and a
+	# half (or at the time AT): r TYPE AGENT TURN [PAYLOAD-JQ] [POD_RUN].
 	T=0
-	r() { jq -nc --arg t "$1" --arg a "$2" --arg u "$3" --arg run "${5:-}" --argjson at "$T" "{type: \$t, agent: \$a, turn: (if \$u == \"\" then null else \$u end), payload: (${4:-{\}}), pod_run: (if \$run == \"\" then null else \$run end), at: (\$at | todate | sub(\"Z\$\"; \".5Z\"))}"; }
+	r() { jq -nc --arg t "$1" --arg a "$2" --arg u "$3" --arg run "${5:-}" --argjson at "$T" --arg at2 "${AT:-}" "{type: \$t, agent: \$a, turn: (if \$u == \"\" then null else \$u end), payload: (${4:-{\}}), pod_run: (if \$run == \"\" then null else \$run end), at: (if \$at2 != \"\" then \$at2 else \$at | todate | sub(\"Z\$\"; \".5Z\") end)}"; }
 	st() { r turn_state "$1" "$2" "{state: {type: \"$3\", reason: \"${4:-}\", outcome: \"${5:-}\", final_text: \"${6:-}\"}}"; }
 	up() { r pod_started "$1" "" "{pod_run: \"$2\"}"; }
 	down() { r pod_stopped "$1" "" "{pod_run: \"$2\", reason: \"$3\"}"; }
@@ -743,8 +743,11 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
 	o6() { ord 6 a r1 t1 t2 20; }
-	t1_ran() { st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; st a t1 done "" completed "Seen in this session: first"; }
-	idle_at() { T=$1 down a r1 idle; }
+	# t1_done [ENDED_AT [ANSWER]]: t1's done record, the turn ended at
+	# ENDED_AT (second 1 of the records' day; "" for none).
+	t1_done() { r turn_state a t1 "{state: {type: \"done\", outcome: \"completed\", final_text: \"${2:-Seen in this session: first}\", error: \"\"} + (if \"${1-1970-01-01T00:00:01Z}\" == \"\" then {} else {ended_at: \"${1-1970-01-01T00:00:01Z}\"} end)}"; }
+	t1_ran() { st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; t1_done "$@"; }
+	idle_at() { T=$1 AT=${2:-} down a r1 idle; }
 	slept() { t1_ran; idle_at 21; }
 	t2_end() { r turn_end a t2 "{}" "$1"; }
 	t2_done() { st a t2 done "" completed "Seen in this session: first | again"; }
@@ -764,15 +767,36 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	check stage3-order6-no-idle has "$out" 'pod_stopped idle 이 없음'
 	# The first turn (review #142 r1): its pod is the agent's first and
 	# woke for it; it slept no sooner than sleepAfterIdle after the turn.
-	out=$({ up a r1; st a t1 queued starting; r turn_end a t1 "{}" r1; st a t1 done "" completed "Seen in this session: first"; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	out=$({ up a r1; st a t1 queued starting; r turn_end a t1 "{}" r1; t1_done; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
 	check stage3-order6-pod-before-first-ask has "$out" '첫 턴 t1 접수 전에 파드가 뜸'
+	slept_at() { t1_ran "$1"; idle_at 21 "$2"; st a t2 queued starting; up a r2; t2_end r2; t2_done; } # ENDED_AT IDLE_AT
 	out=$({ t1_ran; idle_at 1; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
-	check stage3-order6-slept-at-once has "$out" '첫 턴이 끝나고 1초 만에 잠듦'
-	out=$({ t1_ran; idle_at 19; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
-	check stage3-order6-slept-at-19-holds eq "$out" $'ok\nexit 0'
-	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r9; st a t1 done "" completed "Seen in this session: first"; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-slept-at-once has "$out" '쉰 지 0.5초 만에 잠듦'
+	# The idle time is the scheduler's: from the turn's ended_at, to the
+	# nanosecond (review #142 r2: from the done record's at, a turn_end
+	# stored late failed, and a fraction dropped passed 18 s).
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; T=5 t1_done 1970-01-01T00:00:02.1Z; idle_at 22 1970-01-01T00:00:22.2Z; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-done-stored-late-holds eq "$out" $'ok\nexit 0'
+	out=$(slept_at 1970-01-01T00:00:03.99Z 1970-01-01T00:00:22.01Z | o6)
+	check stage3-order6-slept-at-18s has "$out" '쉰 지 18.02초 만에 잠듦'
+	out=$(slept_at 1970-01-01T00:00:02.000000001Z 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-slept-a-nanosecond-early has "$out" '쉰 지 19.999999999초 만에 잠듦'
+	out=$(slept_at 1970-01-01T00:00:02Z 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-slept-at-20s-holds eq "$out" $'ok\nexit 0'
+	out=$(slept_at "" 1970-01-01T00:00:22Z | o6)
+	check stage3-order6-no-ended-at has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	out=$(slept_at 1970-01-01T00:00:02Z 22 | o6)
+	check stage3-order6-stop-time-unread has "$out" '언제부터 쉬었는지 기록으로 못 셈'
+	# A later start of the run counts (LastBusy is the later of the two).
+	out=$({ st a t1 queued starting; T=10 up a r1; T=0 r turn_end a t1 "{}" r1; t1_done; idle_at 29; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-from-the-run-start has "$out" '쉰 지 19초 만에 잠듦'
+	# No other run of the agent from its first to the second ask (review
+	# #142 r2: one started before the idle stop passed).
+	out=$({ t1_ran; up a r5; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	check stage3-order6-another-run-before-idle has "$out" '다시 묻기 전에 새 파드가 뜸: r5'
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r9; t1_done; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
 	check stage3-order6-first-ran-elsewhere has "$out" '첫 턴 t1 을 run r1 이 돌리지 않음'
-	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; st a t1 done "" completed "other"; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
+	out=$({ st a t1 queued starting; up a r1; r turn_end a t1 "{}" r1; t1_done 1970-01-01T00:00:01Z other; idle_at 21; st a t2 queued starting; up a r2; t2_end r2; t2_done; } | o6)
 	check stage3-order6-first-answer has "$out" 't1 의 답이 다름'
 	T=0
 	out=$(printf 'not json\n' | o6)
