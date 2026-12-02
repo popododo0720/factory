@@ -157,7 +157,10 @@ func TestAdapterExitMidTurn(t *testing.T) {
 	}
 }
 
-// A runner that stops ends its running turn and sends that turn_end.
+// A runner that stops ends its running turn and sends that turn_end. The
+// runner returns once the record is written to the connection, not once
+// the server has read it (link.flush): the test waits for the server to
+// have it, as for any record (1 in 10 runs under load read it too early).
 func TestShutdownEndsTheRunningTurn(t *testing.T) {
 	srv := newFakeServer(t)
 	p := newPod(t, srv.url())
@@ -167,8 +170,8 @@ func TestShutdownEndsTheRunningTurn(t *testing.T) {
 	if err := stop(); err != nil {
 		t.Fatal(err)
 	}
-	if ends := srv.turnEnds("tu_1"); len(ends) != 1 || ends[0].Outcome != adapter.OutcomeFailed || !strings.Contains(ends[0].Error, "runner stopped") {
-		t.Fatalf("turn_end %+v", ends)
+	if end := srv.waitEnd("tu_1"); end.Outcome != adapter.OutcomeFailed || !strings.Contains(end.Error, "runner stopped") {
+		t.Fatalf("turn_end %+v", end)
 	}
 }
 
