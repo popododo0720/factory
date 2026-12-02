@@ -1703,15 +1703,21 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# A setting that differs between up and doctor is another build: rebuild
 	# (a level of the instruction set: GOAMD64, GOARM64). Not the level up
 	# built with (review #152 r1: a run built with v3 was fresh at v3).
-	case $(cd "$cl/repo" && go env GOARCH) in
+	# Elsewhere there is none known (fvgo fixes CGO_ENABLED, F4b2): said as
+	# a skip, not counted ok. On amd64 and arm64 (CI's) it must run: a skip
+	# there fails.
+	arch=$(cd "$cl/repo" && go env GOARCH)
+	case $arch in
 	amd64) [ "$(cd "$cl/repo" && go env GOAMD64)" = v1 ] && other=GOAMD64=v2 || other=GOAMD64=v1 ;;
 	arm64) [ "$(cd "$cl/repo" && go env GOARM64)" = v8.0 ] && other=GOARM64=v8.1 || other=GOARM64=v8.0 ;;
-	*) other= ;; # fvgo fixes CGO_ENABLED (F4b2): no setting known to differ here
+	*) other= ;;
 	esac
 	if [ -n "$other" ]; then
 		check "guard-doctor-other-setting-rebuild ($other)" not env "$other" FV_DIR="$cl/run" "$cfv" doctor
+	elif [ "$arch" = amd64 ] || [ "$arch" = arm64 ]; then
+		check "guard-doctor-other-setting-rebuild ($arch: skipped, but it must run here)" false
 	else
-		echo "skip guard-doctor-other-setting-rebuild: no instruction-set level known for $(cd "$cl/repo" && go env GOARCH)"
+		echo "skip guard-doctor-other-setting-rebuild: 못함: no instruction-set level known for $arch (fvgo fixes CGO_ENABLED)"
 	fi
 	# A main package left with only _test.go files: go says it is not stale
 	# and would not install it; that is not up to date (rationale 6, B).
