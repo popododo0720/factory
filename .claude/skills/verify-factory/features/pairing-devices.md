@@ -28,7 +28,7 @@ Preconditions:
 - **해지.** `$fv --as phone follow ph device_revoked` 와 `$fv follow v device_revoked` 를 연 뒤 `$fv revoke phone` (204). 1초 안에 `$fv follow-show ph` 는 `(closed: curl exit 0)`, `$fv follow-show v` 는 `device_revoked` 한 줄과 `(open)`. `$fv --as phone call GET /api/v1/agents` 는 401.
 - **파드 토큰.** `ag=$($fv spawn lead)`, `$fv runner $ag`. `$fv --as pod:$ag call GET /api/v1/devices`, `… POST /api/v1/pairings '{}'`, `… POST /api/v1/agents/$ag/turns '{"input":"hi"}'`, `… GET /api/v1/follow` 이 모두 403.
 - **기기 토큰은 러너 포트에 못 붙음.** `$fv --runner-port call GET /` 이 401.
-- **증거.** transcript 의 해당 줄들(페어링 본문은 안 쓰고 오류 코드만, 다른 본문의 토큰은 `(redacted)`), `evidence/streams/follow-ph.*.sse`, `follow-v.*.sse`.
+- **증거.** transcript 의 해당 줄들(페어링 본문은 안 쓰고 `(pairing body not written)` 과 상태 코드만, 다른 본문의 토큰은 `(redacted)`), `evidence/streams/follow-ph.*.sse`, `follow-v.*.sse`.
 
 ## Gotchas
 

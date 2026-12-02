@@ -269,7 +269,9 @@ pairing() {
 }
 
 # shown PATH TEXT: TEXT as the transcript may hold it, at most 400 bytes.
-# A pairing call's body is not written, only its error code if it has one.
+# A pairing call's body is not written, nor anything read from it: its
+# error code may be the code that was sent, in lower case without its
+# hyphen (review #149 r1).
 # Other JSON is written with every "token", "code" and "link" (any case)
 # replaced by "(redacted)", even in the error object; only error.code is
 # kept when it is a code (lower case and _). What is not
@@ -278,8 +280,7 @@ shown() {
 	local path=$1 text=$2 out
 	[ -n "$text" ] || return 0
 	if pairing "$path"; then
-		out=$(jq -r '.error.code? // empty | strings' <<<"$text" 2>/dev/null | grep -E '^[a-z_]{1,64}$') || out=""
-		printf '%s ' "(pairing body not written${out:+; error $out})"
+		printf '%s ' "(pairing body not written)"
 		return 0
 	fi
 	if out=$(jq -c '([.error?.code?][0]) as $c
@@ -294,10 +295,14 @@ shown() {
 
 # http METHOD PATH [BODY]: one call as $FV_AS on the api port ($FV_PORT
 # runner: the runner port). The body goes on stdin, the answer to a file of
-# this call only. Prints the answer; the status goes to stderr and the
-# transcript. Exit 0 for a 2xx.
+# this call only. Prints the answer's bytes as they came, with a newline
+# after if it has none (not through a shell variable, which drops a NUL:
+# review #143 r3); the status goes to stderr and the transcript. The file
+# is held open and gone, and the lock let go, before a byte is printed: a
+# reader that stops early leaves nothing behind (review #149 r1). Exit 0
+# for a 2xx.
 http() {
-	local method=$1 path=$2 body=${3:-} host=$FV_API out status tok resp
+	local method=$1 path=$2 body=${3:-} host=$FV_API out status tok resp last
 	[ "${FV_PORT:-api}" = runner ] && host=$FV_RUNNER
 	serve_lock sh # held for this short call: a stop waits for it
 	server_ours "$host"
@@ -314,13 +319,20 @@ http() {
 	else
 		status=$(curl "${args[@]}" "http://$host$path") || status=000
 	fi
-	out=$(cat "$resp")
+	# Read first, judged after the file is gone: a read that fails must not
+	# end fv (set -e) with the answer left in tmp/ (review #149 r2).
+	out=$(tr -d '\0' <"$resp") || out=
+	last=$(tail -c 1 "$resp" | od -An -tu1 | tr -d ' \n') || last=unread # a number: a NUL is 0, not ""
+	exec 7<"$resp"
 	rm -f "$resp"
 	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
 	serve_unlock # only now: a down deletes tmp/
 	note "- $(stamp) as ${FV_AS:-verify}: $method $path $(shown "$path" "$body")-> $status $(shown "$path" "$out")"
-	echo "HTTP $status" >&2
-	printf '%s\n' "$out"
+	[ "$last" != unread ] || { exec 7<&-; die "$method $path: could not read the answer's last byte"; }
+	echo "HTTP $status" >&2 # before the answer: callers read its last line
+	cat <&7
+	exec 7<&-
+	[ "$last" = 10 ] || echo
 	[ "${status:0:1}" = 2 ]
 }
 
