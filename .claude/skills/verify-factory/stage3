@@ -65,8 +65,10 @@ usage="usage: stage3 kind | stage3 cluster | stage3 order ITEM RECORDS ARG..."
 # ends its item with FAIL; the next one runs. The first install holds the
 # room small (maxRunningPods 3) and pods idle (sleepAfterIdle 10m) so that
 # evicting is the only way room is made; 6 needs a short sleepAfterIdle
-# and gets its own install, after the first is removed.
-items="1-always-up 2-pod-deleted-comes-back 5-always-past-limit 9-isolation"
+# and gets its own install, after the first is removed. 9 probes the pod 1
+# saw Ready, before 2 deletes it: a pod picked later may be one not Ready
+# yet, or none (a server that never brings it back: CI's contrast).
+items="1-always-up 9-isolation 2-pod-deleted-comes-back 5-always-past-limit"
 items_short_sleep="6-on-demand-sleeps-same-folder"
 
 run_cluster() {
@@ -434,7 +436,7 @@ probe_script() {
 # API server, not the internet (the chart's NetworkPolicy); the same probe
 # from a pod of the server's namespace (no policy) reaches the API server,
 # which shows the probe sees an open port. The probe runs as an ephemeral
-# container in a Ready agent pod (its network), and as a pod in the
+# container in the pod item 1 saw Ready (its network), and as a pod in the
 # release's namespace for the contrast. A closed port is a connect that
 # gets no answer within nc's 5 seconds: a NetworkPolicy drops, it does not
 # refuse.
@@ -442,8 +444,7 @@ item_9-isolation() {
 	local p url hp script got want ctl
 	[ -n "$a1run" ] || { cannot 9-isolation "1 이 파드를 못 띄움"; return; }
 	[ -n "${STAGE3_PROBE_IMAGE:-}" ] || { cannot 9-isolation "STAGE3_PROBE_IMAGE 없음 (sh 과 nc 가 있는 이미지)"; return; }
-	p=$(k -n "$agents" get pods -o json | jq -r 'first(.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name) // empty')
-	[ -n "$p" ] || { bad 9-isolation "Ready 인 에이전트 파드가 없음"; return; }
+	p=$(pod "$a1run")
 	url=$(k -n "$agents" get pod "$p" -o json | jq -r '[.spec.containers[].env[]? | select(.name == "FACTORY_RUNNER_URL") | .value][0] // empty')
 	hp=$(sed -En 's#^wss?://([^/:]+):([0-9]+)(/.*)?$#\1 \2#p' <<<"$url")
 	[ -n "$hp" ] || { bad 9-isolation "파드 $p 의 FACTORY_RUNNER_URL 에서 호스트·포트를 못 읽음: '$url'"; return; }
