@@ -33,20 +33,22 @@ const gateBreakEnv = "FACTORY_TEST_GATE_BREAK"
 // server has received step_start (seq 2), and its step_end once the server has
 // received the delta. A delta that a later record overtakes is dropped
 // (TestStaleDeltasAreDropped), so where the delta lands is left to no timing.
-// Call before start. Its address is in <command log>.gate (a unix socket's
-// path there could pass the length limit).
-func (p *pod) gate(srv *fakeServer) {
+// Its address is in cmdLog+".gate" (a unix socket's path there could pass the
+// length limit); hook is the fake server's seen, set before the runner
+// starts; ln is for a test that has to let a hook in Accept go. accepting,
+// when not nil, is told each time the hook, holding the gate's lock, is about
+// to wait in Accept (TestGateCleanupWhileAccepting). t's cleanup closes it.
+func gate(t *testing.T, cmdLog string, accepting chan<- struct{}) (hook func(seq int64), ln net.Listener) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		p.t.Fatal(err)
+		t.Fatal(err)
 	}
-	p.gateLn = ln
 	var (
 		mu   sync.Mutex // c and done, between the hook and the cleanup
 		c    net.Conn
 		done bool
 	)
-	p.t.Cleanup(func() {
+	t.Cleanup(func() {
 		if os.Getenv(gateBreakEnv) != "cleanup-order" { // the wrong order, on purpose
 			ln.Close() // first: a hook in Accept returns, and lets go of mu
 		}
@@ -59,14 +61,12 @@ func (p *pod) gate(srv *fakeServer) {
 		}
 	})
 	if os.Getenv(gateBreakEnv) == "setup" { // the address file cannot be written
-		os.Mkdir(p.cmdLog+".gate", 0o700)
+		os.Mkdir(cmdLog+".gate", 0o700)
 	}
-	if err := os.WriteFile(p.cmdLog+".gate", []byte(ln.Addr().String()), 0o600); err != nil {
-		p.t.Fatal(err)
+	if err := os.WriteFile(cmdLog+".gate", []byte(ln.Addr().String()), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	srv.seen = func(seq int64) {
+	return func(seq int64) {
 		if seq != 2 && seq != 0 {
 			return
 		}
@@ -76,8 +76,8 @@ func (p *pod) gate(srv *fakeServer) {
 			return
 		}
 		if c == nil {
-			if p.accepting != nil && (seq == 0 || os.Getenv(gateBreakEnv) != "accepting-at-0") { // at 0 only: on purpose
-				p.accepting <- struct{}{}
+			if accepting != nil && (seq == 0 || os.Getenv(gateBreakEnv) != "accepting-at-0") { // at 0 only: on purpose
+				accepting <- struct{}{}
 			}
 			var err error
 			if c, err = ln.Accept(); err != nil { // dialed before its first line
@@ -90,18 +90,18 @@ func (p *pod) gate(srv *fakeServer) {
 			c.Close()
 			done = true
 		}
-	}
+	}, ln
 }
 
-// dialGate connects to p's gate as the adapter does and closes that
+// dialGate connects to the gate of cmdLog as the adapter does and closes that
 // connection when owner ends, whatever became of the test that called it:
 // the one way a test makes a gate connection (TestGateConnectionsAreMadeByDialGate;
 // review #118 r1 and #119 r1 both found one left open). owner may be a test
 // above the caller's, which keeps the connection after the caller's subtest
 // ended. Errors are returned, not failed on: owner may not be the calling
 // goroutine's test.
-func dialGate(owner *testing.T, p *pod) (net.Conn, error) {
-	addr, err := os.ReadFile(p.cmdLog + ".gate")
+func dialGate(owner *testing.T, cmdLog string) (net.Conn, error) {
+	addr, err := os.ReadFile(cmdLog + ".gate")
 	if err != nil {
 		return nil, err
 	}
@@ -117,19 +117,15 @@ func dialGate(owner *testing.T, p *pod) (net.Conn, error) {
 // closes the socket it accepted: the adapter reads EOF, not a wait with no
 // end (review #118 r1).
 func TestGateLeftEarlyCloses(t *testing.T) {
-	srv := newFakeServer(t)
 	var g net.Conn
 	ok := t.Run("ends before the delta", func(st *testing.T) {
-		p := newPod(st, srv.url())
-		p.gate(srv)
+		cmdLog := filepath.Join(st.TempDir(), "commands")
+		hook, _ := gate(st, cmdLog, nil)
 		var err error
-		if g, err = dialGate(t, p); err != nil { // t's: open after this subtest
+		if g, err = dialGate(t, cmdLog); err != nil { // t's: open after this subtest
 			st.Fatal(err)
 		}
-		srv.mu.Lock()
-		seen := srv.seen
-		srv.mu.Unlock()
-		seen(2) // step_start reached the server
+		hook(2) // step_start reached the server
 		b := make([]byte, 1)
 		if _, err := io.ReadFull(g, b); err != nil || b[0] != '\n' {
 			st.Fatalf("the gate's first line: %q, %v", b, err)
@@ -139,14 +135,8 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 		return
 	}
 	b := make([]byte, 1)
-	var err error
-	eventually(t, "EOF at the gate", func() bool {
-		g.SetReadDeadline(time.Now().Add(time.Millisecond)) // a look, not a wait
-		_, err = g.Read(b)
-		var ne net.Error
-		return !errors.As(err, &ne) || !ne.Timeout()
-	})
-	if err != io.EOF {
+	g.SetReadDeadline(time.Now().Add(waitBound)) // EOF, or a failure at the bound
+	if _, err := g.Read(b); err != io.EOF {
 		t.Fatalf("after the cleanup the gate read %q, %v; want EOF", b, err)
 	}
 }
@@ -157,23 +147,17 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 // order waits for the lock forever. Every wait here is await's, with the
 // other side's end (gateRun).
 func TestGateCleanupWhileAccepting(t *testing.T) {
-	srv := newFakeServer(t)
 	r := newGateRun()
 	accepting := make(chan struct{}, 1)
 	go func() {
 		defer close(r.ended)
 		r.passed = t.Run("ends while the hook waits", func(st *testing.T) {
 			defer func() { r.bodyFailed = st.Failed(); close(r.bodyDone) }()
-			p := newPod(st, srv.url())
-			p.accepting = accepting
-			p.gate(srv)
-			r.p = p
+			hook, ln := gate(st, filepath.Join(st.TempDir(), "commands"), accepting)
+			r.ln = ln
 			close(r.made)
-			srv.mu.Lock()
-			seen := srv.seen
-			srv.mu.Unlock()
 			close(r.started)
-			go func() { defer close(r.hookDone); seen(2) }() // step_start, and no adapter dials
+			go func() { defer close(r.hookDone); hook(2) }() // step_start, and no adapter dials
 			if why := await(accepting, end{"the hook returned", r.hookDone}); why != "" {
 				st.Fatal("the hook did not say it waits in Accept: " + why)
 			}
@@ -196,8 +180,8 @@ type gateRun struct {
 	passed     bool
 	bodyDone   chan struct{} // the subtest's body returned, before its cleanup; bodyFailed is set
 	bodyFailed bool
-	made       chan struct{} // the gate is made; p is set
-	p          *pod
+	made       chan struct{} // the gate is made; ln is set
+	ln         net.Listener
 	started    chan struct{} // the hook's goroutine starts
 	hookDone   chan struct{} // the hook returned
 }
@@ -221,7 +205,7 @@ func (r *gateRun) wait() string {
 			return "the subtest did not end and made no gate" // nothing here to let go
 		}
 		stuck = has(r.bodyDone) && !r.bodyFailed
-		r.p.gateLn.Close()
+		r.ln.Close()
 		if why := await(r.ended); why != "" {
 			return "the subtest did not end with its gate's listener closed: " + why
 		}
@@ -336,13 +320,12 @@ func TestGateWaitsEndWithTheirDiagnosis(t *testing.T) {
 // dialGate's connection stays open while its owner runs and is closed once
 // the owner has ended (its cleanup), passed or failed.
 func TestDialGateClosesAtItsOwnersEnd(t *testing.T) {
-	srv := newFakeServer(t)
 	var g net.Conn
 	if !t.Run("owner", func(owner *testing.T) {
-		p := newPod(owner, srv.url())
-		p.gate(srv)
+		cmdLog := filepath.Join(owner.TempDir(), "commands")
+		gate(owner, cmdLog, nil)
 		var err error
-		if g, err = dialGate(owner, p); err != nil {
+		if g, err = dialGate(owner, cmdLog); err != nil {
 			owner.Fatal(err)
 		}
 		if err := g.SetReadDeadline(time.Now()); err != nil {
@@ -372,7 +355,7 @@ func TestGateConnectionsAreMadeByDialGate(t *testing.T) {
 		src[name] = string(b)
 	}
 	for _, at := range gateAddressReads(t, src) {
-		t.Errorf("%s: a gate's address is read here: connect with dialGate(owner, p), which closes the connection as owner ends", at)
+		t.Errorf("%s: a gate's address is read here: connect with dialGate(owner, cmdLog), which closes the connection as owner ends", at)
 	}
 }
 

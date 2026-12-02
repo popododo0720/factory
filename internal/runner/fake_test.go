@@ -478,10 +478,6 @@ type pod struct {
 	adapter   []string // nil: this test binary as testAdapter
 	cfg       Config   // timings
 	logs      *syncBuf
-	// accepting, when set, is told each time a gate's hook, holding the
-	// gate's lock, is about to wait in Accept (TestGateCleanupWhileAccepting).
-	accepting chan<- struct{}
-	gateLn    net.Listener // the gate's, for a test that has to let its hook go
 }
 
 type syncBuf struct {
