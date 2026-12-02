@@ -229,8 +229,8 @@ launch() {
 	rm -rf "$try"
 	[ -n "$pid" ] || [ -n "${up_signal:-}" ] || die "$name did not start"
 	if [ -n "${up_signals:-}" ]; then
-		trap 'exit 130' INT TERM
-		[ -z "${up_signal:-}" ] || exit 130
+		trap up_signalled INT TERM
+		[ -z "${up_signal:-}" ] || up_signalled
 	fi
 }
 
@@ -618,7 +618,7 @@ cmd_up() {
 	# rationale 6-10). 130, as the CLI ends on INT and TERM. launch holds
 	# them while it puts a process on record.
 	up_signals=1
-	trap 'exit 130' INT TERM
+	trap up_signalled INT TERM
 	# A closed stdout or stderr is a failed write (EPIPE), not a SIGPIPE
 	# that ends this shell uncleaned (review #166 r1, r2). A handler, not
 	# an ignore: what up starts gets PIPE at its default.
@@ -682,21 +682,33 @@ EOF
 	# The cleanup stands until the caller has FV_DIR: a signal while the
 	# line waits for a full pipe, or a caller that closed it, is a failed
 	# up (review #166 r1: the run was left with nobody told where).
+	# Into the log, not to the caller: up returns once FV_DIR is out, read
+	# or not its stderr (review #182 r1: this line, said to a stderr nobody
+	# read, held `out=$(fv up)` after FV_DIR, and a TERM then made it 143).
+	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2 || :
 	printf 'export FV_DIR=%q\n' "$FV_DIR" || exit 1
 	trap - EXIT INT TERM
-	# Said after, if it can be: a stderr nobody reads holds only this line
-	# (a signal ends it), and a closed one fails it (EPIPE).
-	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" 2>/dev/null >&4 || :
 	exec 2>&4 4>&-
 	trap - PIPE
+}
+
+# up_signalled: INT or TERM in up. Later ones are ignored from here on,
+# by the cleanup and what it runs (down's subshell, its flock, kill,
+# sleep): a second TERM ended the cleanup before it stopped factoryd
+# (review #182 r1). up_failed gives them back once it has cleaned.
+up_signalled() {
+	trap '' INT TERM
+	exit 130
 }
 
 # up_failed: clean first, then tell the caller (4). down's words go where
 # up's went (logs/up.log or nowhere), a file that cannot block or close
 # under it: a subshell has PIPE at its default, and a write to a closed
 # stderr ended down before it stopped anything (review #166 r2); one to a
-# full one held it (r3). Then a signal ends the telling.
+# full one held it (r3). A signal does not cut the cleanup (ignored until
+# it is done); then it ends the telling.
 up_failed() {
+	trap '' INT TERM
 	serve_unlock # a request that failed may still hold it shared; down takes it exclusive
 	exec 5>&- 6<&- # a start gate left open (launch cut short): its wrapper reads end of file, runs nothing
 	local done="cleaned $FV_DIR (logs and evidence stay)"
