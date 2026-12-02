@@ -141,30 +141,34 @@ lacks() {
 	false
 }
 eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
-# no_spliced_bash_c FILE: no line of FILE splices a value into the text
-# of a bash -c (a quote closed, a value, a quote opened): a $ in the value
-# is expanded there (F4c); values go in as arguments after the text.
-# grep's "no match" only passes: a file it cannot read does not.
-# Lines continued with \ are read as one (the line number is the first's).
-# Caught: a single-quoted text glued to anything but a space or the end
-# ('…'"$x", '…'$x), and a double-quoted text with a $ in it.
+# no_spliced_bash_c FILE: every bash -c (or sh -c, -ec, …) in FILE has
+# the one form whose text cannot take a value: the next word is a text in
+# single quotes, its closing quote followed by a space, ; | & ) or the end
+# of the line (values go in as arguments after it). Anything else is a
+# failure, whatever it would do: a text in double quotes, a variable, a
+# quote glued to more (a $ in a spliced value is expanded there, F4c).
+# Lines continued with \ are read as one (the line number is the
+# first's), spaces are any run of blanks, comments are skipped. grep's
+# "no match" only passes: a file it cannot read does not. A list of the
+# wrong forms was passed by a tab, a continued line and an escaped quote
+# in turn (review #166 r1, r2).
 no_spliced_bash_c() {
-	local q=\'
 	[ -r "$1" ] || return 2
-	awk -v sq="bash -c $q" -v dq="bash -c \"" -v q="$q" '
+	awk -v q="'" '
 	{
 		n = NR
 		while (/\\$/ && (getline more) > 0) { sub(/\\$/, ""); $0 = $0 more }
+		if ($0 ~ /^[[:space:]]*#/) next
+		rest = $0
 		bad = 0
-		if ((i = index($0, sq)) > 0) {
-			rest = substr($0, i + length(sq))
+		while (match(rest, /(^|[^[:alnum:]_.-])(ba)?sh[[:space:]]+-[[:alpha:]]*c([[:space:]]|$)/)) {
+			rest = substr(rest, RSTART + RLENGTH)
+			sub(/^[[:space:]]+/, "", rest)
+			if (substr(rest, 1, 1) != q) { bad = 1; break }
+			rest = substr(rest, 2)
 			j = index(rest, q)
-			if (j > 0 && substr(rest, j + 1, 1) !~ /^([[:space:];|&)]|)$/) bad = 1
-		}
-		if ((i = index($0, dq)) > 0) {
-			rest = substr($0, i + length(dq))
-			j = index(rest, "\"")
-			if (index(j > 0 ? substr(rest, 1, j - 1) : rest, "$") > 0) bad = 1
+			if (j == 0 || substr(rest, j + 1, 1) !~ /^([[:space:];|&)]|)$/) { bad = 1; break }
+			rest = substr(rest, j + 1)
 		}
 		if (bad) { print n ": " $0; found = 1 }
 	}
@@ -1705,17 +1709,24 @@ exit 0"
 	rm -rf "$ud"
 	check guard-bash-c-takes-arguments no_spliced_bash_c "$here/selftest"
 	check guard-bash-c-takes-arguments-unreadable not no_spliced_bash_c "$FV_DIR/no-such-file"
-	# Each of the three is caught, on its own line; a text with its values
-	# as arguments is not.
-	q=\' dq=\"
+	# Each wrong form is caught, on its own line (the third spans two); the
+	# texts with their values as arguments are not. b: the word, so that
+	# these lines are not bash -c lines of this file.
+	b=bash
 	{
-		printf 'check x bash -c %s! "%s"$fv"%s" up%s\n' "$q" "$q" "$q" "$q"
-		printf 'check x bash -c %s! %s$fv%s up%s\n' "$q" "$q" "$q" "$q"
-		printf 'check x bash -c %s! \\\n  "%s"$fv"%s" up%s\n' "$q" "$q" "$q" "$q"
-		printf 'check x bash -c %s! $fv up%s\n' "$dq" "$dq"
-		printf 'check x bash -c %s! "$1" up%s _ "$fv"\n' "$q" "$q"
+		printf '%s\n' "check x $b -c '! \"'\"\$fv\"'\" up'"                       # 1 a value spliced in
+		printf '%s\n' "check x $b -c '! '\$fv' up'"                               # 2 glued unquoted
+		printf '%s\n' "check x $b -c '! \\" "  \"'\"\$fv\"'\" up'"              # 3-4 continued inside
+		printf '%s\n' "check x $b -c \"! \$fv up\""                              # 5 double quotes
+		printf '%s\n' "check x $b -c '! \"\$1\" up' _ \"\$fv\""                 # 6 holds
+		printf '%s\n' "check x $b	-c \"\$t\""                                   # 7 a tab before -c
+		printf '%s\n' "check x $b -c \\" "  \"\$t\""                            # 8-9 continued at the text
+		printf '%s\n' "check x $b -c \"echo \\\"\$x\\\"\""                     # 10 escaped quotes, then a value
+		printf '%s\n' "check x sh -ec 'exit 3') && /bin/$b -c 'true'; $b -c x"    # 11 the third on the line
+		printf '%s\n' "# check x $b -c \"\$x\" in a comment"                      # 12 holds
+		printf '%s\n' "check x sh -c 'echo said; exit 3')"                         # 13 holds
 	} >"$FV_DIR/.spliced"
-	check guard-bash-c-takes-arguments-catches eq "$(no_spliced_bash_c "$FV_DIR/.spliced" | cut -d: -f1 | tr '\n' ' ')" "1 2 3 5 "
+	check guard-bash-c-takes-arguments-catches eq "$(no_spliced_bash_c "$FV_DIR/.spliced" | cut -d: -f1 | tr '\n' ' ')" "1 2 3 5 7 8 10 11 "
 	rm -f "$FV_DIR/.spliced"
 	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
 	"$fv" follow g turn_state
@@ -2192,23 +2203,28 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		"$cl/ps-slow/once" "$cl/ps-slow/once" "$(command -v ps)" >"$cl/ps-slow/ps"
 	chmod +x "$cl/cat-slow/cat" "$cl/ps-slow/ps"
 	# -out-full: the signal comes while up's last line waits for a full
-	# stdout pipe; -out-closed: nobody reads its stdout. Either way the
-	# caller has no FV_DIR, and the run is cleaned (review #166 r1).
-	for c in INT TERM TERM-on-record INT-group-start INT-out-full TERM-out-full PIPE-out-closed; do
+	# stdout pipe; -out-closed: nobody reads its stdout; -out-err-closed:
+	# nor its stderr, so that the cleanup cannot say a word either. Each
+	# time the caller has no FV_DIR, and the run is cleaned (review #166
+	# r1, r2: a write to the closed stderr ended the cleanup).
+	for c in INT TERM TERM-on-record INT-group-start INT-out-full TERM-out-full PIPE-out-closed PIPE-out-err-closed; do
 		sig=${c%%-*} path=$PATH want=130
 		case $c in
 		*-on-record) path=$cl/cat-slow:$PATH ;;
 		*-group-start) path=$cl/ps-slow:$PATH ;;
-		*-out-closed) want=1 ;;
+		*-closed) want=1 ;;
 		esac
 		listed "$cl/run-$c"
 		out=$(env -u FV_DIR PATH="$path" python3 -I -c '
 import fcntl, os, signal, subprocess, sys, time
 fv, d, case, sig, mark = sys.argv[1:]
-out = subprocess.DEVNULL
-if case.endswith("-out-full") or case.endswith("-out-closed"):
+out = err = subprocess.DEVNULL
+if case.endswith("-err-closed"):
+    er, err = os.pipe()
+    os.close(er)
+if case.endswith("-out-full") or case.endswith("-closed"):
     r, w = os.pipe()
-    if case.endswith("-out-closed"):
+    if case.endswith("-closed"):
         os.close(r)
     else:
         fcntl.fcntl(w, fcntl.F_SETFL, os.O_NONBLOCK)
@@ -2217,18 +2233,19 @@ if case.endswith("-out-full") or case.endswith("-out-closed"):
         except BlockingIOError: pass
         fcntl.fcntl(w, fcntl.F_SETFL, 0)
     out = w
-p = subprocess.Popen([fv, "up", d], stdout=out, stderr=subprocess.DEVNULL, start_new_session=case.endswith("-group-start"))
+p = subprocess.Popen([fv, "up", d], stdout=out, stderr=err, start_new_session=case.endswith("-group-start"))
 if out != subprocess.DEVNULL: os.close(out)
+if err != subprocess.DEVNULL: os.close(err)
 if case.endswith("-group-start"): ready = lambda: os.path.exists(mark)
 elif case.endswith("-out-full"): ready = lambda: os.path.exists(os.path.join(d, "state.env"))
-elif case.endswith("-out-closed"): ready = lambda: False
+elif case.endswith("-closed"): ready = lambda: False
 else:
     pidf = os.path.join(d, "pids", "factoryd")
     ready = lambda: os.path.exists(pidf) and open(pidf).read().strip()
 for _ in range(1800):
     if p.poll() is not None or ready(): break
     time.sleep(0.1)
-if case.endswith("-out-closed"):
+if case.endswith("-closed"):
     rc = p.wait()
 else:
     if p.poll() is not None:
@@ -2250,6 +2267,40 @@ print(rc if rc >= 0 else "signal %d" % -rc)
 	done
 	check guard-up-TERM-on-record-held test -e "$cl/cat-slow/once"
 	check guard-up-INT-group-start-held test -e "$cl/ps-slow/once"
+	# Nobody reads stderr, stdout is read: up holds and FV_DIR comes (its
+	# words to stderr are said if they can be; review #166 r2: the first
+	# one ended up by SIGPIPE, FV_DIR never came, and the server ran on).
+	listed "$cl/run-err-closed"
+	out=$(env -u FV_DIR python3 -I -c '
+import os, subprocess, sys
+er, ew = os.pipe()
+os.close(er)
+p = subprocess.run([sys.argv[1], "up", sys.argv[2]], stdout=subprocess.PIPE, stderr=ew)
+print(p.returncode, p.stdout.decode().strip())
+' "$cfv" "$cl/run-err-closed" 2>&1)
+	check guard-up-err-closed-said eq "$out" "0 export FV_DIR=$(printf %q "$cl/run-err-closed")"
+	check guard-up-err-closed-runs not eq "$(ps -eo args | grep -F "$cl/run-err-closed/" | grep -v grep | grep -c .)" 0
+	downed guard-up-err-closed-down
+	check guard-up-err-closed-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-err-closed/" | grep -v grep | grep -c .)" 0
+	# A record that comes after up gave up on it: CMD never starts (review
+	# #166 r2: the wrapper wrote it late, between down's look at the pids
+	# and their deletion, and started factoryd after the cleanup). The
+	# first ps that reads a start time takes 7 s, past up's 5 s wait, and
+	# then makes the pids directory again, as if down had not deleted it
+	# yet: the wrapper's record is written, and it waits for a go that
+	# never comes.
+	mkdir "$cl/ps-late"
+	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) [ -e %q ] || { : >%q; sleep 7; mkdir -p "$(dirname "$FV_PIDF")"; : >%q; } ;; esac\nexec %q "$@"\n' \
+		"$cl/ps-late/once" "$cl/ps-late/once" "$cl/ps-late/done" "$(command -v ps)" >"$cl/ps-late/ps"
+	chmod +x "$cl/ps-late/ps"
+	listed "$cl/run-late-record"
+	out=$(env -u FV_DIR PATH="$cl/ps-late:$PATH" "$cfv" up "$cl/run-late-record" 2>/dev/null) && rc=0 || rc=$?
+	for _ in $(seq 100); do [ -e "$cl/ps-late/done" ] && break; sleep 0.1; done
+	sleep 2
+	check guard-up-late-record-failed eq "$rc:$out" "1:"
+	check guard-up-late-record-held test -s "$cl/run-late-record/pids/factoryd"
+	check guard-up-late-record-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-late-record/" | grep -v grep | grep -c .)" 0
+	downed guard-up-late-record-down
 	# A down that fails in a check is not forgotten (review #152 r1: in_run
 	# listed its run in check's subshell; the first down failed, nothing
 	# tried again, and the directory with the server's pid was deleted). An
