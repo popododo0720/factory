@@ -293,16 +293,34 @@ caller_dirs() {
 
 # host_only: the four are built for this host, where up runs them: go
 # install with GOBIN installs nothing for another GOOS or GOARCH (review
-# #152 r1). Said before the build; asked in the copy, as the install is.
+# #152 r1). Said before the build, by the go that builds (up's one cd).
 host_only() {
 	local t
-	t=$(cd "$up_src" && fvgo env GOOS GOARCH GOHOSTOS GOHOSTARCH | paste -sd ' ') || die "cannot ask go for its target"
+	t=$(fvgo env GOOS GOARCH GOHOSTOS GOHOSTARCH | paste -sd ' ') || die "cannot ask go for its target"
 	# shellcheck disable=SC2086 # four words, go's
 	set -- $t
 	[ "$1/$2" = "$3/$4" ] || refuse "GOOS/GOARCH $1/$2 is not this host's ($3/$4): $me builds the four for here, where it runs them"
 }
 
-fvgo() { env GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs=false' GOBIN="$FV_DIR/bin" go "$@"; }
+# CGO_ENABLED=0 whatever the caller exported: what fv builds has no cgo in
+# it, as the images' binaries have none (build/*.Dockerfile). With it off go
+# compiles no C, C++, Objective-C or SWIG source and leaves out a Go file
+# that imports "C", so none of those, nor a header one of them includes, is
+# a build input here (F4b2 rationale 3-1).
+fvgo() { env CGO_ENABLED=0 GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs=false' GOBIN="$FV_DIR/bin" go "$@"; }
+
+# other_than_go: "PACKAGE: FILE" for each file of this module's packages
+# that go lists as a source that is not Go (all ten lists go help list
+# names; with cgo off, what can be there and still build is assembly, a
+# header, a .syso). up asks it of the go that builds, through fvgo, in the
+# directory it builds in, of the four and what they import, right before it
+# builds: not a second description of the build that a setting could set
+# apart from it (review #140 r1: a pattern for import "C"; r2: go's saved
+# flags; r3: cgo on in the question and the caller's setting in the build).
+# Not asked: other modules (the module cache, which go takes as never
+# changing) and the standard library.
+other_than_go='{{if and .Module .Module.Main}}{{$p := .ImportPath}}'$(printf '{{range .%s}}{{$p}}: {{.}}{{"\\n"}}{{end}}' \
+	CgoFiles CFiles CXXFiles MFiles HFiles FFiles SFiles SwigFiles SwigCXXFiles SysoFiles)'{{end}}'
 
 # fresh_four: what go says of the four when each is up to date: one line a
 # binary, the file go would install it to. doctor compares go's answer with
@@ -546,17 +564,41 @@ cmd_up() {
 	# what it compiled). In the run's tmp/, which down deletes; the run and
 	# TMPDIR may be anywhere, in cmd/ too (review #140 r1, r2).
 	copy_source
-	host_only
-	# A module replaced by a directory would be built from outside the copy:
-	# not supported, said here and not by a build that cannot find it. Asked
-	# in the copy, as the install is: go picks its toolchain by the module
-	# where it runs (review #140 r1).
-	local mod local_mods
-	mod=$(cd "$up_src" && fvgo mod edit -json) && local_mods=$(jq -r '.Replace[]? | select(.New.Version == null) | .New.Path' <<<"$mod") ||
-		die "cannot read $FV_REPO/go.mod"
-	[ -z "$local_mods" ] || die "go.mod replaces a module with a directory ($(echo $local_mods)): $me builds only what is in the checkout"
+	# In the copy, one subshell with one cd: what go is asked about the build
+	# and the build itself run in one directory by construction, not by lines
+	# that each say where (go picks its toolchain by the module where it
+	# runs: review #140 r1). A refusal in it is up's (its exit, 1 or 2).
+	local mod local_mods other rc=0
 	# shellcheck disable=SC2086
-	(cd "$up_src" && fvgo install $mains) >&2 || die "build failed"
+	(
+		cd "$up_src" || die "cannot enter the copy"
+		host_only
+		# A module replaced by a directory would be built from outside the
+		# copy: not supported, said here and not by a build that cannot
+		# find it.
+		mod=$(fvgo mod edit -json) && local_mods=$(jq -r '.Replace[]? | select(.New.Version == null) | .New.Path' <<<"$mod") ||
+			die "cannot read $FV_REPO/go.mod"
+		[ -z "$local_mods" ] || die "go.mod replaces a module with a directory ($(echo $local_mods)): $me builds only what is in the checkout"
+		# Go only: go does not count a header that an assembly file
+		# includes from elsewhere as a build input, so doctor could say up
+		# to date over a changed one (F4b rationale 6, limit 1). Such a
+		# package is not built at all; go's own answer names it.
+		# The refusal is decided on go's answer as given; only what is
+		# shown is cut to three, by read, which every bash has (review #158
+		# r1: an awk that failed while shortening it emptied the answer, and
+		# up built; r2: bash 3.2 has no mapfile, and the names were lost).
+		other=$(fvgo list -deps -f "$other_than_go" $mains) || die "go cannot say what it would build"
+		if [ -n "$other" ]; then
+			local line shown= n=0
+			while [ "$n" -lt 3 ] && IFS= read -r line; do
+				shown="$shown${shown:+; }$line"
+				n=$((n + 1))
+			done <<<"$other"
+			refuse "not Go: $shown: $me builds only Go (go does not count what such a file includes from elsewhere as a build input, so doctor could not see it change)"
+		fi
+		fvgo install $mains >&2 || die "build failed"
+	) || rc=$?
+	[ "$rc" = 0 ] || exit "$rc"
 	rm -rf "$up_src"
 	cat >"$FV_DIR/config.json" <<'EOF'
 {"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}
