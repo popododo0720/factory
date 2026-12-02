@@ -141,6 +141,16 @@ lacks() {
 	false
 }
 eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
+# count CMD...: how many lines CMD prints, as a number; when CMD or wc
+# fails, or wc prints no number, says so instead, and no count compares
+# equal to it (review #149 r3: $((...)) took wc's empty answer as 0).
+# Some wc pad the number (review #149 r2).
+count() {
+	local n rc=0
+	n=$("$@" | wc -l) || rc=$?
+	n=${n//[[:space:]]/}
+	if [ $rc = 0 ] && [[ $n =~ ^[0-9]+$ ]]; then echo "$n"; else echo "not counted (exit $rc, wc said '$n')"; fi
+}
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
@@ -1387,15 +1397,15 @@ if on guards; then
 	check guard-second-pairing-evidence-unwritten-says has "$(paired_into "$tdir/pair-status-dir")" '^could not write the status to '
 	check guard-second-pairing-201 not paired_again 201 refused
 	check guard-second-pairing-201-status eq "$(cat "$tdir/pair-status")" "HTTP 201"
-	check guard-second-pairing-tmp-empty eq "$(($(find "$FV_DIR/tmp" -name 'second-pairing*' | wc -l)))" 0
+	check guard-second-pairing-tmp-empty eq "$(count find "$FV_DIR/tmp" -name 'second-pairing*')" 0
 	# A reader that stops after one byte: fv's answer file is gone and its
 	# transcript line written all the same (review #149 r1: SIGPIPE left
 	# tmp/http.* and no line).
 	head -c 1048576 /dev/zero | tr '\0' a | sed 's/^/{"x":"/; s/$/"}/' >"$tdir/big"
-	noted=$(($(wc -l <"$FV_DIR/evidence/transcript.md"))) # a number: some wc pad it (review #149 r2)
+	noted=$(count cat "$FV_DIR/evidence/transcript.md")
 	(FAKE_STATUS=200 FAKE_ANSWER=$tdir/big FAKE_SAID=- PATH=$tdir/curl:$PATH "$fv" call GET /api/v1/devices </dev/null 2>/dev/null | head -c 1 >/dev/null) || true
-	check guard-http-reader-gone-tmp-empty eq "$(($(find "$FV_DIR/tmp" -name 'http.*' | wc -l)))" 0
-	check guard-http-reader-gone-noted eq "$(($(wc -l <"$FV_DIR/evidence/transcript.md")))" "$((noted + 1))"
+	check guard-http-reader-gone-tmp-empty eq "$(count find "$FV_DIR/tmp" -name 'http.*')" 0
+	check guard-http-reader-gone-noted eq "$(count cat "$FV_DIR/evidence/transcript.md")" "$([[ $noted =~ ^[0-9]+$ ]] && echo $((noted + 1)) || echo "before: $noted")"
 	# The last byte not read (od fails): the call fails, and its answer
 	# file is gone all the same (review #149 r2: set -e left tmp/http.*).
 	mkdir "$tdir/od"
@@ -1404,7 +1414,57 @@ if on guards; then
 	rc=0
 	FAKE_STATUS=200 FAKE_ANSWER=$tdir/refused FAKE_SAID=- PATH=$tdir/od:$tdir/curl:$PATH "$fv" call GET /api/v1/devices </dev/null >/dev/null 2>&1 || rc=$?
 	check guard-http-last-byte-unread-fails not eq "$rc" 0
-	check guard-http-last-byte-unread-tmp-empty eq "$(($(find "$FV_DIR/tmp" -name 'http.*' | wc -l)))" 0
+	check guard-http-last-byte-unread-tmp-empty eq "$(count find "$FV_DIR/tmp" -name 'http.*')" 0
+	# The same in doctor: it says why device verify failed, exit 1, and
+	# leaves none of its files (review #149 r3: fv died inside the call,
+	# with no device verify line and tmp/status.* left).
+	out=$(PATH=$tdir/od:$PATH "$fv" doctor 2>&1) && rc=0 || rc=$?
+	check guard-http-last-byte-unread-doctor-exit eq "$rc" 1
+	check guard-http-last-byte-unread-doctor-says has "$out" "^device verify: .*GET /api/v1/devices: HTTP 200, but the answer's last byte could not be read"
+	check guard-http-last-byte-unread-doctor-tmp-empty eq "$(count find "$FV_DIR/tmp" \( -name 'status.*' -o -name 'http.*' -o -name 'auth.*' \))" 0
+	# A body that cannot be read fails the call too, said on stderr and in
+	# the transcript, and tmp/ keeps nothing (review #149 r3: tr failing
+	# alone passed as an empty 200 with nothing noted; an answer file that
+	# could not be opened left it and the token's file).
+	mkdir "$tdir/tr"
+	printf '#!/bin/sh
+[ "$1 $2" = "-d \\0" ] && exit 23
+exec %s "$@"
+' "$(command -v tr)" >"$tdir/tr/tr"
+	chmod +x "$tdir/tr/tr"
+	unread_call() { # PATHDIR WHY: fv call with PATHDIR first fails saying WHY, noted, tmp/ clean
+		local err rc=0
+		err=$(FAKE_STATUS=200 FAKE_ANSWER=$tdir/refused FAKE_SAID=- PATH=$1:$tdir/curl:$PATH "$fv" call GET /api/v1/devices 2>&1 >/dev/null </dev/null) || rc=$?
+		[ "$rc" != 0 ] || { echo "exit 0"; return 1; }
+		has "$err" "GET /api/v1/devices: HTTP 200, but $2" &&
+			has "$(tail -n 1 "$FV_DIR/evidence/transcript.md")" "GET /api/v1/devices -> 200 ($2)" &&
+			eq "$(count find "$FV_DIR/tmp" \( -name 'http.*' -o -name 'auth.*' \))" 0
+	}
+	check guard-http-body-unread unread_call "$tdir/tr" "the answer could not be read"
+	if [ "$(id -u)" != 0 ]; then # root reads any file
+		mkdir "$tdir/curl-noread"
+		sed 's/^cat "$FAKE_ANSWER" >"$o"$/cat "$FAKE_ANSWER" >"$o"; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
+		chmod +x "$tdir/curl-noread/curl"
+		check guard-http-answer-unopened unread_call "$tdir/curl-noread" "the answer could not be read"
+	else
+		echo "skip guard-http-answer-unopened: uid 0 reads any file"
+	fi
+	# count: wc that fails with no output, or a command that fails, is no
+	# count, and a check on it fails (review #149 r3).
+	mkdir "$tdir/wc"
+	printf '#!/bin/sh
+exit 23
+' >"$tdir/wc/wc"
+	chmod +x "$tdir/wc/wc"
+	: >"$FV_DIR/tmp/http.count-probe"
+	shown=$(
+		PATH=$tdir/wc:$PATH
+		check probe-count-wc-fails eq "$(count find "$FV_DIR/tmp" -name 'http.*')" 0
+	)
+	rm -f "$FV_DIR/tmp/http.count-probe"
+	check guard-count-wc-fails has "$shown" '^FAIL probe-count-wc-fails'
+	check guard-count-cmd-fails not eq "$(count find "$tdir/no-such-dir")" 0
+	check guard-count-counts eq "$(count printf ' a\n b\n')" 2
 	# lacks passes on grep's "no match" only (review #143 r1).
 	check guard-lacks-bad-pattern not lacks text '['
 	# The token check: a clean directory passes, one with a token fails, and
