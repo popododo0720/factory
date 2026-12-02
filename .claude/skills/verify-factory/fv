@@ -661,6 +661,7 @@ EOF
 
 up_failed() {
 	serve_unlock # a request that failed may still hold it shared; down takes it exclusive
+	exec 5>&- 6<&- # a start gate left open (launch cut short): its wrapper reads end of file, runs nothing
 	# The cleanup does not hang on the caller's stderr: down writes into
 	# the run's log (or nowhere), and what it said is passed on after, if
 	# it can be. A subshell has PIPE at its default again, and a write to a

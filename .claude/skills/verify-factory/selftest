@@ -2283,22 +2283,23 @@ print(p.returncode, p.stdout.decode().strip())
 	downed guard-up-err-closed-down
 	check guard-up-err-closed-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-err-closed/" | grep -v grep | grep -c .)" 0
 	# A record that comes after up gave up on it: CMD never starts (review
-	# #166 r2: the wrapper wrote it late, between down's look at the pids
-	# and their deletion, and started factoryd after the cleanup). The
-	# first ps that reads a start time takes 7 s, past up's 5 s wait, and
-	# then makes the pids directory again, as if down had not deleted it
-	# yet: the wrapper's record is written, and it waits for a go that
-	# never comes.
-	mkdir "$cl/ps-late"
-	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) [ -e %q ] || { : >%q; sleep 7; mkdir -p "$(dirname "$FV_PIDF")"; : >%q; } ;; esac\nexec %q "$@"\n' \
-		"$cl/ps-late/once" "$cl/ps-late/once" "$cl/ps-late/done" "$(command -v ps)" >"$cl/ps-late/ps"
-	chmod +x "$cl/ps-late/ps"
+	# #166 r2: the wrapper wrote it late, after down had looked for pids
+	# and before it deleted the run, and started factoryd after the
+	# cleanup). Two doubles hand over in that order: the first ps that
+	# reads a start time waits until down's rm of the run's bin is about to
+	# run (up gave up after 5 s, down found no pid); that rm waits until the
+	# wrapper wrote its record, and a second more.
+	mkdir "$cl/late"
+	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) [ -e %q ] || { : >%q; for _ in $(seq 300); do [ -e %q ] && break; sleep 0.1; done; } ;; esac\nexec %q "$@"\n' \
+		"$cl/late/ps-held" "$cl/late/ps-held" "$cl/late/rm-held" "$(command -v ps)" >"$cl/late/ps"
+	printf '#!/usr/bin/env bash\ncase " $* " in *%q*) : >%q; for _ in $(seq 300); do [ -s %q ] && break; sleep 0.1; done; sleep 1 ;; esac\nexec %q "$@"\n' \
+		"/run-late-record/bin " "$cl/late/rm-held" "$cl/run-late-record/pids/factoryd" "$(command -v rm)" >"$cl/late/rm"
+	chmod +x "$cl/late/ps" "$cl/late/rm"
 	listed "$cl/run-late-record"
-	out=$(env -u FV_DIR PATH="$cl/ps-late:$PATH" "$cfv" up "$cl/run-late-record" 2>/dev/null) && rc=0 || rc=$?
-	for _ in $(seq 100); do [ -e "$cl/ps-late/done" ] && break; sleep 0.1; done
-	sleep 2
+	out=$(env -u FV_DIR PATH="$cl/late:$PATH" "$cfv" up "$cl/run-late-record" 2>/dev/null) && rc=0 || rc=$?
+	sleep 1
 	check guard-up-late-record-failed eq "$rc:$out" "1:"
-	check guard-up-late-record-held test -s "$cl/run-late-record/pids/factoryd"
+	check guard-up-late-record-held bash -c '[ -e "$1/ps-held" ] && [ -e "$1/rm-held" ]' _ "$cl/late"
 	check guard-up-late-record-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-late-record/" | grep -v grep | grep -c .)" 0
 	downed guard-up-late-record-down
 	# A down that fails in a check is not forgotten (review #152 r1: in_run
