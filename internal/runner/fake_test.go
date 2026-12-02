@@ -214,6 +214,7 @@ type fakeServer struct {
 	mu      sync.Mutex
 	conn    *websocket.Conn
 	conns   int
+	ended   int // connections whose every message the server has read: the runner closed them
 	noAck   bool
 	hello   func(stored int64) int64 // what the hello says; nil = the truth
 	seen    func(seq int64)          // called with each seq received, in order, outside mu; nil = none
@@ -254,6 +255,7 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		if f.conn == c {
 			f.conn = nil
 		}
+		f.ended++
 		f.mu.Unlock()
 	}()
 	c.SetReadLimit(readLimit)

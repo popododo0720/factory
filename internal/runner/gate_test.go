@@ -1,3 +1,5 @@
+//go:build unix
+
 package runner
 
 // The gate: a test's hold on a "pause" turn's adapter, and its tests. Every
@@ -126,6 +128,10 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 			st.Fatal(err)
 		}
 		hook(2) // step_start reached the server
+		// the line, or a failure at the bound
+		if err := g.SetReadDeadline(time.Now().Add(waitBound)); err != nil {
+			st.Fatal(err)
+		}
 		b := make([]byte, 1)
 		if _, err := io.ReadFull(g, b); err != nil || b[0] != '\n' {
 			st.Fatalf("the gate's first line: %q, %v", b, err)
@@ -135,7 +141,9 @@ func TestGateLeftEarlyCloses(t *testing.T) {
 		return
 	}
 	b := make([]byte, 1)
-	g.SetReadDeadline(time.Now().Add(waitBound)) // EOF, or a failure at the bound
+	if err := g.SetReadDeadline(time.Now().Add(waitBound)); err != nil { // EOF, or a failure at the bound
+		t.Fatal(err)
+	}
 	if _, err := g.Read(b); err != io.EOF {
 		t.Fatalf("after the cleanup the gate read %q, %v; want EOF", b, err)
 	}
