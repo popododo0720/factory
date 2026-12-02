@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -38,6 +39,9 @@ const reportFD = 9
 
 // The upper bound of every wait in these tests; reaching it is a failure.
 const bound = 20 * time.Second
+
+// padEnv, set: see TestMain.
+const padEnv = "FVRUN_TEST_PAD"
 
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 {
@@ -71,6 +75,16 @@ func TestMain(m *testing.M) {
 			}
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		}
+	}
+	// padEnv: this test process's environment gets 7 MB more, more than the
+	// kernel takes for any command line (TestArgsTestsKeepToTheirEnvironment):
+	// a command given it does not start.
+	if os.Getenv(padEnv) != "" {
+		os.Setenv("FVRUN_TEST_PADDING", strings.Repeat("z", 7_000_000))
+		if err := exec.Command("/bin/true").Run(); !errors.Is(err, syscall.E2BIG) {
+			fmt.Fprintf(os.Stderr, "%s: /bin/true with this environment: %v, not E2BIG\n", padEnv, err)
+			os.Exit(3)
 		}
 	}
 	// A signal ignored here is ignored in every fvrun the tests start, until
