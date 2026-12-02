@@ -446,7 +446,8 @@ type setup struct {
 	stdout *os.File // nil: a file of the test's
 	stderr *os.File
 	sys    *syscall.SysProcAttr
-	role   string // "" is fvrun
+	role   string           // "" is fvrun
+	files  map[int]*os.File // more descriptors for fvrun, by number: 3 to 8
 }
 
 func startFv(t *testing.T, s setup, args []string) *fv {
@@ -481,6 +482,9 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 	f.cmd.Stdin, f.cmd.Stdout, f.cmd.Stderr = s.stdin, f.out, f.errf
 	f.cmd.ExtraFiles = make([]*os.File, reportFD-2)
 	f.cmd.ExtraFiles[reportFD-3] = w
+	for n, file := range s.files {
+		f.cmd.ExtraFiles[n-3] = file
+	}
 	// fvrun leads a group of its own: whatever goes wrong in it, a signal
 	// to its group does not reach go test.
 	f.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

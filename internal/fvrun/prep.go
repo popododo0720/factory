@@ -3,6 +3,13 @@
 // Command fvrun runs one command in the foreground for the verify skill's fv:
 //
 //	fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS] -- CMD ARGS...
+//	fvrun -args N
+//
+// The second form is the first with everything after "fvrun" taken from
+// descriptor N (a file: each argument ended by a NUL), read whole and
+// closed before anything else. fv uses it: fvrun's own command line is then
+// small, so the exec of fvrun cannot fail for the size of CMD's; a CMD too
+// long for the kernel is fvrun's to say (125, ran nothing).
 //
 // It imports the standard library only, nothing imports it, and only
 // `fv up` builds it (into $FV_DIR/bin). The design is Shared
@@ -48,6 +55,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -79,9 +87,57 @@ type options struct {
 	argv     []string  // CMD ARGS...
 }
 
-const usage = "usage: fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS..."
+const usage = "usage: fvrun [-run DIR [-note TEXT [-tail stderr|stdout]]] [-max SECONDS (over 0, up to 86400)] -- CMD ARGS...\n       fvrun -args N (the same arguments in the file on descriptor N, each ended by a NUL)"
+
+// fromFile: the arguments in the file on descriptor n, each ended by a NUL.
+// The descriptor is closed whatever the answer: CMD does not get it. Refused:
+// an n that is not a number of 3 or over; a descriptor that is not open or
+// is not a file (a pipe has no size: reading one could wait for ever, before
+// the limit is set); an empty file; a file that does not end with a NUL (one
+// cut short must not run a command cut short).
+func fromFile(n string) ([]string, error) {
+	fd := 0
+	for _, c := range []byte(n) {
+		if c < '0' || c > '9' || fd > 1<<20 {
+			fd = -1
+			break
+		}
+		fd = fd*10 + int(c-'0')
+	}
+	if fd < 3 {
+		return nil, fmt.Errorf("-args %q: N is a descriptor, 3 or over", n)
+	}
+	f := os.NewFile(uintptr(fd), "-args")
+	defer f.Close()
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("-args %d: %v", fd, err)
+	}
+	all := make([]byte, size)
+	if _, err := f.ReadAt(all, 0); err != nil {
+		return nil, fmt.Errorf("-args %d: %v", fd, err)
+	}
+	if size == 0 || all[size-1] != 0 {
+		return nil, fmt.Errorf("-args %d: the file is empty or does not end with a NUL", fd)
+	}
+	var args []string
+	from := 0
+	for i, b := range all {
+		if b == 0 {
+			args = append(args, string(all[from:i]))
+			from = i + 1
+		}
+	}
+	return args, nil
+}
 
 func parse(args []string, began time.Time) (options, error) {
+	if len(args) == 2 && args[0] == "-args" {
+		var err error
+		if args, err = fromFile(args[1]); err != nil {
+			return options{}, err
+		}
+	}
 	fs := flagSet()
 	secs := fs.Float64("max", 60, "")
 	var runDir string // "" only when -run is not given (review #117 r1)
