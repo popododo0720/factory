@@ -1229,7 +1229,21 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	chmod +x "$cl/go/go"
 	PATH="$cl/go:$PATH" "$cfv" up "$cl/run2" >/dev/null 2>&1
 	check guard-doctor-edit-during-build env FV_DIR="$cl/run2" "$cfv" doctor
-	check guard-doctor-edit-during-build-not-built lacks "$("$cl/run2/bin/factory" help 2>&1)" SELFTEST-MARK
+	# The CLI ran, and said no mark (a CLI that did not run says none).
+	out=$("$cl/run2/bin/factory" help 2>&1) && rc=0 || rc=$?
+	check guard-doctor-edit-during-build-cli-ran eq "$rc" 0
+	check guard-doctor-edit-during-build-not-built lacks "$out" SELFTEST-MARK
+	# A run without FV_SRC (an older fv's), or a source fv cannot read (a
+	# file name with a newline), is not as built (review #131 r2).
+	cp "$cl/run2/state.env" "$cl/state.env"
+	sed -i.bak '/^FV_SRC=/d' "$cl/run2/state.env"
+	check guard-doctor-no-fingerprint-rebuild not env FV_DIR="$cl/run2" "$cfv" doctor
+	: >"$cl/repo/internal/zz_new"$'\n'"line"
+	check guard-doctor-no-fingerprint-unreadable-rebuild not env FV_DIR="$cl/run2" "$cfv" doctor
+	cp "$cl/state.env" "$cl/run2/state.env"
+	check guard-doctor-unreadable-source-rebuild not env FV_DIR="$cl/run2" "$cfv" doctor
+	rm "$cl/repo/internal/zz_new"$'\n'"line"
+	check guard-doctor-readable-again env FV_DIR="$cl/run2" "$cfv" doctor
 	check guard-doctor-edit-during-build-down env FV_DIR="$cl/run2" "$cfv" down
 	# No sha256sum (macOS has shasum): up and doctor work all the same. A
 	# PATH of links to every command but it.
@@ -1244,6 +1258,20 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-up-without-sha256sum env PATH="$cl/nosha" "$cfv" up "$cl/run3"
 	check guard-doctor-without-sha256sum env PATH="$cl/nosha" FV_DIR="$cl/run3" "$cfv" doctor
 	check guard-without-sha256sum-down env PATH="$cl/nosha" FV_DIR="$cl/run3" "$cfv" down
+	# A module replaced by a directory, absolute or relative, is built from
+	# outside the copy: up refuses it and starts nothing (review #131 r2).
+	mkdir -p "$cl/mod"
+	printf 'module example.invalid/m\n\ngo 1.21\n' >"$cl/mod/go.mod"
+	for to in "$cl/mod" ../mod; do
+		(cd "$cl/repo" && go mod edit -require=example.invalid/m@v0.0.0 -replace=example.invalid/m="$to")
+		out=$("$cfv" up "$cl/run-replace" 2>&1) && rc=0 || rc=$?
+		check "guard-up-refuses-local-replace $to" not eq "$rc" 0
+		check "guard-up-refuses-local-replace-says $to" has "$out" "replaces a module with a directory"
+		[ "$rc" != 0 ] || env FV_DIR="$cl/run-replace" "$cfv" down >/dev/null 2>&1 # an up that should have failed
+		check "guard-up-refuses-local-replace-nothing-runs $to" eq "$(ps -eo args | grep -F "$cl/run-replace/" | grep -v grep | grep -c .)" 0
+		g checkout -q -- go.mod
+		rm -rf "$cl/run-replace"
+	done
 	check guard-doctor-clone-nothing-runs eq "$(ps -eo args | grep -F "$cl/" | grep -v grep | grep -c .)" 0
 	rm -rf "$cl"
 	# Two ups on one empty directory: one claims it and runs; the other

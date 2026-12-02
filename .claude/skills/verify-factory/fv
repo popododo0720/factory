@@ -422,7 +422,15 @@ cmd_up() {
 	local src=$FV_DIR/tmp/src
 	mkdir "$src" && (cd "$FV_REPO" && cp -RL cmd internal proto go.mod go.sum "$src/") || die "cannot copy the source of $FV_REPO"
 	FV_SRC=$(source_id "$src") || die "cannot read the source copied from $FV_REPO"
-	(cd "$src" && export GOWORK=off &&
+	# A module replaced by a directory is built from outside the copy, where
+	# the fingerprint does not look (review #131 r2): not supported.
+	local local_mods
+	local_mods=$(go mod edit -json "$src/go.mod" | jq -r '.Replace[]? | select(.New.Version == null) | .New.Path') ||
+		die "cannot read $FV_REPO/go.mod"
+	[ -z "$local_mods" ] || die "go.mod replaces a module with a directory ($(echo $local_mods)): $me builds only what is in the checkout"
+	# GOWORK and GOFLAGS (a -modfile) could also take a build input from
+	# elsewhere: the copy alone.
+	(cd "$src" && export GOWORK=off GOFLAGS= &&
 		go build -o "$FV_DIR/bin/factoryd" -buildvcs=false ./cmd/factoryd &&
 		go build -o "$FV_DIR/bin/factory-runner" -buildvcs=false ./cmd/factory-runner &&
 		go build -o "$FV_DIR/bin/fakeadapter" -buildvcs=false ./proto/adapter/fakeadapter &&
@@ -460,9 +468,11 @@ cmd_doctor() {
 		echo "factoryd: DOWN"; ok=1
 	fi
 	echo "api $FV_API, runner port $FV_RUNNER"
-	local now
+	local now src
 	now=$(git -C "$FV_REPO" rev-parse --short HEAD)
-	if [ "$(source_id "$FV_REPO")" = "${FV_SRC:-}" ]; then
+	# As built only when both are known: a run without FV_SRC, or a source
+	# that cannot be read, is not (review #131 r2).
+	if [ -n "${FV_SRC:-}" ] && src=$(source_id "$FV_REPO") && [ "$src" = "$FV_SRC" ]; then
 		echo "build: $FV_REV, the checkout's source as built (checkout $now)"
 	else
 		echo "build: $FV_REV, but the checkout's source (cmd internal proto go.mod go.sum) is not what was built (checkout $now): rebuild (down, up)"
