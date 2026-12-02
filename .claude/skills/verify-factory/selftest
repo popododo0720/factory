@@ -145,10 +145,30 @@ eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
 # of a bash -c (a quote closed, a value, a quote opened): a $ in the value
 # is expanded there (F4c); values go in as arguments after the text.
 # grep's "no match" only passes: a file it cannot read does not.
+# Lines continued with \ are read as one (the line number is the first's).
+# Caught: a single-quoted text glued to anything but a space or the end
+# ('…'"$x", '…'$x), and a double-quoted text with a $ in it.
 no_spliced_bash_c() {
 	local q=\'
-	grep -n "bash -c $q[^$q]*$q\"" "$1"
-	[ $? = 1 ]
+	[ -r "$1" ] || return 2
+	awk -v sq="bash -c $q" -v dq="bash -c \"" -v q="$q" '
+	{
+		n = NR
+		while (/\\$/ && (getline more) > 0) { sub(/\\$/, ""); $0 = $0 more }
+		bad = 0
+		if ((i = index($0, sq)) > 0) {
+			rest = substr($0, i + length(sq))
+			j = index(rest, q)
+			if (j > 0 && substr(rest, j + 1, 1) !~ /^([[:space:];|&)]|)$/) bad = 1
+		}
+		if ((i = index($0, dq)) > 0) {
+			rest = substr($0, i + length(dq))
+			j = index(rest, "\"")
+			if (index(j > 0 ? substr(rest, 1, j - 1) : rest, "$") > 0) bad = 1
+		}
+		if (bad) { print n ": " $0; found = 1 }
+	}
+	END { exit found }' "$1"
 }
 # count CMD...: how many lines CMD prints, as a number; when CMD or wc
 # fails, or wc prints no number, says so instead, and no count compares
@@ -1672,17 +1692,30 @@ exit 0"
 	# factoryd was left (F4c, Kiln's adversary base-spaces.log). The used
 	# directory's name has such characters in every run, and no bash -c in
 	# this file splices a value into its text.
-	d="$(mktemp -d)/used  'q' \$x"
+	# Its parent is checked made: an empty one would put the directory at
+	# the root, and the rm below would get "/" (review #166 r1).
+	ud=$(mktemp -d) && [ -d "$ud" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+	d="$ud/used  'q' \$x"
 	mkdir -p "$d/data" && echo keep >"$d/data/mine"
-	check guard-up-refuses-used-dir bash -c '! "$1" up "$2"' _ "$fv" "$d"
+	# Refused for being used, by up's own words: an up that stopped
+	# earlier (no go on PATH) refused it too (review #166 r1).
+	check guard-up-refuses-used-dir bash -c '! out=$("$1" up "$2" 2>&1) && grep -qF "exists and is not an empty directory" <<<"$out"' _ "$fv" "$d"
 	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
-	check guard-up-refuses-used-dir-nothing-new eq "$(ls -A "$(dirname "$d")")" "$(basename "$d")"
-	rm -rf "$(dirname "$d")"
+	check guard-up-refuses-used-dir-nothing-new eq "$(ls -A "$ud")" "$(basename "$d")"
+	rm -rf "$ud"
 	check guard-bash-c-takes-arguments no_spliced_bash_c "$here/selftest"
 	check guard-bash-c-takes-arguments-unreadable not no_spliced_bash_c "$FV_DIR/no-such-file"
-	q=\'
-	printf 'check x bash -c %s! "%s"$fv"%s" up%s\n' "$q" "$q" "$q" "$q" >"$FV_DIR/.spliced"
-	check guard-bash-c-takes-arguments-catches not no_spliced_bash_c "$FV_DIR/.spliced"
+	# Each of the three is caught, on its own line; a text with its values
+	# as arguments is not.
+	q=\' dq=\"
+	{
+		printf 'check x bash -c %s! "%s"$fv"%s" up%s\n' "$q" "$q" "$q" "$q"
+		printf 'check x bash -c %s! %s$fv%s up%s\n' "$q" "$q" "$q" "$q"
+		printf 'check x bash -c %s! \\\n  "%s"$fv"%s" up%s\n' "$q" "$q" "$q" "$q"
+		printf 'check x bash -c %s! $fv up%s\n' "$dq" "$dq"
+		printf 'check x bash -c %s! "$1" up%s _ "$fv"\n' "$q" "$q"
+	} >"$FV_DIR/.spliced"
+	check guard-bash-c-takes-arguments-catches eq "$(no_spliced_bash_c "$FV_DIR/.spliced" | cut -d: -f1 | tr '\n' ' ')" "1 2 3 5 "
 	rm -f "$FV_DIR/.spliced"
 	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
 	"$fv" follow g turn_state
@@ -2148,35 +2181,75 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# signal comes as soon as factoryd's pid is written; in -on-record a cat
 	# that takes 3s to read that pid (once) holds up between the pid and its
 	# start time, where a cleanup would not know factoryd as ours.
-	mkdir "$cl/cat-slow"
+	mkdir "$cl/cat-slow" "$cl/ps-slow"
 	printf '#!/usr/bin/env bash\ncase $1 in */pids/factoryd) [ -e %q ] || { : >%q; sleep 3; } ;; esac\nexec %q "$@"\n' \
 		"$cl/cat-slow/once" "$cl/cat-slow/once" "$(command -v cat)" >"$cl/cat-slow/cat"
-	chmod +x "$cl/cat-slow/cat"
-	for c in INT TERM TERM-on-record; do
-		sig=${c%%-*} path=$PATH
-		[ "$c" = "$sig" ] || path=$cl/cat-slow:$PATH
+	# -group-start: the first ps that reads a start time takes 3s (once),
+	# and the INT goes to up's whole process group, as a terminal's ^C
+	# does: a ps up ran for the record was ended by it, the record was
+	# empty, and factoryd ran on (review #166 r1).
+	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) [ -e %q ] || { : >%q; sleep 3; } ;; esac\nexec %q "$@"\n' \
+		"$cl/ps-slow/once" "$cl/ps-slow/once" "$(command -v ps)" >"$cl/ps-slow/ps"
+	chmod +x "$cl/cat-slow/cat" "$cl/ps-slow/ps"
+	# -out-full: the signal comes while up's last line waits for a full
+	# stdout pipe; -out-closed: nobody reads its stdout. Either way the
+	# caller has no FV_DIR, and the run is cleaned (review #166 r1).
+	for c in INT TERM TERM-on-record INT-group-start INT-out-full TERM-out-full PIPE-out-closed; do
+		sig=${c%%-*} path=$PATH want=130
+		case $c in
+		*-on-record) path=$cl/cat-slow:$PATH ;;
+		*-group-start) path=$cl/ps-slow:$PATH ;;
+		*-out-closed) want=1 ;;
+		esac
 		listed "$cl/run-$c"
 		out=$(env -u FV_DIR PATH="$path" python3 -I -c '
-import os, signal, subprocess, sys, time
-fv, d, sig = sys.argv[1:]
-p = subprocess.Popen([fv, "up", d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-pidf = os.path.join(d, "pids", "factoryd")
+import fcntl, os, signal, subprocess, sys, time
+fv, d, case, sig, mark = sys.argv[1:]
+out = subprocess.DEVNULL
+if case.endswith("-out-full") or case.endswith("-out-closed"):
+    r, w = os.pipe()
+    if case.endswith("-out-closed"):
+        os.close(r)
+    else:
+        fcntl.fcntl(w, fcntl.F_SETFL, os.O_NONBLOCK)
+        try:
+            while True: os.write(w, b"x" * 4096)
+        except BlockingIOError: pass
+        fcntl.fcntl(w, fcntl.F_SETFL, 0)
+    out = w
+p = subprocess.Popen([fv, "up", d], stdout=out, stderr=subprocess.DEVNULL, start_new_session=case.endswith("-group-start"))
+if out != subprocess.DEVNULL: os.close(out)
+if case.endswith("-group-start"): ready = lambda: os.path.exists(mark)
+elif case.endswith("-out-full"): ready = lambda: os.path.exists(os.path.join(d, "state.env"))
+elif case.endswith("-out-closed"): ready = lambda: False
+else:
+    pidf = os.path.join(d, "pids", "factoryd")
+    ready = lambda: os.path.exists(pidf) and open(pidf).read().strip()
 for _ in range(1800):
-    if p.poll() is not None or (os.path.exists(pidf) and open(pidf).read().strip()):
-        break
+    if p.poll() is not None or ready(): break
     time.sleep(0.1)
-if p.poll() is not None:
-    print("up ended before factoryd started:", p.returncode); sys.exit(1)
-p.send_signal(getattr(signal, "SIG" + sig))
-rc = p.wait()
-print(rc if rc >= 0 else 128 - rc)
-' "$cfv" "$cl/run-$c" "$sig" 2>&1)
-		check "guard-up-$c-exit" eq "$out" 130
+if case.endswith("-out-closed"):
+    rc = p.wait()
+else:
+    if p.poll() is not None:
+        print("up ended before the signal:", p.returncode); sys.exit(1)
+    if case.endswith("-out-full"): time.sleep(1)
+    if case.endswith("-group-start"): os.killpg(p.pid, getattr(signal, "SIG" + sig))
+    else: p.send_signal(getattr(signal, "SIG" + sig))
+    if case.endswith("-out-full"):
+        while os.read(r, 65536): pass
+    rc = p.wait()
+print(rc if rc >= 0 else "signal %d" % -rc)
+' "$cfv" "$cl/run-$c" "$c" "$sig" "$cl/ps-slow/once" 2>&1)
+		check "guard-up-$c-exit" eq "$out" "$want"
 		check "guard-up-$c-nothing-runs" eq "$(ps -eo args | grep -F "$cl/run-$c/" | grep -v grep | grep -c .)" 0
-		check "guard-up-$c-cleaned" bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ]' _ "$cl/run-$c"
+		# Cleaned as down cleans (bin, pids and the rest gone). The -out
+		# cases come after state.env, which down keeps; the others before.
+		check "guard-up-$c-cleaned" bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/pids" ] && case $2 in *-out-*) ;; *) [ ! -e "$1/state.env" ] ;; esac' _ "$cl/run-$c" "$c"
 		downed "guard-up-$c-down"
 	done
 	check guard-up-TERM-on-record-held test -e "$cl/cat-slow/once"
+	check guard-up-INT-group-start-held test -e "$cl/ps-slow/once"
 	# A down that fails in a check is not forgotten (review #152 r1: in_run
 	# listed its run in check's subshell; the first down failed, nothing
 	# tried again, and the directory with the server's pid was deleted). An
