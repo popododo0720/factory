@@ -355,15 +355,41 @@ func TestAskSendsAgainWithTheSameKey(t *testing.T) {
 	}
 }
 
+// cancelOnSignal: a context that ends when the server says the moment has
+// come (a value on seen), not after a while: under load the CLI may not
+// have got there yet (F3: a cancel 200 ms after the start came while the
+// agent was still being looked up, before the POST).
+func cancelOnSignal(t *testing.T, seen <-chan struct{}) context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		select {
+		case <-seen:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx
+}
+
+// tell tells cancelOnSignal, once; a second time is dropped.
+func tell(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
 // Interrupted while it waits: 130, the turn goes on, and stderr says how
 // to follow it and stop it.
 func TestAskInterrupted(t *testing.T) {
-	hold := make(chan struct{})
+	hold, streamed := make(chan struct{}), make(chan struct{}, 1)
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/turns/tu_1/stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintf(w, "event: record\nid: 1\ndata: %s\n\n", aTurn("")[0])
 			w.(http.Flusher).Flush()
+			tell(streamed) // ask follows the turn: interrupted now, it goes on
 			select {
 			case <-hold:
 			case <-r.Context().Done():
@@ -376,9 +402,7 @@ func TestAskInterrupted(t *testing.T) {
 	}))
 	defer hs.Close()
 	defer close(hold)
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(300*time.Millisecond, cancel)
-	code, out, errs := cliCtx(ctx, connected(t, hs.URL), "ask", "ag_1", "hi")
+	code, out, errs := cliCtx(cancelOnSignal(t, streamed), connected(t, hs.URL), "ask", "ag_1", "hi")
 	if code != exitInterrupted || out != "" || !strings.Contains(errs, "factory log tu_1") || !strings.Contains(errs, "factory abort tu_1") {
 		t.Errorf("exit %d, stdout %q; stderr:\n%s", code, out, errs)
 	}
@@ -387,9 +411,11 @@ func TestAskInterrupted(t *testing.T) {
 // Interrupted while the POST is out: 130, and stderr names the key and the
 // command that sends it again, as when the answer is lost (review #73 r1).
 func TestAskInterruptedWhileSending(t *testing.T) {
+	posted := make(chan struct{}, 1)
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" {
 			io.Copy(io.Discard, r.Body)
+			tell(posted) // the whole request is here and no answer has gone: "while sending"
 			<-r.Context().Done()
 			return
 		}
@@ -398,9 +424,7 @@ func TestAskInterruptedWhileSending(t *testing.T) {
 		io.WriteString(w, a.body)
 	}))
 	defer hs.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(200*time.Millisecond, cancel)
-	code, _, errs := cliCtx(ctx, connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
+	code, _, errs := cliCtx(cancelOnSignal(t, posted), connected(t, hs.URL), "ask", "ag_1", "hi", "--key", "k1")
 	if code != exitInterrupted || !strings.HasSuffix(errs, "factory ask --key k1 --server "+hs.URL+" --token-hash "+tokenHash("tok")+" -- ag_1 hi\n") {
 		t.Errorf("exit %d; stderr:\n%s", code, errs)
 	}
@@ -408,9 +432,7 @@ func TestAskInterruptedWhileSending(t *testing.T) {
 	// stderr says so (review #75 r2).
 	p := connected(t, hs.URL)
 	p.stdin = strings.NewReader("line 1\nline 2\n")
-	ctx, cancel = context.WithCancel(context.Background())
-	time.AfterFunc(200*time.Millisecond, cancel)
-	code, _, errs = cliCtx(ctx, p, "ask", "ag_1", "-", "--key", "k1")
+	code, _, errs = cliCtx(cancelOnSignal(t, posted), p, "ask", "ag_1", "-", "--key", "k1")
 	if code != exitInterrupted || !strings.Contains(errs, "Give it the same message on stdin.") || !strings.HasSuffix(errs, " -- ag_1 -\n") {
 		t.Errorf("stdin: exit %d; stderr:\n%s", code, errs)
 	}
