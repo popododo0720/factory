@@ -986,15 +986,23 @@ func TestCMDOutlivesFvrunsThreads(t *testing.T) { // row 12, rationale 6절 5
 	f := startFv(t, setup{env: []string{"FVRUN_TEST_CHURN=1"}}, fvrunArgs(nil, fixtureArgv("pid", "hang")...))
 	p := f.pid()
 	fvrunPid := f.cmd.Process.Pid
+	// A read that fails is not "no threads": it would count every one as
+	// ended (review #128 r1). It fails the test; so does fvrun ending, the
+	// way it would if CMD died.
+	gone := 0
 	tasks := func() map[string]bool {
-		ents, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", fvrunPid))
+		t.Helper()
+		ents, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", fvrunPid))
+		if err != nil {
+			t.Fatalf("fvrun's threads (%d of them seen ending): %v", gone, err)
+		}
 		m := map[string]bool{}
 		for _, e := range ents {
 			m[e.Name()] = true
 		}
 		return m
 	}
-	began, seen, gone := time.Now(), tasks(), 0
+	began, seen := time.Now(), tasks()
 	for until := time.Now().Add(bound); gone < threadsGone; time.Sleep(time.Millisecond) {
 		now := tasks()
 		for tid := range seen {
