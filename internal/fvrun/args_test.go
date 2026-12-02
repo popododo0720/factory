@@ -42,10 +42,10 @@ func echoArgv(args ...string) []string {
 	return append([]string{"/bin/sh", "-c", `printf '%s\0' "$@"`, "sh"}, args...)
 }
 
-// tricky: arguments a shell, a flag parser or a split could change. Small
-// enough to fit next to a large environment; the most bytes that fit are
-// TestArgsTooLongForTheKernel's (review #145 r2).
-var tricky = []string{"", " ", "a b", "-max", "1", "--", "-args", "5", "\n", "x\n", "\t", `'"$HOME` + "`*?", "\xff\xfe", "é", `\`, "%s", "-", "a=b", "", strings.Repeat("y", 1000)}
+// tricky: arguments a shell, a flag parser or a split could change. No
+// long ones: these must fit next to a large environment; long arguments are
+// TestArgsTooLongForTheKernel's (review #147 r1).
+var tricky = []string{"", " ", "a b", "-max", "1", "--", "-args", "5", "\n", "x\n", "\t", `'"$HOME` + "`*?", "\xff\xfe", "é", `\`, "%s", "-", "a=b", ""}
 
 // viaFile: fvrun run with -args 5, these arguments in the file on 5.
 func viaFile(t *testing.T, s setup, args []string) *fv {
@@ -259,7 +259,9 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 // Review #145 r2: a read of the file that a signal cuts short (EINTR) is
 // made again, however many times: CMD runs as with no EINTR.
 func TestArgsReadAgainAfterEINTR(t *testing.T) {
-	for _, n := range []string{"1", "3", "1000"} {
+	// N,K: K bytes read first, then N reads fail; each read again must be at
+	// the offset where the last one ended (review #147 r1).
+	for _, n := range []string{"1", "3", "1000", "1,4", "3,4", "3,1", "1000,40"} {
 		t.Run(n, func(t *testing.T) {
 			t.Parallel()
 			f := viaFile(t, setup{env: []string{"FVRUN_TEST_EINTR=" + n}}, fvrunArgs(nil, fixtureArgv("pid")...))

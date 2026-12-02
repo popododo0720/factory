@@ -96,7 +96,7 @@ func TestMain(m *testing.M) {
 //	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it)
 //	FVRUN_TEST_CHURN=1             threads of fvrun end all the time
 //	FVRUN_TEST_NONBLOCK=N          descriptor N is made non-blocking (O_NONBLOCK) before fvrun starts
-//	FVRUN_TEST_EINTR=N             the first N reads of the -args file fail with EINTR
+//	FVRUN_TEST_EINTR=N[,K]         reads of the -args file give at most K bytes in all (default 0), then N fail with EINTR; a read at any offset but where the last ended fails
 func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
 		var l syscall.Rlimit
@@ -167,13 +167,27 @@ func playFvrun(args []string) {
 			panic(err)
 		}
 	}
-	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_EINTR")); err == nil {
-		read, reads := pread, 0
+	if v, ok := os.LookupEnv("FVRUN_TEST_EINTR"); ok {
+		ns, ks, _ := strings.Cut(v, ",")
+		n, _ := strconv.Atoi(ns)
+		k, _ := strconv.Atoi(ks)
+		read, at, fails := pread, 0, 0
 		pread = func(fd int, p []byte, off int64) (int, error) {
-			if reads++; reads <= n {
+			if off != int64(at) {
+				return 0, fmt.Errorf("read at %d, where the last read ended: %d", off, at)
+			}
+			if at < k {
+				m, err := read(fd, p[:min(len(p), k-at)], off)
+				at += m
+				return m, err
+			}
+			if fails < n {
+				fails++
 				return 0, syscall.EINTR
 			}
-			return read(fd, p, off)
+			m, err := read(fd, p, off)
+			at += m
+			return m, err
 		}
 	}
 	os.Args = append([]string{"fvrun"}, args...)
