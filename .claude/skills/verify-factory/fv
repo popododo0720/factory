@@ -225,6 +225,27 @@ save_state() {
 # question in the checkout agree. A setting that is not fixed here and
 # differs between up and doctor is a different build ID: rebuild.
 mains='./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/factory'
+# copy_into SRC DST: SRC's tree into DST, links followed (cp -RL), but not
+# $FV_DIR or $up_src (both resolved) where they are in it. Only the
+# directories on the way to one are walked; the rest goes whole to cp.
+copy_into() {
+	local src=$1 dst=$2 e x walk
+	mkdir -p "$dst" || return
+	for e in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+		[ -e "$e" ] || [ -L "$e" ] || continue
+		walk=
+		for x in "$FV_DIR" "$up_src"; do
+			[ "$e" = "$x" ] && continue 2
+			case $x in "$e"/*) walk=1 ;; esac
+		done
+		if [ -n "$walk" ] && [ -d "$e" ] && [ ! -L "$e" ]; then
+			copy_into "$e" "$dst/${e##*/}" || return
+		else
+			cp -RL "$e" "$dst/" || return
+		fi
+	done
+}
+
 fvgo() { env GOWORK=off GOFLAGS='-mod=readonly -trimpath -buildvcs=false' GOBIN="$FV_DIR/bin" go "$@"; }
 
 # fresh_four: what go says of the four when each is up to date: one line a
@@ -447,8 +468,17 @@ cmd_up() {
 	# the build; it cannot make doctor say up to date (the ID is go's, of
 	# what it compiled). Outside what it copies (review #140 r1: a run in
 	# cmd/ had cmd copied into itself), gone when up ends either way.
-	up_src=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-src-XXXXXX") || die "cannot make a directory for the copy"
-	(cd "$FV_REPO" && cp -RL cmd internal proto go.mod go.sum "$up_src/") || die "cannot copy the source of $FV_REPO"
+	up_src=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-src-XXXXXX") && up_src=$(cd -- "$up_src" && pwd -P) ||
+		die "cannot make a directory for the copy"
+	# The copy and the run may be in what is copied (a TMPDIR or a run
+	# under cmd/): copy_into leaves both out (review #140 r2: TMPDIR in cmd
+	# had the copy copied into itself).
+	local repo d
+	repo=$(cd -- "$FV_REPO" && pwd -P) || die "cannot enter $FV_REPO"
+	for d in cmd internal proto; do
+		copy_into "$repo/$d" "$up_src/$d" || die "cannot copy the source of $FV_REPO"
+	done
+	cp -L "$repo/go.mod" "$repo/go.sum" "$up_src/" || die "cannot copy the source of $FV_REPO"
 	# A module replaced by a directory would be built from outside the copy:
 	# not supported, said here and not by a build that cannot find it. Asked
 	# in the copy, as the install is: go picks its toolchain by the module
