@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -272,11 +273,27 @@ func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
 		// covered fvrun at limit 5 exits 2 (too few descriptors).
 		skip += "|TestArgsUnderEveryDescriptorLimit"
 	}
-	run := exec.Command(exe, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
+	// The run has a limit of its own, under go test's (review #150 r2): at
+	// it, the run is killed and reaped, and this test fails. It also dies
+	// with this test process, however that ends (go test's -timeout ends it
+	// with a panic).
+	limit := bound
+	if end, ok := t.Deadline(); ok && time.Until(end)/2 < limit {
+		limit = time.Until(end) / 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	run := exec.CommandContext(ctx, exe, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
 	// The pad is the run's own (TestMain): it starts with no more than
 	// coverage's directory, as fvrun does under only.
 	run.Env = append(coverEnv(), padEnv+"=1")
-	if out, err := run.CombinedOutput(); err != nil {
+	run.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	run.WaitDelay = time.Second // what it started may hold its output: not waited for
+	out, err := run.CombinedOutput()
+	switch {
+	case ctx.Err() != nil:
+		t.Errorf("the -args tests, in a test process with 7 MB more of environment, did not end within %v: killed (%v)\n%s", limit, err, out)
+	case err != nil:
 		t.Errorf("the -args tests, in a test process with 7 MB more of environment: %v\n%s", err, out)
 	}
 }
