@@ -2375,12 +2375,12 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# the up then served on.
 	if command -v flock >/dev/null; then
 		held=$(mktemp -d)
-		printf '#!/usr/bin/env bash\nn=$(( $(cat %q 2>/dev/null || echo 0) + 1 )); echo $n >%q\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
-			"$held/n" "$held/n" "$(command -v $lister)" >"$held/$lister"
+		printf '#!/usr/bin/env bash\nn=$(( $(cat %q 2>/dev/null || echo 0) + 1 )); echo $n >%q || exit 2\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
+			"$held/n" "$held/n" "$(prog $lister)" >"$held/$lister"
 		printf '#!/usr/bin/env bash\nif [ "$1 $4" = "-x 8" ] && [ ! -e %q ]; then : >%q; exit 1; fi\nexec %q "$@"\n' \
-			"$held/x8" "$held/x8" "$(command -v flock)" >"$held/flock"
+			"$held/x8" "$held/x8" "$(prog flock)" >"$held/flock"
 		printf '#!/usr/bin/env bash\nfor a; do case $a in */run-held/bin) : >%q; n=0; while [ ! -e %q ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done ;; esac; done\nexec %q "$@"\n' \
-			"$held/at" "$held/go" "$(command -v mkdir)" >"$held/mkdir"
+			"$held/at" "$held/go" "$(prog mkdir)" >"$held/mkdir"
 		chmod +x "$held"/*
 		listed "$cl/run-held"
 		env -u FV_DIR PATH="$held:$PATH" "$cfv" up "$cl/run-held" >/dev/null 2>&1 &
