@@ -179,9 +179,10 @@ await() {
 # pod RUN: the pod's name, as compute.Name makes it.
 pod() { printf 'run-%s' "$(printf '%s' "$1" | sha256sum | cut -c1-32)"; }
 
-# up AGENT RUN: the run's pod is made and Ready, and the agent answers a
-# turn through it. Its status (idle) is not in the API yet: a Ready pod
-# whose runner takes a turn is what idle means here.
+# up AGENT RUN MESSAGE WANT: the run's pod is made and Ready, and the
+# agent answers MESSAGE through it with WANT (the fake adapter lists every
+# input of the session). Its status (idle) is not in the API yet: a Ready
+# pod whose runner takes a turn is what idle means here.
 up() {
 	local p ans
 	p=$(pod "$2")
@@ -189,9 +190,9 @@ up() {
 	k -n "$agents" wait --for=condition=Ready "pod/$p" --timeout=120s >/dev/null 2>&1 ||
 		{ echo "파드 $p 가 Ready 가 안 됨: $(k -n "$agents" get pod "$p" -o jsonpath='{.status.phase} {.status.containerStatuses[*].state}' 2>&1)"; return 1; }
 	# stdout is the answer alone; the stream's lines go to stderr.
-	ans=$(timeout 120 "$factory" ask "$1" "hello from stage3" 2>"$work/ask") ||
+	ans=$(timeout 120 "$factory" ask "$1" "$3" 2>"$work/ask") ||
 		{ echo "factory ask (120초 한도): $(tail -n 3 "$work/ask")"; return 1; }
-	[ "$ans" = "Seen in this session: hello from stage3" ] || { echo "답이 다름: $ans"; return 1; }
+	[ "$ans" = "$4" ] || { echo "답이 다름: '$ans', 기대 '$4'"; return 1; }
 }
 
 a1= a1run=
@@ -204,7 +205,7 @@ item_1-always-up() {
 	rec=$(await 60 "select(.type == \"pod_started\" and .agent == \"$a1\")") ||
 		{ bad 1-always-up "60초 안에 $a1 의 pod_started 가 없음"; return; }
 	run=$(jq -r .payload.pod_run <<<"$rec")
-	why=$(up s3-always "$run") || { bad 1-always-up "$why"; return; }
+	why=$(up s3-always "$run" "first" "Seen in this session: first") || { bad 1-always-up "$why"; return; }
 	a1run=$run
 	ok "1-always-up: pod_started $run, 파드 $(pod "$run") Ready, 턴에 답함"
 }
@@ -222,8 +223,10 @@ item_2-pod-deleted-comes-back() {
 		{ bad 2-pod-deleted-comes-back "pod_gone 뒤 120초 안에 pod_started 가 없음"; return; }
 	run=$(jq -r .payload.pod_run <<<"$rec")
 	[ "$run" != "$a1run" ] && [ "$(pod "$run")" != "$p" ] || { bad 2-pod-deleted-comes-back "새 run 이 아님: $run"; return; }
-	why=$(up s3-always "$run") || { bad 2-pod-deleted-comes-back "$why"; return; }
-	ok "2-pod-deleted-comes-back: pod_stopped pod_gone $a1run, pod_started $run, 새 파드 $(pod "$run") Ready, 턴에 답함"
+	# The conversation is on the agent's volume: the new pod goes on with it.
+	why=$(up s3-always "$run" "after it came back" "Seen in this session: first | after it came back") ||
+		{ bad 2-pod-deleted-comes-back "$why"; return; }
+	ok "2-pod-deleted-comes-back: pod_stopped pod_gone $a1run, pod_started $run, 새 파드 $(pod "$run") Ready, 같은 대화로 답함"
 }
 
 # 3: past maxAlwaysOnPods (2: s3-always and one more) an always agent is
