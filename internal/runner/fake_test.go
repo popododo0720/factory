@@ -451,10 +451,14 @@ func eventually(t *testing.T, what string, ok func() bool) {
 	}
 }
 
+// waitBound is how long a test waits for one thing before that is a
+// failure: eventually's, soon's and await's bound.
+const waitBound = 15 * time.Second
+
 // soon reports whether ok holds within eventually's bound, for a test that
 // has to clean up before it fails.
 func soon(ok func() bool) bool {
-	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(waitBound); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		if ok() {
 			return true
 		}
@@ -474,16 +478,7 @@ type pod struct {
 	adapter   []string // nil: this test binary as testAdapter
 	cfg       Config   // timings
 	logs      *syncBuf
-	// accepting, when set, is told each time a gate's hook, holding the
-	// gate's lock, is about to wait in Accept (TestGateCleanupWhileAccepting).
-	accepting chan<- struct{}
-	gateLn    net.Listener // the gate's, for a test that has to let its hook go
 }
-
-// gateBreakEnv, set in a test binary's environment, breaks one path of the
-// gate test on purpose: TestGateWaitsEndWithTheirDiagnosis runs
-// TestGateCleanupWhileAccepting so, once per path.
-const gateBreakEnv = "FACTORY_TEST_GATE_BREAK"
 
 type syncBuf struct {
 	mu sync.Mutex
@@ -544,90 +539,6 @@ func (p *pod) start() (stop func() error) {
 		}
 	})
 	return stop
-}
-
-// gate lets a "pause" turn's adapter go on: it prints its delta once the
-// server has received step_start (seq 2), and its step_end once the server has
-// received the delta. A delta that a later record overtakes is dropped
-// (TestStaleDeltasAreDropped), so where the delta lands is left to no timing.
-// Call before start. Its address is in <command log>.gate (a unix socket's
-// path there could pass the length limit).
-func (p *pod) gate(srv *fakeServer) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		p.t.Fatal(err)
-	}
-	p.gateLn = ln
-	var (
-		mu   sync.Mutex // c and done, between the hook and the cleanup
-		c    net.Conn
-		done bool
-	)
-	p.t.Cleanup(func() {
-		if os.Getenv(gateBreakEnv) != "cleanup-order" { // the wrong order, on purpose
-			ln.Close() // first: a hook in Accept returns, and lets go of mu
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		ln.Close()
-		done = true
-		if c != nil {
-			c.Close() // the adapter reads EOF, not a hang
-		}
-	})
-	if os.Getenv(gateBreakEnv) == "setup" { // the address file cannot be written
-		os.Mkdir(p.cmdLog+".gate", 0o700)
-	}
-	if err := os.WriteFile(p.cmdLog+".gate", []byte(ln.Addr().String()), 0o600); err != nil {
-		p.t.Fatal(err)
-	}
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	srv.seen = func(seq int64) {
-		if seq != 2 && seq != 0 {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if done {
-			return
-		}
-		if c == nil {
-			if p.accepting != nil {
-				p.accepting <- struct{}{}
-			}
-			var err error
-			if c, err = ln.Accept(); err != nil { // dialed before its first line
-				done = true
-				return
-			}
-		}
-		c.Write([]byte("\n"))
-		if seq == 0 { // the last it waits for
-			c.Close()
-			done = true
-		}
-	}
-}
-
-// dialGate connects to p's gate as the adapter does and closes that
-// connection when owner ends, whatever became of the test that called it:
-// the one way a test makes a gate connection (TestGateConnectionsAreMadeByDialGate;
-// review #118 r1 and #119 r1 both found one left open). owner may be a test
-// above the caller's, which keeps the connection after the caller's subtest
-// ended. Errors are returned, not failed on: owner may not be the calling
-// goroutine's test.
-func dialGate(owner *testing.T, p *pod) (net.Conn, error) {
-	addr, err := os.ReadFile(p.cmdLog + ".gate")
-	if err != nil {
-		return nil, err
-	}
-	g, err := net.Dial("tcp", string(addr))
-	if err != nil {
-		return nil, err
-	}
-	owner.Cleanup(func() { g.Close() })
-	return g, nil
 }
 
 // commands returns the turn ids of the commands of type typ the adapters read.
