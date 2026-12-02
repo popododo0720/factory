@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,7 +45,17 @@ type proc struct {
 	broken   bool          // a fatal stream violation was already recorded
 	exitedAt time.Time     // when the exit was first seen by next
 	done     bool          // cleanup ran
+
+	// The adapter's group is signalled by its number, the leader's pid:
+	// never once the leader has been reaped, when the number may be
+	// another group's (review #136 r2). killMu orders kill and the reap.
+	killMu sync.Mutex
+	reaped bool
 }
+
+// startHook, when set (tests only), runs in start once the process is
+// prepared, just before Stop is checked.
+var startHook func(stop <-chan struct{})
 
 // resolveCommand makes argv[0] independent of the adapter's working
 // directory, which is the temporary workspace and not the caller's cwd.
@@ -60,11 +71,6 @@ func resolveCommand(argv0 string) (string, error) {
 }
 
 func (c *checker) start(argv []string) (*proc, bool) {
-	select {
-	case <-c.opt.Stop: // stopped: no adapter starts (review #136 r1)
-		return nil, false
-	default:
-	}
 	cmd := exec.Command(c.bin, argv[1:]...)
 	cmd.Dir = c.dirs[EnvWorkspace]
 	cmd.Env = c.env
@@ -81,33 +87,70 @@ func (c *checker) start(argv []string) (*proc, bool) {
 		c.add(RuleProcessExit, "stderr pipe: %v", err)
 		return nil, false
 	}
-	cmd.Stdout, cmd.Stderr = outW, errW
-	stdin, err := cmd.StdinPipe()
-	if err == nil {
-		err = cmd.Start()
-	}
-	outW.Close()
-	errW.Close()
+	inR, stdin, err := os.Pipe()
 	if err != nil {
 		outR.Close()
+		outW.Close()
 		errR.Close()
-		c.add(RuleProcessExit, "cannot start %q: %v", argv[0], err)
+		errW.Close()
+		c.add(RuleProcessExit, "stdin pipe: %v", err)
+		return nil, false
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
+	// Stop is checked once all is prepared, right before the start (review
+	// #136 r1, r2): a stopped run starts no adapter. A start already past
+	// this check when Stop closes is killed as soon as it has started (the
+	// watcher below), and the caller cleans it up as any other.
+	if startHook != nil {
+		startHook(c.opt.Stop)
+	}
+	stopped := false
+	select {
+	case <-c.opt.Stop:
+		stopped = true
+	default:
+		err = cmd.Start()
+	}
+	inR.Close()
+	outW.Close()
+	errW.Close()
+	if stopped || err != nil {
+		stdin.Close()
+		outR.Close()
+		errR.Close()
+		if err != nil {
+			c.add(RuleProcessExit, "cannot start %q: %v", argv[0], err)
+		}
 		return nil, false
 	}
 	p := &proc{c: c, cmd: cmd, stdin: stdin, outR: outR, errR: errR,
 		lines: make(chan item), quit: make(chan struct{}), exited: make(chan struct{})}
+	// The leader's end ends its group, at once: the group may outlive its
+	// leader (review #136 r1), and nothing may signal the number after the
+	// reap (r2). Where the exit can be seen before the reap (Linux), the
+	// group is killed while the zombie leader still holds the number; else
+	// right after the reap.
 	go func() {
-		cmd.Wait()
+		if leaderExited(cmd.Process.Pid) {
+			p.killMu.Lock()
+			killProcessTree(cmd)
+			cmd.Wait()
+		} else {
+			cmd.Wait()
+			p.killMu.Lock()
+			killProcessTree(cmd)
+		}
+		p.reaped = true
+		p.killMu.Unlock()
 		close(p.exited)
 	}()
-	// Options.Stop kills the adapter's group, until cleanup has: the group
-	// may outlive its leader (review #136 r1), and the checker may be held
-	// on its output then. The waits below end as for a killed adapter.
+	// Options.Stop kills the adapter's group while its leader lives; then
+	// the leader's end has. The waits below end as for a killed adapter.
 	go func() {
 		select {
 		case <-c.opt.Stop:
-			killProcessTree(cmd)
-		case <-p.quit:
+			p.kill()
+		case <-p.exited:
 		}
 	}()
 	go p.readStdout()
@@ -232,7 +275,7 @@ func (p *proc) cleanup() {
 		return
 	}
 	p.done = true
-	killProcessTree(p.cmd)
+	p.kill()
 	close(p.quit)
 	select {
 	case <-p.exited:
@@ -241,6 +284,16 @@ func (p *proc) cleanup() {
 	p.stdin.Close()
 	p.outR.Close()
 	p.errR.Close()
+}
+
+// kill kills the adapter's group, unless its leader has been reaped (then
+// the reap has killed it).
+func (p *proc) kill() {
+	p.killMu.Lock()
+	defer p.killMu.Unlock()
+	if !p.reaped {
+		killProcessTree(p.cmd)
+	}
 }
 
 // exitText describes the process state without waiting for it.

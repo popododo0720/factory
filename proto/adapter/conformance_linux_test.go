@@ -15,27 +15,9 @@ import (
 // Review #136 r1: Stop closed while the first adapter process ends its last
 // turn. No second adapter starts, and the run returns (it started one, and
 // its cleanup of the first process then panicked on the second's nil).
-// Starts are counted as the kernel's opens of a private copy of the adapter
-// for exec, so a start the run kills at once still counts.
 func TestStopBeforeTheSecondProcess(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile(fakeBin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(t.TempDir(), "fakeadapter")
-	if err := os.WriteFile(bin, raw, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer syscall.Close(fd)
-	// The closes keep two opens apart: inotify merges equal events in a row.
-	if _, err := syscall.InotifyAddWatch(fd, bin, syscall.IN_OPEN|syscall.IN_CLOSE_NOWRITE); err != nil {
-		t.Fatal(err)
-	}
+	bin, fd := watched(t)
 	stop := make(chan struct{})
 	var once sync.Once
 	opt := testOptions(t)
@@ -54,6 +36,56 @@ func TestStopBeforeTheSecondProcess(t *testing.T) {
 	if n := opens(t, fd); n != 1 {
 		t.Errorf("%d adapter processes started, want 1", n)
 	}
+}
+
+// Review #136 r2: Stop closed while the second process's start is being
+// prepared (its pipes made): it does not start. Not parallel: the hook is
+// the package's.
+func TestStopWhileTheSecondStartIsPrepared(t *testing.T) {
+	bin, fd := watched(t)
+	stop := make(chan struct{})
+	prepared := 0
+	defer adapter.SetStartHook(func(s <-chan struct{}) {
+		if s != stop {
+			return
+		}
+		if prepared++; prepared == 2 {
+			close(stop)
+		}
+	})()
+	opt := testOptions(t)
+	opt.Stop = stop
+	vs := adapter.Conformance([]string{bin}, opt)
+	if prepared != 2 {
+		t.Fatalf("%d starts were prepared, want 2: the test did not stop the run (violations: %v)", prepared, vs)
+	}
+	if n := opens(t, fd); n != 1 {
+		t.Errorf("%d adapter processes started, want 1", n)
+	}
+}
+
+// watched is a private copy of the fake adapter, and an inotify descriptor
+// that counts the kernel's opens of it for exec: a start the run kills at
+// once still counts.
+func watched(t *testing.T) (string, int) {
+	raw, err := os.ReadFile(fakeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "fakeadapter")
+	if err := os.WriteFile(bin, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Close(fd) })
+	// The closes keep two opens apart: inotify merges equal events in a row.
+	if _, err := syscall.InotifyAddWatch(fd, bin, syscall.IN_OPEN|syscall.IN_CLOSE_NOWRITE); err != nil {
+		t.Fatal(err)
+	}
+	return bin, fd
 }
 
 // opens counts the IN_OPEN events queued on the inotify fd.

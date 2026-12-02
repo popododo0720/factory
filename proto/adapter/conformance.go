@@ -70,9 +70,11 @@ type Options struct {
 	// received, "! " the adapter's stderr.
 	Log io.Writer
 	// Stop, when closed, ends the run: the adapter's process group is
-	// killed at once (also after the adapter itself has exited, until the
-	// run has cleaned it up), and no other adapter starts. Conformance then
-	// returns soon, with violations that say nothing about the adapter.
+	// killed at once, and no other adapter starts (one whose start was
+	// already under way is killed as soon as it has started). A group
+	// whose leader has exited was killed then, Stop or not. Conformance
+	// then returns soon, with violations that say nothing about the
+	// adapter.
 	Stop <-chan struct{}
 }
 

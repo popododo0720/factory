@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -105,47 +106,46 @@ func TestCtrlCWhileAFileIsRead(t *testing.T) {
 // with a child, and does not end when its stdin closes:
 //
 //   - it never says ready;
-//   - it says ready and exits, its child goes on, and the run is held on
-//     its output when the signal comes (-v, a stderr pipe the test has
-//     filled and nobody reads: the transcript's first line blocks): the
-//     group outlives its leader (review #136 r1).
+//   - it says ready, and its child ends it: the run is held on its output
+//     (-v, a stderr pipe the test has filled and nobody reads: the
+//     transcript's first line blocks), and the group goes with its leader
+//     before any signal (review #136 r1, r2).
 //
-// The child holds the write end of a FIFO and says "up" on it itself
-// (review #136 r1); the test's read end sees EOF once the last process
-// holding it has gone (a pid may be a zombie or reused). Every process of
-// the fixture reads the test's "life" FIFO and ends when the test closes
-// it, however the test ends.
+// Each process of the fixture holds the "held" FIFO open (read-write: the
+// open never waits); the test's read end sees EOF once none is left. The
+// child says "up" on it itself, after the fork (review #136 r1). Each
+// reads the test's "life" pipe, inherited through adapter-test (no open
+// that could wait), and ends when the test closes it, however the test
+// ends; the test then checks that none is left (review #136 r2).
 func TestCtrlCDuringAdapterTest(t *testing.T) {
 	factory := build(t, ".")
 	adapters := []struct {
-		name    string
-		flags   []string
-		script  string
-		blocked bool // adapter-test's stderr is a full pipe nobody reads
+		name         string
+		flags        []string
+		script       string // $0 is the held FIFO; fd 3 the life pipe
+		blocked      bool   // adapter-test's stderr is a full pipe nobody reads
+		goneByItself bool   // the group is gone before the signal
 	}{
-		{"never ready", nil, `exec 3>"$0" 4<"$1"
-( echo up >&3; exec cat <&4 >/dev/null ) &
-wait`, false},
-		{"leader gone, run held on its output", []string{"-v"}, `exec 3>"$0" 4<"$1"
-( while [ -e /proc/$$ ]; do sleep 0.01; done; echo up >&3; exec cat <&4 >/dev/null ) &
-echo "a line of the adapter's stderr" >&2
-echo '{"type":"ready","protocol":1}'`, true},
+		{"never ready", nil, `exec 4<>"$0"
+( echo up >&4; exec cat <&3 >/dev/null ) &
+wait`, false, false},
+		{"leader ended by its child, run held on its output", []string{"-v"}, `exec 4<>"$0"
+echo '{"type":"ready","protocol":1}'
+sh -c 'echo up >&4; kill "$1"; exec cat <&3 >/dev/null' child $$ &
+wait`, true, true},
 	}
 	for _, a := range adapters {
 		for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 			t.Run(a.name+"/"+sig.String(), func(t *testing.T) {
-				dir := t.TempDir()
-				held, life := filepath.Join(dir, "held"), filepath.Join(dir, "life")
-				for _, f := range []string{held, life} {
-					if err := syscall.Mkfifo(f, 0o600); err != nil {
-						t.Fatal(err)
-					}
+				held := filepath.Join(t.TempDir(), "held")
+				if err := syscall.Mkfifo(held, 0o600); err != nil {
+					t.Fatal(err)
 				}
-				lifeW, err := os.OpenFile(life, os.O_RDWR, 0) // the fixture's only writer
+				lifeR, lifeW, err := os.Pipe()
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { lifeW.Close() })
+				defer lifeR.Close()
 				up, gone := make(chan error, 1), make(chan struct{})
 				go func() {
 					defer close(gone)
@@ -163,15 +163,11 @@ echo '{"type":"ready","protocol":1}'`, true},
 					up <- nil
 					io.Copy(io.Discard, r)
 				}()
-				t.Cleanup(func() { // a reader still in open: a writer lets it go
-					if w, err := os.OpenFile(held, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-						w.Close()
-					}
-				})
-				args := append(append([]string{"adapter-test", "-ready-timeout=1h"}, a.flags...), "--", "sh", "-c", a.script, held, life)
+				args := append(append([]string{"adapter-test", "-ready-timeout=1h"}, a.flags...), "--", "sh", "-c", a.script, held)
 				cmd := exec.Command(factory, args...)
 				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-				var stdout, stderr strings.Builder
+				cmd.ExtraFiles = []*os.File{lifeR} // 3, kept by adapter-test for its adapter
+				var stdout, stderr syncBuf
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
 				if a.blocked {
 					r, w, err := os.Pipe()
@@ -184,16 +180,28 @@ echo '{"type":"ready","protocol":1}'`, true},
 					cmd.Stderr = w
 				}
 				if err := cmd.Start(); err != nil {
+					lifeW.Close()
 					t.Fatal(err)
 				}
+				lifeR.Close()
 				ended := make(chan error, 1)
 				go func() { ended <- cmd.Wait() }()
-				t.Cleanup(func() { // adapter-test, if a failure left it running
+				t.Cleanup(func() { // however the test ends: nothing of it left
 					select {
 					case <-ended:
 					default:
 						syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 						<-ended
+					}
+					lifeW.Close()
+					// A reader still in open: a writer lets it go.
+					if w, err := os.OpenFile(held, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+						w.Close()
+					}
+					select {
+					case <-gone:
+					case <-time.After(signalBound):
+						t.Errorf("the fixture's processes were left: not gone %v after the test", signalBound)
 					}
 				})
 				select {
@@ -202,7 +210,14 @@ echo '{"type":"ready","protocol":1}'`, true},
 						t.Fatal(err)
 					}
 				case <-time.After(signalBound):
-					t.Fatalf("the adapter's child did not say up in %v (stderr:\n%s)", signalBound, stderr.String())
+					t.Fatalf("the adapter's child did not say up in %v", signalBound)
+				}
+				if a.goneByItself {
+					select {
+					case <-gone:
+					case <-time.After(signalBound):
+						t.Fatalf("the adapter's group outlived its leader: not gone %v after up, no signal sent", signalBound)
+					}
 				}
 				if sig == syscall.SIGINT {
 					syscall.Kill(-cmd.Process.Pid, sig)
@@ -227,6 +242,31 @@ echo '{"type":"ready","protocol":1}'`, true},
 			})
 		}
 	}
+}
+
+// syncBuf is a strings.Builder that exec's copy and the test may use at
+// once (review #136 r2).
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func (s *syncBuf) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Len()
 }
 
 // fill writes to w until the pipe holds no more, and leaves it blocking.
