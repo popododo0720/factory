@@ -267,11 +267,6 @@ func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
 		t.Skip("the run with the pad")
 	}
 	skip := "TestArgsTooLongForTheKernel|TestArgsTestsKeepToTheirEnvironment"
-	if testing.CoverMode() != "" {
-		// Under go test -cover the descriptor limits fail on main too: a
-		// covered fvrun at limit 5 exits 2 (too few descriptors).
-		skip += "|TestArgsUnderEveryDescriptorLimit"
-	}
 	run := exec.Command(exe, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
 	// The pad is the run's own (TestMain): it starts with no more than
 	// coverage's directory, as fvrun does under only.
