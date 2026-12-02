@@ -159,17 +159,24 @@ count() {
 # in this shell only, never in a check: check runs its command in $(...),
 # and what a subshell lists is lost (review #152 r1: a down that failed
 # there was forgotten, and the directory deleted).
-extra_fvs=() extra_dirs=()
+extra_fvs=() extra_dirs=() extra_jobs=()
 # Every run a check starts goes through this, in the clone or not
 # (review #152 r3: guard-space-path's run, not listed, outlived a down that
-# failed); guard-every-up-listed fails on an up with no listed before it.
+# failed); guard-every-up-listed fails on an up with no listed of its own
+# fv and directory before it. An up in the background also puts its job in
+# extra_jobs: down_extra waits for it before it looks for the run (review
+# #164 r1: a selftest ended before the up claimed the directory, and the
+# up then started a server nobody took down).
 # listed FV DIR: the run FV up makes (or made) in DIR goes down with
 # down_extra; listed before the up, so an up that is cut short too.
 listed() { extra_fvs+=("$1") extra_dirs+=("$2"); }
-# down_extra: each listed run down by its fv; a DIR up never claimed (no
-# .fv-run: refused before) has nothing to stop. Fails if one stays.
+# down_extra: the ups in the background ended, then each listed run down
+# by its fv; a DIR up never claimed (no .fv-run: refused before) has
+# nothing to stop. Fails if one stays.
 down_extra() {
-	local i fvs=() dirs=() rc=0
+	local i j fvs=() dirs=() rc=0
+	for j in ${extra_jobs[@]+"${extra_jobs[@]}"}; do wait "$j" 2>/dev/null || true; done
+	extra_jobs=()
 	for i in ${extra_dirs[@]+"${!extra_dirs[@]}"}; do
 		[ -e "${extra_dirs[$i]}/.fv-run" ] || continue
 		env FV_DIR="${extra_dirs[$i]}" "${extra_fvs[$i]}" down >/dev/null 2>&1 ||
@@ -201,18 +208,43 @@ removed() {
 	return $rc
 }
 # unlisted_ups FILE: the lines of FILE that run an fv's up with no listed
-# in the four code lines before (the selftest's own run says so on its
-# line: its trap takes it down).
+# of the same fv and a directory that ends as the up's in the four code
+# lines before, with no directory, or in the background with no extra_jobs
+# (the selftest's own run says so on its line: its trap takes it down).
 unlisted_ups() {
-	awk '
+	awk '		function strip(s) { gsub(/^"|"$/, "", s); return s }
 		/^[[:space:]]*(#|$)/ { next }
-		/fv"?\}?["'"'"']*[[:space:]]+up([[:space:]"]|\)|$)/ && !/own run, down by the trap/ {
-			ok = 0
-			for (i = 1; i <= 4; i++) if (last[i] ~ /^[[:space:]]*listed /) ok = 1
-			if (!ok) printf "%d: %s\n", NR, $0
+		{
+			line = $0
+			if (match(line, /fv"?\}?["\047]*[[:space:]]+up([[:space:]"]|\)|$)/) && line !~ /own run, down by the trap/) {
+				post = substr(line, RSTART + RLENGTH - 1)
+				rest = substr(line, 1, RSTART + RLENGTH - 1)
+				fvt = ""
+				while (match(rest, /"\$\{?[A-Za-z_]*fv\}?"/)) { fvt = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH) }
+				dir = ""
+				if (match(post, /^[[:space:]]*"[^"]*"/)) { dir = substr(post, RSTART, RLENGTH); sub(/^[[:space:]]*/, "", dir); dir = strip(dir) }
+				else if (match(post, /^[[:space:]]+[^[:space:]")&|;<>]+([[:space:])]|$)/)) { dir = substr(post, RSTART, RLENGTH); sub(/^[[:space:]]+/, "", dir); sub(/[[:space:])]$/, "", dir) }
+				ok = 0
+				for (i = 1; i <= 4; i++)
+					if (dir != "" && lfv[i] == fvt && length(ldir[i]) >= length(dir) && substr(ldir[i], length(ldir[i]) - length(dir) + 1) == dir) ok = 1
+				why = ""
+				if (dir == "") why = "no directory"
+				else if (!ok) why = "no listed " fvt " \"..." dir "\" in the four code lines before"
+				else if (line ~ /(^|[^&>])&([^&>]|$)/ && line !~ /extra_jobs\+=/) why = "in the background, not in extra_jobs"
+				if (why != "") printf "%d: %s (%s)\n", NR, $0, why
+			}
+			for (i = 4; i > 1; i--) { lfv[i] = lfv[i - 1]; ldir[i] = ldir[i - 1] }
+			lfv[1] = ""; ldir[1] = ""
+			if (line ~ /^[[:space:]]*listed "/) { n = split(line, f, "\""); lfv[1] = "\"" f[2] "\""; ldir[1] = f[4] }
 		}
-		{ for (i = 4; i > 1; i--) last[i] = last[i - 1]; last[1] = $0 }
 	' "$1"
+}
+# lint_says FILE LINES: unlisted_ups ends with 0 on FILE and names LINES
+# ("" for none): a file it cannot read is no pass (review #164 r1).
+lint_says() {
+	local out
+	out=$(unlisted_ups "$1") || { echo "the lint failed on $1"; return 1; }
+	eq "$(cut -d: -f1 <<<"$out" | grep . | tr '\n' ' ')" "$2" || { printf '%s\n' "$out"; return 1; }
 }
 # dir_of OUT: the FV_DIR in what fv up printed.
 dir_of() { [ -n "$1" ] && (unset FV_DIR && eval "$1" && [ -n "${FV_DIR:-}" ] && echo "$FV_DIR"); }
@@ -1688,10 +1720,12 @@ exit 0"
 	# #76–#79, and were taken out: AGENTS.md).
 	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
 	# Every up in this file has its run listed first (review #152 r3).
-	check guard-every-up-listed eq "$(unlisted_ups "$here/selftest")" ""
-	# (an up with listed just before passes; the next one four lines on,
-	# one in a bash -c, and one with no directory do not; written UP here,
-	# so that this file's own lint does not see them)
+	check guard-every-up-listed lint_says "$here/selftest" ""
+	check guard-every-up-listed-unreadable not lint_says "$FV_DIR/no-such-file" ""
+	# (an up with its listed just before passes; one four lines on, one with
+	# no directory, one whose listed is another run's (review #164 r1), and
+	# one in the background not in extra_jobs do not; written UP here, so
+	# that this file's own lint does not see them)
 	sed 's/ UP/ up/' >"$FV_DIR/.ups" <<'UPS'
 listed "$fv" "$d"
 out=$("$fv" UP "$d")
@@ -1699,16 +1733,20 @@ a=1
 b=2
 c=3
 d=4
-check x bash -c '! "'"$fv"'" UP "'"$d"'"'
+out=$("$fv" UP "$d")
 out=$(cd x && "$cfv" UP)
-"$fv" UP "$d" & u=$!
+listed "$fv" "$e"
+listed "$cfv" "$d"
+out=$("$fv" UP "$d")
+"$fv" UP "$e" & u=$!
+"$fv" UP "$e" & u=$!; extra_jobs+=("$u")
 UPS
-	check guard-every-up-listed-catches eq "$(unlisted_ups "$FV_DIR/.ups" | cut -d: -f1 | tr '\n' ' ')" "7 8 9 "
+	check guard-every-up-listed-catches lint_says "$FV_DIR/.ups" "7 8 11 12 "
 	rm -f "$FV_DIR/.ups"
 	d=$(mktemp -d)
 	mkdir "$d/data" && echo keep >"$d/data/mine"
 	listed "$fv" "$d"
-	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
+	check guard-up-refuses-used-dir not "$fv" up "$d"
 	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
 	downed guard-up-refuses-used-dir-down
 	removed "$d"
@@ -2204,8 +2242,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# stops before it touches anything of the winner's.
 	d=$(mktemp -d)
 	listed "$fv" "$d"
-	"$fv" up "$d" >"$FV_DIR/.up1" 2>/dev/null & u1=$!
-	"$fv" up "$d" >"$FV_DIR/.up2" 2>/dev/null & u2=$!
+	"$fv" up "$d" >"$FV_DIR/.up1" 2>/dev/null & u1=$!; extra_jobs+=("$u1")
+	"$fv" up "$d" >"$FV_DIR/.up2" 2>/dev/null & u2=$!; extra_jobs+=("$u2")
 	r1=0 r2=0
 	wait $u1 || r1=$?
 	wait $u2 || r2=$?
@@ -2216,6 +2254,15 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	downed guard-up-race-downed
 	rm -f "$FV_DIR/.up1" "$FV_DIR/.up2"
 	removed "$d"
+	# An up still on its way when down_extra runs (it has not claimed its
+	# directory yet) is waited for, then taken down (review #164 r1).
+	d=$(mktemp -d)/run
+	listed "$fv" "$d"
+	(sleep 2 && "$fv" up "$d" >/dev/null 2>&1) & extra_jobs+=("$!")
+	downed guard-late-up-downed
+	check guard-late-up-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
+	check guard-late-up-claimed test -e "$d/.fv-run"
+	removed "$(dirname "$d")"
 	# The python3 way of making sessions (no setsid, as on macOS): a run
 	# of its own, up to down, nothing left.
 	d=$(mktemp -d)/run
