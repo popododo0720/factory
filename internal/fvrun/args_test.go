@@ -257,6 +257,30 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 	})
 }
 
+// The -args tests (all but the kernel's edges) do not depend on the
+// environment go test was given: run again in a test process whose
+// environment is more than any command line takes (padEnv), they pass. One
+// that gives fvrun the test's environment fails there with E2BIG (reviews
+// #148 r1-r3; #150 r1: TestArgsRefused did).
+func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
+	if os.Getenv(padEnv) != "" {
+		t.Skip("the run with the pad")
+	}
+	skip := "TestArgsTooLongForTheKernel|TestArgsTestsKeepToTheirEnvironment"
+	if testing.CoverMode() != "" {
+		// Under go test -cover the descriptor limits fail on main too: a
+		// covered fvrun at limit 5 exits 2 (too few descriptors).
+		skip += "|TestArgsUnderEveryDescriptorLimit"
+	}
+	run := exec.Command(exe, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
+	// The pad is the run's own (TestMain): it starts with no more than
+	// coverage's directory, as fvrun does under only.
+	run.Env = append(coverEnv(), padEnv+"=1")
+	if out, err := run.CombinedOutput(); err != nil {
+		t.Errorf("the -args tests, in a test process with 7 MB more of environment: %v\n%s", err, out)
+	}
+}
+
 // Review #145 r2: a read of the file that a signal cuts short (EINTR) is
 // made again, however many times: CMD runs as with no EINTR.
 func TestArgsReadAgainAfterEINTR(t *testing.T) {
@@ -367,7 +391,7 @@ func TestArgsRefused(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			var s setup
+			s := setup{only: true}
 			if c.files != nil {
 				s.files = c.files(t)
 			}
