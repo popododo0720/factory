@@ -162,6 +162,32 @@ func TestGateCheckRefusesCgo(t *testing.T) {
 	}
 }
 
+// await, has and tell may wait or send by their text, not their name: each
+// changed so that it waits, on the real file, is refused (review #139 r2:
+// tell without its default waited on a full channel).
+func TestTheWaitersArePinned(t *testing.T) {
+	src, err := goBuildSource(runnerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ fn, old, new string }{
+		{"tell", "\tcase ch <- struct{}{}:\n\tdefault:\n", "\tcase ch <- struct{}{}:\n"},
+		{"has", "\t\treturn true\n\tdefault:\n\t\treturn false\n", "\t\treturn true\n"},
+		{"await", "\tcases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)})\n", ""},
+	} {
+		text := waiters[c.fn]
+		if !strings.Contains(text, c.old) || strings.Count(src["gate_test.go"], text) != 1 {
+			t.Fatalf("%s: the real file does not have the text to change", c.fn)
+		}
+		changed := maps.Clone(src)
+		changed["gate_test.go"] = strings.Replace(src["gate_test.go"], text, strings.Replace(text, c.old, c.new, 1), 1)
+		got := waitsIn(t, changed, "gate_test.go")
+		if !slices.Contains(got, c.fn+": is not its text in waiters") {
+			t.Errorf("%s changed to wait: found %q, want it refused", c.fn, got)
+		}
+	}
+}
+
 // gateModule writes a module p whose gate_test.go receives outside await,
 // in an initializer and in wait (gateModuleWaits), and files, and returns
 // its directory. Out of any Go workspace (GOWORK=off): it is not in one
@@ -187,6 +213,46 @@ func gateModule(t *testing.T, files map[string]string) string {
 const gateModuleWaits = "gate_test.go:3:9: a receive, in a declaration: wait with await(ch, end{what, theOtherSidesEnd}), which stops when that side ends, or look with has(ch)\n" +
 	"gate_test.go:5:25: a receive, in wait"
 
+// waiters are the zone's functions that may wait (await, has) or send
+// (tell), by their whole text from func to the closing brace: by the name
+// alone, a tell whose default was taken out waited on a full channel and
+// passed (review #139 r2).
+var waiters = map[string]string{"await": awaitText, "has": hasText, "tell": tellText}
+
+const (
+	awaitText = `func await(ch <-chan struct{}, ends ...end) (why string) {
+	timer := time.NewTimer(waitBound)
+	defer timer.Stop()
+	cases := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)}}
+	for _, e := range ends {
+		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(e.ch)})
+	}
+	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timer.C)})
+	i, _, _ := reflect.Select(cases)
+	switch {
+	case i == 0 || has(ch):
+		return ""
+	case i == len(cases)-1:
+		return "not within " + waitBound.String()
+	}
+	return ends[i-1].what + " first"
+}`
+	hasText = `func has(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}`
+	tellText = `func tell(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}`
+)
+
 // gateImports are the packages gate_test.go may import.
 var gateImports = []string{"errors", "go/ast", "go/parser", "go/token", "io", "maps", "net", "os", "os/exec",
 	"path/filepath", "reflect", "slices", "strconv", "strings", "sync", "testing", "time"}
@@ -201,9 +267,10 @@ type chanWait struct {
 type waitKind int
 
 const (
-	aWait   waitKind = iota // a receive, a select, a range over a channel, reflect
-	aSend                   // a send
-	outside                 // a name from the rest of the package, a function without its body
+	aWait    waitKind = iota // a receive, a select, a range over a channel, reflect
+	aSend                    // a send
+	outside                  // a name from the rest of the package, a function without its body
+	unpinned                 // await, has or tell, changed
 	anImport
 )
 
@@ -213,6 +280,8 @@ var gateFixes = map[waitKind]string{
 	outside: "gate_test.go takes only constants of a basic type or a gateImports package's from the rest of its package, " +
 		"and its types' methods and its functions' bodies are in it, so that what its tests run is all here, " +
 		"where TestGateTestsWaitThroughAwait reads it: write what it needs in gate_test.go",
+	unpinned: "await, has and tell may wait or send by their whole text, not their name (a tell without its default " +
+		"waited: review #139 r2): change one only with its text in gatecheck's waiters",
 	anImport: "add it to gateImports only if none of its functions receives from a channel it is given " +
 		"(reflect's Select and text/template's range do)",
 }
@@ -257,8 +326,14 @@ func channelWaits(src map[string]string, zone string, imp gotypes.Importer) ([]c
 		fn, mayWait, maySend := "a declaration", false, false
 		if fd, ok := d.(*ast.FuncDecl); ok {
 			fn = fd.Name.Name
-			mayWait = fd.Recv == nil && (fn == "await" || fn == "has")
-			maySend = fd.Recv == nil && fn == "tell"
+			if pin, ok := waiters[fn]; ok && fd.Recv == nil {
+				f := fset.File(fd.Pos())
+				if src[zone][f.Offset(fd.Pos()):f.Offset(fd.End())] == pin {
+					mayWait, maySend = fn != "tell", fn == "tell"
+				} else {
+					out = append(out, chanWait{at(fd.Pos()).String(), fn, "is not its text in waiters", unpinned})
+				}
+			}
 			if fd.Body == nil {
 				out = append(out, chanWait{at(fd.Pos()).String(), fn, "has no Go body", outside})
 			}
@@ -394,7 +469,7 @@ func waitsIn(t *testing.T, src map[string]string, zone string) []string {
 }
 
 // channelWaits refuses each way of waiting in the zone outside await and
-// has, a send outside tell, a function without its Go body, and each name
+// has (their texts; a method named has is not it), a send outside tell, a function without its Go body, and each name
 // the zone takes from the rest of its package but a constant of another
 // package's type, by type: a range over a slice, tell's select, the zone's
 // own functions and types are not refused. The package is
@@ -409,13 +484,16 @@ import (
 	"time"
 )
 
-func await(ch <-chan struct{}) string { reflect.Select(nil); <-ch; return "" }
-func has(ch <-chan struct{}) bool {
+` + awaitText + "\n" + hasText + "\n" + tellText + `
+type end struct {
+	what string
+	ch   <-chan struct{}
+}
+
+func (end) has(ch chan int) { <-ch }
+func tellAgain(ch chan<- struct{}) {
 	select {
-	case <-ch:
-		return true
-	default:
-		return false
+	case ch <- struct{}{}:
 	}
 }
 func recv(ch chan int)                    { <-ch }
@@ -445,12 +523,6 @@ func viaOtherImport()                    { fmt.Sprint() }
 func rngSlice(s []int)                   { for range s {} }
 func rngSliceParam[S ~[]int](s S)        { for range s {} }
 func send(ch chan int)                   { ch <- 1 }
-func tell(ch chan<- struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
 func viaTell(ch chan struct{})           { tell(ch) }
 func noBody(ch chan int)
 func sleeps()                            { time.Sleep(time.Millisecond) }
@@ -489,6 +561,7 @@ func (stringer) String() string { select {} }
 
 const named stringer = 1
 const bound = 5
+const waitBound = time.Second
 const otherConst = "x"
 const allowedPkg = time.Second
 const fromOtherPkg = websocket.MessageText
@@ -501,6 +574,7 @@ func (ownReader) Read([]byte) (int, error) { select {} }
 	got := waitsIn(t, src, "zone_test.go")
 	want := []string{
 		"the imports: imports fmt",
+		"has: a receive", "tellAgain: a select", "tellAgain: a send",
 		"recv: a receive", "assign: a receive", "sel: a select", "sel: a send", "rng: a range over a channel",
 		"rngParam: a range over a channel", "rngNamed: uses chanLike from other_test.go", "rngNamed: a range over a channel",
 		"lit: a receive", "viaReflect: uses reflect.ValueOf", "viaReflect: uses reflect.Recv",

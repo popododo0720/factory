@@ -309,6 +309,9 @@ func has(ch <-chan struct{}) bool {
 // tell is the one way the gate tests send: it gives a value to ch only if
 // ch has room, and does not wait (a send to a full channel waited: review
 // #139 r1). Make ch with room for what is told.
+//
+// await, has and tell are pinned by their text in gatecheck's waiters
+// (review #139 r2): change one there too.
 func tell(ch chan<- struct{}) {
 	select {
 	case ch <- struct{}{}:
