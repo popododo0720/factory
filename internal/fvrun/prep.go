@@ -11,8 +11,9 @@
 // small, so the exec of fvrun cannot fail for the size of CMD's; a CMD too
 // long for the kernel is fvrun's to say (125, ran nothing).
 //
-// It imports the standard library only, nothing imports it, and only
-// `fv up` builds it (into $FV_DIR/bin). The design is Shared
+// It imports the standard library only, nothing imports it, and two
+// things build it: `fv up` (into $FV_DIR/bin) and scripts/go-test.sh (into
+// a directory of one run, to run the tests below it). The design is Shared
 // factory-arch/factory/2026-12-01-fv-foreground (rationale.md 13,
 // sketch/fvrun-split.go; the kept stream and the transcript line,
 // sketch/fvrun.go).

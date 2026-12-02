@@ -20,10 +20,12 @@ jobs:
       - run: scripts/check-fmt.sh
       - run: scripts/check-no-env-test.sh
       - run: scripts/check-no-env.sh
-      # The gate check first: a wait it refuses would hang the runner's
-      # tests before their own failure says why (review #137 r1, r2).
-      - run: go test -count=1 ./internal/runner/gatecheck
-      - run: go test -count=1 ./...
+      # The tests run one way, scripts/go-test.sh: the runner's gate check
+      # in the build the tests run in, then go test with the same flags
+      # (review #137 r1-r3). go-test-test.sh: the builds the check once
+      # missed, each refused before a test runs.
+      - run: scripts/go-test-test.sh
+      - run: scripts/go-test.sh
       # The order streams of stage3-streams.tsv, and the guards of stage3
       # with a fake kubectl (selftest stage3): no run, so a go that fails
       # first on PATH must never be called (review #146 r1: a loop
