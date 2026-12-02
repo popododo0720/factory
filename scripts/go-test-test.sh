@@ -157,48 +157,311 @@ tree fifo-any-name
 mkfifo docs/review.fifo
 entry 2 'neither a regular file nor a directory: \./docs/review\.fifo' -- ./proto/api
 
-# ---- review #144 r3: a TERM or an INT to the entry reaches the test it
-# runs, which ends: go does not pass a TERM on to the test binary, which
-# went on to its end and printed ok. The entry's exit is go test's (143
-# for TERM; go catches INT, stops the test, and exits 1), and nothing it
-# started is left running.
-for sw in TERM:143 INT:1; do
-	sig=${sw%:*} want=${sw#*:}
-	tree "signal-$sig"
-	printf 'package api\n\nimport (\n\t"os"\n\t"strconv"\n\t"testing"\n\t"time"\n)\n\nfunc TestReviewSignal(t *testing.T) {\n\tos.WriteFile(os.Getenv("REVIEW_MARK")+".pid", []byte(strconv.Itoa(os.Getpid())), 0o600)\n\ttime.Sleep(60 * time.Second)\n\tos.WriteFile(os.Getenv("REVIEW_MARK")+".end", nil, 0o600)\n}\n' >proto/api/review_signal_test.go
-	mkdir "$tmp/signal.tmp"
-	# Started as a job (set -m): a script's other & commands start with
-	# INT ignored, and a signal ignored on entry cannot be trapped. A
-	# terminal's ^C or CI's cancel reaches the entry so.
+# ---- review #153 r1: called as the docs say, with a CDPATH that has
+# another scripts/ (the cd went there: go.mod not found), and with a
+# relative TMPDIR (go vet opened the report from another directory). Each
+# runs ./proto/api's tests; the relative TMPDIR is left empty.
+tree cdpath
+mkdir -p "$tmp/elsewhere/scripts"
+entry 0 '^gate check: ok' CDPATH="$tmp/elsewhere" -- ./proto/api
+tree relative-tmpdir
+mkdir rel.tmp
+entry 0 '^gate check: ok' TMPDIR=rel.tmp -- ./proto/api
+if [ -n "$(ls -A rel.tmp)" ]; then
+	echo "FAIL relative-tmpdir: left in rel.tmp: $(ls -A rel.tmp | tr '\n' ' ')" >&2
+	fails=$((fails + 1))
+fi
+
+# ---- review #144 r3, #153 r1: the tests run below internal/fvrun. A HUP,
+# INT, QUIT or TERM to the entry ends the test and everything it started,
+# stopped or not, in its session or another, leaves nothing in the entry's
+# TMPDIR (go's work directory, t.TempDir), and the exit is 130; GO_TEST_MAX
+# is 124. The test (below, only in this copy) does what each case asks
+# through REVIEW_* and writes MARK.pid when it is under way. Its t.TempDir
+# holds many files, so that removing it takes a while: a cleanup cut short
+# would otherwise not show. The entries start as jobs with these signals
+# at their default: a signal ignored on entry stays ignored (the entry
+# does not trap it), so one run under nohup or a script's & would not end.
+tree signal
+cat >proto/api/review_signal_test.go <<'X'
+package api
+
+import (
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"testing"
+	"time"
+)
+
+var held *os.File // REVIEW_PIPE=hold: open for the life of the test binary
+
+func TestReviewSignal(t *testing.T) {
+	mark := os.Getenv("REVIEW_MARK")
+	if mark == "" {
+		t.Skip()
+	}
+	if signal.Ignored(syscall.SIGINT) || signal.Ignored(syscall.SIGHUP) {
+		t.Fatal("the test started with INT or HUP ignored")
+	}
+	for _, fd := range []string{"7", "8"} {
+		if _, err := os.Stat("/proc/self/fd/" + fd); err == nil {
+			t.Fatal("the test started with descriptor " + fd + " open")
+		}
+	}
+	if how := os.Getenv("REVIEW_PIPE"); how != "" { // the entry's pipe, by a name next to the TMPDIR
+		if f, err := os.OpenFile(os.Getenv("TMPDIR")+"/../stop", os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			if how == "write" {
+				f.Write([]byte("x\n"))
+			}
+			held = f
+		}
+	}
+	if os.Getenv("REVIEW_IGNORE_TERM") != "" {
+		signal.Ignore(syscall.SIGTERM)
+	}
+	dir := t.TempDir()
+	n, _ := strconv.Atoi(os.Getenv("REVIEW_FILES"))
+	for i := 0; i < n; i++ {
+		os.WriteFile(dir+"/f"+strconv.Itoa(i), nil, 0o600)
+	}
+	if os.Getenv("REVIEW_LOCK") != "" { // a directory nobody can read, never given back
+		os.MkdirAll(dir+"/locked/in", 0o700)
+		os.Chmod(dir+"/locked", 0)
+	}
+	if os.Getenv("REVIEW_FAIL") != "" {
+		t.Fatal("asked to fail")
+	}
+	if os.Getenv("REVIEW_LEAVE") != "" { // a process of its own session
+		c := exec.Command("sleep", "300")
+		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(mark+".left", []byte(strconv.Itoa(c.Process.Pid)), 0o600)
+	}
+	os.WriteFile(mark+".pid", []byte(strconv.Itoa(os.Getpid())), 0o600)
+	d, _ := time.ParseDuration(os.Getenv("REVIEW_SLEEP"))
+	time.Sleep(d)
+	os.WriteFile(mark+".end", nil, 0o600)
+	if os.Getenv("REVIEW_FAIL_END") != "" {
+		t.Fatal("asked to fail at its end")
+	}
+}
+X
+set +e
+alive() { [ -r "/proc/$1/stat" ] && ! sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | grep -q '^[ZX]'; }
+tree_of() { local p=$1 c; echo "$p"; for c in $(ps -o pid= --ppid "$p"); do tree_of "$c"; done; }
+# start NAME [ENV=VALUE...]: the entry on ./proto/api, as a job; s, pid.
+start() {
+	s=$tmp/sig-$1
+	shift
+	rm -rf "$s"
+	mkdir -p "$s/tmp"
 	set -m
-	TMPDIR="$tmp/signal.tmp" REVIEW_MARK="$PWD/mark" scripts/go-test.sh ./proto/api >"$tmp/signal.out" 2>&1 &
-	entry_pid=$!
+	env --default-signal=HUP,INT,QUIT,TERM TMPDIR="$s/tmp" REVIEW_MARK="$s/mark" REVIEW_SLEEP=60s "$@" scripts/go-test.sh ./proto/api >"$s/out" 2>&1 &
+	pid=$!
 	set +m
-	for _ in $(seq 1200); do [ -s mark.pid ] && break; sleep 0.1; done
-	why=
-	if [ -s mark.pid ]; then
-		kill "-$sig" "$entry_pid"
-		got=0
-		wait "$entry_pid" || got=$?
-		[ "$got" = "$want" ] || why="exit $got, want $want"
-		! kill -0 "$(cat mark.pid)" 2>/dev/null || why="${why:+$why; }the test binary still runs"
-		[ ! -e mark.end ] || why="${why:+$why; }the test went on to its end"
-		left=$(ps -eo args | grep -F -e "$tmp/signal.tmp" -e "$PWD" | grep -v grep | grep -c . || :)
-		[ "$left" = 0 ] || why="${why:+$why; }$left processes left"
-		[ -z "$(ls -A "$tmp/signal.tmp")" ] || why="${why:+$why; }left in its TMPDIR"
-	else
-		why="the test never started"
-		kill -KILL "$entry_pid" 2>/dev/null || true
+}
+started() { for _ in $(seq 1200); do [ -s "$s/mark.pid" ] && return; alive "$pid" || return 1; sleep 0.1; done; return 1; }
+everything() { all="$(tree_of "$pid" | tr '\n' ' ') $(cat "$s/mark.pid" 2>/dev/null)"; }
+# ended: the entry's exit within 40 s (got), or "hung" and all of it KILLed.
+ended() {
+	for _ in $(seq 400); do alive "$pid" || break; sleep 0.1; done
+	if alive "$pid"; then
+		for p in $(tree_of "$pid") $all; do kill -KILL "$p" 2>/dev/null; done
+		wait "$pid" 2>/dev/null
+		got=hung
+		return
 	fi
+	got=0
+	wait "$pid" 2>/dev/null || got=$?
+}
+# verdict NAME WANT [may-end|must-end]: the exit, nothing of $all left
+# running, nothing in the TMPDIR, and whether the test reached its end.
+verdict() {
+	why= left=
+	[ "$got" = "$2" ] || why="exit $got, want $2"
+	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "$p")"; done
+	[ -z "$left" ] || why="${why:+$why; }still running when it returned:$left"
+	chmod -R u+rwX "$s/tmp" 2>/dev/null
+	[ -z "$(ls -A "$s/tmp")" ] || why="${why:+$why; }left in its TMPDIR: $(cd "$s/tmp" && find . -mindepth 1 -maxdepth 2 | head -n 3 | tr '\n' ' ')"
+	case "${3:-}" in
+	may-end) ;;
+	must-end) [ -e "$s/mark.end" ] || why="${why:+$why; }the test did not go on to its end" ;;
+	*) [ ! -e "$s/mark.end" ] || why="${why:+$why; }the test went on to its end" ;;
+	esac
 	if [ -n "$why" ]; then
-		echo "FAIL signal-$sig: $why" >&2
-		sed 's/^/     | /' "$tmp/signal.out" | head -n 20 >&2
+		echo "FAIL $1: $why" >&2
+		sed 's/^/     | /' "$s/out" | head -n 20 >&2
 		fails=$((fails + 1))
 	else
-		echo "ok   signal-$sig"
+		echo "ok   $1"
 	fi
-	rm -rf "$tmp/signal.tmp"
+	for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
+}
+# shellcheck disable=SC2086
+go_test_of() { ps -o pid=,args= -p $all 2>/dev/null | awk '$2 ~ /(^|\/)go$/ && $3 == "test" {print $1; exit}'; }
+for sig in TERM INT HUP QUIT; do
+	start "signal-$sig" REVIEW_FILES=20000
+	started
+	everything
+	kill "-$sig" "$pid"
+	ended
+	verdict "signal-$sig" 130
 done
+# A second TERM while the entry is on its way out does not cut it short.
+start two-signals REVIEW_FILES=20000
+started
+everything
+for d in 0 0.002 0.01 0.03 0.08; do sleep "$d"; kill -TERM "$pid" 2>/dev/null || break; done
+ended
+verdict two-signals 130
+# A test that ignores TERM is KILLed by fvrun; the entry returns after.
+start test-ignores-term REVIEW_IGNORE_TERM=1
+started
+everything
+kill -TERM "$pid"
+ended
+verdict test-ignores-term 130
+# go test stopped (SIGSTOP): a TERM still ends it (#153 r1).
+start go-stopped
+started
+everything
+kill -STOP "$(go_test_of)"
+kill -TERM "$pid"
+ended
+verdict go-stopped 130
+# Stopped for a second and continued: the run goes on to its end.
+start stop-cont REVIEW_SLEEP=3s
+started
+everything
+g=$(go_test_of)
+kill -STOP "$g"
+sleep 1
+kill -CONT "$g"
+ended
+verdict stop-cont 0 must-end
+start limit GO_TEST_MAX=3
+started
+everything
+ended
+verdict limit 124
+# A process the test started in a session of its own is ended too.
+start left-session REVIEW_LEAVE=1 REVIEW_SLEEP=1s
+started
+ended
+all=$(cat "$s/mark.left" 2>/dev/null)
+[ -n "$all" ] || all=no-left-pid
+verdict left-session 0 must-end
+all=
+start pass REVIEW_SLEEP=0s
+ended
+verdict pass 0 must-end
+start fail REVIEW_FAIL=1
+ended
+verdict fail 1
+start pass-posix REVIEW_SLEEP=0s POSIXLY_CORRECT=1
+ended
+verdict pass-posix 0 must-end
+# A directory the test left that nobody can read is removed too.
+start locked-term REVIEW_LOCK=1
+started
+everything
+kill -TERM "$pid"
+ended
+verdict locked-term 130
+all=
+start locked-fail REVIEW_LOCK=1 REVIEW_FAIL=1
+ended
+verdict locked-fail 1
+# The caller's GOTMPDIR (here its TMPDIR) does not take go's work
+# directory out of the entry's own.
+start gotmpdir GOTMPDIR="$tmp/sig-gotmpdir/tmp"
+started
+everything
+kill -TERM "$pid"
+ended
+verdict gotmpdir 130
+# The pipe that tells the tests to stop has no name a test can open: one
+# that wrote a line to it, then failed, does not make the entry say 0; one
+# that held it open does not keep a TERM from ending it.
+all=
+start pipe-write REVIEW_PIPE=write REVIEW_SLEEP=2s REVIEW_FAIL_END=1
+ended
+verdict pipe-write 1 must-end
+start pipe-hold REVIEW_PIPE=hold REVIEW_SLEEP=20s
+started
+everything
+kill -TERM "$pid"
+ended
+verdict pipe-hold 130
+# KILL of the entry: the tests end too (its directory stays: nothing is
+# left to remove it).
+start kill-entry
+started
+everything
+kill -KILL "$pid"
+wait "$pid" 2>/dev/null
+for _ in $(seq 150); do
+	left=
+	for p in $all; do alive "$p" && left="$left $(ps -o comm= -p "$p")"; done
+	[ -n "$left" ] || break
+	sleep 0.1
+done
+if [ -z "$left" ] && [ ! -e "$s/mark.end" ]; then
+	echo "ok   kill-entry"
+else
+	echo "FAIL kill-entry: 15 s after the KILL still running:$left" >&2
+	fails=$((fails + 1))
+fi
+for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
+# INT ignored when the entry starts (as under a script's &): ignored in
+# the check and in the tests alike, the run goes on to its end.
+for when in check tests; do
+	s=$tmp/sig-ignored-$when
+	mkdir -p "$s/tmp"
+	(
+		trap '' INT
+		exec env TMPDIR="$s/tmp" REVIEW_MARK="$s/mark" REVIEW_SLEEP=3s scripts/go-test.sh ./proto/api >"$s/out" 2>&1
+	) &
+	pid=$!
+	if [ "$when" = check ]; then
+		for _ in $(seq 600); do pgrep -P "$pid" -f 'go vet' >/dev/null && break; sleep 0.02; done
+	else
+		started
+	fi
+	kill -INT "$pid"
+	all=
+	ended
+	verdict "ignored-on-entry-$when" 0 must-end
+done
+# go writes a text file where fvrun should be: the entry refuses (2), as
+# it would a fvrun that does not pass a status through.
+mkdir -p "$tmp/sig-bin"
+printf '#!/bin/sh\nif [ "$1" = build ] && [ "${4:-}" = ./internal/fvrun ]; then echo "echo this is not fvrun" >"$3"; chmod 755 "$3"; exit 0; fi\nexec %q "$@"\n' "$(command -v go)" >"$tmp/sig-bin/go"
+chmod +x "$tmp/sig-bin/go"
+all=
+start fvrun-not-fvrun PATH="$tmp/sig-bin:$PATH" REVIEW_SLEEP=0s
+ended
+verdict fvrun-not-fvrun 2
+set -e
+# This tree's fvrun turns every status into 0: its own tests fail below
+# it, and the entry must not say 0.
+tree judge
+python3 -I -c "
+p='internal/fvrun/decide.go'; s=open(p).read(); old='\treturn st.ExitStatus()\n'; assert s.count(old)==1; open(p,'w').write(s.replace(old,'\treturn 0\n'))"
+mkdir "$tmp/judge.tmp"
+got=0
+TMPDIR="$tmp/judge.tmp" scripts/go-test.sh ./internal/fvrun >"$tmp/judge.out" 2>&1 || got=$?
+if [ "$got" != 0 ] && [ -z "$(ls -A "$tmp/judge.tmp")" ]; then
+	echo "ok   judge (exit $got)"
+else
+	echo "FAIL judge: exit $got with a fvrun that returns 0 for everything; left: $(ls -A "$tmp/judge.tmp" | tr '\n' ' ')" >&2
+	fails=$((fails + 1))
+fi
 
 # ---- review #144 r2: go takes the last of a flag given twice and drops an
 # empty one; each is refused before anything is read.

@@ -28,15 +28,24 @@
 # any name (a FIFO, a link, a socket, a device), is refused before go runs
 # (below).
 #
-# go test runs in its own process group, and a TERM or INT sent to this
-# script goes to that group while go test runs, and the script ends when
-# go test has, with its status: go does not pass a TERM on to the test
-# binary it runs, which went on to its end (review #144 r3), so a bare exec
-# would leave the test running. bash, not sh: dash makes no process group
-# with no terminal ("can't access tty; job control turned off"). The
-# temporary files are gone before go test starts.
+# The tests run below internal/fvrun, which ends them and everything they
+# started when this script ends: a HUP, INT, QUIT or TERM sent to it ends
+# them all, empties its TMPDIR, and exits 130; GO_TEST_MAX seconds (3600)
+# after the tests start, the same with 124. go does not pass a TERM on to
+# the test binary it runs (review #144 r3), and bash's kill, jobs and wait
+# could not end go test's group safely: a number bash had reaped, a job
+# stopped, go's work directory left (#153 r1). So this script signals
+# nothing and never becomes another program (an exec lost a signal that
+# came during it). Linux only (fvrun): elsewhere it ends with 2. The
+# tests' standard input is /dev/null; descriptors 7 and 8 are this
+# script's.
 set -eu
-cd "$(dirname "$0")/.."
+# A relative TMPDIR is the caller's: made absolute before the move to the
+# root, as go vet runs the tool elsewhere again (review #153 r1). CDPATH
+# would send the cd to another scripts/ (r1).
+case ${TMPDIR:-} in "" | /*) ;; *) export TMPDIR="$PWD/$TMPDIR" ;; esac
+unset CDPATH
+cd -- "$(dirname -- "$0")/.."
 runner=github.com/popododo0720/factory/internal/runner
 
 refuse() {
@@ -71,11 +80,43 @@ goflags="$(go env GOFLAGS)" || refuse "go env GOFLAGS failed"
 [ -z "$goflags" ] || refuse "GOFLAGS is set ($goflags): give -tags to this script, which gives it to the check and to the tests"
 
 shown="$*"
+# One directory of this run's own: the check's tool and what it says,
+# fvrun, the pipe that tells the tests to stop, and t/, the TMPDIR of go
+# test and of the tests (go's work directory, t.TempDir).
+#
+# leave is the one way out, whichever way that is (the end, a refusal, a
+# signal): tell the lines below fvrun to stop (close 8), wait for fvrun
+# (it returns when the kernel says nothing of the tests is left), and only
+# then remove the directory. Any number of times is the same, and a
+# signal's trap calls it itself before it exits: a signal that comes while
+# leave runs (a second one, or one at this script's last line) starts it
+# again from the top, and that one goes to its end. With only "exit 130"
+# there, the exit ended bash inside the EXIT trap, the rest of leave not
+# done. The traps stand before the directory is made (a TERM between the
+# two left it).
+tmp=
+leave() {
+	exec 8>&-
+	wait || :
+	[ -z "$tmp" ] || { chmod -R u+rwX "$tmp" 2>/dev/null || :; rm -rf "$tmp"; }
+}
+trap leave EXIT
+trap 'leave; exit 130' HUP INT QUIT TERM
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 go build -o "$tmp/gatecheck" ./internal/runner/gatecheck
+go build -o "$tmp/fvrun" ./internal/fvrun || {
+	echo "scripts/go-test.sh: internal/fvrun did not build (it is Linux's only): no test ran" >&2
+	exit 2
+}
+# The tests' verdict comes back through this fvrun, and fvrun's own tests
+# are among them: a fvrun that turned a failure into 0 would pass its own
+# tests here. So first: a status goes through it unchanged.
+got=0
+"$tmp/fvrun" -max 60 -- bash -c 'exit 7' || got=$?
+[ "$got" = 7 ] || {
+	echo "scripts/go-test.sh: this tree's fvrun does not pass a status through (exit 7 came back as $got): no test ran" >&2
+	exit 2
+}
 : >"$tmp/said"
 flag=()
 [ "$tags" = 0 ] || flag=("$1")
@@ -88,27 +129,38 @@ GATECHECK_REPORT="$tmp/said" go vet -vettool="$tmp/gatecheck" ${flag[@]+"${flag[
 	exit 1
 }
 echo "gate check: ok, in the build of: go test $shown"
-rm -rf "$tmp"
-trap - EXIT
 
 [ "$packages" != 0 ] || set -- "$@" ./...
-# A TERM or INT goes to go test's group only while bash has go test as
-# running (pass): once go test has ended it may be reaped, and its group's
-# number may then be another's. Nothing is sent to that number after that
-# (Forge, F2d2b1: P1's rule).
-running() { [ -n "$pid" ] && case " $(jobs -rp | tr '\n' ' ') " in *" $pid "*) ;; *) false ;; esac; }
-pass() { got=$1; if running; then kill "-$1" -- "-$pid" 2>/dev/null || :; fi; }
-pid= got=
-trap 'pass TERM' TERM
-trap 'pass INT' INT
-set -m
-go test -count=1 "$@" &
-pid=$!
-set +m
-[ -z "$got" ] || pass "$got" # came before pid was known
-# A trapped signal cuts a wait short; go test may still be running.
-while running; do wait "$pid" || :; done
-# go test's own status (bash keeps it for the pid it waited on).
+# The tests, below fvrun (internal/fvrun), which is the only one that
+# signals anything: it ends go test and everything the tests started,
+# stopped or not, wherever they went, and returns when nothing of them is
+# left. This script sends no signal, reads no number from bash's table of
+# jobs, and never becomes another program (review #153 r1; an exec of fvrun
+# lost a signal that came during the exec: Shared go-test-fvrun 4).
+#
+# A signal to this script is its trap: exit 130, through leave. What tells
+# fvrun's side is the pipe: this script holds its only writing end (8), and
+# the lines below fvrun wait for go test and for the end of that pipe,
+# whichever is first, and then leave; fvrun ends what is left when they do.
+# So the tests end when this script closes 8, and also when it is KILLed.
+# GO_TEST_MAX seconds (3600) from fvrun's start: 124.
+#
+# The tests' standard input is /dev/null, as go test gives it to the tests
+# of a package it was given by name.
+#
+# The line that reads the pipe never ends with 0, whatever ended it: the
+# status of the lines below is go test's or it is not 0.
+mkdir "$tmp/t"
+mkfifo "$tmp/stop"
+exec 8<>"$tmp/stop" 7<"$tmp/stop"
+rm "$tmp/stop" # held open, and from here without a name: nobody else can open a writing end
+"$tmp/fvrun" -max "${GO_TEST_MAX:-3600}" -- bash -c '
+t=$1
+shift
+TMPDIR=$t GOTMPDIR=$t go test -count=1 "$@" 7<&- &
+{ read -r -u 7 _; exit 130; } &
+wait -n
+exit' go-test "$tmp/t" "$@" 8>&- &
 rc=0
-wait "$pid" || rc=$?
+wait "$!" || rc=$?
 exit "$rc"
