@@ -15,10 +15,22 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fv="$here/fv"
 fails=0
-check() { # NAME COND...: COND is a command; its exit status is the check
-	local name=$1
+# check NAME COND...: COND is a command; its exit status is the check. A
+# failed one shows what COND printed (both streams, its last 40 lines) and
+# its exit status under the FAIL line: the next failure says why (F4, a
+# doctor that failed under load left nothing to read).
+check() {
+	local name=$1 out rc=0
 	shift
-	if "$@" >/dev/null 2>&1; then echo "ok   $name"; else echo "FAIL $name"; fails=$((fails + 1)); fi
+	out=$("$@" 2>&1) || rc=$?
+	if [ $rc = 0 ]; then
+		echo "ok   $name"
+	else
+		echo "FAIL $name"
+		fails=$((fails + 1))
+		[ -z "$out" ] || printf '%s\n' "$out" | tail -n 40 | sed 's/^/     | /'
+		echo "     | exit $rc: ${*//$'\n'/ }" | cut -c1-300
+	fi
 }
 # must CMD...: CMD's stdout; if CMD fails, that is a failed check too (an
 # observation that did not happen proves nothing, also for lacks).
@@ -27,7 +39,7 @@ must() {
 	"$@" 2>/dev/null || rc=$?
 	[ $rc = 0 ] || { echo "FAIL ran: ${*##*/} (exit $rc)" >&2; echo x >>"$musts"; }
 }
-has() { grep -q -- "$2" <<<"$1"; }
+has() { grep -q -- "$2" <<<"$1" || { printf 'no %q in:\n%s\n' "$2" "$1" | head -n 20; false; }; }
 # settled RECORDS: the types in order, turn_state with its state; a queued
 # repeated right after itself (a turn waits again while its pod starts, as
 # E6 settles it) counts once. Every other record counts.
@@ -55,8 +67,8 @@ session_of() {
 not() { ! "$@"; }
 two_sessions() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; }
 one_turn="turn_input turn_state:queued turn_state:running context step_start tool_start tool_end step_end step_start step_end turn_end turn_state:done/completed "
-lacks() { ! grep -q -- "$2" <<<"$1"; }
-eq() { [ "$1" = "$2" ]; }
+lacks() { ! grep -- "$2" <<<"$1" | head -n 5 | sed "s/^/has $(printf %q "$2"): /" | grep .; }
+eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
 
@@ -1159,6 +1171,38 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-relative-down-elsewhere env -u FV_DIR bash -c '[ -n "$1" ] && eval "$1" && cd / && "$2" down' _ "$out" "$fv"
 	check guard-relative-nothing-runs eq "$(ps -eo args | grep -F "$base/" | grep -v grep | grep -c .)" 0
 	rm -rf "$base"
+	# doctor's build line is the source as built, by content (F4: a commit
+	# of the same files during a run made doctor say rebuild, three checks
+	# failed; an edit left uncommitted after up passed). In a clone of this
+	# checkout, with this fv: a commit of nothing is the same source; an
+	# edit, an untracked file and a changed go.sum are not; undone, it is
+	# again.
+	cl=$(mktemp -d)
+	git clone -q --shared "$root" "$cl/repo" && cp "$fv" "$cl/repo/.claude/skills/verify-factory/fv"
+	cfv="$cl/repo/.claude/skills/verify-factory/fv"
+	g() { git -C "$cl/repo" -c user.name=selftest -c user.email=selftest@invalid "$@"; }
+	built() { env FV_DIR="$cl/run" "$cfv" doctor 2>&1 | grep '^build:'; }
+	"$cfv" up "$cl/run" >/dev/null 2>&1
+	check guard-doctor-source-as-built env FV_DIR="$cl/run" "$cfv" doctor
+	g commit -q --allow-empty -m "same source"
+	check guard-doctor-commit-same-source env FV_DIR="$cl/run" "$cfv" doctor
+	check guard-doctor-commit-same-source-line has "$(built)" "the checkout's source as built"
+	echo "// edited" >>"$cl/repo/internal/domain/agent.go"
+	check guard-doctor-edit-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	check guard-doctor-edit-rebuild-line has "$(built)" "is not what was built.*rebuild"
+	g commit -q -m "edited" -- internal/domain/agent.go # not -a: this fv stays as copied
+	check guard-doctor-edit-committed-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	g reset -q HEAD~1 && g checkout -q -- internal/domain/agent.go
+	check guard-doctor-undone env FV_DIR="$cl/run" "$cfv" doctor
+	echo "package domain" >"$cl/repo/internal/domain/zz_untracked.go"
+	check guard-doctor-untracked-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	rm "$cl/repo/internal/domain/zz_untracked.go"
+	echo >>"$cl/repo/go.sum"
+	check guard-doctor-go-sum-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	g checkout -q -- go.sum
+	check guard-doctor-down env FV_DIR="$cl/run" "$cfv" down
+	check guard-doctor-clone-nothing-runs eq "$(ps -eo args | grep -F "$cl/" | grep -v grep | grep -c .)" 0
+	rm -rf "$cl"
 	# Two ups on one empty directory: one claims it and runs; the other
 	# stops before it touches anything of the winner's.
 	d=$(mktemp -d)
