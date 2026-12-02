@@ -495,7 +495,8 @@ pair_device() { # NAME: a code from `factoryd pair`, then POST /api/v1/pair
 	code=$(printf '%s\n' "$out" | sed -n 's/^code: *//p')
 	note "- $(stamp) factoryd pair -> a code (not written)"
 	# The code goes to jq on stdin, never on a command line.
-	paired=$(FV_AS=none http POST /api/v1/pair "$(printf '%s' "$code" | jq -Rc --arg n "$name" '{code: ., name: $n}')" 2>/dev/null) || die "pair: $paired"
+	paired=$(FV_AS=none http POST /api/v1/pair "$(printf '%s' "$code" | jq -Rc --arg n "$name" '{code: ., name: $n}')" 2>/dev/null) ||
+		die "pair: POST /api/v1/pair failed; its answer is not shown (it may hold a token)" # review #154 r2: a copy that failed after the token was given showed it
 	(umask 077 && printf '%s' "$(jq -r .token <<<"$paired")" >"$FV_DIR/devices/$name.token")
 	jq -r .device.id <<<"$paired" >"$FV_DIR/devices/$name.id"
 	cat "$FV_DIR/devices/$name.id"

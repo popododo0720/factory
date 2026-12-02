@@ -1469,6 +1469,18 @@ exec %s "$@"
 	check guard-http-not-given-out-pair-fails not eq "$rc" 0
 	check guard-http-not-given-out-pair-no-token bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$FV_DIR/devices/cat-fails.token" "$FV_DIR/devices/cat-fails.id"
 	check guard-http-not-given-out-tmp-empty eq "$(count find "$FV_DIR/tmp" \( -name 'status.*' -o -name 'http.*' -o -name 'auth.*' \))" 0
+	# A copy that gave the answer out, token and all, and then failed: pair
+	# fails, and what it says holds no token (review #154 r2: its die
+	# showed the answer it had read). Its token, if any, is the run's next
+	# device's, never written.
+	mkdir "$tdir/cat-all"
+	printf '#!/bin/sh\n[ $# = 0 ] && { %s; exit 23; }\nexec %s "$@"\n' "$(command -v cat)" "$(command -v cat)" >"$tdir/cat-all/cat"
+	chmod +x "$tdir/cat-all/cat"
+	out=$(PATH=$tdir/cat-all:$PATH "$fv" pair cat-all-fails 2>&1 >/dev/null) && rc=0 || rc=$?
+	check guard-http-given-then-failed-pair-fails not eq "$rc" 0
+	check guard-http-given-then-failed-pair-says has "$out" "pair: POST /api/v1/pair failed; its answer is not shown"
+	check guard-http-given-then-failed-pair-no-token lacks "$out" '[A-Za-z0-9_-]\{43,\}'
+	check guard-http-given-then-failed-pair-no-file bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$FV_DIR/devices/cat-all-fails.token" "$FV_DIR/devices/cat-all-fails.id"
 	# count: wc that fails with no output, or a command that fails, is no
 	# count, and a check on it fails (review #149 r3).
 	mkdir "$tdir/wc"
