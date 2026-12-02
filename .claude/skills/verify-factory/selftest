@@ -41,14 +41,14 @@ check() {
 # split JSON, quoted by eq (review #138 r2: a JSON key's shape missed
 # both). A git hash (40) still shows.
 hide_tokens() { sed -E 's/[A-Za-z0-9_-]{43,}/(hidden)/g'; }
-# error_code BODY: the error code of an API error body, and nothing else
-# of it: a pairing's answer may hold the code that was sent, shorter than
-# a token (review #143 r1). "not an error body" if it is not one, or if
-# the code is not of a code's shape.
-error_code() {
-	local c
-	c=$(jq -r 'if type == "object" and (.error.code | type) == "string" then .error.code else empty end' <<<"$1" 2>/dev/null | head -n 1)
-	[[ "$c" =~ ^[a-z_]{1,40}$ ]] && echo "$c" || echo "not an error body"
+# error_is BODY CODE: BODY is one JSON object, read to its end, whose
+# error.code is CODE, all of it. Prints nothing of BODY when it is not: a
+# pairing's answer may hold the code that was sent, in any case and
+# without its hyphen (the server normalizes codes), so no value read from
+# it is shown (review #143 r1, r2).
+error_is() {
+	jq -n -e --arg want "$2" '[inputs] | length == 1 and (.[0] | type == "object" and (.error | type) == "object" and .error.code == $want)' <<<"$1" >/dev/null 2>&1 ||
+		{ echo "the answer is not one error body with the code $2"; false; }
 }
 # same_bytes A B: the files are the same; shows only that they differ (a
 # pod's env file holds its token).
@@ -759,7 +759,7 @@ if on pairing; then
 	printf '{"code":"%s","name":"one"}' "$code" | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1 || r=$?
 	check pair-once-first eq "$r" 0
 	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>/dev/null)
-	check pair-once-second eq "$(error_code "$out")" pairing_code_invalid
+	check pair-once-second error_is "$out" pairing_code_invalid
 	"$fv" --as phone follow ph device_revoked
 	"$fv" follow v device_revoked
 	check device-revoke-204 "$fv" revoke phone
@@ -1075,18 +1075,24 @@ if on guards; then
 	# The floor is a token's length: 43 hidden, 42 shown (review #143 r1).
 	check guard-hide-tokens-43 eq "$(hide_tokens <<<"${dtok}")" "(hidden)"
 	check guard-hide-tokens-42-shown eq "$(hide_tokens <<<"${dtok%?}")" "${dtok%?}"
-	# A pairing's answer says only its error code: not the code that was
-	# sent, in its message, nor a token if it wrongly succeeded (review #143
-	# r1: the 9-character pairing code, under the token floor, showed).
-	pcode=QZXW-7KPM
-	check guard-error-code-only eq "$(error_code "{\"error\":{\"code\":\"pairing_code_invalid\",\"message\":\"$pcode is not a code\"}}")" pairing_code_invalid
+	# A pairing's answer is judged, not shown: neither the code that was
+	# sent (as sent, or lower case without its hyphen: the server's same
+	# code), nor a token if it wrongly succeeded; and only one whole object
+	# with the whole code passes (review #143 r1, r2).
+	pcode=QZXW-7KPM pnorm=qzxw7kpm
+	check guard-error-is-code error_is "{\"error\":{\"code\":\"pairing_code_invalid\",\"message\":\"$pcode is not a code\"}}" pairing_code_invalid
 	shown=$(
-		check probe-pair-201 eq "$(error_code "{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}")" pairing_code_invalid
-		check probe-pair-code eq "$(error_code "{\"error\":{\"code\":\"$pcode\"}}")" pairing_code_invalid
+		check probe-pair-201 error_is "{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}" pairing_code_invalid
+		check probe-pair-code error_is "{\"error\":{\"code\":\"$pcode\"}}" pairing_code_invalid
+		check probe-pair-code-normalized error_is "{\"error\":{\"code\":\"$pnorm\"}}" pairing_code_invalid
+		check probe-pair-code-more error_is '{"error":{"code":"pairing_code_invalid\nqzxw7kpm"}}' pairing_code_invalid
+		check probe-pair-open-after error_is '{"error":{"code":"pairing_code_invalid"}} {' pairing_code_invalid
+		check probe-pair-two error_is '{"error":{"code":"pairing_code_invalid"}} {"error":{"code":"pairing_code_invalid"}}' pairing_code_invalid
+		check probe-pair-not-json error_is "pairing_code_invalid $pnorm" pairing_code_invalid
 	)
-	check guard-error-code-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 2
-	check guard-error-code-shows-neither eq "$(grep -cF -e "$pcode" -e "$dtok" <<<"$shown")" 0
-	check guard-error-code-says has "$shown" 'got  not.*an.*error.*body$'
+	check guard-error-is-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 7
+	check guard-error-is-shows-neither eq "$(grep -ciF -e "$pcode" -e "$pnorm" -e "$dtok" <<<"$shown")" 0
+	check guard-error-is-says eq "$(grep -c 'the answer is not one error body with the code pairing_code_invalid$' <<<"$shown")" 7
 	# lacks passes on grep's "no match" only (review #143 r1).
 	check guard-lacks-bad-pattern not lacks text '['
 	# The token check: a clean directory passes, one with a token fails, and
