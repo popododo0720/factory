@@ -179,27 +179,34 @@ launch() {
 	# alone): a record that came after this shell gave up on it ran CMD
 	# after the cleanup (review #166 r2). The wrapper reads end of file,
 	# and starts nothing, when this shell closes 5 or is gone.
-	local gate
-	gate=$(mktemp -u "$FV_DIR/pids/.gate.XXXXXX") && mkfifo "$gate" || die "cannot make the start gate for $name"
-	exec 5<>"$gate" 6<"$gate"
-	rm -f "$gate"
-	local wrap='s=$(ps -o lstart= -p $$ | sed "s/^ *//") && [ -n "$s" ] && printf "%s\n" "$s" >"$FV_PIDF.start" && echo $$ >"$FV_PIDF" || exit 125; IFS= read -r go <&6 && [ "$go" = go ] || exit 125; exec 6<&-; "$@"; echo $? >"$FV_PIDF.exit"'
+	# The wrapper writes its record in a directory of this try ($FV_TRY);
+	# this shell alone puts the record it took in pids/, then says go, and
+	# deletes the try's directory either way. A wrapper this shell gave up
+	# on wrote late into pids/ and over the record of the next start of
+	# the same name, and down left that one running (review #173 r1).
+	local try
+	try=$(mktemp -d "$FV_DIR/pids/.try.XXXXXX") && mkfifo "$try/gate" || die "cannot make the start record of $name"
+	exec 5<>"$try/gate" 6<"$try/gate"
+	rm -f "$try/gate"
+	local wrap='s=$(ps -o lstart= -p $$ | sed "s/^ *//") && [ -n "$s" ] && printf "%s\n" "$s" >"$FV_TRY/start" && echo $$ >"$FV_TRY/pid" || exit 125; IFS= read -r go <&6 && [ "$go" = go ] || exit 125; exec 6<&-; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
-		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 5>&- 8>&- 9>&- &
+		FV_TRY=$try FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 5>&- 8>&- 9>&- &
 	elif have python3; then
-		FV_PIDF="$FV_DIR/pids/$name" python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+		FV_TRY=$try FV_PIDF="$FV_DIR/pids/$name" python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
 			sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 5>&- 8>&- 9>&- &
 	else
 		exec 5>&- 6<&-
+		rm -rf "$try"
 		die "need setsid or python3 to give each process a session of its own"
 	fi
 	exec 6<&-
 	local pid=""
-	for _ in $(seq 50); do [ -s "$FV_DIR/pids/$name" ] && pid=$(cat "$FV_DIR/pids/$name") && break; sleep 0.1; done
+	for _ in $(seq 50); do [ -s "$try/pid" ] && pid=$(cat "$try/pid") && break; sleep 0.1; done
 	if [ -n "$pid" ]; then
-		echo go >&5 || pid=
+		{ cp "$try/start" "$FV_DIR/pids/$name.start" && mv "$try/pid" "$FV_DIR/pids/$name" && echo go >&5; } || pid=
 	fi
 	exec 5>&-
+	rm -rf "$try"
 	[ -n "$pid" ] || die "$name did not start"
 }
 
