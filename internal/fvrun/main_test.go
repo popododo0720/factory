@@ -70,8 +70,21 @@ func TestMain(m *testing.M) {
 		case "hardnofile":
 			// fvrun started with RLIMIT_NOFILE FVRUN_TEST_HARDNOFILE, soft and
 			// hard (a hard limit lowered is not raised again: the test
-			// process's own stays).
+			// process's own stays), and no descriptor from 10 on: one it was
+			// given, or that go test was (a shell's exec 42</dev/null), is
+			// not closed by a lower limit, and fvrun would count it as open
+			// (review #176 r1).
 			n, _ := strconv.ParseUint(os.Getenv("FVRUN_TEST_HARDNOFILE"), 10, 64)
+			fds, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "hardnofile:", err)
+				os.Exit(99)
+			}
+			for _, e := range fds {
+				if fd, err := strconv.Atoi(e.Name()); err == nil && fd >= 10 {
+					syscall.Close(fd) // the list's own is closed already: EBADF
+				}
+			}
 			if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: n, Max: n}); err != nil {
 				fmt.Fprintln(os.Stderr, "hardnofile:", err)
 				os.Exit(99)
@@ -753,7 +766,7 @@ type setup struct {
 	stderr *os.File
 	sys    *syscall.SysProcAttr
 	role   string           // "" is fvrun
-	files  map[int]*os.File // more descriptors for fvrun, by number: 3 to 8
+	files  map[int]*os.File // more descriptors for fvrun, by number from 3, not 9
 	report int              // the report pipe's size (F_SETPIPE_SZ); 0: the system's
 }
 
@@ -798,7 +811,7 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		f.cmd.Env = append(append([]string{}, coverEnv()...), s.env...) // not nil: nil is the test's environment
 	}
 	f.cmd.Stdin, f.cmd.Stdout, f.cmd.Stderr = s.stdin, f.out, f.errf
-	f.cmd.ExtraFiles = make([]*os.File, reportFD-2)
+	f.cmd.ExtraFiles = make([]*os.File, max(reportFD, slices.Max(append(slices.Collect(maps.Keys(s.files)), 0)))-2)
 	f.cmd.ExtraFiles[reportFD-3] = w
 	for n, file := range s.files {
 		f.cmd.ExtraFiles[n-3] = file
@@ -2211,19 +2224,61 @@ func TestCoverExitTakesItsOwnEnvironment(t *testing.T) {
 // Review #171 r1: a limit that, with what the coverage writer takes, is
 // over the hard limit is said, with both, and nothing runs (it was a panic
 // of Setrlimit's, EINVAL). Review #171 r2: with the numbers it found. Under
-// a hard limit of 42 (hardnofile), 40 asked for: whatever is open below 40,
-// 40, 41 and 42 are free (none can be 42 or over, and fvrun holds 40 or 41
-// only when 40 are open), so the 3 more the writer takes need a
-// soft limit of 43.
+// a hard limit H (hardnofile: 42, or 16 under the test's own), H-2 asked
+// for: whatever is open below H-2, H-2, H-1 and H are free (none can be H
+// or over; hardnofile closes every descriptor from 10 on, review #176 r1:
+// 40, 41 or 42 given to the test made it 44), so the 3 more the writer
+// takes need a soft limit of H+1. The same with H-2, H-1 and H given to
+// it, each and all.
 func TestNofileOverTheHardLimitIsSaid(t *testing.T) {
-	env := []string{"FVRUN_TEST_HARDNOFILE=42", "FVRUN_TEST_NOFILE=40", coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
-	f := runFv(t, setup{only: true, role: "hardnofile", env: env}, fvrunArgs(nil, fixtureArgv("pid")...))
-	f.wantCode(nofileOverHard)
-	if got, want := f.stderr(), "test: FVRUN_TEST_NOFILE=40 and the 3 free descriptors the coverage writer takes at exit need a soft limit of 43, over the hard limit 42\n"; got != want {
-		t.Errorf("stderr %q, want %q", got, want)
+	var r syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
+		t.Fatal(err)
 	}
-	if len(f.all) != 0 {
-		t.Errorf("CMD ran: %q", f.all)
+	// A child given descriptors up to H takes free numbers above H while it
+	// forks (os/exec moves the given ones through them: 6 at most here), so
+	// H leaves 16 under the test's own hard limit.
+	hard := min(42, int(r.Max)-16)
+	if hard < 13 {
+		// fvrun needs 0 to 2 and 9 open, and the case 10 and over free.
+		t.Skipf("the test's hard limit is %d: this case needs 29 or more (H, 13 at least, and 16 above it to fork)", r.Max)
+	}
+	given := func(fds ...int) map[int]*os.File {
+		m := map[int]*os.File{}
+		for _, fd := range fds {
+			f, err := os.Open(os.DevNull)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { f.Close() })
+			m[fd] = f
+		}
+		return m
+	}
+	// The numbers the case counts on, given to it, each and all.
+	slots := []int{hard - 2, hard - 1, hard}
+	type gave struct {
+		name  string
+		slots []int
+	}
+	cases := []gave{{"none given", nil}}
+	for _, fd := range slots {
+		cases = append(cases, gave{fmt.Sprintf("%d given", fd), []int{fd}})
+	}
+	cases = append(cases, gave{fmt.Sprintf("%v given", slots), slots})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			env := []string{"FVRUN_TEST_HARDNOFILE=" + strconv.Itoa(hard), "FVRUN_TEST_NOFILE=" + strconv.Itoa(hard-2), coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
+			f := runFv(t, setup{only: true, role: "hardnofile", env: env, files: given(c.slots...)}, fvrunArgs(nil, fixtureArgv("pid")...))
+			f.wantCode(nofileOverHard)
+			want := fmt.Sprintf("test: FVRUN_TEST_NOFILE=%d and the 3 free descriptors the coverage writer takes at exit need a soft limit of %d, over the hard limit %d\n", hard-2, hard+1, hard)
+			if got := f.stderr(); got != want {
+				t.Errorf("stderr %q, want %q", got, want)
+			}
+			if len(f.all) != 0 {
+				t.Errorf("CMD ran: %q", f.all)
+			}
+		})
 	}
 }
 
