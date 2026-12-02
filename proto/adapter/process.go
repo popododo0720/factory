@@ -37,6 +37,7 @@ type proc struct {
 	stdin    io.WriteCloser
 	outR     *os.File
 	errR     *os.File
+	errDone  chan struct{} // closed when readStderr returned (or never ran): its last Log write is done
 	lines    chan item     // closed at stdout EOF or after cleanup
 	quit     chan struct{} // closed by cleanup: readers stop delivering
 	broken   bool          // a fatal stream violation was already recorded
@@ -90,12 +91,14 @@ func (c *checker) start(argv []string) (*proc, bool) {
 		pipes[i] = [2]*os.File{r, w}
 	}
 	p := &proc{c: c, stdin: pipes[0][1], outR: pipes[1][0], errR: pipes[2][0],
-		lines: make(chan item), quit: make(chan struct{}), exited: make(chan struct{}), gone: make(chan struct{})}
+		lines: make(chan item), quit: make(chan struct{}), exited: make(chan struct{}), gone: make(chan struct{}),
+		errDone: make(chan struct{})}
 	ok := c.launch(p, argv, pipes[0][0], pipes[1][1], pipes[2][1])
 	pipes[0][0].Close()
 	pipes[1][1].Close()
 	pipes[2][1].Close()
 	if !ok {
+		close(p.errDone)  // no reader
 		if p.end == nil { // nothing was started
 			p.end = func() {}
 			close(p.gone)
@@ -180,6 +183,7 @@ func (p *proc) deliver(it item) bool {
 // readStderr keeps draining stderr whatever its line length, so the
 // adapter never blocks on it.
 func (p *proc) readStderr() {
+	defer close(p.errDone)
 	r := bufio.NewReaderSize(p.errR, maxStderrLog)
 	cut := false
 	for {
@@ -229,7 +233,7 @@ func (c *checker) sendFailed(p *proc, turn, what string, timeout time.Duration, 
 
 // cleanup ends the adapter and everything it started (launch says how
 // far that goes), and stops the readers. It never waits longer than a few
-// seconds.
+// seconds, but for a Log write that blocks (Options.Log).
 func (p *proc) cleanup() {
 	if p.done {
 		return
@@ -244,6 +248,10 @@ func (p *proc) cleanup() {
 	p.stdin.Close()
 	p.outR.Close()
 	p.errR.Close()
+	// Its last Log write is waited for (review #180 r1: Conformance
+	// returned while one was held, and a caller could close the writer
+	// under it). Closing errR ends its read.
+	<-p.errDone
 }
 
 // exitText describes the process state without waiting for it.

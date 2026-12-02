@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -655,6 +656,191 @@ func TestStopEndsTheGroupWhileTheRunIsHeld(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Conformance did not return 5s after its Log let go")
+	}
+}
+
+// upThenEOF reads the FIFO path: "up" from the adapter, then its end, when
+// no process of the adapter's group holds it any more. up gets nil or why
+// not; gone closes at the end.
+func upThenEOF(path string) (up chan error, gone chan struct{}) {
+	up, gone = make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(gone)
+		f, err := os.Open(path) // until a writer opens it
+		if err != nil {
+			up <- err
+			return
+		}
+		defer f.Close()
+		r := bufio.NewReader(f)
+		if line, err := r.ReadString('\n'); line != "up\n" {
+			up <- fmt.Errorf("the adapter said %q (%v), want up", line, err)
+			return
+		}
+		up <- nil
+		io.Copy(io.Discard, r)
+	}()
+	return up, gone
+}
+
+// within: ch closes, or a test error with what, d later.
+func within(t *testing.T, d time.Duration, ch <-chan struct{}, what string) bool {
+	t.Helper()
+	select {
+	case <-ch:
+		return true
+	case <-time.After(d):
+		t.Errorf("not within %v: %s", d, what)
+		return false
+	}
+}
+
+// Review #180 r1: Stop's wake reached the holder, and the adapter's group
+// stopped again before the holder found its control ended. Cleanup wakes
+// it once more, and the group ends. Here the first wake does nothing, with
+// the group stopped before it: that is the group stopped right after it.
+// Not parallel: wake is the package's.
+func TestCleanupWakesAHolderStoppedAfterStop(t *testing.T) {
+	dir := t.TempDir()
+	held, pidf := filepath.Join(dir, "held"), filepath.Join(dir, "pid")
+	mkfifo(t, held)
+	up, gone := upThenEOF(held)
+	var wakes atomic.Int32
+	defer adapter.SetWake(func(h *os.Process, wake func(*os.Process)) {
+		if wakes.Add(1) > 1 {
+			wake(h)
+		}
+	})()
+	stop := make(chan struct{})
+	opt := testOptions(t)
+	opt.Stop = stop
+	// The run's own wait for ready ends it, and its cleanup: with the
+	// group stopped, nothing else does (no line, no end of stdout).
+	opt.ReadyTimeout = 2 * time.Second
+	script := `exec 4<>"$1"; echo $$ >"$2.new"; mv "$2.new" "$2"; echo up >&4; exec sleep 600`
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		adapter.Conformance([]string{"sh", "-c", script, "adapter", held, pidf}, opt)
+	}()
+	defer func() {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+		within(t, 10*time.Second, done, "Conformance returned")
+	}()
+	select {
+	case err := <-up:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the adapter did not say up in 10s")
+	}
+	b, err := os.ReadFile(pidf)
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("the adapter's pid: %q, %v", b, err)
+	}
+	// Left by the old cleanup: this test ends it, by the number it read
+	// while the group still runs (stopped).
+	defer func() {
+		syscall.Kill(-pid, syscall.SIGKILL)
+		syscall.Kill(-pid, syscall.SIGCONT)
+	}()
+	if err := syscall.Kill(-pid, syscall.SIGSTOP); err != nil { // the group, its holder with it
+		t.Fatal(err)
+	}
+	close(stop)
+	within(t, 10*time.Second, gone, "the adapter's group ended after Stop (its holder was stopped after the first wake)")
+	within(t, 10*time.Second, done, "Conformance returned after Stop")
+	if n := wakes.Load(); n < 2 {
+		t.Errorf("the holder was woken %d times, want 2 or more: Stop's, and cleanup's", n)
+	}
+}
+
+// Review #180 r1: Conformance does not return before the Log write of the
+// adapter's stderr has: a caller may close its writer once it returned.
+// The write is held until the adapter's group is gone and 2 s more, the
+// time a cleanup that does not wait for it takes to return.
+func TestCleanupWaitsForTheLastStderrLog(t *testing.T) {
+	t.Parallel()
+	held := filepath.Join(t.TempDir(), "held")
+	mkfifo(t, held)
+	up, gone := upThenEOF(held)
+	gate, entered, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	opt := testOptions(t)
+	opt.Stop = stop
+	opt.ReadyTimeout = time.Minute
+	opt.Log = stopAt{testLog{t}, func(line string) {
+		if strings.HasPrefix(line, "! ") {
+			once.Do(func() { close(entered) })
+			<-gate
+		}
+	}}
+	script := `exec 4<>"$1"; echo up >&4; echo oops >&2; exec sleep 600`
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		adapter.Conformance([]string{"sh", "-c", script, "adapter", held}, opt)
+	}()
+	t.Cleanup(func() {
+		for _, c := range []chan struct{}{stop, gate} {
+			select {
+			case <-c:
+			default:
+				close(c)
+			}
+		}
+		within(t, 10*time.Second, done, "Conformance returned after Stop and its Log let go")
+		if w, err := os.OpenFile(held, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+	})
+	select {
+	case err := <-up:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the adapter did not say up in 10s")
+	}
+	if !within(t, 10*time.Second, entered, "the Log write of the adapter's stderr began") {
+		return
+	}
+	close(stop)
+	if !within(t, 10*time.Second, gone, "the adapter's group ended after Stop") {
+		return
+	}
+	select {
+	case <-done:
+		t.Error("Conformance returned while the Log write of the adapter's stderr was held")
+	case <-time.After(2 * time.Second):
+	}
+	close(gate)
+	within(t, 10*time.Second, done, "Conformance returned once its Log let go")
+}
+
+// Review #180 r1: a holder that says it failed with the word "stopped",
+// with Stop open, is a holder that failed, not a run that was stopped.
+func TestAHolderThatSaysStoppedFailed(t *testing.T) {
+	for _, c := range []struct{ name, hold string }{
+		{"instead of held", `echo "failed stopped" >&4`},
+		{"after go", `echo held >&4; head -c 1 <&3 >/dev/null; echo "failed stopped" >&4`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			opt := testOptions(t)
+			opt.Stop = make(chan struct{}) // open: no stop
+			opt.Hold = []string{"sh", "-c", c.hold}
+			vs := adapter.Conformance([]string{fakeBin}, opt)
+			if len(vs) != 1 || !strings.Contains(vs[0].Detail, "stopped") {
+				t.Errorf("violations %v, want one that says the holder's \"stopped\"", vs)
+			}
+		})
 	}
 }
 

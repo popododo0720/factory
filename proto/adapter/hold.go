@@ -229,8 +229,10 @@ func become(argv []string) int {
 // wake continues a holder that was stopped (an adapter that stops its own
 // process group stops its holder), so that it finds its control ended. The
 // checker calls it after it closed the control. The signal goes through the
-// holder's handle, which does not signal what it has reaped: no number.
-func wake(holder *os.Process) { holder.Signal(syscall.SIGCONT) }
+// holder's handle, which does not signal what it has reaped: no number. A
+// variable for a test only (review #180 r1: a wake whose effect the group's
+// stop undid).
+var wake = func(holder *os.Process) { holder.Signal(syscall.SIGCONT) }
 
 // endGroup ends the calling process's group, the calling process with it.
 // It does not return. It is called only by a holder that has joined its
