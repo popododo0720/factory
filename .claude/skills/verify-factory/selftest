@@ -35,12 +35,24 @@ check() {
 		echo "     | exit $rc"
 	fi
 }
-# hide_tokens: stdin with pod tokens and the values of "token" keys as
-# (hidden); a device token has no shape of its own but its key.
-hide_tokens() { sed -E 's/pod\.[A-Za-z0-9_-]+/pod.(hidden)/g; s/("token"[[:space:]]*:[[:space:]]*")[^"]*"/\1(hidden)"/g'; }
-# pair_refused ANSWER: a pairing was refused as pairing_code_invalid; shows
-# the code only (a wrong success carries a device token).
-pair_refused() { eq "$(jq -r .error.code <<<"$1" 2>/dev/null)" pairing_code_invalid; }
+# hide_tokens: stdin with every run of 43 or more base64url characters as
+# (hidden). A device or pod token is 32 random bytes, 43 such characters
+# (internal/api randomText(32)), however the text around it is laid out:
+# split JSON, quoted by eq (review #138 r2: a JSON key's shape missed
+# both). A git hash (40) still shows.
+hide_tokens() { sed -E 's/[A-Za-z0-9_-]{43,}/(hidden)/g'; }
+# pair_refused STATUS BODY: STATUS (fv call's stderr, "HTTP 400") and BODY
+# are a refused pairing: 400, one JSON object, error.code
+# pairing_code_invalid. Says only the status and fixed words (a wrong
+# success carries a device token) (review #138 r1, r2).
+pair_refused() {
+	local status n
+	status=$(sed -n 's/^HTTP \([0-9][0-9]*\)$/\1/p' <<<"$1")
+	[ "$status" = 400 ] || { echo "HTTP ${status:-not said}, want 400"; return 1; }
+	n=$(jq -s length <<<"$2" 2>/dev/null) && [ "$n" = 1 ] || { echo "the body is not one JSON value"; return 1; }
+	jq -e 'type == "object" and .error.code == "pairing_code_invalid"' <<<"$2" >/dev/null 2>&1 ||
+		{ echo "the body is not an error object with code pairing_code_invalid"; return 1; }
+}
 # same_bytes A B: the files are the same; shows only that they differ (a
 # pod's env file holds its token).
 same_bytes() { cmp -s -- "$1" "$2" || { echo "$1 is not as $2"; false; }; }
@@ -742,8 +754,8 @@ if on pairing; then
 	r=0
 	printf '{"code":"%s","name":"one"}' "$code" | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1 || r=$?
 	check pair-once-first eq "$r" 0
-	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>/dev/null)
-	check pair-once-second pair_refused "$out"
+	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>"$FV_DIR/evidence/pair-status")
+	check pair-once-second pair_refused "$(cat "$FV_DIR/evidence/pair-status")" "$out"
 	"$fv" --as phone follow ph device_revoked
 	"$fv" follow v device_revoked
 	check device-revoke-204 "$fv" revoke phone
@@ -1037,20 +1049,36 @@ if on guards; then
      | exit 3"
 	# A failed check does not show a token: not the two that read one (a
 	# changed env file, a second pairing that wrongly succeeds), not one
-	# whose arguments or output hold one (review #138 r1). Synthetic tokens.
-	ptok=pod.SyntheticPodToken0123456789abcdef dtok=SyntheticDeviceToken0123456789abcdef
+	# whose arguments or output hold one, laid out on one line, over lines,
+	# or quoted by eq; synthetic tokens of the server's shape and this run's
+	# own device token (review #138 r1, r2).
+	ptok=pod.SyntheticPodToken0123456789abcdefghijklmnopq dtok=SyntheticDeviceToken0123456789abcdefghijklmno
+	rtok=$(cat "$FV_DIR/devices/verify.token")
 	tdir=$(mktemp -d)
 	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/a\n' "$ptok" >"$tdir/before"
 	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/b\n' "$ptok" >"$tdir/after"
 	shown=$(
 		check probe-env same_bytes "$tdir/after" "$tdir/before"
-		check probe-pair pair_refused "{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}"
+		check probe-pair pair_refused "HTTP 201" "{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}"
 		check probe-args eq "FACTORY_TOKEN=$ptok" other
 		check probe-output has "{\"token\": \"$dtok\"}" pairing_code_invalid
+		check probe-lines has $'{\n  "token":\n    "'"$dtok"$'"\n}' pairing_code_invalid
+		check probe-quoted eq "{\"token\":\"$dtok\"}" other
+		check probe-run has "{\"token\":\"$rtok\"}" pairing_code_invalid
 	)
-	check guard-check-hides-tokens-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 4
-	check guard-check-hides-tokens eq "$(grep -cF -e "$ptok" -e "${ptok#pod.}" -e "$dtok" <<<"$shown")" 0
-	check guard-check-hides-tokens-still-says has "$shown" 'got  null'
+	check guard-check-hides-tokens-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 7
+	check guard-check-hides-tokens eq "$(grep -cF -e "$ptok" -e "${ptok#pod.}" -e "$dtok" -e "$rtok" <<<"$shown")" 0
+	check guard-check-hides-tokens-still-says has "$shown" 'HTTP 201, want 400'
+	unset rtok
+	# A refused pairing is 400, one JSON object, the exact code (review
+	# #138 r2: 201 and 503 with the code, and JSON with more after it, passed).
+	refused='{"error":{"code":"pairing_code_invalid","message":"no such code"}}'
+	check guard-pair-refused pair_refused "HTTP 400" "$refused"
+	check guard-pair-refused-201 not pair_refused "HTTP 201" "$refused"
+	check guard-pair-refused-503 not pair_refused "HTTP 503" "$refused"
+	check guard-pair-refused-more-json not pair_refused "HTTP 400" "$refused"$'\n{'
+	check guard-pair-refused-two not pair_refused "HTTP 400" "$refused$refused"
+	check guard-pair-refused-other-code not pair_refused "HTTP 400" '{"error":{"code":"pairing_locked"}}'
 	# The token check: a clean directory passes, one with a token fails, and
 	# so does one it cannot read (review #138 r1).
 	mkdir "$tdir/clean"
@@ -1306,10 +1334,15 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# settings stay as they were and the running runner goes on.
 	ag=$("$fv" spawn newline)
 	"$fv" runner "$ag" >/dev/null
-	cp "$FV_DIR/pods/$ag/env" "$FV_DIR/.env-before"
+	# The copy holds the pod's token: in tmp/, which down removes, and gone
+	# once compared (review #138 r2).
+	mkdir -p "$FV_DIR/tmp" && before=$(mktemp "$FV_DIR/tmp/env-before.XXXXXX")
+	cp "$FV_DIR/pods/$ag/env" "$before"
 	check guard-spool-newline-refused bash -c '! "$1" runner-again "$2" --spool "$3"' _ "$fv" "$ag" "$FV_DIR/pods/$ag/a
 b"
-	check guard-spool-newline-settings-kept same_bytes "$FV_DIR/pods/$ag/env" "$FV_DIR/.env-before"
+	check guard-spool-newline-settings-kept same_bytes "$FV_DIR/pods/$ag/env" "$before"
+	rm -f "$before"
+	check guard-spool-newline-copy-gone test ! -e "$before"
 	check guard-spool-newline-no-dir test ! -e "$FV_DIR/pods/$ag/a"
 	check guard-spool-newline-runner-running has "$("$fv" doctor)" "runner-$ag: running"
 	check guard-spool-newline-run-works has "$("$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" 20 2>/dev/null)" '"outcome":"completed"'
