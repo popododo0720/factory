@@ -475,3 +475,70 @@ printf '\177ELF\002\001\001\000\000\000' >elf; mkfifo fifo; chmod +x empty noint
 		})
 	}
 }
+
+func hasRule(vs []adapter.Violation, rule string) bool {
+	for _, v := range vs {
+		if v.Rule == rule {
+			return true
+		}
+	}
+	return false
+}
+
+// mkfifo makes a FIFO with mkfifo(1): Go's syscall has no Mkfifo on aix,
+// illumos and solaris, and these tests are for every unix.
+func mkfifo(t *testing.T, path string) {
+	t.Helper()
+	if out, err := exec.Command("mkfifo", "-m", "600", path).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v\n%s", err, out)
+	}
+}
+
+// Each process of the run is cleaned up, the second too, whatever ends the
+// run (review #136 r1: cleanup was deferred in a closure over p, so it was
+// the second's only, and a nil one when the second did not start). The
+// fixture is the fake adapter ($0) the first time, and another way the
+// second (the mark $1 is there by then).
+func TestEveryProcessIsCleanedUp(t *testing.T) {
+	t.Run("the second does not start", func(t *testing.T) {
+		t.Parallel()
+		mark := filepath.Join(t.TempDir(), "first")
+		script := `if [ -e "$1" ]; then exec "$0" -break no-ready; fi; : >"$1"; exec "$0"`
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, mark}, testOptions(t))
+		if !hasRule(vs, adapter.RuleReadyFirst) {
+			t.Errorf("violations %v, want a %s one: the second process did not say ready", vs, adapter.RuleReadyFirst)
+		}
+	})
+	t.Run("the second fails a turn", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		mark, gate, ready := filepath.Join(dir, "first"), filepath.Join(dir, "gate"), filepath.Join(dir, "ready")
+		mkfifo(t, gate)
+		// The second's group has a child that holds the FIFO $2 open for
+		// reading (<>, not holding stdout) and waits on it; the adapter goes
+		// on only once the child made the mark $3 after that open (review
+		// #187 r1), then closes its stdout in its first turn and stays: the
+		// run ends there (a bad line would end it through cleanup).
+		script := `if [ -e "$1" ]; then (exec >/dev/null; exec 3<>"$2"; : >"$3"; read x <&3) &
+while [ ! -e "$3" ]; do :; done; exec "$0" -break close-stdout; fi; : >"$1"; exec "$0"`
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, mark, gate, ready}, testOptions(t))
+		if !slices.ContainsFunc(vs, func(v adapter.Violation) bool {
+			return v.Rule == adapter.RuleProcessExit && strings.Contains(v.Detail, "turn-4: adapter stopped during the turn")
+		}) {
+			t.Fatalf("violations %v, want a %s one for turn-4: the second process did not end its turn", vs, adapter.RuleProcessExit)
+		}
+		if _, err := os.Stat(ready); err != nil {
+			t.Fatalf("the child did not hold the FIFO before the adapter went on: %v", err)
+		}
+		// A reader takes a writer; none: ENXIO.
+		w, err := os.OpenFile(gate, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			w.Write([]byte("\n")) // lets it go
+			w.Close()
+			t.Fatal("the second process's child still waits after the run: its group was not ended")
+		}
+		if !errors.Is(err, syscall.ENXIO) {
+			t.Fatalf("open %s for writing: %v, want ENXIO (no reader)", gate, err)
+		}
+	})
+}
