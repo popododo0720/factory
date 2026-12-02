@@ -163,14 +163,26 @@ extra_fvs=() extra_dirs=()
 # listed DIR: the run $cfv up makes (or made) in DIR goes down with
 # down_extra; listed before the up, so an up that is cut short too.
 listed() { extra_fvs+=("$cfv") extra_dirs+=("$1"); }
-# down_extra: each listed run down by its fv; a DIR up never claimed (no
-# .fv-run: refused before) has nothing to stop. Fails if one stays.
+# down_extra: each listed run down by its fv. Whether a run is there is
+# fv's to say, under the run's lock (down waits for an up on its way and
+# reads the marker then), never a look at the marker from here (review
+# #191 r1: an up between its .lock and its marker was passed over, and
+# then served). An up may not have made its .lock yet: a missing or empty
+# DIR gets one, and down then takes the run, so that up stops at its
+# claim. A DIR with other things and no .lock is not a run (up refused
+# it): nothing to stop. Fails if one stays.
 down_extra() {
-	local i fvs=() dirs=() rc=0
+	local i d fvs=() dirs=() rc=0
 	for i in ${extra_dirs[@]+"${!extra_dirs[@]}"}; do
-		[ -e "${extra_dirs[$i]}/.fv-run" ] || continue
-		env FV_DIR="${extra_dirs[$i]}" "${extra_fvs[$i]}" down >/dev/null 2>&1 ||
-			{ fvs+=("${extra_fvs[$i]}"); dirs+=("${extra_dirs[$i]}"); rc=1; }
+		d=${extra_dirs[$i]}
+		if [ ! -e "$d/.lock" ]; then
+			if [ -e "$d" ] && { [ ! -d "$d" ] || [ -n "$(ls -A "$d")" ]; }; then
+				continue
+			fi
+			mkdir -p "$d" && : >>"$d/.lock" || { fvs+=("${extra_fvs[$i]}"); dirs+=("$d"); rc=1; continue; }
+		fi
+		env FV_DIR="$d" "${extra_fvs[$i]}" down >/dev/null 2>&1 ||
+			{ fvs+=("${extra_fvs[$i]}"); dirs+=("$d"); rc=1; }
 	done
 	extra_fvs=(${fvs[@]+"${fvs[@]}"}) extra_dirs=(${dirs[@]+"${dirs[@]}"})
 	return $rc
@@ -296,25 +308,27 @@ cli_runs() {
 }
 # marker_places FILE: each function of FILE with a line, outside a
 # comment, that names the run's marker (.fv-run), with -unlocked when no
-# run_lock came before that line in the function. fv's are exactly
+# run_lock command came before that line in the function (the word as a
+# command: $run_locked is no lock, review #191 r1); each once. fv's are exactly
 # "need_marker claim": the marker is read and written only under the
 # run's lock (review #179 r3: down read it while up was between its claim
 # and its lock). lock_order FILE: the functions where serve_lock comes
 # before a run_lock, need_marker, need_run or claim (.lock is taken
-# before .serve.lock, never after: no two commands wait for each other).
+# before .serve.lock, never after: no two commands wait for each other),
+# serve_lock read as a command with any argument (r1: serve_lock "ex").
 marker_places() {
 	awk '/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { f = $1; sub(/\(\)$/, "", f); locked = 0 }
 	/^\}/ { f = ""; locked = 0 }
 	{ l = $0; sub(/^[ \t]*#.*/, "", l) }
-	l ~ /run_lock/ { locked = 1 }
-	l ~ /\.fv-run/ { print (f == "" ? "top" : f) (locked ? "" : "-unlocked") }' "$1" | paste -sd ' '
+	l ~ /(^|[;&|({[:space:]])run_lock([[:space:]]|$)/ { locked = 1 }
+	l ~ /\.fv-run/ { k = (f == "" ? "top" : f) (locked ? "" : "-unlocked"); if (!(k in seen)) { seen[k] = 1; print k } }' "$1" | paste -sd ' '
 }
 lock_order() {
 	awk '/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { f = $1; sub(/\(\)$/, "", f); served = 0 }
 	/^\}/ { f = ""; served = 0 }
 	{ l = $0; sub(/^[ \t]*#.*/, "", l) }
 	l ~ /(^|[^a-z_])(run_lock|need_marker|need_run|claim)([^a-z_]|$)/ && served && f != "" { print f }
-	l ~ /serve_lock (sh|ex)/ { served = 1 }' "$1" | sort -u | paste -sd ' '
+	l ~ /(^|[;&|({[:space:]])serve_lock([[:space:]]|$)/ { served = 1 }' "$1" | sort -u | paste -sd ' '
 }
 # srv_lines: a turn's records (fv record TURN) as "MS KEY" lines, cli_lines:
 # the record lines of factory ask (stderr) or log the same way. MS is the
@@ -1845,12 +1859,14 @@ exit 0"
 	check guard-marker-only-under-the-run-lock eq "$(marker_places "$fv")" "need_marker claim"
 	check guard-run-lock-before-serve-lock eq "$(lock_order "$fv")" ""
 	# The two checks catch: the marker read before the lock, written in up
-	# before its lock, read in another function; a serve_lock before
-	# need_run.
+	# before its lock, read in another function, read after a mention of
+	# $run_locked (not a lock); a serve_lock before need_run, and one with
+	# a quoted argument before need_marker (review #191 r1).
 	mf=$(mktemp)
-	printf '%s\n' 'need_marker() {' '	[ -f "$FV_DIR/.fv-run" ] || die x' '	run_lock sh' '}' 'cmd_up() {' '	# .fv-run in a comment' '	(set -C && echo a >"$FV_DIR/.fv-run")' '	run_lock ex' '}' 'cmd_down() {' '	need_marker ex' '	[ -e "$FV_DIR/.fv-run" ]' '	serve_lock sh' '	need_run' '}' >"$mf"
-	check guard-marker-places-catch eq "$(marker_places "$mf")" "need_marker-unlocked cmd_up-unlocked cmd_down-unlocked"
-	check guard-lock-order-catches eq "$(lock_order "$mf")" "cmd_down"
+	printf '%s\n' 'need_marker() {' '	[ -f "$FV_DIR/.fv-run" ] || die x' '	run_lock sh' '}' 'cmd_up() {' '	# .fv-run in a comment' '	(set -C && echo a >"$FV_DIR/.fv-run")' '	run_lock ex' '}' 'cmd_down() {' '	need_marker ex' '	[ -e "$FV_DIR/.fv-run" ]' '	serve_lock sh' '	need_run' '}' \
+		'peek() {' '	local had=$run_locked' '	[ -f "$FV_DIR/.fv-run" ]' '	run_lock sh' '}' 'stop_it() {' '	serve_lock "ex"' '	need_marker ex' '}' >"$mf"
+	check guard-marker-places-catch eq "$(marker_places "$mf")" "need_marker-unlocked cmd_up-unlocked cmd_down-unlocked peek-unlocked"
+	check guard-lock-order-catches eq "$(lock_order "$mf")" "cmd_down stop_it"
 	rm -f "$mf"
 	# Values go to bash -c as arguments, never into its text: a TMPDIR with
 	# a $ in its name made this up run on another, new directory, and its
@@ -2410,6 +2426,65 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	else
 		echo "skip guard-down-waits-for-up-*: no flock to make up's own down fail (the python3 lock is not shimmed)"
 	fi
+	# selftest's own down (down_extra, as at its EXIT after a TERM) of a
+	# listed up that is on its way leaves nothing (review #191 r1: it
+	# passed over a run whose up had its .lock and not yet its marker, and
+	# the up then served). Held between its lock and its marker (a flock
+	# double that holds after the up's own flock -n): down waits for the
+	# up's lock, and stops what the up started once it ended.
+	if command -v flock >/dev/null; then
+		held=$(mktemp -d)
+		printf '#!/usr/bin/env bash\n%q "$@"; rc=$?\nif [ "$*" = "-x -n 9" ]; then : >%q; n=0; while [ ! -e %q ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done; fi\nexit $rc\n' \
+			"$(prog flock)" "$held/at" "$held/go" >"$held/flock"
+		chmod +x "$held/flock"
+		listed "$cl/run-at-lock"
+		env -u FV_DIR PATH="$held:$PATH" "$cfv" up "$cl/run-at-lock" >/dev/null 2>&1 &
+		uppid=$!
+		for _ in $(seq 600); do [ -e "$held/at" ] && break; sleep 0.1; done
+		check guard-listed-at-lock-held bash -c '[ -e "$1/at" ] && [ -e "$2/.lock" ] && [ ! -e "$2/.fv-run" ]' _ "$held" "$cl/run-at-lock"
+		# The up goes on once a down waits for the run's lock (a real flock,
+		# with its -w, on that .lock), or after 60 s.
+		lk=$(cd "$cl/run-at-lock" && pwd -P)/.lock
+		(
+			for _ in $(seq 600); do
+				for q in $(pgrep -f '^flock -x -w [0-9]+ 9$'); do [ "$(readlink "/proc/$q/fd/9" 2>/dev/null)" = "$lk" ] && break 2; done
+				sleep 0.1
+			done
+			: >"$held/go"
+		) &
+		rel=$!
+		downed guard-listed-at-lock-down
+		wait "$rel"
+		wait "$uppid" || :
+		check guard-listed-at-lock-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-at-lock/" | grep -v grep | grep -c .)" 0
+		check guard-listed-at-lock-no-pids test ! -e "$cl/run-at-lock/pids"
+		rm -rf "$held"
+	else
+		echo "skip guard-listed-at-lock-*: no flock to hold the up at its lock (the python3 lock is not shimmed)"
+	fi
+	# Held before its claim (a mkdir double at the run's own directory):
+	# down_extra gives the directory its .lock, down takes the run (its
+	# marker, under the lock), and the up stops at its claim, starting
+	# nothing.
+	held=$(mktemp -d)
+	printf '#!/usr/bin/env bash\nfor a; do case $a in */run-early) : >%q; n=0; while [ ! -e %q ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done ;; esac; done\nexec %q "$@"\n' \
+		"$held/at" "$held/go" "$(prog mkdir)" >"$held/mkdir"
+	chmod +x "$held/mkdir"
+	listed "$cl/run-early"
+	(
+		env -u FV_DIR PATH="$held:$PATH" "$cfv" up "$cl/run-early" >/dev/null 2>"$held/up.err"
+		echo $? >"$held/up.rc"
+	) &
+	uppid=$!
+	for _ in $(seq 600); do [ -e "$held/at" ] && break; sleep 0.1; done
+	check guard-listed-early-held bash -c '[ -e "$1/at" ] && [ ! -e "$2" ]' _ "$held" "$cl/run-early"
+	downed guard-listed-early-down
+	: >"$held/go"
+	wait "$uppid" || :
+	check guard-listed-early-up-stopped bash -c '[ "$(cat "$1/up.rc")" = 1 ] && grep -q "taken by a down" "$1/up.err"' _ "$held"
+	check guard-listed-early-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-early/" | grep -v grep | grep -c .)" 0
+	check guard-listed-early-no-bin test ! -e "$cl/run-early/bin"
+	rm -rf "$held"
 	# Nobody reads up's stdout: its last line fails (EPIPE, not a SIGPIPE
 	# that ends up uncleaned), the caller has no FV_DIR, and the run is
 	# cleaned (review #166 r1).
