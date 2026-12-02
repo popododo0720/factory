@@ -328,7 +328,9 @@ http() {
 	local unread=
 	out=$(tr -d '\0' <"$resp") || { out= unread="the answer could not be read"; }
 	last=$(tail -c 1 "$resp" | od -An -tu1 | tr -d ' \n') || unread=${unread:-"the answer's last byte could not be read"} # a number: a NUL is 0, not ""
-	exec 7<"$resp" || unread=${unread:-"the answer could not be opened"}
+	# command: with POSIXLY_CORRECT a redirection exec cannot make ends the
+	# shell before the || (review #154 r1).
+	command exec 7<"$resp" || unread=${unread:-"the answer could not be opened"}
 	rm -f "$resp"
 	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
 	serve_unlock # only now: a down deletes tmp/
@@ -339,8 +341,16 @@ http() {
 		return 1
 	fi
 	echo "HTTP $status" >&2 # before the answer: callers read its last line
-	cat <&7
+	# The copy out is judged too: in a caller's if or || set -e does not
+	# act, and a copy that failed passed as the status (review #154 r1:
+	# doctor said the token works, pair wrote an empty token).
+	local copied=0
+	cat <&7 || copied=$?
 	exec 7<&-
+	if [ "$copied" != 0 ]; then
+		echo "$me: $method $path: HTTP $status, but the answer could not be given out (cat: exit $copied)" >&2
+		return 1
+	fi
 	[ "$last" = 10 ] || echo
 	[ "${status:0:1}" = 2 ]
 }

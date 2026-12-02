@@ -1432,12 +1432,13 @@ if on guards; then
 exec %s "$@"
 ' "$(command -v tr)" >"$tdir/tr/tr"
 	chmod +x "$tdir/tr/tr"
-	unread_call() { # PATHDIR WHY: fv call with PATHDIR first fails saying WHY, noted, tmp/ clean
-		local err rc=0
-		err=$(FAKE_STATUS=200 FAKE_ANSWER=$tdir/refused FAKE_SAID=- PATH=$1:$tdir/curl:$PATH "$fv" call GET /api/v1/devices 2>&1 >/dev/null </dev/null) || rc=$?
+	unread_call() { # PATHDIR WHY [ENV=V...]: fv call with PATHDIR first fails saying WHY, noted, tmp/ clean
+		local err rc=0 dir=$1 why=$2
+		shift 2
+		err=$(env FAKE_STATUS=200 FAKE_ANSWER="$tdir/refused" FAKE_SAID=- PATH="$dir:$tdir/curl:$PATH" "$@" "$fv" call GET /api/v1/devices 2>&1 >/dev/null </dev/null) || rc=$?
 		[ "$rc" != 0 ] || { echo "exit 0"; return 1; }
-		has "$err" "GET /api/v1/devices: HTTP 200, but $2" &&
-			has "$(tail -n 1 "$FV_DIR/evidence/transcript.md")" "GET /api/v1/devices -> 200 ($2)" &&
+		has "$err" "GET /api/v1/devices: HTTP 200, but $why" &&
+			has "$(tail -n 1 "$FV_DIR/evidence/transcript.md")" "GET /api/v1/devices -> 200 ($why)" &&
 			eq "$(count find "$FV_DIR/tmp" \( -name 'http.*' -o -name 'auth.*' \))" 0
 	}
 	check guard-http-body-unread unread_call "$tdir/tr" "the answer could not be read"
@@ -1446,9 +1447,28 @@ exec %s "$@"
 		sed 's/^cat "$FAKE_ANSWER" >"$o"$/cat "$FAKE_ANSWER" >"$o"; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
 		chmod +x "$tdir/curl-noread/curl"
 		check guard-http-answer-unopened unread_call "$tdir/curl-noread" "the answer could not be read"
+		# The same with the call's own token file (doctor's way) and bash in
+		# POSIX mode, where a redirection exec cannot make ended fv before
+		# the || (review #154 r1: the answer and the token's file were left).
+		check guard-http-answer-unopened-posix unread_call "$tdir/curl-noread" "the answer could not be read" POSIXLY_CORRECT=1 FV_AUTH_TMP=1
 	else
 		echo "skip guard-http-answer-unopened: uid 0 reads any file"
 	fi
+	# The answer given out (cat) failing fails the call, also where the
+	# caller tests it (doctor's if, pair's ||): doctor says why and exits 1,
+	# pair writes no token (review #154 r1: token works, an empty token).
+	mkdir "$tdir/cat"
+	printf '#!/bin/sh\n[ $# = 0 ] && exit 23\nexec %s "$@"\n' "$(command -v cat)" >"$tdir/cat/cat"
+	chmod +x "$tdir/cat/cat"
+	out=$(PATH=$tdir/cat:$PATH "$fv" doctor 2>&1) && rc=0 || rc=$?
+	check guard-http-not-given-out-doctor-exit eq "$rc" 1
+	# (the status line came out before the copy: doctor shows both lines)
+	check guard-http-not-given-out-doctor-says has "$out" "^fv: GET /api/v1/devices: HTTP 200, but the answer could not be given out"
+	check guard-http-not-given-out-doctor-not-works lacks "$out" "token works"
+	out=$(PATH=$tdir/cat:$PATH "$fv" pair cat-fails 2>&1) && rc=0 || rc=$?
+	check guard-http-not-given-out-pair-fails not eq "$rc" 0
+	check guard-http-not-given-out-pair-no-token bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$FV_DIR/devices/cat-fails.token" "$FV_DIR/devices/cat-fails.id"
+	check guard-http-not-given-out-tmp-empty eq "$(count find "$FV_DIR/tmp" \( -name 'status.*' -o -name 'http.*' -o -name 'auth.*' \))" 0
 	# count: wc that fails with no output, or a command that fails, is no
 	# count, and a check on it fails (review #149 r3).
 	mkdir "$tdir/wc"
