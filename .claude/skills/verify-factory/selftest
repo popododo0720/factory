@@ -1310,9 +1310,16 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	touch "$cl/.where"
 	out=$(env -u FV_DIR "$cfv" up "$cl/repo/cmd/.selftest-run" 2>/dev/null) && (eval "$out" && "$cfv" doctor >/dev/null && "$cfv" down >/dev/null 2>&1)
 	check guard-up-in-cmd eq "$?" 0
+	# go's work directory is in GOTMPDIR, else TMPDIR: each relative in
+	# turn, the other unset (a caller's absolute GOTMPDIR hid TMPDIR's, and
+	# the guard passed on 772c9ff), with a source no cache has seen.
 	mkdir "$cl/user-tmp"
-	out=$(cd "$cl" && env -u FV_DIR TMPDIR=user-tmp "$cfv" up 2>/dev/null) && (eval "$out" && "$cfv" doctor >/dev/null && "$cfv" down >/dev/null 2>&1)
-	check guard-up-relative-tmpdir eq "$?" 0
+	for v in TMPDIR GOTMPDIR; do
+		printf '\n// selftest %s %s %s\n' "$v" "$$" "$(date +%s%N)" >>"$cl/repo/internal/domain/agent.go"
+		out=$(cd "$cl" && env -u FV_DIR -u GOTMPDIR "$v=user-tmp" "$cfv" up 2>/dev/null) && (eval "$out" && "$cfv" doctor >/dev/null && "$cfv" down >/dev/null 2>&1)
+		check "guard-up-relative-$v" eq "$?" 0
+		g checkout -q -- internal/domain/agent.go
+	done
 	mkdir "$cl/go99" && printf 'module other\n\ngo 1.99\n' >"$cl/go99/go.mod"
 	out=$(cd "$cl/go99" && env -u FV_DIR GOPROXY=off "$cfv" up "$cl/run-go99" 2>/dev/null) &&
 		(eval "$out" && cd "$cl/go99" && GOPROXY=off "$cfv" doctor >/dev/null && "$cfv" down >/dev/null 2>&1)
