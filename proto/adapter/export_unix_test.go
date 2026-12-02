@@ -24,3 +24,11 @@ func SetHoldWait(d time.Duration) (restore func()) {
 	holdWait = d
 	return func() { holdWait = old }
 }
+
+// SetStartDeadline puts f in the place of startDeadline: f gets the start's
+// deadline after go. restore puts the old one back. Not for parallel tests.
+func SetStartDeadline(f func(until time.Time)) (restore func()) {
+	old := startDeadline
+	startDeadline = f
+	return func() { startDeadline = old }
+}

@@ -67,6 +67,30 @@ func TestMain(m *testing.M) {
 			syscall.Close(n)
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		case "hardnofile":
+			// fvrun started with RLIMIT_NOFILE FVRUN_TEST_HARDNOFILE, soft and
+			// hard (a hard limit lowered is not raised again: the test
+			// process's own stays), and no descriptor from 10 on: one it was
+			// given, or that go test was (a shell's exec 42</dev/null), is
+			// not closed by a lower limit, and fvrun would count it as open
+			// (review #176 r1).
+			n, _ := strconv.ParseUint(os.Getenv("FVRUN_TEST_HARDNOFILE"), 10, 64)
+			fds, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "hardnofile:", err)
+				os.Exit(99)
+			}
+			for _, e := range fds {
+				if fd, err := strconv.Atoi(e.Name()); err == nil && fd >= 10 {
+					syscall.Close(fd) // the list's own is closed already: EBADF
+				}
+			}
+			if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: n, Max: n}); err != nil {
+				fmt.Fprintln(os.Stderr, "hardnofile:", err)
+				os.Exit(99)
+			}
+			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
+			os.Exit(98)
 		case "coverexit":
 			// See coverExit.
 			n, _ := strconv.Atoi(os.Args[2])
@@ -742,8 +766,12 @@ type setup struct {
 	stderr *os.File
 	sys    *syscall.SysProcAttr
 	role   string           // "" is fvrun
-	files  map[int]*os.File // more descriptors for fvrun, by number: 3 to 8
+	files  map[int]*os.File // more descriptors for fvrun, by number from 3, not 9
 	report int              // the report pipe's size (F_SETPIPE_SZ); 0: the system's
+	// skipEMFILE: a start that fails for too few free descriptors in the
+	// test process (it was given many) is a skip that says so, not a
+	// failure (review #176 r2).
+	skipEMFILE bool
 }
 
 // coverEnv: the coverage directory of a go test -cover run and what its
@@ -761,21 +789,41 @@ func coverEnv() []string {
 	return env
 }
 
+// failed ends a test whose setup (or start) of fvrun failed: a skip
+// that says why when s.skipEMFILE and the test process had too few free
+// descriptors (it was given many), else a failure.
+func (s setup) failed(t *testing.T, what string, err error) {
+	t.Helper()
+	if s.skipEMFILE && errors.Is(err, syscall.EMFILE) {
+		var r syscall.Rlimit
+		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r)
+		t.Skipf("the test process has too few free descriptors under its limit %d for %s: %v", r.Cur, what, err)
+	}
+	t.Fatalf("%s: %v", what, err)
+}
+
+// startFv starts fvrun. Every step of its setup may fail for too few
+// descriptors, not the start only: each closes what was opened before it,
+// and the cleanup that ends fvrun is there only once fvrun was started
+// (review #176 r3: an EMFILE at the output file's open left a cleanup
+// with no command, and it panicked).
 func startFv(t *testing.T, s setup, args []string) *fv {
 	t.Helper()
 	rp, err := reportPipe(uint(s.report))
 	if err != nil {
-		t.Fatal(err)
+		s.failed(t, "the report pipe", err)
 	}
 	w := os.NewFile(uintptr(rp.w), "report")
 	f := &fv{t: t, rep: rp.r, pipe: rp.name, capacity: rp.capacity, owned: map[int]int{}}
-	t.Cleanup(func() { f.cleanup() })
 	f.out, f.errf = s.stdout, s.stderr
-	if f.out == nil {
-		f.out = tempFile(t)
-	}
-	if f.errf == nil {
-		f.errf = tempFile(t)
+	for _, out := range []**os.File{&f.out, &f.errf} {
+		if *out == nil {
+			if *out, err = newTempFile(t); err != nil {
+				w.Close()
+				syscall.Close(rp.r)
+				s.failed(t, "fvrun's output file", err)
+			}
+		}
 	}
 	role := s.role
 	if role == "" {
@@ -787,7 +835,7 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		f.cmd.Env = append(append([]string{}, coverEnv()...), s.env...) // not nil: nil is the test's environment
 	}
 	f.cmd.Stdin, f.cmd.Stdout, f.cmd.Stderr = s.stdin, f.out, f.errf
-	f.cmd.ExtraFiles = make([]*os.File, reportFD-2)
+	f.cmd.ExtraFiles = make([]*os.File, max(reportFD, slices.Max(append(slices.Collect(maps.Keys(s.files)), 0)))-2)
 	f.cmd.ExtraFiles[reportFD-3] = w
 	for n, file := range s.files {
 		f.cmd.ExtraFiles[n-3] = file
@@ -802,11 +850,10 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 	err = f.cmd.Start()
 	w.Close()
 	if err != nil {
-		f.exited = true
-		syscall.Close(f.rep)
-		f.rep = -1
-		t.Fatal(err)
+		syscall.Close(rp.r)
+		s.failed(t, fmt.Sprintf("the start of fvrun given %d descriptors", len(f.cmd.ExtraFiles)+3), err)
 	}
+	t.Cleanup(func() { f.cleanup() })
 	return f
 }
 
@@ -857,12 +904,20 @@ func pipeOf(p [2]int, size uint) (pipe, error) {
 }
 
 func tempFile(t *testing.T) *os.File {
-	f, err := os.CreateTemp(t.TempDir(), "out")
+	f, err := newTempFile(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { f.Close() })
 	return f
+}
+
+// newTempFile is tempFile's file, or why not: closed when the test ends.
+func newTempFile(t *testing.T) (*os.File, error) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err == nil {
+		t.Cleanup(func() { f.Close() })
+	}
+	return f, err
 }
 
 // runFv starts fvrun with args, waits for it, and returns it.
@@ -2197,22 +2252,112 @@ func TestCoverExitTakesItsOwnEnvironment(t *testing.T) {
 	}
 }
 
+// TestNofileOverTheHardLimitIsSaid run as review #176 r2 and r3 ran it:
+// the test binary under hard and soft limits of 42, given descriptors 3 to
+// 26, then 3 to 32, by its parent. With 3 to 26 each of the five cases
+// runs (review #176 r2: with what a case gave kept open to the end, the
+// last was a skip, and the run still passed). With 3 to 32 there is no
+// room for every case: each that has none is a skip that says why, none
+// fails, nothing panics (review #176 r3: an EMFILE at the output file's
+// open panicked in the cleanup, exit 2).
+func TestTheLimitCasesUnderGivenDescriptors(t *testing.T) {
+	if exe == "" {
+		t.Skip("no /proc: the test binary cannot be found")
+	}
+	for _, c := range []struct {
+		last  int  // descriptors 3 to last are given
+		skips bool // a case may be a skip, with its reason
+	}{{26, false}, {32, true}} {
+		t.Run(fmt.Sprintf("3 to %d given", c.last), func(t *testing.T) {
+			var files []*os.File
+			for range c.last - 2 {
+				f, err := os.Open(os.DevNull)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				files = append(files, f)
+			}
+			cmd := exec.Command("sh", "-c", `ulimit -n 42 && exec "$0" "$@"`, exe, "-test.run=^TestNofileOverTheHardLimitIsSaid$", "-test.v", "-test.count=1")
+			cmd.ExtraFiles = files
+			out, err := cmd.CombinedOutput()
+			text := string(out)
+			ran := strings.Count(text, "--- PASS: TestNofileOverTheHardLimitIsSaid/")
+			skipped := strings.Count(text, "--- SKIP: TestNofileOverTheHardLimitIsSaid/")
+			switch {
+			case err != nil:
+				t.Errorf("the run: %v\n%s", err, text)
+			case !c.skips && (ran != 5 || skipped != 0):
+				t.Errorf("%d cases ran and %d were skips, want 5 and 0\n%s", ran, skipped, text)
+			case c.skips && (ran+skipped != 5 || strings.Count(text, "too few free descriptors") < skipped):
+				t.Errorf("%d cases ran and %d were skips, want 5 in all, each skip with its reason\n%s", ran, skipped, text)
+			}
+			t.Logf("%d ran, %d skips", ran, skipped)
+		})
+	}
+}
+
 // Review #171 r1: a limit that, with what the coverage writer takes, is
 // over the hard limit is said, with both, and nothing runs (it was a panic
-// of Setrlimit's, EINVAL).
+// of Setrlimit's, EINVAL). Review #171 r2: with the numbers it found. Under
+// a hard limit H (hardnofile: 42, or 16 under the test's own), H-2 asked
+// for: whatever is open below H-2, H-2, H-1 and H are free (none can be H
+// or over; hardnofile closes every descriptor from 10 on, review #176 r1:
+// 40, 41 or 42 given to the test made it 44), so the 3 more the writer
+// takes need a soft limit of H+1. The same with H-2, H-1 and H given to
+// it, each and all.
 func TestNofileOverTheHardLimitIsSaid(t *testing.T) {
 	var r syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"FVRUN_TEST_NOFILE=" + strconv.FormatUint(r.Max, 10), coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
-	f := runFv(t, setup{only: true, env: env}, fvrunArgs(nil, fixtureArgv("pid")...))
-	f.wantCode(nofileOverHard)
-	if want := fmt.Sprintf("test: FVRUN_TEST_NOFILE=%d and the 3 free descriptors", r.Max); !strings.HasPrefix(f.stderr(), want) || !strings.HasSuffix(f.stderr(), fmt.Sprintf(", over the hard limit %d\n", r.Max)) {
-		t.Errorf("stderr %q, want %q ... over the hard limit %d", f.stderr(), want, r.Max)
+	// A child given descriptors up to H takes free numbers above H while it
+	// forks (os/exec moves the given ones through them: 6 at most here), so
+	// H leaves 16 under the test's own hard limit.
+	hard := min(42, int(r.Max)-16)
+	if hard < 13 {
+		// fvrun needs 0 to 2 and 9 open, and the case 10 and over free.
+		t.Skipf("the test's hard limit is %d: this case needs 29 or more (H, 13 at least, and 16 above it to fork)", r.Max)
 	}
-	if len(f.all) != 0 {
-		t.Errorf("CMD ran: %q", f.all)
+	// given opens what a case gives fvrun; each is closed when that case
+	// ends (review #176 r2: kept open to the end of the test, they took
+	// the room the last case needs to fork).
+	given := func(t *testing.T, fds ...int) map[int]*os.File {
+		m := map[int]*os.File{}
+		for _, fd := range fds {
+			f, err := os.Open(os.DevNull)
+			if err != nil {
+				setup{skipEMFILE: true}.failed(t, "a descriptor to give fvrun", err)
+			}
+			t.Cleanup(func() { f.Close() })
+			m[fd] = f
+		}
+		return m
+	}
+	// The numbers the case counts on, given to it, each and all.
+	slots := []int{hard - 2, hard - 1, hard}
+	type gave struct {
+		name  string
+		slots []int
+	}
+	cases := []gave{{"none given", nil}}
+	for _, fd := range slots {
+		cases = append(cases, gave{fmt.Sprintf("%d given", fd), []int{fd}})
+	}
+	cases = append(cases, gave{fmt.Sprintf("%v given", slots), slots})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			env := []string{"FVRUN_TEST_HARDNOFILE=" + strconv.Itoa(hard), "FVRUN_TEST_NOFILE=" + strconv.Itoa(hard-2), coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
+			f := runFv(t, setup{only: true, role: "hardnofile", env: env, files: given(t, c.slots...), skipEMFILE: true}, fvrunArgs(nil, fixtureArgv("pid")...))
+			f.wantCode(nofileOverHard)
+			want := fmt.Sprintf("test: FVRUN_TEST_NOFILE=%d and the 3 free descriptors the coverage writer takes at exit need a soft limit of %d, over the hard limit %d\n", hard-2, hard+1, hard)
+			if got := f.stderr(); got != want {
+				t.Errorf("stderr %q, want %q", got, want)
+			}
+			if len(f.all) != 0 {
+				t.Errorf("CMD ran: %q", f.all)
+			}
+		})
 	}
 }
 

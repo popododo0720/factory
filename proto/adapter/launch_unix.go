@@ -89,8 +89,9 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 	}
 	// After go, one deadline for the whole start: joined and the why
 	// (review #177 r1: a wait of holdWait each let a start that took longer
-	// than holdWait run).
+	// than holdWait run). It bounds the wait (holdWait).
 	until := time.Now().Add(holdWait)
+	startDeadline(until)
 	if _, err := line.Write([]byte{holdGo}); err != nil {
 		c.add(RuleProcessExit, "cannot start %q: its holder's line: %v", argv[0], err)
 		return false
@@ -149,8 +150,16 @@ func (p *proc) hear(words io.ReadCloser, holder *exec.Cmd, said chan<- string) {
 
 // holdWait bounds the wait for held, and the start after go. It is not the
 // adapter's ready timeout: a holder that is slow to start says nothing
-// about the adapter. A variable for a test only (SetHoldWait).
+// about the adapter. It bounds this process's wait, not the exec: an
+// adapter whose program comes to run between the deadline and the end of
+// its group (start's cleanup, right after) runs until that end (review
+// #183 r1). A variable for a test only (SetHoldWait).
 var holdWait = 10 * time.Second
+
+// startDeadline gets the start's one deadline after go. It does nothing but
+// in this package's tests (SetStartDeadline): they check the read of the
+// why ends at it, neither before nor long after (review #185 r1).
+var startDeadline = func(until time.Time) {}
 
 // wait waits until until for the holder to say want. It returns "" then,
 // and else why not.
