@@ -35,6 +35,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // runner is the package whose gate_test.go is the zone.
@@ -56,6 +57,7 @@ type unit struct {
 	Dir         string            // the package's directory
 	ImportPath  string            //
 	GoFiles     []string          // absolute; an overlay's replacement in place of the file it replaces
+	NonGoFiles  []string          // .s, .c and the like, as GoFiles
 	ImportMap   map[string]string // import path in the source -> package path
 	PackageFile map[string]string // package path -> export data, of this build
 	VetxOnly    bool              // a dependency: go vet wants only its facts
@@ -64,8 +66,12 @@ type unit struct {
 }
 
 func main() {
-	if len(os.Args) == 3 && os.Args[1] == "-overlay" { // scripts/go-test.sh, before go vet
-		if err := overlayKeepsTheZone(os.Args[2]); err != nil {
+	if len(os.Args) == 4 && (os.Args[1] == "-overlay" || os.Args[1] == "-modfile") { // scripts/go-test.sh, before go vet
+		take := overlayKeepsTheZone
+		if os.Args[1] == "-modfile" {
+			take = modfileCopy
+		}
+		if err := take(os.Args[2], os.Args[3]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
@@ -116,6 +122,19 @@ func check(cfgFile string) error {
 	if err := json.Unmarshal(b, &u); err != nil {
 		return fmt.Errorf("gate check: %s: %v", cfgFile, err)
 	}
+	// Every file of every package of the build is a regular file: go
+	// reads a FIFO again for each step, and the tests, built after, may be
+	// given other bytes than the check (review #144 r2, the overlay's
+	// FIFO). Not opened: a FIFO is not waited on.
+	for _, name := range slices.Concat(u.GoFiles, u.NonGoFiles) {
+		st, err := os.Stat(name)
+		if err != nil {
+			return fmt.Errorf("gate check: %v", err)
+		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("gate check: %s (of %s) is not a regular file (%s): each reader may be given other bytes", name, u.ImportPath, st.Mode().Type())
+		}
+	}
 	if u.ImportPath != runner {
 		return os.WriteFile(u.VetxOutput, nil, 0o666)
 	}
@@ -139,7 +158,7 @@ func check(cfgFile string) error {
 	}
 	src := map[string]string{}
 	for _, name := range u.GoFiles {
-		text, err := os.ReadFile(name)
+		text, err := readRegular(name)
 		if err != nil {
 			return fmt.Errorf("gate check: %v", err)
 		}
@@ -214,6 +233,27 @@ func (f importerFunc) Import(path string) (*gotypes.Package, error) { return f(p
 // does.
 const zonePath = "internal/runner/gate_test.go"
 
+// readRegular reads a file that is a regular file as it is opened. A FIFO
+// or a device can give each reader other bytes: the check and go test
+// each read what they were given, and a FIFO gave the check an empty
+// overlay and the tests one that replaced the zone (review #144 r2). Opened
+// without waiting for a writer, so a FIFO is refused, not waited on.
+func readRegular(name string) ([]byte, error) {
+	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file (%s): each reader may be given other bytes", name, st.Mode().Type())
+	}
+	return io.ReadAll(f)
+}
+
 // overlayKeepsTheZone refuses an overlay file (go's -overlay) that changes
 // which bytes the build compiles as the zone: one that replaces or deletes
 // gate_test.go, or puts gate_test.go's file under another name. go vet
@@ -223,8 +263,13 @@ const zonePath = "internal/runner/gate_test.go"
 // Read with go's own reader of the file (encoding/json into Replace, keys
 // made absolute and cleaned as go does), so that it is the file go reads.
 // Any other overlay is go's to apply and the check's to read.
-func overlayKeepsTheZone(file string) error {
-	b, err := os.ReadFile(file)
+//
+// The overlay and every file it names are read once, here, each a regular
+// file, into dir: dir/overlay.json names the copies, and go vet and go
+// test are both given that, so both build the bytes this read (review
+// #144 r2).
+func overlayKeepsTheZone(file, dir string) error {
+	b, err := readRegular(file)
 	if err != nil {
 		return fmt.Errorf("gate check: -overlay: %v", err)
 	}
@@ -255,7 +300,8 @@ func overlayKeepsTheZone(file string) error {
 		return err == nil && os.SameFile(st, zst)
 	}
 	var refused []string // each, in the order of the names: the same answer every run
-	for _, from := range slices.Sorted(maps.Keys(o.Replace)) {
+	copied := map[string]string{}
+	for i, from := range slices.Sorted(maps.Keys(o.Replace)) {
 		to := o.Replace[from]
 		if isZone(from) {
 			refused = append(refused, fmt.Sprintf("gate check: -overlay %s replaces %s (with %q): the zone is built from disk, where the check reads it", file, zonePath, to))
@@ -263,9 +309,59 @@ func overlayKeepsTheZone(file string) error {
 		if to != "" && isZone(to) {
 			refused = append(refused, fmt.Sprintf("gate check: -overlay %s puts %s in as %s: the zone is built under its own name", file, zonePath, from))
 		}
+		copied[from] = to
+		if to == "" {
+			continue
+		}
+		b, err := readRegular(abs(to))
+		if err != nil {
+			refused = append(refused, fmt.Sprintf("gate check: -overlay %s puts %s in as %s: %v", file, to, from, err))
+			continue
+		}
+		// Under its own name, in a directory of its own: what the check
+		// says of the file names it as the overlay did.
+		copied[from] = filepath.Join(dir, fmt.Sprint(i), filepath.Base(to))
+		if err := os.Mkdir(filepath.Dir(copied[from]), 0o700); err != nil {
+			return fmt.Errorf("gate check: -overlay: %v", err)
+		}
+		if err := os.WriteFile(copied[from], b, 0o600); err != nil {
+			return fmt.Errorf("gate check: -overlay: %v", err)
+		}
 	}
 	if len(refused) > 0 {
 		return errors.New(strings.Join(refused, "\n"))
+	}
+	b, err = json.Marshal(struct{ Replace map[string]string }{copied})
+	if err != nil {
+		return fmt.Errorf("gate check: -overlay: %v", err)
+	}
+	return os.WriteFile(filepath.Join(dir, "overlay.json"), b, 0o600)
+}
+
+// modfileCopy reads go's -modfile FILE (FILE.mod, and its FILE.sum when
+// there is one), each a regular file, once, into dir/go.mod and dir/go.sum:
+// go vet and go test are both given the copy, so both build the module
+// this read (review #144 r2, as the overlay).
+func modfileCopy(file, dir string) error {
+	if !strings.HasSuffix(file, ".mod") {
+		return fmt.Errorf("gate check: -modfile %s: not a .mod file", file)
+	}
+	b, err := readRegular(file)
+	if err != nil {
+		return fmt.Errorf("gate check: -modfile: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), b, 0o600); err != nil {
+		return fmt.Errorf("gate check: -modfile: %v", err)
+	}
+	sum := strings.TrimSuffix(file, ".mod") + ".sum"
+	if _, err := os.Lstat(sum); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if b, err = readRegular(sum); err != nil {
+		return fmt.Errorf("gate check: -modfile: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), b, 0o600); err != nil {
+		return fmt.Errorf("gate check: -modfile: %v", err)
 	}
 	return nil
 }

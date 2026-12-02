@@ -129,7 +129,74 @@ entry 2 'replaces internal/runner/gate_test.go' -- -overlay=overlay.json ./proto
 # ---- review #144 r1: a file given as a package is a package of its own
 tree go-file-argument
 printf '//go:build gateReview\n\npackage runner\n\nimport "testing"\n\nfunc TestQuenchFile(t *testing.T) { <-make(chan int) }\n' >internal/runner/quench_file_test.go
-entry 2 '^scripts/go-test.sh: internal/runner/quench_file_test.go is a file' -- internal/runner/quench_file_test.go
+entry 2 '^scripts/go-test.sh: internal/runner/quench_file_test.go ends in \.go' -- internal/runner/quench_file_test.go
+
+# ---- review #144 r2: a flag's file read by the check and by the tests is
+# read once: a FIFO gives each reader other bytes (here the check an empty
+# overlay, the tests one that replaces the zone).
+tree overlay-fifo
+mkdir _ov
+cp internal/runner/gate_test.go _ov/gate_test.go
+printf '\n%s\n\nfunc TestReviewRead(t *testing.T) { <-quenchNever }\n' "$never" >>_ov/gate_test.go
+doc='{"Replace":{"internal/runner/gate_test.go":"_ov/gate_test.go","internal/runner/review_original_test.go":"internal/runner/gate_test.go"}}'
+mkfifo _ov/overlay.json
+(printf '{}' >_ov/overlay.json && printf '%s' "$doc" >_ov/overlay.json && printf '%s' "$doc" >_ov/overlay.json) &
+writer=$!
+entry 2 '_ov/overlay.json is not a regular file' -- -overlay=_ov/overlay.json ./proto/api
+kill "$writer" 2>/dev/null || true
+wait "$writer" 2>/dev/null || true
+
+tree overlay-names-a-fifo
+mkdir _ov
+mkfifo _ov/extra.go
+printf '{"Replace":{"internal/runner/review_extra_test.go":"_ov/extra.go"}}\n' >_ov/overlay.json
+entry 2 'puts _ov/extra.go in as internal/runner/review_extra_test.go: .*is not a regular file' -- -overlay=_ov/overlay.json ./proto/api
+
+tree modfile-fifo
+mkfifo alt.mod
+entry 2 'alt.mod is not a regular file' -- -modfile=alt.mod ./proto/api
+
+# A FIFO among the build's files: go reads it at every step, the check
+# refuses it, in the runner and in a package it imports (review #144 r2).
+for pkg in runner proto/adapter; do
+	tree "fifo-in-$(echo "$pkg" | tr / -)"
+	d=internal/$pkg
+	[ -d "$d" ] || d=$pkg
+	mkfifo "$d/review_fifo.go"
+	(while :; do printf 'package %s\n' "$(basename "$pkg")" >"$d/review_fifo.go"; done) &
+	writer=$!
+	entry 1 "review_fifo.go \(of [^)]*\) is not a regular file" -- ./proto/api
+	kill "$writer" 2>/dev/null || true
+	wait "$writer" 2>/dev/null || true
+done
+
+# The copies are what go test builds: an overlay's test file runs, the
+# modfile's copy builds (controls).
+tree control-overlay
+mkdir _ov
+printf 'package api\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestReviewOverlay(t *testing.T) {\n\tif err := os.WriteFile(os.Getenv("REVIEW_MARK"), nil, 0o600); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n' >_ov/mark_test.go
+printf '{"Replace":{"proto/api/review_mark_test.go":"_ov/mark_test.go"}}\n' >_ov/overlay.json
+entry 0 '^gate check: ok, in the build of: go test -overlay=_ov/overlay.json \./proto/api$' REVIEW_MARK="$PWD/mark" -- -overlay=_ov/overlay.json ./proto/api
+[ -e mark ] || {
+	echo "FAIL control-overlay: the overlay's test did not run" >&2
+	fails=$((fails + 1))
+}
+
+tree control-modfile
+cp go.mod alt.mod
+cp go.sum alt.sum
+entry 0 '^gate check: ok, in the build of: go test -modfile=alt.mod \./proto/api$' -- -modfile=alt.mod ./proto/api
+
+# ---- review #144 r2: go takes the last of a flag given twice and drops an
+# empty one; each is refused before anything is read.
+tree flags-once
+for a in "-overlay=a.json -overlay=b.json" "-tags=a -tags=b" "-modfile=a.mod -modfile=b.mod"; do
+	# shellcheck disable=SC2086
+	entry 2 "^scripts/go-test.sh: ${a%%=*} is given twice" -- $a ./proto/api
+done
+for a in -overlay= -tags= -modfile=; do
+	entry 2 "^scripts/go-test.sh: $a has no value" -- "$a" ./proto/api
+done
 
 # ---- review #144 r1: cgo, which go vet hands over as cgo's Go files with
 # "C" only in the import map. Needs a C compiler (CI has one).
@@ -150,7 +217,7 @@ gate_reads
 mkdir _ov
 printf '//go:build unix\n\npackage runner\n\n%s\n\n%s\n' "$never" "$read_method" >_ov/extra.go
 printf '{"Replace":{"%s":"%s"}}\n' "$PWD/internal/runner/review_extra_test.go" "$PWD/_ov/extra.go" >_ov/overlay.json
-entry 1 "$(read_in ./_ov/extra.go)" -- -overlay=_ov/overlay.json ./proto/api
+entry 1 "$(read_in '.*/extra\.go')" -- -overlay=_ov/overlay.json ./proto/api
 
 tree r3-modfile
 printf '//go:build unix\n\npackage runner\n\nimport humanize "github.com/dustin/go-humanize"\n\nconst quenchDepConst = humanize.IByte\n' >internal/runner/review_dep_test.go
@@ -208,6 +275,10 @@ rm internal/runner/gate_test.go.orig
 grep -q '^//go:build unix && !gateReviewOff$' internal/runner/gate_test.go
 entry 1 'did not read internal/runner/gate_test.go in this build' -- -tags=gateReviewOff ./proto/api
 label=zone-built
+entry 0 '^gate check: ok' -- ./proto/api
+# Twice, the same build in the same directory: a check whose "ok" go vet
+# kept would say nothing the second time (review #144 r2).
+label=zone-built-again
 entry 0 '^gate check: ok' -- ./proto/api
 label=
 
