@@ -25,7 +25,7 @@ out=$($fv up) && eval "$out"   # 또는 $fv up /tmp/my-run (없는 경로나 빈
 
 - 이 checkout 에서 `factoryd`·`factory-runner`·`fakeadapter`·`factory` 를 `$FV_DIR/bin` 에 빌드한다.
 - 빈 데이터 디렉터리에서 `factoryd serve` 를 띄운다. 포트는 factoryd 가 `127.0.0.1:0` 으로 고르고, stderr 의 `factoryd: api on …`·`factoryd: runner port on …` 줄에서 읽는다. 그래서 여러 run 을 동시에 띄워도 안 부딪친다. 포트를 정하려면 `FV_API_PORT=… FV_RUNNER_PORT=…`.
-- 준비 = 쓸 수 있음: 기기 `verify` 를 페어링하고 그 토큰으로 `GET /api/v1/devices` 가 200 이어야 `up` 이 끝난다. 끝나면 stderr 에 `fv: up: api …, runner port …, rev …, device verify`, stdout 에 `export FV_DIR=…` (경로는 셸 인용: 공백이 든 경로도 된다).
+- 준비 = 쓸 수 있음: 기기 `verify` 를 페어링하고 그 토큰으로 `GET /api/v1/devices` 가 200 이어야 `up` 이 끝난다. 끝나면 stdout 에 `export FV_DIR=…` (경로는 셸 인용: 공백이 든 경로도 된다), 그 뒤 stderr 에 `fv: up: api …, runner port …, rev …, device verify`. 그때까지 `up` 이 하는 말은 `logs/up.log` 로 간다: 실패하면 먼저 정리하고, 그다음 그 로그와 `fv: up failed; cleaned …` 를 stderr 로 넘긴다. 아무도 안 읽는 stderr 가 `FV_DIR` 도 정리도 붙잡지 않는다. INT·TERM 을 받으면 정리하고 130.
 - DB 마이그레이션은 `store.Open` 이 한다. 시드 데이터는 없다: 에이전트는 각 여정이 `fv spawn` 으로 만든다.
 - 이후 모든 명령은 `$FV_DIR` 의 run 에 붙는다. 다른 셸에서 이어가려면 `export FV_DIR=…` 만 하면 된다.
 
@@ -93,6 +93,7 @@ $fv down
 - 비밀은 명령행에 안 둔다: 기기·파드 토큰은 `curl -H @파일`, 파드 설정은 환경, 페어링 코드와 요청 본문은 stdin.
 - `evidence/streams/*.sse` 와 `*.sse.head`: 스트림과 Follow 의 날 SSE 와 응답 헤더. `stream` 은 부를 때마다 새 파일(`TURN.1.sse`, `TURN.2.sse` …)을 O_EXCL 로 만들어 차지한다: 동시에 부른 스트림 둘도 파일이 따로다. 스트림은 HTTP 200 과 `text/event-stream` 일 때만 성공이다: 없는 턴의 404 는 실패로 끝난다.
 - `logs/factoryd.log`, `logs/runner-AGENT.log`: 프로세스의 stdout·stderr.
+- `logs/up.log`: `up` 의 진단(빌드 출력, 실패 사유, 실패 시 정리한 `down` 의 말).
 
 증명 기준:
 
@@ -127,7 +128,7 @@ $fv down
 ## Gotchas
 
 - 토큰과 페어링 코드는 이 run 의 factoryd 에만 간다: 요청마다 그 factoryd 가 살아 있고(`pids/factoryd` 와 시작 시각) 그 포트를 듣는 프로세스가 그것인지(`ss`, 없으면 `lsof`) 본 뒤에 보낸다. 아니면 아무것도 안 보내고 실패한다. `ss`·`lsof` 둘 다 없으면 살아 있는지만 본다. 확인부터 연결까지 요청은 `.serve.lock` 을 함께(shared) 잡고, factoryd 를 멈추는 명령(`server-stop`, `server-restart`, `down`)은 그걸 혼자 잡는다: 확인한 뒤 서버가 바뀌는 틈이 없다. `server-restart` 중의 호출은 실패하지 않고 새 서버를 기다린다. 호출은 응답을 읽고 임시 파일을 지운 뒤에 잠금을 놓는다: 그 사이 `down` 이 `tmp/` 를 못 지운다. 스트림은 서버가 답하면(헤더) 잠금을 놓아서 멈춤을 붙잡지 않는다. curl 은 `-q`(`.curlrc` 안 읽음)와 `--noproxy '*'` 로 확인한 루프백 주소에 바로 붙는다: 환경의 프록시로 토큰이 안 샌다.
-- 필요한 것: `go` (go.mod 의 버전), `curl`, `jq` (1.6 이상, `walk`), bash, 그리고 `setsid` 나 `python3` 중 하나(잠금에는 `flock` 이나 `python3`). 없으면 `up` 이 거절한다. `selftest` 는 `python3` 이 꼭 있어야 한다(포트 붙잡기, 재시작 시각 계산): 없으면 확인을 건너뛰지 않고 exit 2. `setsid` 가 없으면(macOS) python3 로 세션을 만든다: Linux 에서 `FV_NO_SETSID=1` 로 그 길을 돌릴 수 있다(`selftest guards`). macOS 의 `ps` 는 세션 id 를 못 보여서 자손만 따라간다: 러너를 SIGKILL 하면 그 어댑터는 누구의 자손도 아니게 되고, 표준 입력이 닫혀 스스로 끝난다(규격). macOS 에서는 돌려 보지 않았다.
+- 필요한 것: `go` (go.mod 의 버전), `curl`, `jq` (1.6 이상, `walk`), bash, 그리고 `setsid` 나 `python3` 중 하나(잠금에는 `flock` 이나 `python3`). 없으면 `up` 이 거절한다. `selftest` 는 `python3` 이 꼭 있어야 한다(포트 붙잡기, 재시작 시각 계산): 없으면 확인을 건너뛰지 않고 exit 2. `setsid` 가 없으면(macOS) python3 로 세션을 만든다: Linux 에서 `FV_NO_SETSID=1` 로 그 길을 돌릴 수 있다(`selftest guards`). `FV_SELFTEST_BASH32=<bash 3.2 실행 파일>` 을 주면 `guards` 가 로그를 못 쓰는 `up` 을 그 bash 로도 돌린다(안 주면 그 셋만 skip). macOS 의 `ps` 는 세션 id 를 못 보여서 자손만 따라간다: 러너를 SIGKILL 하면 그 어댑터는 누구의 자손도 아니게 되고, 표준 입력이 닫혀 스스로 끝난다(규격). macOS 에서는 돌려 보지 않았다.
 - 특정 CI 환경을 가정하지 않는다. self-hosted runner(VM)에서도 로컬에서도 같다. 데이터와 포트는 모두 `$FV_DIR` 와 `127.0.0.1:0` 이라 상주하는 작업 폴더나 캐시와 안 섞인다. Go 빌드 캐시만 공유한다.
 - `fv runner` 는 부를 때마다 새 pod run 을 만들고(`factoryd pod-run` 은 옛 run 을 "replaced" 로 끝냄) 그 에이전트의 옛 러너를 죽인다. 같은 run 으로 다시 띄우는 건 `runner-again`.
 - `server-restart` 는 같은 포트로 다시 띄운다. 그 사이 다른 프로세스가 포트를 가져가면 `bind` 실패로 멈춘다. e2e(E6)는 소켓을 쥐고 넘겨서 이 경쟁이 없다. 손으로 하는 재현에서만 생기는 일이다.

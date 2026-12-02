@@ -141,6 +141,97 @@ lacks() {
 	false
 }
 eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
+# The lints below read files; one they cannot read is a line of their
+# answer, never "nothing found" (review #172 r1: awk exited 2 and the
+# empty answer passed).
+unreadable() { local f; for f; do [ -f "$f" ] && [ -r "$f" ] || echo "$f: cannot be read"; done; }
+# command_exec FILE...: lines with `command exec` (any options of command
+# between, a redirection glued to exec, quotes and backslashes dropped as
+# the shell drops them). Bash 3.2 to 4.1 (macOS's /bin/bash is 3.2.57)
+# drop the frame of the function it runs in, so that function's locals
+# stay and a later return jumps into a frame that is gone (B32-doctor:
+# doctor exited 139). #172 r1: `command exec</dev/null` and
+# `command -p exec 7</dev/null` passed.
+command_exec() {
+	unreadable "$@"
+	awk '
+	/^[[:space:]]*#/ { next }
+	{ l = $0; gsub(/["\047\\]/, "", l) }
+	l ~ /(^|[^[:alnum:]_])command([[:space:]]+-[-[:alnum:]]*)*[[:space:]]+exec([^[:alnum:]_-]|$)/ {
+		print FILENAME ":" FNR ": " $0 " (open on a group: { exec N<&0; } <FILE)"
+	}' "$@" 2>&1 || echo "awk: exit $?"
+}
+# exec_opens FILE...: lines where exec itself opens a file (a redirection
+# to or from a name, up to the end of its command: not a copy N>&M or a
+# close N>&-). With POSIXLY_CORRECT one it cannot make ends the shell
+# before any || (review #154 r1); #166 r3: up's cleanup log at a directory
+# ended up with its server running. Open it on a group, which fails and
+# goes on: { exec N>&1; } >>FILE, { exec N<&0; } <FILE. And no ! before
+# such a group: bash does not apply it when the redirection fails (the
+# gate's cleanup in launch was skipped so).
+exec_opens() {
+	unreadable "$@"
+	awk '
+	/^[[:space:]]*#/ { next }
+	{
+		l = $0
+		gsub(/["\047\\]/, "", l)
+		bad = 0
+		while (match(l, /(^|[^[:alnum:]_.-])exec([[:space:]<>]|$)/)) {
+			l = substr(l, RSTART + RLENGTH - 1)
+			seg = l
+			if (match(seg, /[;|}]|&&/)) seg = substr(seg, 1, RSTART - 1)
+			while (match(seg, /[0-9]*(<>|>>|>\||<|>)[[:space:]]*/)) {
+				if (substr(seg, RSTART + RLENGTH, 1) != "&") { bad = 1; break }
+				seg = substr(seg, RSTART + RLENGTH)
+			}
+			if (bad) break
+		}
+		if ($0 ~ /![[:space:]]*\{[^}]*}[[:space:]]*[0-9]*[<>]/) bad = 1
+		if (bad) print FILENAME ":" FNR ": " $0 " (open on a group, tested without !: { exec N>&1; } >>FILE || ..., { exec N<&0; } <FILE || ...)"
+	}' "$@" 2>&1 || echo "awk: exit $?"
+}
+# no_spliced_bash_c FILE: every bash -c (or sh -c, -ec, -ce, with options
+# before it: --noprofile, -e, -o NAME) in FILE has the one form whose text
+# cannot take a value: the next word is a text in single quotes, its
+# closing quote followed by a space, ; | & ) or the end of the line (values
+# go in as arguments after it). Anything else is a failure, whatever it
+# would do: a text in double quotes, a variable, a quote glued to more (a
+# $ in a spliced value is expanded there, F4c). Lines continued with \ are
+# read as one (the line number is the first's), spaces are any run of
+# blanks, comments are skipped. A file it cannot read fails. A list of the
+# wrong forms was passed by a tab, a continued line and an escaped quote
+# in turn (review #166 r1, r2), and -c by -ce and --noprofile -c (r3).
+no_spliced_bash_c() {
+	[ -f "$1" ] && [ -r "$1" ] || return 2
+	awk -v q="'" '
+	{
+		n = NR
+		while (/\\$/ && (getline more) > 0) { sub(/\\$/, ""); $0 = $0 more }
+		if ($0 ~ /^[[:space:]]*#/) next
+		rest = $0
+		bad = 0
+		while (match(rest, /(^|[^[:alnum:]_.-])(ba)?sh[[:space:]]+[-+]/)) {
+			rest = substr(rest, RSTART + RLENGTH - 1)
+			c = 0
+			while (match(rest, /^[-+][^[:space:]]*/)) {
+				w = substr(rest, 1, RLENGTH)
+				rest = substr(rest, RLENGTH + 1)
+				sub(/^[[:space:]]+/, "", rest)
+				if (w ~ /^-[[:alpha:]]*c[[:alpha:]]*$/) { c = 1; break }
+				if (w ~ /^[-+][oO]$|^--(rcfile|init-file)$/) sub(/^[^[:space:]]*[[:space:]]*/, "", rest)
+			}
+			if (!c) continue
+			if (substr(rest, 1, 1) != q) { bad = 1; break }
+			rest = substr(rest, 2)
+			j = index(rest, q)
+			if (j == 0 || substr(rest, j + 1, 1) !~ /^([[:space:];|&)]|)$/) { bad = 1; break }
+			rest = substr(rest, j + 1)
+		}
+		if (bad) { print n ": " $0; found = 1 }
+	}
+	END { exit found }' "$1"
+}
 # count CMD...: how many lines CMD prints, as a number; when CMD or wc
 # fails, or wc prints no number, says so instead, and no count compares
 # equal to it (review #149 r3: $((...)) took wc's empty answer as 0).
@@ -1614,17 +1705,48 @@ exec %q "$@"
 			eq "$(count find "$FV_DIR/tmp" \( -name 'http.*' -o -name 'auth.*' \))" 0
 	}
 	check guard-http-body-unread unread_call "$tdir/tr" "the answer could not be read"
-	# No `command exec` in these scripts: Bash 3.2 to 4.1 (macOS's
-	# /bin/bash is 3.2.57) drop the frame of the function it runs in, so
-	# that function's locals stay and a later return jumps into a frame that
-	# is gone (B32-doctor: doctor exited 139, after http's open of the
-	# answer). Open with `{ exec N<&0; } <FILE`: a redirection on a group
-	# that fails is a failure, in POSIX mode too.
-	command_exec() { awk '/^[[:space:]]*#/ { next } /(^|[^[:alnum:]_])command[[:space:]]+exec([[:space:]]|$)/ { print FILENAME ":" FNR ": " $0 " (use { exec N<&0; } <FILE)" }' "$@"; }
+	# No `command exec` in these scripts, no exec that opens a file in fv,
+	# and every bash -c here takes its values as arguments (the lints above).
 	check guard-no-command-exec eq "$(command_exec "$here"/fv "$here"/selftest "$here"/stage0 "$here"/stage3 "$here"/../../../scripts/*.sh)" ""
+	check guard-no-command-exec-unreadable not eq "$(command_exec "$tdir/no-such-file" "$tdir")" ""
 	c=command
-	printf '%s\n' "$c exec 7<f" "	x=1; $c  exec 3>>l || :" "# $c exec 7<f" "commander exec 7<f" "$c execute" "{ exec 7<&0; } <f" "if $c exec 4<f; then :; fi" >"$tdir/command-exec"
-	check guard-no-command-exec-catches eq "$(command_exec "$tdir/command-exec" | cut -d: -f2 | paste -sd ' ')" "1 2 7"
+	printf '%s\n' "$c exec 7<f" "	x=1; $c  exec 3>>l || :" "# $c exec 7<f" "commander exec 7<f" "$c execute" "{ exec 7<&0; } <f" "if $c exec 4<f; then :; fi" \
+		"$c exec</dev/null" "$c -p exec 7</dev/null" "x && $c -- exec 3>&1" "'$c' \\exec 7<f" >"$tdir/command-exec"
+	check guard-no-command-exec-catches eq "$(command_exec "$tdir/command-exec" | cut -d: -f2 | paste -sd ' ')" "1 2 7 8 9 10 11"
+	check guard-exec-opens-on-group eq "$(exec_opens "$here"/fv)" ""
+	check guard-exec-opens-on-group-unreadable not eq "$(exec_opens "$tdir/no-such-file")" ""
+	e=exec
+	printf '%s\n' "$e 3>>\"\$log\" || $e 3>/dev/null" "{ $e 3>&1; } >>\"\$log\" || :" "$e 5<>\"\$g\" 6<\"\$g\"" "$e 2>&3 3>&-" \
+		"x=1; $e 7< \"\$f\"" "# $e 3>>log" "os.${e}vp(a) >x" "$e >\"\$out\"" "$e 4< <(tail -f x)" "$e 6<&-; \"\$@\"; echo \$? >\"\$x\"" \
+		"command $e 7</dev/null" "{ $e 5<&0; } <>\"\$g\" && echo go >&5" "if ! { $e 6<&0; } <\"\$g\"; then die; fi" "x || ! { :; } >>l" >"$tdir/exec-opens"
+	check guard-exec-opens-on-group-catches eq "$(exec_opens "$tdir/exec-opens" | cut -d: -f2 | paste -sd ' ')" "1 3 5 8 9 11 13 14"
+	check guard-bash-c-takes-arguments no_spliced_bash_c "$here/selftest"
+	check guard-bash-c-takes-arguments-unreadable not no_spliced_bash_c "$tdir/no-such-file"
+	# Each wrong form is caught, on its own line (the third spans two); the
+	# texts with their values as arguments are not. b: the word, so that
+	# these lines are not bash -c lines of this file.
+	b=bash
+	{
+		printf '%s\n' "check x $b -c '! \"'\"\$fv\"'\" up'"                       # 1 a value spliced in
+		printf '%s\n' "check x $b -c '! '\$fv' up'"                               # 2 glued unquoted
+		printf '%s\n' "check x $b -c '! \\" "  \"'\"\$fv\"'\" up'"              # 3-4 continued inside
+		printf '%s\n' "check x $b -c \"! \$fv up\""                              # 5 double quotes
+		printf '%s\n' "check x $b -c '! \"\$1\" up' _ \"\$fv\""                 # 6 holds
+		printf '%s\n' "check x $b	-c \"\$t\""                                   # 7 a tab before -c
+		printf '%s\n' "check x $b -c \\" "  \"\$t\""                            # 8-9 continued at the text
+		printf '%s\n' "check x $b -c \"echo \\\"\$x\\\"\""                     # 10 escaped quotes, then a value
+		printf '%s\n' "check x sh -ec 'exit 3') && /bin/$b -c 'true'; $b -c x"    # 11 the third on the line
+		printf '%s\n' "# check x $b -c \"\$x\" in a comment"                      # 12 holds
+		printf '%s\n' "check x sh -c 'echo said; exit 3')"                         # 13 holds
+		printf '%s\n' "check x $b -ce \"echo \$x\""                               # 14 c, then e
+		printf '%s\n' "check x $b --noprofile -c \"echo \$x\""                    # 15 a long option first
+		printf '%s\n' "check x $b -e -c \"\$t\""                                  # 16 two clusters
+		printf '%s\n' "check x $b -o pipefail -c \"\$t\""                         # 17 an option's value
+		printf '%s\n' "check x $b --noprofile -ce 'echo \"\$1\"' _ \"\$x\""      # 18 holds
+		printf '%s\n' "check x sh -n \"\$f\""                                     # 19 holds: no -c
+		printf '%s\n' "check x $b -xc \"\$t\""                                    # 20 x, then c
+	} >"$tdir/spliced"
+	check guard-bash-c-takes-arguments-catches eq "$(no_spliced_bash_c "$tdir/spliced" | cut -d: -f1 | paste -sd ' ')" "1 2 3 5 7 8 10 11 14 15 16 17 20"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
 		mkdir "$tdir/curl-noread"
 		sed 's/^cat "$FAKE_ANSWER" >"$o" || exit 23$/cat "$FAKE_ANSWER" >"$o" || exit 23; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
@@ -2258,23 +2380,198 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		echo "skip guard-listed-quiet-*: no flock to make up's own down fail (the python3 lock is not shimmed)"
 	fi
 	rm -rf "$quiet"
-	# Nobody reads up's stdout: its last line fails (EPIPE, not a SIGPIPE
-	# that ends up uncleaned), the caller has no FV_DIR, and the run is
-	# cleaned (review #166 r1).
-	listed "$cl/run-PIPE-out-closed"
+	# An up that gets INT or TERM once its server runs cleans up as a failed
+	# up does, and ends with 130 (F4b2 rationale 6-10: its EXIT trap saw 0,
+	# cleaned nothing, and factoryd ran on). up is started by python3 with
+	# INT and TERM at their default: a selftest started in the background
+	# has INT ignored, and an ignored signal stays ignored through exec
+	# (up could not trap it). The
+	# signal comes once factoryd's pid is on record. -on-record: a cat that
+	# takes 3s to read the wrapper's pid (once) holds up while it takes the
+	# record, where a cleanup would not know factoryd as ours; the signal
+	# comes in those 3s.
+	mkdir "$cl/cat-slow" "$cl/ps-slow"
+	printf '#!/usr/bin/env bash\ncase $1 in */pids/.try.*/pid) [ -e %q ] || { : >%q; sleep 3; } ;; esac\nexec %q "$@"\n' \
+		"$cl/cat-slow/once" "$cl/cat-slow/once" "$(command -v cat)" >"$cl/cat-slow/cat"
+	# -group-start: the first ps that reads a start time takes 3s (once),
+	# and the INT goes to up's whole process group, as a terminal's ^C
+	# does (review #166 r1: a ps up ran for the record was ended by it).
+	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) [ -e %q ] || { : >%q; sleep 3; } ;; esac\nexec %q "$@"\n' \
+		"$cl/ps-slow/once" "$cl/ps-slow/once" "$(command -v ps)" >"$cl/ps-slow/ps"
+	chmod +x "$cl/cat-slow/cat" "$cl/ps-slow/ps"
+	# -out-full: the signal comes while up's last line waits for a full
+	# stdout pipe; -out-closed: nobody reads its stdout (EPIPE, not a
+	# SIGPIPE that ends up uncleaned); -out-err-closed: nor its stderr, so
+	# that the cleanup cannot say a word either. Each time the caller has no
+	# FV_DIR, and the run is cleaned (review #166 r1, r2: a write to the
+	# closed stderr ended the cleanup).
+	# -err-full: stderr is a full pipe nobody reads until the run is
+	# cleaned: up cleans without it, and ends once it is read (review #166
+	# r3: up's first words waited for that pipe, before the cleanup, and
+	# factoryd served on). Its exit says "cleaned" when nothing of the run
+	# ran and pids/ was gone while the pipe was still unread.
+	for c in INT TERM TERM-on-record INT-group-start INT-out-full TERM-out-full PIPE-out-closed PIPE-out-err-closed TERM-err-full; do
+		sig=${c%%-*} path=$PATH want=130
+		case $c in
+		*-on-record) path=$cl/cat-slow:$PATH ;;
+		*-group-start) path=$cl/ps-slow:$PATH ;;
+		*-closed) want=1 ;;
+		*-err-full) want="130 cleaned" ;;
+		esac
+		listed "$cl/run-$c"
+		out=$(env -u FV_DIR PATH="$path" python3 -I -c '
+import fcntl, os, signal, subprocess, sys, time
+fv, d, case, sig, cat_mark, ps_mark = sys.argv[1:]
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+def full():
+    r, w = os.pipe()
+    fcntl.fcntl(w, fcntl.F_SETFL, os.O_NONBLOCK)
+    try:
+        while True: os.write(w, b"x" * 4096)
+    except BlockingIOError: pass
+    fcntl.fcntl(w, fcntl.F_SETFL, 0)
+    return r, w
+def ours():
+    return [l for l in subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout.splitlines() if d + "/" in l]
+out = err = subprocess.DEVNULL
+if case.endswith("-err-closed"):
+    er, err = os.pipe()
+    os.close(er)
+if case.endswith("-err-full"):
+    er, err = full()
+if case.endswith("-out-full"):
+    r, out = full()
+if case.endswith("-out-closed") or case.endswith("-out-err-closed"):
+    r, out = os.pipe()
+    os.close(r)
+p = subprocess.Popen([fv, "up", d], stdout=out, stderr=err, start_new_session=case.endswith("-group-start"))
+if out != subprocess.DEVNULL: os.close(out)
+if err != subprocess.DEVNULL: os.close(err)
+pidf = os.path.join(d, "pids", "factoryd")
+if case.endswith("-group-start"): ready = lambda: os.path.exists(ps_mark)
+elif case.endswith("-on-record"): ready = lambda: os.path.exists(cat_mark)
+elif case.endswith("-out-full"): ready = lambda: os.path.exists(os.path.join(d, "state.env"))
+elif case.endswith("-closed"): ready = lambda: False
+else: ready = lambda: os.path.exists(pidf) and open(pidf).read().strip()
+for _ in range(1800):
+    if p.poll() is not None or ready(): break
+    time.sleep(0.1)
+said = ""
+if case.endswith("-closed"):
+    rc = p.wait()
+else:
+    if p.poll() is not None:
+        print("up ended before the signal:", p.returncode); sys.exit(1)
+    if case.endswith("-out-full"): time.sleep(1)
+    if case.endswith("-group-start"): os.killpg(p.pid, getattr(signal, "SIG" + sig))
+    else: p.send_signal(getattr(signal, "SIG" + sig))
+    if case.endswith("-out-full"):
+        while os.read(r, 65536): pass
+    if case.endswith("-err-full"):
+        said = " not cleaned"
+        for _ in range(600):
+            if not ours() and not os.path.exists(os.path.join(d, "pids")):
+                said = " cleaned"; break
+            time.sleep(0.1)
+        while os.read(er, 65536): pass
+    rc = p.wait()
+print((str(rc) if rc >= 0 else "signal %d" % -rc) + said)
+' "$cfv" "$cl/run-$c" "$c" "$sig" "$cl/cat-slow/once" "$cl/ps-slow/once" 2>&1)
+		check "guard-up-$c-exit" eq "$out" "$want"
+		check "guard-up-$c-nothing-runs" eq "$(ps -eo args | grep -F "$cl/run-$c/" | grep -v grep | grep -c .)" 0
+		# Cleaned as down cleans (bin, pids and the rest gone). The -out
+		# cases come after state.env, which down keeps; the others before.
+		check "guard-up-$c-cleaned" bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/pids" ] && case $2 in *-out-*) ;; *) [ ! -e "$1/state.env" ] ;; esac' _ "$cl/run-$c" "$c"
+		downed "guard-up-$c-down"
+	done
+	check guard-up-TERM-on-record-held test -e "$cl/cat-slow/once"
+	check guard-up-INT-group-start-held test -e "$cl/ps-slow/once"
+	rm -rf "$cl/cat-slow" "$cl/ps-slow"
+	# A stderr nobody reads does not hold FV_DIR back: up's words go to its
+	# log until FV_DIR is out (review #166 r3: the line before it waited
+	# for that pipe). The caller reads stdout alone; after that, stderr.
+	listed "$cl/run-err-full"
 	out=$(env -u FV_DIR python3 -I -c '
+import fcntl, os, select, subprocess, sys, time
+er, ew = os.pipe()
+fcntl.fcntl(ew, fcntl.F_SETFL, os.O_NONBLOCK)
+try:
+    while True: os.write(ew, b"x" * 4096)
+except BlockingIOError: pass
+fcntl.fcntl(ew, fcntl.F_SETFL, 0)
+p = subprocess.Popen([sys.argv[1], "up", sys.argv[2]], stdout=subprocess.PIPE, stderr=ew)
+os.close(ew)
+line = b""
+t0 = time.time()
+while not line.endswith(b"\n") and time.time() - t0 < 300:
+    if select.select([p.stdout], [], [], 1)[0]:
+        b = os.read(p.stdout.fileno(), 4096)
+        if not b: break
+        line += b
+said = line.decode().strip() or "no FV_DIR while stderr was unread"
+while os.read(er, 65536): pass
+print(p.wait(), said)
+' "$cfv" "$cl/run-err-full" 2>&1)
+	check guard-up-err-full-said eq "$out" "0 export FV_DIR=$(printf %q "$cl/run-err-full")"
+	check guard-up-err-full-runs not eq "$(ps -eo args | grep -F "$cl/run-err-full/" | grep -v grep | grep -c .)" 0
+	downed guard-up-err-full-down
+	# up's log cannot be written (a directory at its path, and at #166 r3's
+	# up-failed.log): it fails and cleans all the same, says so to the
+	# caller (the shell did not end before its last line), and leaves no
+	# pid record. In bash, in POSIX mode (#166 r3: a redirection exec could
+	# not make ended up with its server and pid records left) and in a bash
+	# 3.2 given by FV_SELFTEST_BASH32 (macOS's /bin/bash is 3.2.57). Its
+	# stdout is closed, so up fails at FV_DIR, after its server ran.
+	mkdir "$cl/logdir"
+	printf '#!/usr/bin/env bash\n%q "$@" || exit\nfor a; do case $a in */run-log-dir-*/logs) %q "$a/up.log" "$a/up-failed.log" ;; esac; done\n' \
+		"$(command -v mkdir)" "$(command -v mkdir)" >"$cl/logdir/mkdir"
+	chmod +x "$cl/logdir/mkdir"
+	for c in bash posix bash32; do
+		pre=()
+		case $c in
+		posix) pre=(env POSIXLY_CORRECT=1) ;;
+		bash32)
+			if [ -z "${FV_SELFTEST_BASH32:-}" ]; then
+				echo "skip guard-up-log-dir-bash32-*: FV_SELFTEST_BASH32 (a bash 3.2 to run fv with) is not set"
+				continue
+			fi
+			pre=("$FV_SELFTEST_BASH32")
+			;;
+		esac
+		listed "$cl/run-log-dir-$c"
+		out=$(env -u FV_DIR PATH="$cl/logdir:$PATH" python3 -I -c '
 import os, subprocess, sys
 r, w = os.pipe()
 os.close(r)
-p = subprocess.run([sys.argv[1], "up", sys.argv[2]], stdout=w, stderr=subprocess.DEVNULL)
-print(p.returncode if p.returncode >= 0 else "signal %d" % -p.returncode)
-' "$cfv" "$cl/run-PIPE-out-closed" 2>&1)
-	check guard-up-PIPE-out-closed-exit eq "$out" 1
-	check guard-up-PIPE-out-closed-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-PIPE-out-closed/" | grep -v grep | grep -c .)" 0
-	# Cleaned as down cleans (bin, pids and the rest gone; state.env, which
-	# down keeps, was written).
-	check guard-up-PIPE-out-closed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/pids" ]' _ "$cl/run-PIPE-out-closed"
-	downed guard-up-PIPE-out-closed-down
+p = subprocess.run(sys.argv[1:], stdout=w, stderr=subprocess.PIPE)
+said = "said" if b"up failed; cleaned" in p.stderr else "not said: " + p.stderr.decode(errors="replace")[-300:]
+print(p.returncode if p.returncode >= 0 else "signal %d" % -p.returncode, said)
+' ${pre[@]+"${pre[@]}"} "$cfv" up "$cl/run-log-dir-$c" 2>&1)
+		check "guard-up-log-dir-$c-exit" eq "$out" "1 said"
+		check "guard-up-log-dir-$c-nothing-runs" eq "$(ps -eo args | grep -F "$cl/run-log-dir-$c/" | grep -v grep | grep -c .)" 0
+		check "guard-up-log-dir-$c-cleaned" bash -c '[ -d "$1/logs/up.log" ] && [ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/pids" ]' _ "$cl/run-log-dir-$c"
+		downed "guard-up-log-dir-$c-down"
+	done
+	rm -rf "$cl/logdir"
+	# The start gate cannot be made (mkfifo fails) or opened (a directory
+	# at its path): launch fails, and leaves no .try.* behind (review #173
+	# r2). In a restart, so that no up's cleanup deletes pids/ after it.
+	mkdir "$cl/nofifo-fails" "$cl/nofifo-dir"
+	printf '#!/usr/bin/env bash\nexit 23\n' >"$cl/nofifo-fails/mkfifo"
+	printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$(command -v mkdir)" >"$cl/nofifo-dir/mkfifo"
+	chmod +x "$cl/nofifo-fails/mkfifo" "$cl/nofifo-dir/mkfifo"
+	listed "$cl/run-no-gate"
+	out=$(env -u FV_DIR "$cfv" up "$cl/run-no-gate" 2>/dev/null) || :
+	check guard-restart-no-gate-up bash -c '[ -n "$1" ] && [ -s "$2/pids/factoryd" ]' _ "$out" "$cl/run-no-gate"
+	for m in fails dir; do
+		out=$(env FV_DIR="$cl/run-no-gate" PATH="$cl/nofifo-$m:$PATH" "$cfv" server-restart TERM 0 2>&1) && rc=0 || rc=$?
+		check "guard-restart-no-gate-$m-failed" bash -c '[ "$1" = 1 ] && grep -qF "cannot make the start gate of factoryd" <<<"$2"' _ "$rc" "$out"
+		check "guard-restart-no-gate-$m-no-try" eq "$(count find "$cl/run-no-gate/pids" -name '.try.*')" 0
+	done
+	check guard-restart-no-gate-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-no-gate/" | grep -v grep | grep -c .)" 0
+	downed guard-restart-no-gate-down
+	rm -rf "$cl/nofifo-fails" "$cl/nofifo-dir"
 	# Nobody reads stderr, stdout is read: up holds and FV_DIR comes (its
 	# words to stderr are said if they can be; review #166 r2: the first
 	# one ended up by SIGPIPE, FV_DIR never came, and the server ran on).
