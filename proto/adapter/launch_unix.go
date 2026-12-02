@@ -79,7 +79,7 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 	go p.hear(line, holder, said)
 
 	// From here on false is with p.end set: start cleans up.
-	if why := c.wait(said, saidHeld); why != "" {
+	if why := c.wait(said, saidHeld, time.Now().Add(holdWait)); why != "" {
 		// Not a holder: it does not end with the line. It is ended through
 		// its handle (not a number: os.Process does not signal what it has
 		// reaped).
@@ -87,17 +87,21 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 		c.add(RuleOptions, "the holder %q did not hold: %s", c.opt.Hold[0], why)
 		return false
 	}
+	// After go, one deadline for the whole start: joined and the why
+	// (review #177 r1: a wait of holdWait each let a start that took longer
+	// than holdWait run).
+	until := time.Now().Add(holdWait)
 	if _, err := line.Write([]byte{holdGo}); err != nil {
 		c.add(RuleProcessExit, "cannot start %q: its holder's line: %v", argv[0], err)
 		return false
 	}
-	if why := c.wait(said, saidJoined); why != "" {
+	if why := c.wait(said, saidJoined, until); why != "" {
 		c.add(RuleProcessExit, "cannot start %q: %s", argv[0], why)
 		return false
 	}
 	// The why ends with the exec of the adapter's program, or with the
 	// process that was to become the adapter. The holder has no part in it.
-	whyR.SetReadDeadline(time.Now().Add(holdWait))
+	whyR.SetReadDeadline(until)
 	why, err := io.ReadAll(whyR)
 	switch {
 	case err != nil:
@@ -143,15 +147,15 @@ func (p *proc) hear(words io.ReadCloser, holder *exec.Cmd, said chan<- string) {
 	close(p.gone)
 }
 
-// holdWait bounds each wait for a holder's word. It is not the adapter's
-// ready timeout: a holder that is slow to start says nothing about the
-// adapter.
-const holdWait = 10 * time.Second
+// holdWait bounds the wait for held, and the start after go. It is not the
+// adapter's ready timeout: a holder that is slow to start says nothing
+// about the adapter. A variable for a test only (SetHoldWait).
+var holdWait = 10 * time.Second
 
-// wait waits for the holder to say want. It returns "" then, and else why
-// not.
-func (c *checker) wait(said <-chan string, want string) string {
-	t := time.NewTimer(holdWait)
+// wait waits until until for the holder to say want. It returns "" then,
+// and else why not.
+func (c *checker) wait(said <-chan string, want string, until time.Time) string {
+	t := time.NewTimer(time.Until(until))
 	defer t.Stop()
 	select {
 	case s, ok := <-said:
