@@ -232,8 +232,10 @@ connect() {
 	local port=
 	# The file is made here, before the &: the redirect below runs in the
 	# background job, and a tail that opened first found no file and ended
-	# (S3pf: under load, "tail: cannot open …/pf").
-	: >"$work/pf"
+	# (S3pf: under load, "tail: cannot open …/pf"). If it cannot be made,
+	# nothing starts: a job whose file came later would race the tail again
+	# (review #168 r1).
+	: >"$work/pf" || { bad connect "port-forward 의 출력 파일을 못 만듦 (위)"; finish; }
 	k -n "$ns" port-forward --address 127.0.0.1 svc/factory-api :8080 >"$work/pf" 2>&1 &
 	pf=$!
 	# kubectl says where it listens once it does; its output is the event.
