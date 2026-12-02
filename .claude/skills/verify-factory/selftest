@@ -889,52 +889,116 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	check stage3-list-not-json has "$out" '^FAIL 5-always-past-limit: agent ls --json 을 못 읽음'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" -- kind)
 	check stage3-list-holds has "$out" '^ok   5-always-past-limit'
-	# The port-forward's file is there before its job and the tail start
-	# (review #168 r1). Made late, as it was under load: the job opens it a
-	# second after the tail is up (STAGE3_TEST_PF_LATE), and connect holds.
-	# Without the line that makes it first, the tail finds no file.
-	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" STAGE3_TEST_PF_LATE=1 -- kind)
-	check stage3-pf-late-connects has "$out" '^ok   connect'
-	check stage3-pf-late-tail-opened lacks "$out" 'tail: cannot open'
-	# Not made: its first open fails (EIO, from an LD_PRELOAD built here).
-	# connect fails and says so, no port-forward starts, and the run's two
-	# namespaces go. Needs a C compiler (CI has one).
-	cat >"$s3/pf-eio.c" <<'EOF'
-// The first open of a name ending in "/pf", in each process, fails with EIO.
+	# The port-forward's file is there before its job and the tail start,
+	# and connect stops when it cannot be made (review #168 r1). Both go
+	# through stage3's own connect; the test is an LD_PRELOAD built here
+	# (pf-test.c), so stage3 reads no knob of a test (review #170 r1: a
+	# delay it read ran in the real entry and outlived its cleanup).
+	check stage3-reads-no-test-knob eq "$(grep -n 'TEST' "$here/stage3")" ""
+	cat >"$s3/pf-test.c" <<'EOF'
+// selftest stage3: what happens to opens of a name ending in "/pf".
+// PF_TEST=eio: the first such open in each process fails with EIO.
+// PF_TEST=hold: a read-only one (the tail) leaves PF_TEST_DIR/tried. One
+//   that writes, in a process forked from the one that loaded this (the
+//   background job, not stage3 itself), leaves PF_TEST_DIR/held and then
+//   waits until tried is there: the job opens the file only after the tail
+//   tried to, as under load. At most PF_TEST_MAX seconds (default 20);
+//   with PF_TEST_NEVER set, all of them.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
+static pid_t root;
 static int done;
-static int fail(const char *p) {
+__attribute__((constructor)) static void init(void) { root = getpid(); }
+static int path(char *b, size_t n, const char *name) {
+	const char *d = getenv("PF_TEST_DIR");
+	return d && snprintf(b, n, "%s/%s", d, name) < (int)n;
+}
+static void mark(const char *name) {
+	char b[4096];
+	if (!path(b, sizeof b, name)) return;
+	int fd = ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(b, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (fd >= 0) close(fd);
+}
+static int there(const char *name) {
+	char b[4096];
+	return path(b, sizeof b, name) && access(b, F_OK) == 0;
+}
+static int fail(const char *p, int fl) {
+	const char *mode = getenv("PF_TEST");
 	size_t n = p ? strlen(p) : 0;
-	if (done || n < 3 || strcmp(p + n - 3, "/pf") != 0) return 0;
-	done = 1;
-	errno = EIO;
-	return 1;
+	if (!mode || n < 3 || strcmp(p + n - 3, "/pf") != 0) return 0;
+	if (strcmp(mode, "eio") == 0) {
+		if (done) return 0;
+		done = 1;
+		errno = EIO;
+		return 1;
+	}
+	if (strcmp(mode, "hold") != 0) return 0;
+	if ((fl & O_ACCMODE) == O_RDONLY) {
+		mark("tried");
+		return 0;
+	}
+	if (getpid() == root) return 0;
+	mark("held");
+	const char *m = getenv("PF_TEST_MAX");
+	int max = m ? atoi(m) : 20, never = getenv("PF_TEST_NEVER") != NULL;
+	struct timespec t = {0, 10000000};
+	for (int i = 0; i < max * 100 && (never || !there("tried")); i++) nanosleep(&t, NULL);
+	return 0;
 }
 #define MODE mode_t m = 0; if (fl & O_CREAT) { va_list a; va_start(a, fl); m = va_arg(a, int); va_end(a); }
-int open(const char *p, int fl, ...) { MODE if (fail(p)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(p, fl, m); }
-int open64(const char *p, int fl, ...) { MODE if (fail(p)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64"))(p, fl, m); }
-int openat(int d, const char *p, int fl, ...) { MODE if (fail(p)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(d, p, fl, m); }
-int openat64(int d, const char *p, int fl, ...) { MODE if (fail(p)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64"))(d, p, fl, m); }
+int open(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(p, fl, m); }
+int open64(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64"))(p, fl, m); }
+int openat(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(d, p, fl, m); }
+int openat64(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64"))(d, p, fl, m); }
 EOF
 	# shellcheck disable=SC2086 # CC may be a command with flags
-	if ${CC:-cc} -shared -fPIC -o "$s3/pf-eio.so" "$s3/pf-eio.c" -ldl >"$s3/cc.out" 2>&1; then
-		out=$(st3 "${ok3[@]}" "${pf3[@]}" LD_PRELOAD="$s3/pf-eio.so" -- kind)
+	if ${CC:-cc} -shared -fPIC -o "$s3/pf-test.so" "$s3/pf-test.c" -ldl >"$s3/cc.out" 2>&1; then
+		pft=(LD_PRELOAD="$s3/pf-test.so" PF_TEST_DIR="$s3/pft")
+		# Made late: the job opens the file only after the tail tried to
+		# open it. connect holds; without the line that makes it first,
+		# the tail finds no file.
+		rm -rf "$s3/pft" && mkdir "$s3/pft"
+		out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" "${pft[@]}" PF_TEST=hold -- kind)
+		check stage3-pf-late-connects has "$out" '^ok   connect'
+		check stage3-pf-late-tail-opened lacks "$out" 'tail: cannot open'
+		check stage3-pf-late-held eq "$(ls "$s3/pft" | paste -sd ' ')" "held tried"
+		# Never opened: the job waits in its open (2 min at most) and
+		# says nothing. connect gives up at its limit, cleanup ends the
+		# job, and stage3's output ends with it: nothing it started
+		# holds it open (review #170 r1).
+		rm -rf "$s3/pft" && mkdir "$s3/pft"
+		t3=$SECONDS
+		out=$(st3 "${ok3[@]}" "${pf3[@]}" "${pft[@]}" PF_TEST=hold PF_TEST_NEVER=1 PF_TEST_MAX=120 -- kind)
+		t3=$((SECONDS - t3))
+		check stage3-pf-never-says has "$out" '^FAIL connect: kubectl port-forward 가 듣는다고 안 함'
+		check stage3-pf-never-cleaned eq "$(removed)" "deleted NS-agents
+deleted NS"
+		check stage3-pf-never-exit has "$out" 'exit 1$'
+		check stage3-pf-never-output-ends eq "$([ "$t3" -le 60 ] && echo "at the limit" || echo "after $t3 s")" "at the limit"
+		check stage3-pf-never-held eq "$(ls "$s3/pft" | paste -sd ' ')" "held tried"
+		# Not made: its first open fails (EIO). connect fails and says so,
+		# no port-forward starts, and the run's two namespaces go.
+		out=$(st3 "${ok3[@]}" "${pf3[@]}" "${pft[@]}" PF_TEST=eio -- kind)
 		check stage3-pf-not-made has "$out" '^FAIL connect: port-forward 의 출력 파일을 못 만듦'
 		check stage3-pf-not-made-no-job eq "$(cut -d'|' -f2- "$s3/log" | grep -c ' port-forward ')" 0
 		check stage3-pf-not-made-cleaned eq "$(removed)" "deleted NS-agents
 deleted NS"
 		check stage3-pf-not-made-exit has "$out" 'exit 1$'
 	elif [ -n "${CI:-}" ]; then
-		echo "FAIL stage3-pf-not-made: no C compiler (${CC:-cc}) in CI: $(head -n 3 "$s3/cc.out")"
+		echo "FAIL stage3-pf: no C compiler (${CC:-cc}) in CI: $(head -n 3 "$s3/cc.out")"
 		fails=$((fails + 1))
 	else
-		echo "skip stage3-pf-not-made: no C compiler (${CC:-cc}) here; CI runs it"
+		echo "skip stage3-pf-late, stage3-pf-never, stage3-pf-not-made: no C compiler (${CC:-cc}) here; CI runs them"
 	fi
 	kill "$srv3" 2>/dev/null
 	wait "$srv3" 2>/dev/null

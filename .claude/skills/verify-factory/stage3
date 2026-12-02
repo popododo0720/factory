@@ -236,13 +236,7 @@ connect() {
 	# nothing starts: a job whose file came later would race the tail again
 	# (review #168 r1).
 	: >"$work/pf" || { bad connect "port-forward 의 출력 파일을 못 만듦 (위)"; finish; }
-	# STAGE3_TEST_PF_LATE (selftest only): the job waits that many seconds
-	# before it opens the file, as the job did under load. The job becomes
-	# kubectl (exec): $pf is kubectl's pid, as with k … &.
-	(
-		[ -z "${STAGE3_TEST_PF_LATE:-}" ] || sleep "$STAGE3_TEST_PF_LATE"
-		exec kubectl -n "$ns" port-forward --address 127.0.0.1 svc/factory-api :8080 >"$work/pf" 2>&1
-	) &
+	k -n "$ns" port-forward --address 127.0.0.1 svc/factory-api :8080 >"$work/pf" 2>&1 &
 	pf=$!
 	# kubectl says where it listens once it does; its output is the event.
 	exec 4< <(tail -n +1 -f "$work/pf" --pid "$pf")
