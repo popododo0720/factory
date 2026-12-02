@@ -45,6 +45,7 @@ bad() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
 cannot() { echo "못함 $1: $2"; skips=$((skips + 1)); }
 stop() { echo "stage3: $*" >&2; exit 2; }
 finish() {
+	cleanup || bad cleanup "이번 실행이 만든 네임스페이스를 못 지움 (위)"
 	echo "stage3: ok 아닌 것 $((fails + skips)) (FAIL $fails, 못함 $skips)"
 	[ "$fails" = 0 ] || exit 1
 	[ "$skips" = 0 ] || exit 3
@@ -66,7 +67,7 @@ run_cluster() {
 
 # ---- kind ----
 
-work= ns= agents= helm= factory= base= pf= fol= ns_uid= agents_uid=
+work= ns= agents= helm= factory= base= pf= fol= ns_uid= agents_uid= cleaned=
 k() { kubectl "$@"; }
 
 # guard: nothing is written before this holds. KUBECONFIG is a file (never
@@ -112,18 +113,31 @@ guard() {
 # so one of that name made since is not touched. The release lives in
 # them: the chart makes nothing outside them but the agents' Namespace,
 # which is this run's own, adopted. No helm uninstall: it deletes by name.
+# Once (finish, else the exit trap after a stop); it fails when a
+# namespace that is still this run's could not be deleted, which finish
+# counts as a FAIL (review #125 r3); after a stop the exit is 2 already.
 cleanup() {
+	[ -z "$cleaned" ] || return 0
+	cleaned=1
 	[ -z "$fol" ] || kill "$fol" 2>/dev/null
 	[ -z "$pf" ] || kill "$pf" 2>/dev/null
-	gone "$agents" "$agents_uid"
-	gone "$ns" "$ns_uid"
+	local rc=0
+	gone "$agents" "$agents_uid" || rc=1
+	gone "$ns" "$ns_uid" || rc=1
+	return "$rc"
 }
 
-# gone NAME UID: delete namespace NAME if its UID is UID; nothing without one.
+# gone NAME UID: delete namespace NAME if its UID is UID; nothing without
+# one. Gone already (NotFound) or made again since (Conflict: the UID is
+# another's) is not this run's to delete; any other refusal is said on
+# stderr and fails.
 gone() {
 	[ -n "$2" ] || return 0
 	jq -n --arg uid "$2" '{kind: "DeleteOptions", apiVersion: "v1", preconditions: {uid: $uid}}' >"$work/gone" &&
-		k delete --raw "/api/v1/namespaces/$1" -f "$work/gone" >/dev/null 2>&1
+		k delete --raw "/api/v1/namespaces/$1" -f "$work/gone" >/dev/null 2>"$work/gone.err" && return 0
+	grep -qE '^Error from server \((NotFound|Conflict)\)' "$work/gone.err" && return 0
+	echo "stage3: 네임스페이스 $1 (uid $2) 를 못 지움: $(cat "$work/gone.err")" >&2
+	return 1
 }
 
 # install: the chart in namespaces of this run, the images and RuntimeClass
