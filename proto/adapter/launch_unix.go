@@ -18,16 +18,17 @@ import (
 // end an adapter: it signals neither the adapter nor a group, and nothing
 // by number. (Its two signals go to the holder's handle: wake after the
 // control closed, and Kill for a command that turned out not to be a
-// holder.) false: no adapter was started, and why is recorded; with p.end
-// set, start cleans up.
+// holder.) false: no adapter was started (and why is recorded, unless Stop
+// closed); with p.end set, start cleans up.
 //
-// Who ends what. The holder is started first and starts nothing until it
-// is told to go, which is written with the control in this process's hands.
-// So:
+// Who ends what (review #136 r1 to r3). The holder is started first and
+// starts nothing until it is told to go. go is written after Stop was last
+// looked at, with the control in this process's hands. So:
 //
-//   - cleanup closes the control and the holder ends the group; and so
-//     does the end of this process, whatever ends it, because the control
-//     closes with it.
+//   - Stop closed before go: no adapter starts.
+//   - Stop closes after go: endOnStop closes the control and the holder
+//     ends the group; so does cleanup; and so does the end of this
+//     process, whatever ends it, because the control closes with it.
 //   - This process ends while the holder is still being started (between
 //     its fork and the return of cmd.Start): the holder finds its control
 //     ended and starts nothing.
@@ -72,23 +73,41 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 	}
 	said := make(chan string, 4) // the holder's words before exited; closed when it is gone
 	go p.hear(repR, holder, said)
+	go p.endOnStop()
 
-	// From here on false is with p.end set: start cleans up.
-	if why := c.wait(said, saidHeld); why != "" {
-		// Not a holder: it does not end on its control. It is ended through
-		// its handle (not a number: os.Process does not signal what it has
-		// reaped).
-		holder.Process.Kill()
-		c.add(RuleOptions, "the holder %q did not hold: %s", c.opt.Hold[0], why)
+	fail := func(rule, format string, a ...any) bool { // start cleans up: p.end is set
+		if a[len(a)-1] != stopped {
+			c.add(rule, format, a...)
+		}
 		return false
+	}
+	if why := c.wait(said, saidHeld); why != "" {
+		// Not known to be a holder, Stop or not (review #162 r1): it may not
+		// end on its control. It is ended through its handle (not a number:
+		// os.Process does not signal what it has reaped). Before go a
+		// holder has started nothing that runs CMD.
+		holder.Process.Kill()
+		return fail(RuleOptions, "the holder %q did not hold: %s", c.opt.Hold[0], why)
+	}
+	if startHook != nil {
+		startHook(c.opt.Stop)
+	}
+	// The decision (review #136 r2): Stop is looked at last, then go.
+	select {
+	case <-c.opt.Stop:
+		return fail("", "%s", stopped)
+	default:
 	}
 	if _, err := ctlW.Write([]byte{holdGo}); err != nil {
-		c.add(RuleProcessExit, "cannot start %q: its holder's control: %v", argv[0], err)
-		return false
+		select {
+		case <-c.opt.Stop: // endOnStop closed the control
+			return fail("", "%s", stopped)
+		default: // the holder's end of it (review #162 r1)
+			return fail(RuleProcessExit, "cannot start %q: its holder's control: %v", argv[0], err)
+		}
 	}
 	if why := c.wait(said, saidStarted); why != "" {
-		c.add(RuleProcessExit, "cannot start %q: %s", argv[0], why)
-		return false
+		return fail(RuleProcessExit, "cannot start %q: %s", argv[0], why)
 	}
 	return true
 }
@@ -126,13 +145,15 @@ func (p *proc) hear(report *os.File, holder *exec.Cmd, said chan<- string) {
 	close(p.gone)
 }
 
+const stopped = "stopped"
+
 // holdWait bounds each wait for a holder's word. It is not the adapter's
 // ready timeout: a holder that is slow to start says nothing about the
 // adapter.
 const holdWait = 10 * time.Second
 
-// wait waits for the holder to say want. It returns "" then, and else why
-// not.
+// wait waits for the holder to say want. It returns "" then, stopped when
+// Stop closed first, and else why not.
 func (c *checker) wait(said <-chan string, want string) string {
 	t := time.NewTimer(holdWait)
 	defer t.Stop()
@@ -148,6 +169,8 @@ func (c *checker) wait(said <-chan string, want string) string {
 		default:
 			return fmt.Sprintf("it said %q, want %q (Options.Hold must run Hold)", s, want)
 		}
+	case <-c.opt.Stop:
+		return stopped
 	case <-t.C:
 		return fmt.Sprintf("it did not say %s within %s", want, holdWait)
 	}

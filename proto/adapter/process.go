@@ -65,6 +65,10 @@ func resolveCommand(argv0 string) (string, error) {
 	return exec.LookPath(argv0)
 }
 
+// startHook, in tests, runs once a start is prepared, just before Stop is
+// looked at for the last time.
+var startHook func(stop <-chan struct{})
+
 // start starts one adapter process (launch) and waits for its ready line.
 func (c *checker) start(argv []string) (*proc, bool) {
 	var pipes [3][2]*os.File // stdin, stdout, stderr: [read, write]
@@ -122,6 +126,15 @@ func (c *checker) start(argv []string) (*proc, bool) {
 	}
 	p.cleanup()
 	return nil, false
+}
+
+// endOnStop ends the adapter when Options.Stop closes.
+func (p *proc) endOnStop() {
+	select {
+	case <-p.c.opt.Stop:
+		p.end()
+	case <-p.quit:
+	}
 }
 
 func (p *proc) readStdout() {
