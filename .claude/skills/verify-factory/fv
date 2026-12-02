@@ -203,19 +203,22 @@ save_state() {
 	printf 'FV_REPO=%q\nFV_REV=%q\nFV_SRC=%q\nFV_API=%q\nFV_RUNNER=%q\n' "$FV_REPO" "$FV_REV" "$FV_SRC" "$FV_API" "$FV_RUNNER" >"$FV_DIR/state.env"
 }
 
-# source_id: what a build of the checkout is made of, by content: every
-# file under cmd, internal and proto, and go.mod and go.sum, tracked or not
-# (ignored ones aside), by path and git blob id. Reads only. A commit of
-# the same files is the same source; an edit, committed or not, is another
-# (F4: a commit during a run made doctor say rebuild, and an edit left
-# uncommitted after up passed).
+# sha256: the hash of stdin, with sha256sum or shasum (macOS has only the
+# second).
+sha256() { if have sha256sum; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
+
+# source_id DIR: what a build from DIR is made of, by content: every file
+# under cmd, internal and proto, and go.mod and go.sum, by path and bytes,
+# links followed. What is on disk, not what git tracks: Go builds a file git
+# ignores (review #131 r1). Reads only. A commit of the same files is the
+# same source; an edit, committed or not, is another (F4).
 source_id() (
-	cd "$FV_REPO" || exit 1
-	paths=$(git -c core.quotePath=false ls-files --cached --others --exclude-standard -- cmd internal proto go.mod go.sum |
-		sort -u | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done)
-	[ -n "$paths" ] || exit 1
-	ids=$(printf '%s\n' "$paths" | git hash-object --stdin-paths) || exit 1
-	paste -d' ' <(printf '%s\n' "$paths") <(printf '%s\n' "$ids") | sha256sum | cut -c1-16
+	cd "$1" || exit 1
+	[ -z "$(find -L cmd internal proto -name $'*\n*' -print -quit)" ] || exit 1 # one path a line
+	paths=$(find -L cmd internal proto go.mod go.sum -type f) || exit 1
+	paths=$(LC_ALL=C sort <<<"$paths")
+	ids=$(git hash-object --no-filters --stdin-paths <<<"$paths") || exit 1
+	paste -d' ' <(printf '%s\n' "$paths") <(printf '%s\n' "$ids") | sha256 | cut -c1-16
 )
 
 # server_ours HOST:PORT: the factoryd this run started is up and is the one
@@ -387,7 +390,6 @@ cmd_up() {
 	FV_REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 	FV_REV=$(git -C "$FV_REPO" rev-parse --short HEAD)
 	[ -z "$(git -C "$FV_REPO" status --porcelain -- cmd internal proto)" ] || FV_REV="$FV_REV+dirty"
-	FV_SRC=$(source_id) || die "cannot read the source under $FV_REPO"
 	have setsid || have python3 || die "need setsid or python3 (each process gets a session of its own)"
 	if [ $# -gt 0 ]; then
 		# Only a new or empty directory: down deletes what is in it.
@@ -413,13 +415,19 @@ cmd_up() {
 	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
 	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
 	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
-	(cd "$FV_REPO" &&
-		go build -o "$FV_DIR/bin/factoryd" ./cmd/factoryd &&
-		go build -o "$FV_DIR/bin/factory-runner" ./cmd/factory-runner &&
-		go build -o "$FV_DIR/bin/fakeadapter" ./proto/adapter/fakeadapter &&
-		go build -o "$FV_DIR/bin/factory" ./cmd/factory) >&2 || die "build failed"
-	# What was built is FV_SRC only if nothing changed while it was.
-	[ "$(source_id)" = "$FV_SRC" ] || die "the source changed while it was built: run up again once it is still"
+	# The four are built from one copy of the source, taken once: they are
+	# that copy, FV_SRC, whatever the checkout does meanwhile (review #131
+	# r1: an edit undone during the build passed). In tmp/, which down
+	# deletes.
+	local src=$FV_DIR/tmp/src
+	mkdir "$src" && (cd "$FV_REPO" && cp -RL cmd internal proto go.mod go.sum "$src/") || die "cannot copy the source of $FV_REPO"
+	FV_SRC=$(source_id "$src") || die "cannot read the source copied from $FV_REPO"
+	(cd "$src" && export GOWORK=off &&
+		go build -o "$FV_DIR/bin/factoryd" -buildvcs=false ./cmd/factoryd &&
+		go build -o "$FV_DIR/bin/factory-runner" -buildvcs=false ./cmd/factory-runner &&
+		go build -o "$FV_DIR/bin/fakeadapter" -buildvcs=false ./proto/adapter/fakeadapter &&
+		go build -o "$FV_DIR/bin/factory" -buildvcs=false ./cmd/factory) >&2 || die "build failed"
+	rm -rf "$src"
 	cat >"$FV_DIR/config.json" <<'EOF'
 {"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}
 EOF
@@ -454,7 +462,7 @@ cmd_doctor() {
 	echo "api $FV_API, runner port $FV_RUNNER"
 	local now
 	now=$(git -C "$FV_REPO" rev-parse --short HEAD)
-	if [ "$(source_id)" = "${FV_SRC:-}" ]; then
+	if [ "$(source_id "$FV_REPO")" = "${FV_SRC:-}" ]; then
 		echo "build: $FV_REV, the checkout's source as built (checkout $now)"
 	else
 		echo "build: $FV_REV, but the checkout's source (cmd internal proto go.mod go.sum) is not what was built (checkout $now): rebuild (down, up)"
@@ -781,7 +789,7 @@ cmd_blob() { # TURN: the blobs the turn's records name, and whether the server h
 	for sha in $(sed -n 's/^data: //p' "$out" | jq -r '.. | objects | .blob? // empty | strings' | sort -u); do
 		f="$FV_DIR/data/blobs/${sha:0:2}/$sha"
 		if [ -f "$f" ]; then
-			if have sha256sum; then got=$(sha256sum "$f" | cut -d' ' -f1); else got=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+			got=$(sha256 <"$f")
 			if [ "$got" = "$sha" ]; then echo "$sha: held, $(wc -c <"$f" | tr -d ' ') bytes, hash ok"; else echo "$sha: held, HASH $got"; rc=1; fi
 		else
 			echo "$sha: NOT held by the server"; rc=1

@@ -67,7 +67,14 @@ session_of() {
 not() { ! "$@"; }
 two_sessions() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; }
 one_turn="turn_input turn_state:queued turn_state:running context step_start tool_start tool_end step_end step_start step_end turn_end turn_state:done/completed "
-lacks() { ! grep -- "$2" <<<"$1" | head -n 5 | sed "s/^/has $(printf %q "$2"): /" | grep .; }
+# lacks TEXT PATTERN: no line of TEXT matches. The match alone decides;
+# the lines shown after are only for reading (review #131 r1: head closing
+# the pipe made grep fail, and a match passed).
+lacks() {
+	grep -q -- "$2" <<<"$1" || return 0
+	grep -- "$2" <<<"$1" | head -n 5 | sed "s/^/has $(printf %q "$2"): /"
+	false
+}
 eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
@@ -1083,7 +1090,8 @@ exit 0"
 	check guard-pairing-code-not-written eq "$found" 0
 	check guard-pairing-query-paired has "$("$fv" call GET /api/v1/devices 2>/dev/null)" '"name":"query"'
 	check guard-pairing-code-argv-refused bash -c '! "$1" --as none call POST /api/v1/pair "{\"code\":\"x\",\"name\":\"y\"}"' _ "$fv"
-	check guard-no-token-in-evidence bash -c '! grep -rhoE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
+	# The files only: check shows what failed, and a token is not shown.
+	check guard-no-token-in-evidence bash -c '! grep -rlE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
 	bad=0
 	for _ in $(seq 20); do
 		("$fv" call GET /api/v1/devices 2>/dev/null | jq -e .devices >/dev/null || echo bad) &
@@ -1200,7 +1208,42 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	echo >>"$cl/repo/go.sum"
 	check guard-doctor-go-sum-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
 	g checkout -q -- go.sum
+	# A file git ignores is built all the same (review #131 r1).
+	echo "cmd/factory/zz_ignored.go" >>"$cl/repo/.git/info/exclude"
+	echo "package main" >"$cl/repo/cmd/factory/zz_ignored.go"
+	check guard-doctor-ignored-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
+	rm "$cl/repo/cmd/factory/zz_ignored.go"
 	check guard-doctor-down env FV_DIR="$cl/run" "$cfv" down
+	# An edit made while go builds and undone after: what up built is what
+	# doctor compares, so the CLI has no trace of it (review #131 r1: the
+	# CLI had it and doctor said as built). go is a wrapper that edits the
+	# checkout, runs go, and puts the bytes back.
+	mkdir "$cl/go"
+	cp "$cl/repo/cmd/factory/main.go" "$cl/main.go"
+	printf '%s\n' '#!/usr/bin/env bash' \
+		"printf '\\nfunc init() { println(\"SELFTEST-MARK\") }\\n' >>$(printf %q "$cl/repo/cmd/factory/main.go")" \
+		'rc=0' \
+		"$(printf %q "$(command -v go)") \"\$@\" || rc=\$?" \
+		"cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go")" \
+		'exit $rc' >"$cl/go/go"
+	chmod +x "$cl/go/go"
+	PATH="$cl/go:$PATH" "$cfv" up "$cl/run2" >/dev/null 2>&1
+	check guard-doctor-edit-during-build env FV_DIR="$cl/run2" "$cfv" doctor
+	check guard-doctor-edit-during-build-not-built lacks "$("$cl/run2/bin/factory" help 2>&1)" SELFTEST-MARK
+	check guard-doctor-edit-during-build-down env FV_DIR="$cl/run2" "$cfv" down
+	# No sha256sum (macOS has shasum): up and doctor work all the same. A
+	# PATH of links to every command but it.
+	mkdir "$cl/nosha"
+	IFS=: read -ra pathdirs <<<"$PATH"
+	for d in "${pathdirs[@]}"; do
+		for f in "$d"/*; do
+			n=${f##*/}
+			[ -x "$f" ] && [ "$n" != sha256sum ] && [ ! -e "$cl/nosha/$n" ] && [ ! -L "$cl/nosha/$n" ] && ln -s "$f" "$cl/nosha/$n"
+		done
+	done
+	check guard-up-without-sha256sum env PATH="$cl/nosha" "$cfv" up "$cl/run3"
+	check guard-doctor-without-sha256sum env PATH="$cl/nosha" FV_DIR="$cl/run3" "$cfv" doctor
+	check guard-without-sha256sum-down env PATH="$cl/nosha" FV_DIR="$cl/run3" "$cfv" down
 	check guard-doctor-clone-nothing-runs eq "$(ps -eo args | grep -F "$cl/" | grep -v grep | grep -c .)" 0
 	rm -rf "$cl"
 	# Two ups on one empty directory: one claims it and runs; the other
