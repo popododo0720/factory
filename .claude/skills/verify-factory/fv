@@ -564,9 +564,17 @@ cmd_up() {
 		# includes from elsewhere as a build input, so doctor could say up
 		# to date over a changed one (F4b rationale 6, limit 1). Such a
 		# package is not built at all; go's own answer names it.
+		# The refusal is decided on go's answer as given; only what is
+		# shown is cut to three, by builtins (review #158 r1: an awk that
+		# failed while shortening it emptied the answer, and up built).
 		other=$(fvgo list -deps -f "$other_than_go" $mains) || die "go cannot say what it would build"
-		other=$(awk 'NF && n++ < 3 { printf "%s%s", (n > 1 ? "; " : ""), $0 }' <<<"$other")
-		[ -z "$other" ] || refuse "not Go: $other: $me builds only Go (go does not count what such a file includes from elsewhere as a build input, so doctor could not see it change)"
+		if [ -n "$other" ]; then
+			local lines shown
+			mapfile -t -n 3 lines <<<"$other"
+			shown=${lines[0]}
+			for f in "${lines[@]:1}"; do shown+="; $f"; done
+			refuse "not Go: $shown: $me builds only Go (go does not count what such a file includes from elsewhere as a build input, so doctor could not see it change)"
+		fi
 		fvgo install $mains >&2 || die "build failed"
 	) || rc=$?
 	[ "$rc" = 0 ] || exit "$rc"

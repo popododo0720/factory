@@ -1704,9 +1704,10 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# (a level of the instruction set: GOAMD64, GOARM64). Not the level up
 	# built with (review #152 r1: a run built with v3 was fresh at v3).
 	# Elsewhere there is none known (fvgo fixes CGO_ENABLED, F4b2): said as
-	# a skip, not counted ok. On amd64 and arm64 (CI's) it must run: a skip
-	# there fails.
-	arch=$(cd "$cl/repo" && go env GOARCH)
+	# a skip, not counted ok, for an architecture go named only. On amd64
+	# and arm64 (CI's) it must run: a skip there fails, and so does a go env
+	# that failed or named none (review #158 r1: it was skipped).
+	arch=$(cd "$cl/repo" && go env GOARCH) || arch=
 	case $arch in
 	amd64) [ "$(cd "$cl/repo" && go env GOAMD64)" = v1 ] && other=GOAMD64=v2 || other=GOAMD64=v1 ;;
 	arm64) [ "$(cd "$cl/repo" && go env GOARM64)" = v8.0 ] && other=GOARM64=v8.1 || other=GOARM64=v8.0 ;;
@@ -1714,8 +1715,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	esac
 	if [ -n "$other" ]; then
 		check "guard-doctor-other-setting-rebuild ($other)" not env "$other" FV_DIR="$cl/run" "$cfv" doctor
-	elif [ "$arch" = amd64 ] || [ "$arch" = arm64 ]; then
-		check "guard-doctor-other-setting-rebuild ($arch: skipped, but it must run here)" false
+	elif [ -z "$arch" ] || [ "$arch" = amd64 ] || [ "$arch" = arm64 ]; then
+		check "guard-doctor-other-setting-rebuild (${arch:-no GOARCH from go env}: skipped, but it must run here)" false
 	else
 		echo "skip guard-doctor-other-setting-rebuild: 못함: no instruction-set level known for $arch (fvgo fixes CGO_ENABLED)"
 	fi
@@ -1904,6 +1905,15 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		printf '//go:build %s\n\nTEXT ·zzSelftest(SB),4,$0\n\tRET\n' "$tag" >"$cl/repo/internal/domain/zz_selftest.s"
 		odd "assembly-$name" "not Go: [^ ]*/internal/domain: zz_selftest.s: " "$setting"
 	done
+	# Refused on go's answer itself: a tool that only shortens what is shown
+	# cannot make it empty (review #158 r1: an awk that failed there had up
+	# build the assembly, and doctor say up to date over a changed header).
+	# awk fails in the copy, where up asks and builds, and works elsewhere:
+	# an up that builds anyway still goes down (an awk failing everywhere
+	# left an old fv's server running, its pid file gone).
+	mkdir "$cl/awk-fails" && printf '#!/bin/sh\ncase $PWD in */tmp/src.*) exit 23 ;; esac\nexec %s "$@"\n' "$(command -v awk)" >"$cl/awk-fails/awk" && chmod +x "$cl/awk-fails/awk"
+	odd assembly-awk-fails "not Go: [^ ]*/internal/domain: zz_selftest.s: " PATH="$cl/awk-fails:$PATH"
+	rm -rf "$cl/awk-fails"
 	rm "$cl/repo/internal/domain/zz_selftest.go" "$cl/repo/internal/domain/zz_selftest.s"
 	# A Go file that imports "C" (in a group, with a comment: review #140 r1)
 	# is not built, also for a caller with cgo on, and doctor agrees: the
