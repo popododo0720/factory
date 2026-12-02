@@ -325,6 +325,10 @@ func TestAdaptersThatSignalTheirGroupPass(t *testing.T) {
 //     grace from the exit ended the reading first). Only the first process
 //     has the child. The order is the marks'; the wait is only the gap
 //     past the old grace. Not parallel: the hook is the package's.
+//   - The same child, writing a second after the exit timeout has passed
+//     (after stdin closed, so before the exit was seen): the group still ran
+//     then, and that is process.exit; its line is not judged (review #187
+//     r2: the exit timeout ended the reading, and the run passed).
 //   - A child that would write only once the test lets it, after the run:
 //     it holds the FIFO $1 open for reading (<>: open now, on Linux and the
 //     BSDs) and waits on it; the adapter exits only once the child made the
@@ -339,20 +343,38 @@ func TestLinesOnceTheAdapterExits(t *testing.T) {
 			t.Errorf("violations %v, want a %s one", vs, adapter.RuleLineJSON)
 		}
 	})
-	t.Run("a child's line once the exit is seen", func(t *testing.T) {
+	// childLine: the first process's child writes a bad line gap after the
+	// checker has seen the adapter's exit, and the holder ends the group
+	// only once it has.
+	childLine := func(t *testing.T, gap func(adapter.Options) time.Duration) []adapter.Violation {
 		dir := t.TempDir()
 		defer adapter.SetExitSeen(func() { os.WriteFile(filepath.Join(dir, "seen"), nil, 0o600) })()
 		opt := testOptions(t)
 		opt.Hold = []string{hold[0], holdExitedArg + dir}
 		script := `if [ -e "$1/first" ]; then exec "$0"; fi; : >"$1/first"
 "$0"; (while [ ! -e "$1/seen" ]; do :; done; sleep "$2"; echo '{bad'; : >"$1/wrote") & exit 0`
-		gap := strconv.FormatFloat((2 * adapter.ExitGrace).Seconds(), 'f', 3, 64)
-		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, dir, gap}, opt)
+		s := strconv.FormatFloat(gap(opt).Seconds(), 'f', 3, 64)
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, dir, s}, opt)
 		if _, err := os.Stat(filepath.Join(dir, "wrote")); err != nil {
 			t.Fatalf("the child did not write its line: %v (violations %v)", err, vs)
 		}
+		return vs
+	}
+	t.Run("a child's line once the exit is seen", func(t *testing.T) {
+		vs := childLine(t, func(adapter.Options) time.Duration { return 2 * adapter.ExitGrace })
 		if !hasRule(vs, adapter.RuleLineJSON) {
 			t.Errorf("the child's line was on the pipe before the group ended, and violations are %v, want a %s one", vs, adapter.RuleLineJSON)
+		}
+	})
+	t.Run("a child's line after the exit timeout", func(t *testing.T) {
+		vs := childLine(t, func(o adapter.Options) time.Duration { return o.ExitTimeout + time.Second })
+		if !slices.ContainsFunc(vs, func(v adapter.Violation) bool {
+			return v.Rule == adapter.RuleProcessExit && strings.Contains(v.Detail, "its stdout had not ended")
+		}) {
+			t.Errorf("the group still ran at the exit timeout, and violations are %v, want a %s one: its stdout had not ended", vs, adapter.RuleProcessExit)
+		}
+		if hasRule(vs, adapter.RuleLineJSON) {
+			t.Errorf("violations %v: the line written after the exit timeout was judged", vs)
 		}
 	})
 	t.Run("a child's line after the run", func(t *testing.T) {
