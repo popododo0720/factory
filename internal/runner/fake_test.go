@@ -33,11 +33,21 @@ import (
 const adapterArg = "runner-test-adapter"
 
 // The test binary is also the adapter: `<test binary> runner-test-adapter
-// <mode> <command log>` runs testAdapter instead of the tests.
+// <mode> <command log>` runs testAdapter instead of the tests. Before the
+// tests, gate_test.go is checked (gateChecked): a wait it refuses would
+// hang the gate test it is in before the check is said (review #137 r1).
+// A run TestGateWaitsEndWithTheirDiagnosis starts (gateBreakEnv) was
+// checked by the run that started it.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 4 && os.Args[1] == adapterArg {
 		testAdapter(os.Args[2], os.Args[3])
 		os.Exit(0)
+	}
+	if os.Getenv(gateBreakEnv) == "" {
+		if err := gateChecked("."); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
 	os.Exit(m.Run())
 }
