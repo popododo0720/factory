@@ -10,7 +10,9 @@ set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
 tmp="$(mktemp -d)"
-trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+# A case's supervisor (below) ends all it owns when its pipe ends: closed
+# here, and waited for before the directory goes.
+trap 'exec 6<&- 7>&-; [ -z "${sup:-}" ] || wait "$sup"; chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 fails=0
 label=
 
@@ -414,16 +416,22 @@ set +e
 #   sup [--ignore-int] IN OUT CMD...: the entry is CMD, the child of this
 #     supervisor in a process group of its own; the supervisor says its pid
 #     on OUT, then signals it (sig NAME) or its group (pg NAME) as asked on
-#     IN, and reaps it only when told (reap), with its status for its own.
-#     Unreaped, neither the pid nor the group can be another's; once the
-#     entry has ended it says "gone" and signals nothing.
+#     IN, or says its exit (status: N, or "running"). Once the entry has
+#     ended it says "gone" and signals nothing. It does not reap the entry
+#     until its end, so neither the pid nor the group can be another's.
+#     Its end (end, or the end of IN: the driver went away without a word,
+#     #184 r2; or a HUP, INT or TERM) ends all it owns before it reaps the
+#     entry: the entry's group first, then its children until none is
+#     left. It is a subreaper, so whatever the entry left, in its group or
+#     out of it, becomes its child once that thing's parent ends (#184 r2:
+#     a child of an entry that ended before it was under way was left).
 #   tree PID: PID and its descendants as PID:START (start time, /proc stat
 #     field 22), from one reading of /proc.
 #   send NAME TOKEN...: NAME to each PID:START through a pidfd opened on
 #     that pid, only if its start time is still START (another process
 #     that got the number is not signalled); 1 if none was.
 cat >"$tmp/own.py" <<'X'
-import os, signal, subprocess, sys
+import ctypes, os, signal, subprocess, sys
 
 def stat(pid):
     try:
@@ -434,6 +442,44 @@ def stat(pid):
     f = s.rsplit(")", 1)[1].split()
     return f[0], int(f[1]), f[19]
 
+class End(Exception):
+    pass
+
+ended, reading = [], [False]
+
+def end(n, _):
+    ended.append(n)
+    if reading[0]:
+        raise End
+
+def children():
+    me = os.getpid()
+    return [int(d) for d in os.listdir("/proc") if d.isdigit() and (stat(d) or ("", 0))[1] == me]
+
+# end_all: the entry's group while its number is still held, the entry,
+# and then every child of this supervisor until none is left. A child is
+# this supervisor's until it reaps it, so each number it signals is that
+# process; what a child leaves becomes its child when the child ends.
+def end_all(p):
+    for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, signal.SIG_IGN)
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    os.kill(p.pid, signal.SIGKILL)
+    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+    while True:
+        kids = [k for k in children() if k != p.pid]
+        if not kids:
+            break
+        for k in kids:
+            os.kill(k, signal.SIGKILL)
+        for k in kids:
+            os.waitpid(k, 0)
+    rc = p.wait()
+    return rc if rc >= 0 else 128 - rc
+
 def sup(args):
     ignore = args[0] == "--ignore-int"
     if ignore:
@@ -443,6 +489,8 @@ def sup(args):
         os.setpgid(0, 0)
         if ignore:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        sys.exit("own.py: not a subreaper: errno %d" % ctypes.get_errno())
     rd = open(ctl_in)
     wr = open(ctl_out, "w", buffering=1)
     try:
@@ -450,20 +498,38 @@ def sup(args):
     except OSError as e:
         wr.write("none\n")
         sys.exit("own.py: " + str(e))
-    wr.write("%d\n" % p.pid)
-    while True:
-        w = rd.readline().split()
-        if not w or w[0] == "reap":
-            break
-        if os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-            wr.write("gone\n")
-            continue
-        (os.kill if w[0] == "sig" else os.killpg)(p.pid, getattr(signal, "SIG" + w[1]))
-        wr.write("ok\n")
-    rc = p.wait()
-    sys.exit(rc if rc >= 0 else 128 - rc)
+    # A signal ends the wait for a line at once, and anything else after
+    # it is done: the loop does not go on.
+    for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, end)
+    try:
+        wr.write("%d\n" % p.pid)
+        while not ended:
+            reading[0] = True
+            try:
+                w = rd.readline().split()
+            except End:
+                break
+            finally:
+                reading[0] = False
+            if not w or w[0] == "end":
+                break
+            st = os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if w[0] == "status":
+                ans = "running" if st is None else st.si_status if st.si_code == os.CLD_EXITED else 128 + st.si_status
+            elif st is not None:
+                ans = "gone"
+            else:
+                (os.kill if w[0] == "sig" else os.killpg)(p.pid, getattr(signal, "SIG" + w[1]))
+                ans = "ok"
+            wr.write("%s\n" % ans)
+    except (End, OSError):  # End: a signal before the loop; OSError: the driver is not there to answer
+        pass
+    sys.exit(end_all(p))
 
 def tree(root):
+    if not root.isdigit() or int(root) < 1:
+        sys.exit("own.py tree: not a pid: %r" % root)
     kids = {}
     for d in os.listdir("/proc"):
         if d.isdigit():
@@ -502,7 +568,7 @@ def send(name, toks):
 cmd, args = sys.argv[1], sys.argv[2:]
 if cmd == "sup":
     sup(args)
-elif cmd == "tree":
+elif cmd == "tree" and len(args) == 1:
     tree(args[0])
 elif cmd == "send":
     send(args[0], args[1:])
@@ -510,9 +576,12 @@ else:
     sys.exit("own.py: " + cmd)
 X
 own() { python3 -I "$tmp/own.py" "$@"; }
-# alive PID[:START]: running (not a zombie), and with that start time.
+# alive PID[:START]: running (not a zombie), and with that start time. A
+# PID that is not a number is not alive (an empty one read /proc/stat:
+# #184 r2).
 alive() {
 	local st
+	case ${1%%:*} in "" | 0* | *[!0-9]*) return 1 ;; esac
 	st=$(sed 's/.*) //' "/proc/${1%%:*}/stat" 2>/dev/null) || return 1
 	case $st in "" | [ZX]*) return 1 ;; esac
 	case $1 in *:*) [ "$(echo "$st" | awk '{print $20}')" = "${1#*:}" ] ;; esac
@@ -522,12 +591,15 @@ mark() { local p t; read -r p t <"$1" 2>/dev/null && [ -n "$t" ] && echo "$p:$t"
 # start [-i] NAME [ENV=VALUE...]: the entry on ./proto/api under its
 # supervisor (-i: with INT ignored, and no signal set to its default);
 # s, pid (the entry's), sup (the supervisor's), and 6 and 7 to talk to it.
+# A supervisor that did not say a pid (it could not start the entry, or
+# said nothing in 30 s) leaves pid empty and the case not under way: it
+# sends nothing and fails (#184 r2).
 start() {
 	local ig= dflt=--default-signal=HUP,INT,QUIT,TERM
 	[ "$1" != -i ] || { ig=--ignore-int dflt=; shift; }
+	reap
 	s=$tmp/sig-$1
 	shift
-	exec 6<&- 7>&-
 	rm -rf "$s"
 	mkdir -p "$s/tmp"
 	mkfifo "$s/ctl.in" "$s/ctl.out"
@@ -539,11 +611,11 @@ start() {
 	set +m
 	exec 6<>"$s/ctl.out" 7<>"$s/ctl.in"
 	read -t 30 -r pid <&6 || pid=
-	[ "$pid" != none ] || pid=
+	case $pid in "" | 0* | *[!0-9]*) ready="the supervisor did not start the entry (${pid:-no pid in 30 s})" pid= ;; esac
 }
 # sig NAME, pg NAME: NAME to the entry, or to its process group, by its
 # supervisor; false when it has ended (nothing is sent then).
-tell() { echo "$1 $2" >&7 && read -t 30 -r ans <&6 && [ "$ans" = ok ]; }
+tell() { [ -n "$pid" ] && echo "$1 $2" >&7 && read -t 30 -r ans <&6 && [ "$ans" = ok ]; }
 sig() { tell sig "$1"; }
 pg() { tell pg "$1"; }
 # if_ready CMD...: CMD only when the case is under way (started said yes).
@@ -557,6 +629,7 @@ if_ready() { [ "$ready" != yes ] || "$@"; }
 # still signalled).
 ready_max=6000
 started() {
+	[ -n "$pid" ] || return 1 # ready says why
 	[ "$#" != 0 ] || set -- test -s "$s/mark.pid"
 	for _ in $(seq "$ready_max"); do
 		if "$@"; then
@@ -573,28 +646,31 @@ started() {
 	fi
 	return 1
 }
-everything() { all="$(own tree "$pid") $(mark "$s/mark.pid")"; }
-# reap: the entry's exit (got), from its supervisor.
+everything() { all="$([ -z "$pid" ] || own tree "$pid") $(mark "$s/mark.pid")"; }
+# reap: the case's end: its supervisor ends all it owns and reaps the
+# entry (got: the supervisor's exit, the entry's). Nothing when there is
+# no supervisor. The driver going away ends them too (their pipe ends).
+sup=
 reap() {
-	echo reap >&7
+	[ -n "$sup" ] || return 0
+	echo end >&7
 	got=0
 	wait "$sup" || got=$?
+	sup=
 	exec 6<&- 7>&-
 }
-# ended: the entry's exit within 40 s (got), or "hung" and all of it KILLed.
-# A case that was not under way is KILLed by its supervisor at once.
+# ended: the entry's exit within 40 s (got, from its supervisor: the entry
+# is not reaped until reap, after verdict), or "hung". A case that was not
+# under way, or hung, is ended whole at once (reap).
 ended() {
-	case $ready in "" | yes) ;; *) pg KILL ;; esac
+	case $ready in "" | yes) ;; *) reap; return ;; esac
 	for _ in $(seq 400); do alive "$pid" || break; sleep 0.1; done
 	if alive "$pid"; then
-		# shellcheck disable=SC2046,SC2086
-		own send KILL $(own tree "$pid") $all
-		pg KILL
 		reap
 		got=hung
 		return
 	fi
-	reap
+	echo status >&7 && read -t 30 -r got <&6 || got="no status"
 }
 # verdict NAME WANT [may-end|must-end]: the exit, nothing of $all left
 # running, nothing in the TMPDIR, and whether the test reached its end.
@@ -618,8 +694,7 @@ verdict() {
 	else
 		echo "ok   $1"
 	fi
-	# shellcheck disable=SC2086
-	[ -z "$all" ] || own send KILL $all
+	reap
 }
 # go_test_of: go test's PID:START in $all.
 go_test_of() {
@@ -638,6 +713,48 @@ stopped() {
 	fails=$((fails + 1))
 	return 1
 }
+# The supervisor itself: what its entry left when it ended, in the entry's
+# group and in a session of its own, is ended at the supervisor's end,
+# told (end) or not (eof: the driver went away and its pipe ended), and its
+# exit is the entry's (#184 r2: neither was ended). A pid that is not a
+# number is nothing (#184 r2: alive "" said yes, own tree "" failed).
+for how in end eof; do
+	o=$tmp/own-$how why= toks= n=0
+	mkdir -p "$o"
+	mkfifo "$o/in" "$o/out"
+	python3 -I "$tmp/own.py" sup "$o/in" "$o/out" sh -c 'sleep 300 & setsid sleep 300 & exit 19' &
+	osup=$!
+	exec 6<>"$o/out" 7<>"$o/in"
+	read -t 30 -r opid <&6
+	for _ in $(seq 100); do
+		toks= n=0
+		for t in $(own tree "$osup"); do
+			case $t in "$osup":*) ;; *) alive "$t" && toks="$toks $t" n=$((n + 1)) ;; esac
+		done
+		echo status >&7 && read -t 30 -r st <&6
+		[ "$st" != 19 ] || [ "$n" != 2 ] || break
+		sleep 0.05
+	done
+	[ "$st" = 19 ] && [ "$n" = 2 ] || why="the entry did not end with 19 leaving two (status $st, left:$toks)"
+	[ "$how" = eof ] || echo end >&7
+	exec 6<&- 7>&-
+	orc=0
+	wait "$osup" || orc=$?
+	[ "$orc" = 19 ] || why="${why:+$why; }the supervisor's exit $orc, want 19"
+	for t in $toks; do alive "$t" && why="${why:+$why; }still running: $t"; done
+	if [ -n "$why" ]; then
+		echo "FAIL own-ends-what-the-entry-left-$how: $why" >&2
+		fails=$((fails + 1))
+	else
+		echo "ok   own-ends-what-the-entry-left-$how"
+	fi
+done
+if ! alive "" && ! alive none && ! alive 0 && ! own tree "" 2>"$tmp/own-tree.err" && grep -q '^own.py tree: not a pid' "$tmp/own-tree.err"; then
+	echo "ok   own-refuses-what-is-not-a-pid"
+else
+	echo "FAIL own-refuses-what-is-not-a-pid: $(cat "$tmp/own-tree.err")" >&2
+	fails=$((fails + 1))
+fi
 for signame in TERM INT HUP QUIT; do
 	start "signal-$signame" REVIEW_FILES=20000
 	started
@@ -674,10 +791,7 @@ elif stopped go-stopped "$(go_test_of)"; then
 	ended
 	verdict go-stopped 130
 else
-	sig TERM
-	ended
-	# shellcheck disable=SC2086
-	[ -z "$all" ] || own send KILL $all
+	reap
 fi
 # Stopped for a second and continued: the run goes on to its end.
 start stop-cont REVIEW_SLEEP=3s
@@ -695,10 +809,10 @@ elif stopped stop-cont "$g"; then
 	else
 		echo "FAIL stop-cont: the CONT to go test ($g) failed" >&2
 		fails=$((fails + 1))
-		ended
+		reap
 	fi
 else
-	ended
+	reap
 fi
 # A signal to the entry's process group, as a terminal's ^C sends it: to
 # the entry and to everything it runs at once. While the check's go vet
@@ -733,11 +847,15 @@ verdict fail 1
 start pass-posix REVIEW_SLEEP=0s POSIXLY_CORRECT=1
 ended
 verdict pass-posix 0 must-end
-# GO_TEST_MAX counts from fvrun's start, so go test's link and start are in
-# it: the limit comes after the cases above built the package, and gives
-# the test 6 s to be under way (review #184 r1: 3 s, and a slow start
-# failed the case before the limit could be seen).
-start limit GO_TEST_MAX=6
+# GO_TEST_MAX counts from fvrun's start, so go test's build and start
+# would be in it (review #184 r1, r2: a go test 8 s late to start failed the
+# case before the limit could be seen, at 3 s and at 6 s). So go test here
+# is a double first on PATH: it writes MARK.pid at once and sleeps (the
+# other go commands are go's own).
+mkdir -p "$tmp/sig-slow"
+printf '#!/bin/sh\nif [ "$1" = test ]; then\n\tset -- $(sed "s/.*) //" /proc/$$/stat)\n\techo "$$ ${20}" >"$REVIEW_MARK.pid"\n\texec sleep 60\nfi\nexec %q "$@"\n' "$(command -v go)" >"$tmp/sig-slow/go"
+chmod +x "$tmp/sig-slow/go"
+start limit PATH="$tmp/sig-slow:$PATH" GO_TEST_MAX=3
 started
 everything
 ended
@@ -794,10 +912,7 @@ else
 	echo "FAIL kill-entry: $why" >&2
 	fails=$((fails + 1))
 fi
-[ "$ready" = yes ] || pg KILL
 reap
-# shellcheck disable=SC2086
-[ -z "$all" ] || own send KILL $all
 # INT ignored when the entry starts (as under a script's &): ignored in
 # the check and in the tests alike, the run goes on to its end.
 for when in check tests; do
