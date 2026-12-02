@@ -2388,23 +2388,27 @@ b"
 	# UTF-8 locale this system has.
 	for loc in C $(locale -a 2>/dev/null | grep -iE 'utf-?8$'); do
 		bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX")
+		extra_fvs+=("$fv") extra_dirs+=("$bp/run") # down, should up make it
 		rc=0
 		err=$(LC_ALL=$loc FV_LOCK_WAIT=$(printf '1\357\274\222') "$fv" up "$bp/run" 2>&1) || rc=$?
 		check "guard-lock-wait-wide-digit-$loc-fails" eq "$rc" 1
 		check "guard-lock-wait-wide-digit-$loc-says" has "$err" 'FV_LOCK_WAIT=.*: not a whole number'
 		check "guard-lock-wait-wide-digit-$loc-makes-nothing" test ! -e "$bp/run"
+		down_extra
 		rm -rf "$bp"
 	done
 	# An uname that fails is not another system: fv does nothing (review
 	# #167 r1: up built no fvrun on Linux, and doctor said up to date).
 	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-uname.XXXXXX")
 	mkdir "$bp/bin" && printf '#!/bin/sh\nexit 71\n' >"$bp/bin/uname" && chmod +x "$bp/bin/uname"
+	extra_fvs+=("$fv") extra_dirs+=("$bp/run") # down, should up make it
 	rc=0
 	err=$(PATH="$bp/bin:$PATH" "$fv" up "$bp/run" 2>&1) || rc=$?
 	check guard-uname-fails-up-fails eq "$rc" 1
 	check guard-uname-fails-up-says has "$err" 'uname -s failed'
 	check guard-uname-fails-up-makes-nothing test ! -e "$bp/run"
 	check guard-uname-fails-doctor-fails not env PATH="$bp/bin:$PATH" "$fv" doctor
+	down_extra
 	rm -rf "$bp"
 	# The fvrun up built, run as itself: its command starts (a mark with
 	# its pid), it holds this run's .fg.lock while the command runs, and
