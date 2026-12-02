@@ -29,7 +29,7 @@ scripts/check-no-env.sh
 scripts/go-test.sh
 ```
 
-테스트는 `scripts/go-test.sh` 로만 돈다: runner 의 게이트 검사를 그 테스트가 도는 빌드로 먼저 돌리고, 같은 인자로 `go test` 를 돈다. 받는 인자는 `-tags=`·`-overlay=`·`-modfile=` 와 패키지뿐이다 (`scripts/go-test.sh -tags=x ./internal/runner`). 그 밖의 인자나 `GOFLAGS` 는 아무것도 안 돌리고 2 로 끝난다.
+테스트는 `scripts/go-test.sh` 로만 돈다: runner 의 게이트 검사를 그 테스트가 도는 빌드로 먼저 돌리고, 같은 인자로 `go test` 를 돈다. 받는 인자는 `-tags=`·`-overlay=`·`-modfile=` 와 패키지뿐이다 (`scripts/go-test.sh -tags=x ./internal/runner`). 플래그는 한 번씩, 값과 함께. 플래그가 가리키는 파일(overlay 와 그것이 가리키는 파일, modfile 과 그 .sum)은 정규 파일만, 한 번 읽어 만든 사본을 검사와 테스트가 같이 쓴다: FIFO 가 검사와 테스트에 다른 바이트를 줬다 (리뷰 #144 r2). 그 밖의 인자, `.go` 로 끝나는 인자, `GOFLAGS` 는 아무것도 안 돌리고 2 로 끝난다.
 
 사용자에게 보이는 동작(API, 스트림, 중단, 페어링, 재시작, 어댑터 규격)을 바꿨으면 [`.claude/skills/verify-factory/`](.claude/skills/verify-factory/SKILL.md) 로 진짜 프로세스를 띄워 증명한다. 어느 변경을 어느 e2e 시나리오와 여정으로 보는지는 그 `features/README.md` 의 표에 있다.
 
