@@ -67,6 +67,11 @@ func TestMain(m *testing.M) {
 			syscall.Close(n)
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		case "coverexit":
+			// See coverExit.
+			n, _ := strconv.Atoi(os.Args[2])
+			setNofile(limitFor(n, -1))
+			os.Exit(0)
 		case "pid1":
 			// Process 1 of a pid namespace of its own, with that namespace's
 			// /proc: fvrun runs as 1.
@@ -77,6 +82,13 @@ func TestMain(m *testing.M) {
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
 		}
+	}
+	if testing.CoverMode() != "" {
+		need, err := coverExit()
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv(coverExitEnv, strconv.Itoa(need))
 	}
 	// padEnv: this test process's environment gets 7 MB more, more than the
 	// kernel takes for any command line (TestArgsTestsKeepToTheirEnvironment):
@@ -108,18 +120,28 @@ func TestMain(m *testing.M) {
 //	FVRUN_TEST_MISS_TABLE=1        every read of the table finds nothing, as one taken just before a fork would
 //	FVRUN_TEST_FLAKY_TABLE=1       each read leaves out every other process, another half each time
 //	FVRUN_TEST_STRANGER=PID        every read of the table also lists PID (its own start time) as a child of fvrun, as a number that changed hands would be
-//	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it)
+//	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it); with GOCOVERDIR and FVRUN_TEST_COVEREXIT set (coverExit), the limit leaves free the descriptors N would and those the coverage writer takes at exit
 //	FVRUN_TEST_CHURN=1             threads of fvrun end all the time
 //	FVRUN_TEST_NONBLOCK=N          descriptor N is made non-blocking (O_NONBLOCK) before fvrun starts
 //	FVRUN_TEST_EINTR=N[,K]         reads of the -args file give at most K bytes in all (default 0), then N fail with EINTR, each said on stderr ("test: EINTR at OFFSET"); a read at any offset but where the last ended fails
 func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
-		var l syscall.Rlimit
-		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &l)
-		l.Cur = uint64(n)
-		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &l); err != nil {
-			panic(err)
+		if need, err := strconv.Atoi(os.Getenv(coverExitEnv)); err == nil && os.Getenv("GOCOVERDIR") != "" {
+			// -args N: fvrun closes N once it has read it, so N counts as free.
+			closes := -1
+			if len(args) > 1 && args[0] == "-args" {
+				closes, _ = strconv.Atoi(args[1])
+			}
+			l := limitFor(freeBelow(n, closes)+need, closes)
+			var r syscall.Rlimit
+			syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r)
+			if uint64(l) > r.Max {
+				fmt.Fprintf(os.Stderr, "test: FVRUN_TEST_NOFILE=%d and the %d free descriptors the coverage writer takes at exit need a soft limit of %d, over the hard limit %d\n", n, need, l, r.Max)
+				os.Exit(nofileOverHard)
+			}
+			n = l
 		}
+		setNofile(n)
 	}
 	if g := os.Getenv("FVRUN_TEST_GRACE"); g != "" {
 		t, k, _ := strings.Cut(g, ",")
@@ -208,6 +230,86 @@ func playFvrun(args []string) {
 	}
 	os.Args = append([]string{"fvrun"}, args...)
 	main()
+}
+
+// nofileOverHard: fvrun's exit when the limit FVRUN_TEST_NOFILE asks for,
+// with what the coverage writer takes, is over the hard limit (said on
+// stderr: a soft limit cannot be raised over it).
+const nofileOverHard = 97
+
+// coverExitEnv: the free descriptors that the coverage writer takes when a
+// process of the test binary exits (coverExit), set by the test process
+// under -cover for the fvruns it starts.
+const coverExitEnv = "FVRUN_TEST_COVEREXIT"
+
+// coverExit: the free descriptors that the coverage writer of a binary built
+// with -cover takes when the process exits (os.Exit runs it; with
+// GOCOVERDIR set, it writes there). It is not fvrun's: it takes them from
+// those that a lowered limit leaves fvrun, and when they are not there the
+// exit fails, 125 with "coverage meta-data emit failed" on stderr, or 2,
+// "netpollinit failed". Found by trying: the test binary as "coverexit N"
+// lowers its limit to leave N free and exits; the lowest N whose exit is 0
+// with nothing said. A new process has no poller open, so the poller's
+// descriptors are counted in (fvrun opens its poller with its first timer,
+// from the same free ones). The probe's environment is its directory only:
+// the test's could make it say more (GODEBUG=inittrace=1), or not start
+// (E2BIG) (review #171 r1).
+func coverExit() (int, error) {
+	dir, err := os.MkdirTemp("", "fvrun-coverexit")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(dir)
+	var last []byte
+	for n := 0; n < 64; n++ {
+		c := exec.Command(exe, "coverexit", strconv.Itoa(n))
+		c.Env = []string{"GOCOVERDIR=" + dir}
+		out, err := c.CombinedOutput()
+		if err == nil && len(out) == 0 {
+			return n, nil
+		}
+		last = fmt.Appendf(out, "(%v)", err)
+	}
+	return 0, fmt.Errorf("the coverage writer fails with 63 descriptors free: %s", last)
+}
+
+// freeBelow: the descriptors below n that are not open now, or are closes
+// (a soft limit of n leaves them free). Asked with fcntl: no descriptor is
+// opened, nor the poller.
+func freeBelow(n, closes int) int {
+	free := 0
+	for fd := 0; fd < n; fd++ {
+		if isFree(fd, closes) {
+			free++
+		}
+	}
+	return free
+}
+
+// limitFor: the lowest soft limit that leaves free descriptors free
+// (freeBelow).
+func limitFor(free, closes int) int {
+	fd := 0
+	for ; free > 0; fd++ {
+		if isFree(fd, closes) {
+			free--
+		}
+	}
+	return fd
+}
+
+func isFree(fd, closes int) bool {
+	_, _, en := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	return en == syscall.EBADF || fd == closes
+}
+
+func setNofile(n int) {
+	var l syscall.Rlimit
+	syscall.Getrlimit(syscall.RLIMIT_NOFILE, &l)
+	l.Cur = uint64(n)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &l); err != nil {
+		panic(err)
+	}
 }
 
 // fixture does its steps in order:
@@ -644,15 +746,19 @@ type setup struct {
 	report int              // the report pipe's size (F_SETPIPE_SZ); 0: the system's
 }
 
-// coverEnv: the coverage directory of a go test -cover run, the one variable
-// of the test's that an only environment keeps. The test binary is fvrun
-// and the fixtures: without it each of them warns on stderr, where tests
-// compare (review #148 r3).
+// coverEnv: the coverage directory of a go test -cover run and what its
+// writer takes (coverExitEnv), the variables of the test's that an only
+// environment keeps. The test binary is fvrun and the fixtures: without the
+// directory each of them warns on stderr, where tests compare (review #148
+// r3).
 func coverEnv() []string {
-	if d, ok := os.LookupEnv("GOCOVERDIR"); ok {
-		return []string{"GOCOVERDIR=" + d}
+	var env []string
+	for _, k := range []string{"GOCOVERDIR", coverExitEnv} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
 	}
-	return nil
+	return env
 }
 
 func startFv(t *testing.T, s setup, args []string) *fv {
@@ -2069,6 +2175,44 @@ func TestEveryDescriptorLimit(t *testing.T) {
 			}
 			t.Logf("CMD runs from a limit of %d", first)
 		})
+	}
+}
+
+// Review #171 r1: what the coverage writer takes is measured in the
+// probe's own environment, not the test's: a GODEBUG that makes every
+// process of this binary say more, and a variable too big for any command
+// (the kernel takes at most 128 KiB in one), change nothing.
+func TestCoverExitTakesItsOwnEnvironment(t *testing.T) {
+	want, err := coverExit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ k, v string }{{"GODEBUG", "inittrace=1"}, {"FVRUN_TEST_PADDING", strings.Repeat("z", 7_000_000)}} {
+		t.Run(c.k, func(t *testing.T) {
+			t.Setenv(c.k, c.v)
+			if got, err := coverExit(); got != want || err != nil {
+				t.Errorf("with %s set: %d (%v), want %d", c.k, got, err, want)
+			}
+		})
+	}
+}
+
+// Review #171 r1: a limit that, with what the coverage writer takes, is
+// over the hard limit is said, with both, and nothing runs (it was a panic
+// of Setrlimit's, EINVAL).
+func TestNofileOverTheHardLimitIsSaid(t *testing.T) {
+	var r syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"FVRUN_TEST_NOFILE=" + strconv.FormatUint(r.Max, 10), coverExitEnv + "=3", "GOCOVERDIR=" + t.TempDir()}
+	f := runFv(t, setup{only: true, env: env}, fvrunArgs(nil, fixtureArgv("pid")...))
+	f.wantCode(nofileOverHard)
+	if want := fmt.Sprintf("test: FVRUN_TEST_NOFILE=%d and the 3 free descriptors", r.Max); !strings.HasPrefix(f.stderr(), want) || !strings.HasSuffix(f.stderr(), fmt.Sprintf(", over the hard limit %d\n", r.Max)) {
+		t.Errorf("stderr %q, want %q ... over the hard limit %d", f.stderr(), want, r.Max)
+	}
+	if len(f.all) != 0 {
+		t.Errorf("CMD ran: %q", f.all)
 	}
 }
 
