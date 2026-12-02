@@ -125,8 +125,24 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 	}
 	// The why ends with the exec of the adapter's program, or with the
 	// process that was to become the adapter. The holder has no part in it.
+	// Stop ends the read at once, and start then cleans up (review #180
+	// r2: it waited out holdWait).
 	whyR.SetReadDeadline(time.Now().Add(holdWait))
+	read := make(chan struct{})
+	defer close(read)
+	go func() {
+		select {
+		case <-c.opt.Stop:
+			whyR.SetReadDeadline(time.Now())
+		case <-read:
+		}
+	}()
 	why, err := io.ReadAll(whyR)
+	select {
+	case <-c.opt.Stop:
+		return false
+	default:
+	}
 	switch {
 	case err != nil:
 		return fail(RuleProcessExit, "cannot start %q: it did not run within %s: %v", argv[0], holdWait, err)

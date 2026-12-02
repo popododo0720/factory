@@ -737,12 +737,12 @@ func within(t *testing.T, d time.Duration, ch <-chan struct{}, what string) bool
 	}
 }
 
-// Review #180 r1: Stop's wake reached the holder, and the adapter's group
-// stopped again before the holder found the writing on its line ended.
-// Cleanup wakes it once more, and the group ends. Here the first wake does
-// nothing, with the group stopped before it: that is the group stopped
-// right after it.
-// Not parallel: wake is the package's.
+// Review #180 r1 and r2: the adapter's group stopped after the holder was
+// woken, before it found the writing on its line ended: after Stop's wake
+// (r1), and after cleanup's first one too (r2). Cleanup wakes it until the
+// holder is gone, and the group ends. Here the first two wakes do nothing,
+// with the group stopped before them: that is the group stopped right
+// after them. Not parallel: wake is the package's.
 func TestCleanupWakesAHolderStoppedAfterStop(t *testing.T) {
 	dir := t.TempDir()
 	held, pidf := filepath.Join(dir, "held"), filepath.Join(dir, "pid")
@@ -750,7 +750,7 @@ func TestCleanupWakesAHolderStoppedAfterStop(t *testing.T) {
 	up, gone := upThenEOF(held)
 	var wakes atomic.Int32
 	defer adapter.SetWake(func(h *os.Process, wake func(*os.Process)) {
-		if wakes.Add(1) > 1 {
+		if wakes.Add(1) > 2 {
 			wake(h)
 		}
 	})()
@@ -787,20 +787,27 @@ func TestCleanupWakesAHolderStoppedAfterStop(t *testing.T) {
 	if err != nil || pid <= 1 {
 		t.Fatalf("the adapter's pid: %q, %v", b, err)
 	}
-	// Left by the old cleanup: this test ends it, by the number it read
-	// while the group still runs (stopped).
+	// Left by a cleanup that stopped waking: this test ends it, by the
+	// number it read, only while the group is known to be there: its
+	// leader still holds the FIFO (gone is not closed), and it is stopped,
+	// so it does not end on its own. Once gone closed, no signal (review
+	// #180 r2: the number was signalled after the group had ended).
 	defer func() {
-		syscall.Kill(-pid, syscall.SIGKILL)
-		syscall.Kill(-pid, syscall.SIGCONT)
+		select {
+		case <-gone:
+		default:
+			syscall.Kill(-pid, syscall.SIGKILL)
+			syscall.Kill(-pid, syscall.SIGCONT)
+		}
 	}()
 	if err := syscall.Kill(-pid, syscall.SIGSTOP); err != nil { // the group, its holder with it
 		t.Fatal(err)
 	}
 	close(stop)
-	within(t, 10*time.Second, gone, "the adapter's group ended after Stop (its holder was stopped after the first wake)")
+	within(t, 10*time.Second, gone, "the adapter's group ended after Stop (its holder was stopped after two wakes)")
 	within(t, 10*time.Second, done, "Conformance returned after Stop")
-	if n := wakes.Load(); n < 2 {
-		t.Errorf("the holder was woken %d times, want 2 or more: Stop's, and cleanup's", n)
+	if n := wakes.Load(); n < 3 {
+		t.Errorf("the holder was woken %d times, want 3 or more: Stop's, and cleanup's until it is gone", n)
 	}
 }
 
@@ -865,6 +872,48 @@ func TestCleanupWaitsForTheLastStderrLog(t *testing.T) {
 	}
 	close(gate)
 	within(t, 10*time.Second, done, "Conformance returned once its Log let go")
+}
+
+// Review #180 r2: Stop ends the wait for the why (the adapter's exec), and
+// the run returns. The holder here says joined and keeps the why open in a
+// process of its own (cat, until the FIFO is opened for writing): without
+// Stop, the why is waited for holdWait (10s).
+func TestStopEndsTheWaitForTheWhy(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	mark, fifo := filepath.Join(dir, "joined"), filepath.Join(dir, "fifo")
+	mkfifo(t, fifo)
+	t.Cleanup(func() { // the cat that keeps the why is let go
+		if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			w.Close()
+		}
+	})
+	stop := make(chan struct{})
+	opt := testOptions(t)
+	opt.Stop = stop
+	opt.Hold = []string{"sh", "-c", `echo held >&3; head -c 1 <&3 >/dev/null; echo joined >&3
+		(exec 3>&-; exec cat "$1" >/dev/null) &
+		: >"$0"; head -c 1 <&3 >/dev/null`, mark, fifo}
+	done := make(chan []adapter.Violation, 1)
+	go func() { done <- adapter.Conformance([]string{fakeBin}, opt) }()
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(mark); err == nil {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("the holder did not say joined within 5s")
+		}
+	}
+	close(stop)
+	select {
+	case vs := <-done:
+		if len(vs) != 0 {
+			t.Errorf("violations %v after Stop, want none: the start was stopped", vs)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Conformance did not return 5s after Stop, while it waited for the why")
+		<-done
+	}
 }
 
 // Review #180 r1: a holder that says it failed with the word "stopped",

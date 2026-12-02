@@ -241,9 +241,24 @@ func (p *proc) cleanup() {
 	p.done = true
 	p.end()
 	close(p.quit)
-	select {
-	case <-p.gone:
-	case <-time.After(5 * time.Second):
+	// The end is told again until the holder is gone: a wake that came
+	// before the adapter stopped its group continued nothing (review #180
+	// r2: the group stopped after Stop's wake and cleanup's). Gone is the
+	// holder's own end, after it ended the group. An adapter that stops its
+	// group faster than this, without end, is not covered (rationale 8.11).
+	again := time.NewTicker(endAgain)
+	defer again.Stop()
+	limit := time.After(5 * time.Second)
+wait:
+	for {
+		select {
+		case <-p.gone:
+			break wait
+		case <-limit:
+			break wait
+		case <-again.C:
+			p.end()
+		}
 	}
 	p.stdin.Close()
 	p.outR.Close()
@@ -272,6 +287,10 @@ const (
 	gotTimeout     // nothing within the timeout
 	gotStop        // stdout ended or broke; no more lines
 )
+
+// endAgain is how often cleanup tells the end again while it waits for the
+// holder to be gone.
+const endAgain = 50 * time.Millisecond
 
 // exitGrace is how long lines may still arrive after the adapter exited.
 // A child of the adapter may keep stdout open; do not wait for it.
