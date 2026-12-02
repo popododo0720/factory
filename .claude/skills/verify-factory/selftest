@@ -898,12 +898,15 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	cat >"$s3/pf-test.c" <<'EOF'
 // selftest stage3: what happens to opens of a name ending in "/pf".
 // PF_TEST=eio: the first such open in each process fails with EIO.
-// PF_TEST=hold: a read-only one (the tail) leaves PF_TEST_DIR/tried. One
-//   that writes, in a process forked from the one that loaded this (the
-//   background job, not stage3 itself), leaves PF_TEST_DIR/held and then
-//   waits until tried is there: the job opens the file only after the tail
-//   tried to, as under load. At most PF_TEST_MAX seconds (default 20);
-//   with PF_TEST_NEVER set, all of them.
+// PF_TEST=hold: a read-only one (the tail) leaves PF_TEST_DIR/tried once
+//   it has returned, whatever it returned (its result and errno are kept):
+//   a mark left before the open let the job go first when the tail was
+//   rescheduled in between (review #170 r2). One that writes, in a process
+//   forked from the one that loaded this (the background job, not stage3
+//   itself), leaves PF_TEST_DIR/held and then waits until tried is there:
+//   the job opens the file only after the tail's open is over, as under
+//   load. At most PF_TEST_MAX seconds (default 20); with PF_TEST_NEVER
+//   set, all of them.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -932,6 +935,11 @@ static int there(const char *name) {
 	char b[4096];
 	return path(b, sizeof b, name) && access(b, F_OK) == 0;
 }
+static int pf(const char *p, const char *want) {
+	const char *mode = getenv("PF_TEST");
+	size_t n = p ? strlen(p) : 0;
+	return mode && strcmp(mode, want) == 0 && n >= 3 && strcmp(p + n - 3, "/pf") == 0;
+}
 static int fail(const char *p, int fl) {
 	const char *mode = getenv("PF_TEST");
 	size_t n = p ? strlen(p) : 0;
@@ -943,11 +951,7 @@ static int fail(const char *p, int fl) {
 		return 1;
 	}
 	if (strcmp(mode, "hold") != 0) return 0;
-	if ((fl & O_ACCMODE) == O_RDONLY) {
-		mark("tried");
-		return 0;
-	}
-	if (getpid() == root) return 0;
+	if ((fl & O_ACCMODE) == O_RDONLY || getpid() == root) return 0;
 	mark("held");
 	const char *m = getenv("PF_TEST_MAX");
 	int max = m ? atoi(m) : 20, never = getenv("PF_TEST_NEVER") != NULL;
@@ -955,18 +959,25 @@ static int fail(const char *p, int fl) {
 	for (int i = 0; i < max * 100 && (never || !there("tried")); i++) nanosleep(&t, NULL);
 	return 0;
 }
+// after: the read-only open of the file has returned; mark it, keep its result.
+static int after(const char *p, int fl, int r) {
+	int e = errno;
+	if ((fl & O_ACCMODE) == O_RDONLY && pf(p, "hold")) mark("tried");
+	errno = e;
+	return r;
+}
 #define MODE mode_t m = 0; if (fl & O_CREAT) { va_list a; va_start(a, fl); m = va_arg(a, int); va_end(a); }
-int open(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(p, fl, m); }
-int open64(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64"))(p, fl, m); }
-int openat(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(d, p, fl, m); }
-int openat64(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64"))(d, p, fl, m); }
+int open(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open"))(p, fl, m)); }
+int open64(const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64"))(p, fl, m)); }
+int openat(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat"))(d, p, fl, m)); }
+int openat64(int d, const char *p, int fl, ...) { MODE if (fail(p, fl)) return -1; return after(p, fl, ((int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64"))(d, p, fl, m)); }
 EOF
 	# shellcheck disable=SC2086 # CC may be a command with flags
 	if ${CC:-cc} -shared -fPIC -o "$s3/pf-test.so" "$s3/pf-test.c" -ldl >"$s3/cc.out" 2>&1; then
 		pft=(LD_PRELOAD="$s3/pf-test.so" PF_TEST_DIR="$s3/pft")
-		# Made late: the job opens the file only after the tail tried to
-		# open it. connect holds; without the line that makes it first,
-		# the tail finds no file.
+		# Made late: the job opens the file only after the tail's open of
+		# it returned. connect holds; without the line that makes it first,
+		# the tail finds no file, however the two are scheduled.
 		rm -rf "$s3/pft" && mkdir "$s3/pft"
 		out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" "${pft[@]}" PF_TEST=hold -- kind)
 		check stage3-pf-late-connects has "$out" '^ok   connect'
@@ -1614,6 +1625,17 @@ exec %q "$@"
 			eq "$(count find "$FV_DIR/tmp" \( -name 'http.*' -o -name 'auth.*' \))" 0
 	}
 	check guard-http-body-unread unread_call "$tdir/tr" "the answer could not be read"
+	# No `command exec` in these scripts: Bash 3.2 to 4.1 (macOS's
+	# /bin/bash is 3.2.57) drop the frame of the function it runs in, so
+	# that function's locals stay and a later return jumps into a frame that
+	# is gone (B32-doctor: doctor exited 139, after http's open of the
+	# answer). Open with `{ exec N<&0; } <FILE`: a redirection on a group
+	# that fails is a failure, in POSIX mode too.
+	command_exec() { awk '/^[[:space:]]*#/ { next } /(^|[^[:alnum:]_])command[[:space:]]+exec([[:space:]]|$)/ { print FILENAME ":" FNR ": " $0 " (use { exec N<&0; } <FILE)" }' "$@"; }
+	check guard-no-command-exec eq "$(command_exec "$here"/fv "$here"/selftest "$here"/stage0 "$here"/stage3 "$here"/../../../scripts/*.sh)" ""
+	c=command
+	printf '%s\n' "$c exec 7<f" "	x=1; $c  exec 3>>l || :" "# $c exec 7<f" "commander exec 7<f" "$c execute" "{ exec 7<&0; } <f" "if $c exec 4<f; then :; fi" >"$tdir/command-exec"
+	check guard-no-command-exec-catches eq "$(command_exec "$tdir/command-exec" | cut -d: -f2 | paste -sd ' ')" "1 2 7"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
 		mkdir "$tdir/curl-noread"
 		sed 's/^cat "$FAKE_ANSWER" >"$o" || exit 23$/cat "$FAKE_ANSWER" >"$o" || exit 23; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
@@ -1769,11 +1791,27 @@ exit 0"
 	# background (cli-start, cli-wait took nine review rounds of races,
 	# #76–#79, and were taken out: AGENTS.md).
 	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
-	d=$(mktemp -d)
-	mkdir "$d/data" && echo keep >"$d/data/mine"
-	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
+	# Values go to bash -c as arguments, never into its text: a TMPDIR with
+	# a $ in its name made this up run on another, new directory, and its
+	# factoryd was left (F4c, Kiln's adversary base-spaces.log). The used
+	# directory's name has such characters in every run.
+	# Its parent is checked made: an empty one would put the directory at
+	# the root, and the rm below would get "/" (review #166 r1).
+	ud=$(mktemp -d) && [ -d "$ud" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+	d="$ud/used  'q' \$x"
+	mkdir -p "$d/data" && echo keep >"$d/data/mine"
+	# Listed before the up, and deleted only once down: an fv that took
+	# the directory left its factoryd when the rm took the marker
+	# (review #173 r1).
+	cfv=$fv
+	listed "$d"
+	# Refused for being used, by up's own words: an up that stopped
+	# earlier (no go on PATH) refused it too (review #166 r1).
+	check guard-up-refuses-used-dir bash -c '! out=$("$1" up "$2" 2>&1) && grep -qF "exists and is not an empty directory" <<<"$out"' _ "$fv" "$d"
 	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
-	rm -rf "$d"
+	check guard-up-refuses-used-dir-nothing-new eq "$(ls -A "$ud")" "$(basename "$d")"
+	downed guard-up-refuses-used-dir-down
+	if [ ${#extra_dirs[@]} = 0 ]; then rm -rf "$ud"; else echo "selftest: kept $ud: a run in it did not go down" >&2; fi
 	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
 	"$fv" follow g turn_state
 	"$fv" follow g turn_state
@@ -1807,9 +1845,9 @@ exit 0"
 	wait
 	check guard-concurrent-calls eq "$(grep -c bad "$FV_DIR/.guard")" 0
 	rm -f "$FV_DIR/.guard"
-	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
-	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
-	check guard-record-missing-turn-fails bash -c '! "'"$fv"'" record tu_nonexistent00 context'
+	check guard-stream-missing-turn-fails bash -c '! "$1" stream tu_nonexistent00' _ "$fv"
+	check guard-blob-missing-turn-fails bash -c '! "$1" blob tu_nonexistent00' _ "$fv"
+	check guard-record-missing-turn-fails bash -c '! "$1" record tu_nonexistent00 context' _ "$fv"
 	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
 	before=$(snap)
 	"$fv" doctor >/dev/null
@@ -2231,6 +2269,82 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		echo "skip guard-listed-quiet-*: no flock to make up's own down fail (the python3 lock is not shimmed)"
 	fi
 	rm -rf "$quiet"
+	# Nobody reads up's stdout: its last line fails (EPIPE, not a SIGPIPE
+	# that ends up uncleaned), the caller has no FV_DIR, and the run is
+	# cleaned (review #166 r1).
+	listed "$cl/run-PIPE-out-closed"
+	out=$(env -u FV_DIR python3 -I -c '
+import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.run([sys.argv[1], "up", sys.argv[2]], stdout=w, stderr=subprocess.DEVNULL)
+print(p.returncode if p.returncode >= 0 else "signal %d" % -p.returncode)
+' "$cfv" "$cl/run-PIPE-out-closed" 2>&1)
+	check guard-up-PIPE-out-closed-exit eq "$out" 1
+	check guard-up-PIPE-out-closed-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-PIPE-out-closed/" | grep -v grep | grep -c .)" 0
+	# Cleaned as down cleans (bin, pids and the rest gone; state.env, which
+	# down keeps, was written).
+	check guard-up-PIPE-out-closed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/pids" ]' _ "$cl/run-PIPE-out-closed"
+	downed guard-up-PIPE-out-closed-down
+	# Nobody reads stderr, stdout is read: up holds and FV_DIR comes (its
+	# words to stderr are said if they can be; review #166 r2: the first
+	# one ended up by SIGPIPE, FV_DIR never came, and the server ran on).
+	listed "$cl/run-err-closed"
+	out=$(env -u FV_DIR python3 -I -c '
+import os, subprocess, sys
+er, ew = os.pipe()
+os.close(er)
+p = subprocess.run([sys.argv[1], "up", sys.argv[2]], stdout=subprocess.PIPE, stderr=ew)
+print(p.returncode, p.stdout.decode().strip())
+' "$cfv" "$cl/run-err-closed" 2>&1)
+	check guard-up-err-closed-said eq "$out" "0 export FV_DIR=$(printf %q "$cl/run-err-closed")"
+	check guard-up-err-closed-runs not eq "$(ps -eo args | grep -F "$cl/run-err-closed/" | grep -v grep | grep -c .)" 0
+	downed guard-up-err-closed-down
+	check guard-up-err-closed-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-err-closed/" | grep -v grep | grep -c .)" 0
+	# A record that comes after up gave up on it: CMD never starts (review
+	# #166 r2: the wrapper wrote it late, after down had looked for pids
+	# and before it deleted the run, and started factoryd after the
+	# cleanup). Two doubles hand over in that order: the first ps that
+	# reads a start time waits until down's rm of the run's bin is about to
+	# run (up gave up after 5 s, down found no pid); that rm waits until
+	# that ps returned to the wrapper, and a second more (the wrapper writes
+	# its record then).
+	mkdir "$cl/late"
+	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) if [ ! -e %q ]; then : >%q; for _ in $(seq 300); do [ -e %q ] && break; sleep 0.1; done; %q "$@"; rc=$?; : >%q; exit $rc; fi ;; esac\nexec %q "$@"\n' \
+		"$cl/late/ps-held" "$cl/late/ps-held" "$cl/late/rm-held" "$(command -v ps)" "$cl/late/ps-done" "$(command -v ps)" >"$cl/late/ps"
+	printf '#!/usr/bin/env bash\ncase " $* " in *%q*) : >%q; for _ in $(seq 300); do [ -e %q ] && break; sleep 0.1; done; sleep 1 ;; esac\nexec %q "$@"\n' \
+		"/run-late-record/bin " "$cl/late/rm-held" "$cl/late/ps-done" "$(command -v rm)" >"$cl/late/rm"
+	chmod +x "$cl/late/ps" "$cl/late/rm"
+	listed "$cl/run-late-record"
+	out=$(env -u FV_DIR PATH="$cl/late:$PATH" "$cfv" up "$cl/run-late-record" 2>/dev/null) && rc=0 || rc=$?
+	sleep 1
+	check guard-up-late-record-failed eq "$rc:$out" "1:"
+	check guard-up-late-record-held bash -c '[ -e "$1/ps-held" ] && [ -e "$1/rm-held" ] && [ -e "$1/ps-done" ]' _ "$cl/late"
+	check guard-up-late-record-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-late-record/" | grep -v grep | grep -c .)" 0
+	downed guard-up-late-record-down
+	# A start given up on, then a second start of the same name that came
+	# up, then the first wrapper's record: the record is the second's,
+	# and down stops it (review #173 r1: the late wrapper wrote over it,
+	# down said 0 and deleted bin/, and the second factoryd served on). The
+	# ps double holds the first start time a wrapper reads (FV_PIDF is in
+	# a wrapper's environment only) until it is told to go on.
+	listed "$cl/run-relaunch"
+	out=$(env -u FV_DIR "$cfv" up "$cl/run-relaunch" 2>/dev/null)
+	mkdir "$cl/relaunch"
+	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) if [ -n "${FV_PIDF:-}" ] && mkdir %q 2>/dev/null; then for _ in $(seq 600); do [ -e %q ] && break; sleep 0.1; done; %q "$@"; rc=$?; : >%q; exit $rc; fi ;; esac\nexec %q "$@"\n' \
+		"$cl/relaunch/held" "$cl/relaunch/go-on" "$(command -v ps)" "$cl/relaunch/ps-done" "$(command -v ps)" >"$cl/relaunch/ps"
+	chmod +x "$cl/relaunch/ps"
+	r1=0 r2=0
+	env FV_DIR="$cl/run-relaunch" PATH="$cl/relaunch:$PATH" "$cfv" server-restart TERM 0 >/dev/null 2>&1 || r1=$?
+	env FV_DIR="$cl/run-relaunch" PATH="$cl/relaunch:$PATH" "$cfv" server-restart TERM 0 >/dev/null 2>&1 || r2=$?
+	second=$(cat "$cl/run-relaunch/pids/factoryd" 2>/dev/null)
+	: >"$cl/relaunch/go-on"
+	for _ in $(seq 100); do [ -e "$cl/relaunch/ps-done" ] && break; sleep 0.1; done
+	sleep 1
+	check guard-relaunch-given-up-then-up eq "$r1:$r2:$([ -e "$cl/relaunch/ps-done" ] && echo held)" "1:0:held"
+	check guard-relaunch-record-kept eq "$(cat "$cl/run-relaunch/pids/factoryd" 2>/dev/null)" "$second"
+	downed guard-relaunch-down
+	check guard-relaunch-nothing-runs eq "$(ps -eo args | grep -F "$cl/run-relaunch/" | grep -v grep | grep -c .)" 0
 	# A down that fails in a check is not forgotten (review #152 r1: in_run
 	# listed its run in check's subshell; the first down failed, nothing
 	# tried again, and the directory with the server's pid was deleted). An
@@ -2744,7 +2858,7 @@ PYT
 	pr1=$(sed -n 's/^FACTORY_POD_RUN=//p' "$FV_DIR/pods/$ag/env")
 	"$fv" follow pods pod_stopped
 	pr2=$("$fv" runner "$ag")
-	check runner-replace-new-run bash -c '[ "'"$pr1"'" != "'"$pr2"'" ]'
+	check runner-replace-new-run bash -c '[ "$1" != "$2" ]' _ "$pr1" "$pr2"
 	# written by the operator command into the database: the server's feed
 	# polls it within a second (pollEvery in internal/api/streams.go)
 	for _ in $(seq 50); do grep -q pod_stopped "$FV_DIR/evidence/streams/follow-pods.current" && break; sleep 0.1; done
