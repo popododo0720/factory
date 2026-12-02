@@ -175,7 +175,8 @@ down_extra() {
 	extra_fvs=(${fvs[@]+"${fvs[@]}"}) extra_dirs=(${dirs[@]+"${dirs[@]}"})
 	return $rc
 }
-# downed NAME: down_extra as the check NAME, in this shell.
+# downed NAME: down_extra as the check NAME, in this shell; fails as it
+# does (review #167 r2: "downed && rm -rf" deleted a run it kept).
 downed() {
 	if down_extra; then
 		echo "ok   $1"
@@ -183,6 +184,7 @@ downed() {
 		echo "FAIL $1"
 		printf '     | kept, not down: %s\n' "${extra_dirs[@]}"
 		fails=$((fails + 1))
+		return 1
 	fi
 }
 # dir_of OUT: the FV_DIR in what fv up printed.
@@ -2348,9 +2350,10 @@ b"
 		/^[ \t]*#/ { next }
 		$0 ~ ENVIRON["RE"] { print (f == "" ? "top" : f) }' "$1" | sort -u | paste -sd ' '
 	}
-	# fv names fvrun once, where it joins the mains: up builds it and doctor
-	# asks go about it as about the others, with no build of its own.
-	check guard-fvrun-only-in-mains eq "$(fn_naming "$fv" 'fvrun')" "top"
+	# fv names fvrun once, where it joins the mains (host_mains): up builds
+	# it and doctor asks go about it as about the others, with no build of
+	# its own.
+	check guard-fvrun-only-in-mains eq "$(fn_naming "$fv" 'fvrun')" "host_mains"
 	# up builds fvrun on Linux only (fvrun is Linux's): elsewhere the guards
 	# that run it do not run, and the others do (review #156 r1).
 	linux=false
