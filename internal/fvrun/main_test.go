@@ -67,6 +67,11 @@ func TestMain(m *testing.M) {
 			syscall.Close(n)
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		case "coverexit":
+			// See coverExit.
+			n, _ := strconv.Atoi(os.Args[2])
+			setNofile(limitFor(n, -1))
+			os.Exit(0)
 		case "pid1":
 			// Process 1 of a pid namespace of its own, with that namespace's
 			// /proc: fvrun runs as 1.
@@ -77,6 +82,9 @@ func TestMain(m *testing.M) {
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
 		}
+	}
+	if testing.CoverMode() != "" {
+		os.Setenv(coverExitEnv, strconv.Itoa(coverExit()))
 	}
 	// padEnv: this test process's environment gets 7 MB more, more than the
 	// kernel takes for any command line (TestArgsTestsKeepToTheirEnvironment):
@@ -108,18 +116,21 @@ func TestMain(m *testing.M) {
 //	FVRUN_TEST_MISS_TABLE=1        every read of the table finds nothing, as one taken just before a fork would
 //	FVRUN_TEST_FLAKY_TABLE=1       each read leaves out every other process, another half each time
 //	FVRUN_TEST_STRANGER=PID        every read of the table also lists PID (its own start time) as a child of fvrun, as a number that changed hands would be
-//	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it)
+//	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it); with GOCOVERDIR and FVRUN_TEST_COVEREXIT set (coverExit), the limit leaves free the descriptors N would and those the coverage writer takes at exit
 //	FVRUN_TEST_CHURN=1             threads of fvrun end all the time
 //	FVRUN_TEST_NONBLOCK=N          descriptor N is made non-blocking (O_NONBLOCK) before fvrun starts
 //	FVRUN_TEST_EINTR=N[,K]         reads of the -args file give at most K bytes in all (default 0), then N fail with EINTR, each said on stderr ("test: EINTR at OFFSET"); a read at any offset but where the last ended fails
 func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
-		var l syscall.Rlimit
-		syscall.Getrlimit(syscall.RLIMIT_NOFILE, &l)
-		l.Cur = uint64(n)
-		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &l); err != nil {
-			panic(err)
+		if need, err := strconv.Atoi(os.Getenv(coverExitEnv)); err == nil && os.Getenv("GOCOVERDIR") != "" {
+			// -args N: fvrun closes N once it has read it, so N counts as free.
+			closes := -1
+			if len(args) > 1 && args[0] == "-args" {
+				closes, _ = strconv.Atoi(args[1])
+			}
+			n = limitFor(freeBelow(n, closes)+need, closes)
 		}
+		setNofile(n)
 	}
 	if g := os.Getenv("FVRUN_TEST_GRACE"); g != "" {
 		t, k, _ := strings.Cut(g, ",")
@@ -208,6 +219,72 @@ func playFvrun(args []string) {
 	}
 	os.Args = append([]string{"fvrun"}, args...)
 	main()
+}
+
+// coverExitEnv: the free descriptors that the coverage writer takes when a
+// process of the test binary exits (coverExit), set by the test process
+// under -cover for the fvruns it starts.
+const coverExitEnv = "FVRUN_TEST_COVEREXIT"
+
+// coverExit: the free descriptors that the coverage writer of a binary built
+// with -cover takes when the process exits (os.Exit runs it; with
+// GOCOVERDIR set, it writes there). It is not fvrun's: it takes them from
+// those that a lowered limit leaves fvrun, and when they are not there the
+// exit fails, 125 with "coverage meta-data emit failed" on stderr, or 2,
+// "netpollinit failed". Found by trying: the test binary as "coverexit N"
+// lowers its limit to leave N free and exits; the lowest N whose exit is 0
+// with nothing said. A new process has no poller open, so the poller's
+// descriptors are counted in (fvrun opens its poller with its first timer,
+// from the same free ones).
+func coverExit() int {
+	dir, err := os.MkdirTemp("", "fvrun-coverexit")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	var last []byte
+	for n := 0; n < 64; n++ {
+		c := exec.Command(exe, "coverexit", strconv.Itoa(n))
+		c.Env = append(os.Environ(), "GOCOVERDIR="+dir)
+		out, err := c.CombinedOutput()
+		if err == nil && len(out) == 0 {
+			return n
+		}
+		last = fmt.Appendf(out, "(%v)", err)
+	}
+	panic(fmt.Sprintf("the coverage writer fails with 63 descriptors free: %s", last))
+}
+
+// freeBelow: the descriptors below n that are not open now, or are closes
+// (a soft limit of n leaves them free). Asked with fcntl: no descriptor is
+// opened, nor the poller.
+func freeBelow(n, closes int) int {
+	free := 0
+	for fd := 0; fd < n; fd++ {
+		if _, _, en := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); en == syscall.EBADF || fd == closes {
+			free++
+		}
+	}
+	return free
+}
+
+// limitFor: the lowest soft limit that leaves free descriptors free
+// (freeBelow).
+func limitFor(free, closes int) int {
+	n := 0
+	for freeBelow(n, closes) < free {
+		n++
+	}
+	return n
+}
+
+func setNofile(n int) {
+	var l syscall.Rlimit
+	syscall.Getrlimit(syscall.RLIMIT_NOFILE, &l)
+	l.Cur = uint64(n)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &l); err != nil {
+		panic(err)
+	}
 }
 
 // fixture does its steps in order:
@@ -644,15 +721,19 @@ type setup struct {
 	report int              // the report pipe's size (F_SETPIPE_SZ); 0: the system's
 }
 
-// coverEnv: the coverage directory of a go test -cover run, the one variable
-// of the test's that an only environment keeps. The test binary is fvrun
-// and the fixtures: without it each of them warns on stderr, where tests
-// compare (review #148 r3).
+// coverEnv: the coverage directory of a go test -cover run and what its
+// writer takes (coverExitEnv), the variables of the test's that an only
+// environment keeps. The test binary is fvrun and the fixtures: without the
+// directory each of them warns on stderr, where tests compare (review #148
+// r3).
 func coverEnv() []string {
-	if d, ok := os.LookupEnv("GOCOVERDIR"); ok {
-		return []string{"GOCOVERDIR=" + d}
+	var env []string
+	for _, k := range []string{"GOCOVERDIR", coverExitEnv} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
 	}
-	return nil
+	return env
 }
 
 func startFv(t *testing.T, s setup, args []string) *fv {
