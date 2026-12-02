@@ -39,7 +39,11 @@ import (
 // is a zone, as fvrun's main.go is: everything its tests run is in it,
 // where this check reads it, by the type checker.
 //   - Outside await and has: no receive, no select, no range over a channel
-//     (a type parameter's too), nothing of reflect.
+//     (a type parameter's too), nothing of reflect. Outside tell, no send
+//     (tell gives a value only if there is room; a send to a full channel
+//     waited: review #139 r1).
+//   - Every function has its Go body here (one implemented in an assembly
+//     file ran a receive elsewhere: review #139 r1).
 //   - From the rest of its package: constants only, of a basic type or one
 //     of a gateImports package (a method of the type could run: review
 //     #124 r3, #137 r1).
@@ -90,16 +94,22 @@ func gateChecked(dir string) error {
 }
 
 // goBuildSource is the package in dir as go builds its tests, file name:
-// source: its files and its own test files, as go list picks them.
+// source: its files and its own test files, as go list picks them. A
+// package with cgo files is refused: what cgo makes of them is not source
+// the check can read (review #139 r1).
 func goBuildSource(dir string) (map[string]string, error) {
-	cmd := exec.Command("go", "list", "-f", `{{join .GoFiles "\n"}}{{"\n"}}{{join .TestGoFiles "\n"}}`, ".")
+	cmd := exec.Command("go", "list", "-f", `{{join .CgoFiles " "}}{{"\n"}}{{join .GoFiles " "}} {{join .TestGoFiles " "}}`, ".")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("go list: %v", err)
 	}
+	cgo, names, _ := strings.Cut(string(out), "\n")
+	if cgo != "" {
+		return nil, fmt.Errorf("%s: cgo files, which the check cannot type-check as go builds them: keep cgo out of this package", cgo)
+	}
 	src := map[string]string{}
-	for _, name := range strings.Fields(string(out)) {
+	for _, name := range strings.Fields(names) {
 		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			return nil, err
@@ -138,6 +148,17 @@ func TestTheCheckDoesNotRunThePackage(t *testing.T) {
 	err := gateChecked(gateModule(t, nil))
 	if err == nil || !strings.Contains(err.Error(), "gate_test.go:3:9: a receive, in a declaration") {
 		t.Errorf("gateChecked = %v, want the receive in the initializer", err)
+	}
+}
+
+// A package with cgo files is refused: the check cannot read what cgo makes
+// of them as go builds them (review #139 r1). go list puts a file that
+// imports "C" among the cgo files when cgo is on.
+func TestGateCheckRefusesCgo(t *testing.T) {
+	t.Setenv("CGO_ENABLED", "1")
+	dir := gateModule(t, map[string]string{"c.go": "package p\n\nimport \"C\"\n\nfunc fromC() {}\n"})
+	if err := gateChecked(dir); err == nil || !strings.Contains(err.Error(), "c.go: cgo files") {
+		t.Errorf("gateChecked = %v, want the cgo file refused", err)
 	}
 }
 
@@ -181,14 +202,16 @@ type waitKind int
 
 const (
 	aWait   waitKind = iota // a receive, a select, a range over a channel, reflect
-	outside                 // a name from the rest of the package
+	aSend                   // a send
+	outside                 // a name from the rest of the package, a function without its body
 	anImport
 )
 
 var gateFixes = map[waitKind]string{
 	aWait: "wait with await(ch, end{what, theOtherSidesEnd}), which stops when that side ends, or look with has(ch)",
+	aSend: "give with tell(ch), which does not wait: make ch with room for what is told",
 	outside: "gate_test.go takes only constants of a basic type or a gateImports package's from the rest of its package, " +
-		"and its types' methods are in it, so that what its tests run is all here, " +
+		"and its types' methods and its functions' bodies are in it, so that what its tests run is all here, " +
 		"where TestGateTestsWaitThroughAwait reads it: write what it needs in gate_test.go",
 	anImport: "add it to gateImports only if none of its functions receives from a channel it is given " +
 		"(reflect's Select and text/template's range do)",
@@ -231,18 +254,26 @@ func channelWaits(src map[string]string, zone string, imp gotypes.Importer) ([]c
 		}
 	}
 	for _, d := range z.Decls {
-		fn, mayWait := "a declaration", false
+		fn, mayWait, maySend := "a declaration", false, false
 		if fd, ok := d.(*ast.FuncDecl); ok {
 			fn = fd.Name.Name
 			mayWait = fd.Recv == nil && (fn == "await" || fn == "has")
+			maySend = fd.Recv == nil && fn == "tell"
+			if fd.Body == nil {
+				out = append(out, chanWait{at(fd.Pos()).String(), fn, "has no Go body", outside})
+			}
 		}
 		found := func(n ast.Node, what string, kind waitKind) {
-			if kind != aWait || !mayWait {
+			if kind != aWait || !mayWait && !(maySend && what == "a select") {
 				out = append(out, chanWait{at(n.Pos()).String(), fn, what, kind})
 			}
 		}
 		ast.Inspect(d, func(n ast.Node) bool {
 			switch n := n.(type) {
+			case *ast.SendStmt:
+				if !maySend {
+					found(n, "a send", aSend)
+				}
 			case *ast.UnaryExpr:
 				if n.Op == token.ARROW {
 					found(n, "a receive", aWait)
@@ -363,9 +394,10 @@ func waitsIn(t *testing.T, src map[string]string, zone string) []string {
 }
 
 // channelWaits refuses each way of waiting in the zone outside await and
-// has, and each name the zone takes from the rest of its package but a
-// constant of another package's type, by type: a range over a slice, a
-// send, the zone's own functions and types are not refused. The package is
+// has, a send outside tell, a function without its Go body, and each name
+// the zone takes from the rest of its package but a constant of another
+// package's type, by type: a range over a slice, tell's select, the zone's
+// own functions and types are not refused. The package is
 // three files, as the runner's is.
 func TestChannelWaitsAreFound(t *testing.T) {
 	src := map[string]string{
@@ -413,6 +445,14 @@ func viaOtherImport()                    { fmt.Sprint() }
 func rngSlice(s []int)                   { for range s {} }
 func rngSliceParam[S ~[]int](s S)        { for range s {} }
 func send(ch chan int)                   { ch <- 1 }
+func tell(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+func viaTell(ch chan struct{})           { tell(ch) }
+func noBody(ch chan int)
 func sleeps()                            { time.Sleep(time.Millisecond) }
 func viaAwait(ch chan struct{})          { await(ch); has(ch) }
 func viaZone(ch chan struct{})           { var w interface{ ok() } = own{}; w.ok(); viaAwait(ch); _ = otherConst; _ = allowedPkg }
@@ -461,7 +501,7 @@ func (ownReader) Read([]byte) (int, error) { select {} }
 	got := waitsIn(t, src, "zone_test.go")
 	want := []string{
 		"the imports: imports fmt",
-		"recv: a receive", "assign: a receive", "sel: a select", "rng: a range over a channel",
+		"recv: a receive", "assign: a receive", "sel: a select", "sel: a send", "rng: a range over a channel",
 		"rngParam: a range over a channel", "rngNamed: uses chanLike from other_test.go", "rngNamed: a range over a channel",
 		"lit: a receive", "viaReflect: uses reflect.ValueOf", "viaReflect: uses reflect.Recv",
 		"viaMethodValue: uses reflect.ValueOf", "viaMethodValue: uses reflect.TryRecv",
@@ -469,6 +509,7 @@ func (ownReader) Read([]byte) (int, error) { select {} }
 		"viaField: uses server from other_test.go", "viaField: uses hook from other_test.go",
 		"viaType: uses typed from other_test.go", "viaConst: uses named from other_test.go",
 		"viaConst: uses fromOtherPkg from other_test.go",
+		"send: a send", "noBody: has no Go body",
 		"ownReader: has its method Read in other_test.go",
 	}
 	if !slices.Equal(got, want) {
@@ -476,8 +517,9 @@ func (ownReader) Read([]byte) (int, error) { select {} }
 	}
 }
 
-// The waits review #124 r1, r2 and r3, #137 r1 and #137 r2 (a receive in
-// an initializer) added to the real files, each of which the check of that
+// The waits review #124 r1, r2 and r3, #137 r1, #137 r2 (a receive in
+// an initializer) and #139 r1 (a function in assembly, a send to a full
+// channel) added to the real files, each of which the check of that
 // round let through and the test it was in hung on, are found in this
 // package as it is.
 func TestTheRunnersFilesCatchReview124(t *testing.T) {
@@ -498,6 +540,9 @@ func reviewCallsLined(c chan struct{})  { reviewLined(c) }
 func reviewReadsAliased()               { io.Copy(io.Discard, reviewTypedConst) }
 func reviewReadsGateType()              { io.Copy(io.Discard, reviewGateReader{}) }
 func reviewReadsImported()              { _ = reviewImportedConst }
+func reviewCallsAsm(c chan struct{})    { reviewAsm(c) }
+func reviewAsm(c chan struct{})
+func reviewSends(c chan struct{})       { c <- struct{}{} }
 
 var reviewInitWait = func() int { <-make(chan int); return 0 }()
 
@@ -537,6 +582,7 @@ const reviewImportedConst = websocket.MessageText
 		"reviewCallsLined: uses reviewLined from fake_test.go",
 		"reviewReadsAliased: uses reviewTypedConst from fake_test.go",
 		"reviewReadsImported: uses reviewImportedConst from fake_test.go",
+		"reviewAsm: has no Go body", "reviewSends: a send",
 		"a declaration: a receive",
 		"reviewGateReader: has its method Read in fake_test.go",
 	}
