@@ -657,7 +657,7 @@ func coverEnv() []string {
 
 func startFv(t *testing.T, s setup, args []string) *fv {
 	t.Helper()
-	rp, err := reportPipe(s.report)
+	rp, err := reportPipe(uint(s.report))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,7 +717,7 @@ type pipe struct {
 // (review #165 r1: a page bigger than 8 KiB makes the pipe bigger). On an
 // error both ends are closed (review #165 r1: a failed F_SETPIPE_SZ left
 // them open).
-func reportPipe(size int) (pipe, error) {
+func reportPipe(size uint) (pipe, error) {
 	var p [2]int
 	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC); err != nil {
 		return pipe{}, err
@@ -730,7 +730,7 @@ func reportPipe(size int) (pipe, error) {
 	return rp, err
 }
 
-func pipeOf(p [2]int, size int) (pipe, error) {
+func pipeOf(p [2]int, size uint) (pipe, error) {
 	if err := syscall.SetNonblock(p[0], true); err != nil {
 		return pipe{}, err
 	}
@@ -1833,14 +1833,16 @@ func TestManyLeft(t *testing.T) {
 			// sleep that ended at once was counted; #165 r1: with no
 			// "started" line the count passed, and cleanup lost what it
 			// was to own).
-			started, ready, bytes := map[string]int{}, map[string]int{}, 0
+			// A pid is a positive number (review #169 r1: "123x" is no one,
+			// and nothing owns it).
+			started, ready, bytes := map[int]int{}, map[int]int{}, 0
 			var failed []string
 			for _, l := range f.all {
 				bytes += len(l) + 1
 				if p, ok := strings.CutPrefix(l, "started "); ok {
-					started[p]++
+					count(started, p, &failed, l)
 				} else if p, ok := strings.CutPrefix(l, "kid "); ok {
-					ready[p]++
+					count(ready, p, &failed, l)
 				} else if strings.HasPrefix(l, "many: ") || strings.HasPrefix(l, "stopkid: ") {
 					failed = append(failed, l)
 				}
@@ -1856,12 +1858,21 @@ func TestManyLeft(t *testing.T) {
 	}
 }
 
+// count counts pid p in m when it is a positive number; else line is failed.
+func count(m map[int]int, p string, failed *[]string, line string) {
+	if pid, err := strconv.Atoi(p); err == nil && pid > 0 {
+		m[pid]++
+	} else {
+		*failed = append(*failed, line)
+	}
+}
+
 // onceEach: n keys, each counted once.
-func onceEach(m map[string]int, n int) bool {
+func onceEach(m map[int]int, n int) bool {
 	return len(m) == n && sum(m) == n
 }
 
-func sum(m map[string]int) int {
+func sum(m map[int]int) int {
 	n := 0
 	for _, v := range m {
 		n += v
@@ -1870,11 +1881,13 @@ func sum(m map[string]int) int {
 }
 
 // A report pipe that cannot be made as asked leaves no descriptor open
-// (review #165 r1): 2^31+1 bytes is more than any pipe (EINVAL).
+// (review #165 r1): 2^31+1 bytes is more than any pipe, and F_SETPIPE_SZ
+// says EINVAL, after the pipe was made (review #169 r1: a failure before
+// it, as of pipe2, made the same check pass).
 func TestAReportPipeThatFailsLeavesNothingOpen(t *testing.T) {
 	before := pipesOpen(t)
-	if _, err := reportPipe(1<<31 + 1); err == nil {
-		t.Fatal("a pipe of 2^31+1 bytes was made")
+	if _, err := reportPipe(1<<31 + 1); !errors.Is(err, syscall.EINVAL) || !strings.HasPrefix(err.Error(), "F_SETPIPE_SZ ") {
+		t.Fatalf("a report pipe of 2^31+1 bytes: %v, want F_SETPIPE_SZ's EINVAL", err)
 	}
 	if after := pipesOpen(t); !maps.Equal(before, after) {
 		t.Errorf("pipes open before %v, after %v", before, after)
