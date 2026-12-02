@@ -41,6 +41,15 @@ check() {
 # split JSON, quoted by eq (review #138 r2: a JSON key's shape missed
 # both). A git hash (40) still shows.
 hide_tokens() { sed -E 's/[A-Za-z0-9_-]{43,}/(hidden)/g'; }
+# error_code BODY: the error code of an API error body, and nothing else
+# of it: a pairing's answer may hold the code that was sent, shorter than
+# a token (review #143 r1). "not an error body" if it is not one, or if
+# the code is not of a code's shape.
+error_code() {
+	local c
+	c=$(jq -r 'if type == "object" and (.error.code | type) == "string" then .error.code else empty end' <<<"$1" 2>/dev/null | head -n 1)
+	[[ "$c" =~ ^[a-z_]{1,40}$ ]] && echo "$c" || echo "not an error body"
+}
 # same_bytes A B: the files are the same; shows only that they differ (a
 # pod's env file holds its token).
 same_bytes() { cmp -s -- "$1" "$2" || { echo "$1 is not as $2"; false; }; }
@@ -90,9 +99,16 @@ one_turn="turn_input turn_state:queued turn_state:running context step_start too
 # lacks TEXT PATTERN: no line of TEXT matches. The match alone decides;
 # the lines shown after are only for reading (review #131 r1: with
 # pipefail, head closing the pipe made grep fail, and a match passed).
+# Only grep's "no match" passes: a pattern grep cannot read fails (review
+# #143 r1: lacks text '[' said no match).
 lacks() {
-	grep -q -- "$2" <<<"$1" || return 0
-	grep -- "$2" <<<"$1" | head -n 5 | sed "s/^/has $(printf %q "$2"): /"
+	local rc=0
+	grep -q -- "$2" <<<"$1" 2>/dev/null || rc=$?
+	case $rc in
+	1) return 0 ;;
+	0) grep -- "$2" <<<"$1" | head -n 5 | sed "s/^/has $(printf %q "$2"): /" ;;
+	*) echo "grep could not read $(printf %q "$2") (exit $rc)" ;;
+	esac
 	false
 }
 eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
@@ -742,8 +758,8 @@ if on pairing; then
 	r=0
 	printf '{"code":"%s","name":"one"}' "$code" | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1 || r=$?
 	check pair-once-first eq "$r" 0
-	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>&1)
-	check pair-once-second has "$out" pairing_code_invalid
+	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>/dev/null)
+	check pair-once-second eq "$(error_code "$out")" pairing_code_invalid
 	"$fv" --as phone follow ph device_revoked
 	"$fv" follow v device_revoked
 	check device-revoke-204 "$fv" revoke phone
@@ -1040,7 +1056,9 @@ if on guards; then
 	# whose arguments or output hold one, laid out on one line, over lines,
 	# or quoted by eq; synthetic tokens of the server's shape (review #138
 	# r1, r2).
-	ptok=pod.SyntheticPodToken0123456789abcdefghijklmnopq dtok=SyntheticDeviceToken0123456789abcdefghijklmno
+	# 32 bytes in base64url: 43 characters, the shortest a token is (review
+	# #143 r1: 44- and 45-character ones passed a 44 floor).
+	ptok=pod.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8 dtok=ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM
 	tdir=$(mktemp -d)
 	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/a\n' "$ptok" >"$tdir/before"
 	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/b\n' "$ptok" >"$tdir/after"
@@ -1054,6 +1072,23 @@ if on guards; then
 	check guard-check-hides-tokens-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 5
 	check guard-check-hides-tokens eq "$(grep -cF -e "$ptok" -e "${ptok#pod.}" -e "$dtok" <<<"$shown")" 0
 	check guard-check-hides-tokens-still-says has "$shown" "$tdir/after is not as $tdir/before"
+	# The floor is a token's length: 43 hidden, 42 shown (review #143 r1).
+	check guard-hide-tokens-43 eq "$(hide_tokens <<<"${dtok}")" "(hidden)"
+	check guard-hide-tokens-42-shown eq "$(hide_tokens <<<"${dtok%?}")" "${dtok%?}"
+	# A pairing's answer says only its error code: not the code that was
+	# sent, in its message, nor a token if it wrongly succeeded (review #143
+	# r1: the 9-character pairing code, under the token floor, showed).
+	pcode=QZXW-7KPM
+	check guard-error-code-only eq "$(error_code "{\"error\":{\"code\":\"pairing_code_invalid\",\"message\":\"$pcode is not a code\"}}")" pairing_code_invalid
+	shown=$(
+		check probe-pair-201 eq "$(error_code "{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}")" pairing_code_invalid
+		check probe-pair-code eq "$(error_code "{\"error\":{\"code\":\"$pcode\"}}")" pairing_code_invalid
+	)
+	check guard-error-code-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 2
+	check guard-error-code-shows-neither eq "$(grep -cF -e "$pcode" -e "$dtok" <<<"$shown")" 0
+	check guard-error-code-says has "$shown" 'got  not.*an.*error.*body$'
+	# lacks passes on grep's "no match" only (review #143 r1).
+	check guard-lacks-bad-pattern not lacks text '['
 	# The token check: a clean directory passes, one with a token fails, and
 	# so does one it cannot read (review #138 r1).
 	mkdir "$tdir/clean"
