@@ -141,6 +141,15 @@ lacks() {
 	false
 }
 eq() { [ "$1" = "$2" ] || { printf 'got  %q\nwant %q\n' "$1" "$2"; false; }; }
+# no_spliced_bash_c FILE: no line of FILE splices a value into the text
+# of a bash -c (a quote closed, a value, a quote opened): a $ in the value
+# is expanded there (F4c); values go in as arguments after the text.
+# grep's "no match" only passes: a file it cannot read does not.
+no_spliced_bash_c() {
+	local q=\'
+	grep -n "bash -c $q[^$q]*$q\"" "$1"
+	[ $? = 1 ]
+}
 # count CMD...: how many lines CMD prints, as a number; when CMD or wc
 # fails, or wc prints no number, says so instead, and no count compares
 # equal to it (review #149 r3: $((...)) took wc's empty answer as 0).
@@ -1658,11 +1667,23 @@ exit 0"
 	# background (cli-start, cli-wait took nine review rounds of races,
 	# #76–#79, and were taken out: AGENTS.md).
 	check guard-cli-only-in-the-foreground eq "$(cli_runs "$fv")" "cmd_adapter_test cmd_cli"
-	d=$(mktemp -d)
-	mkdir "$d/data" && echo keep >"$d/data/mine"
-	check guard-up-refuses-used-dir bash -c '! "'"$fv"'" up "'"$d"'"'
+	# Values go to bash -c as arguments, never into its text: a TMPDIR with
+	# a $ in its name made this up run on another, new directory, and its
+	# factoryd was left (F4c, Kiln's adversary base-spaces.log). The used
+	# directory's name has such characters in every run, and no bash -c in
+	# this file splices a value into its text.
+	d="$(mktemp -d)/used  'q' \$x"
+	mkdir -p "$d/data" && echo keep >"$d/data/mine"
+	check guard-up-refuses-used-dir bash -c '! "$1" up "$2"' _ "$fv" "$d"
 	check guard-up-keeps-files eq "$(cat "$d/data/mine")" keep
-	rm -rf "$d"
+	check guard-up-refuses-used-dir-nothing-new eq "$(ls -A "$(dirname "$d")")" "$(basename "$d")"
+	rm -rf "$(dirname "$d")"
+	check guard-bash-c-takes-arguments no_spliced_bash_c "$here/selftest"
+	check guard-bash-c-takes-arguments-unreadable not no_spliced_bash_c "$FV_DIR/no-such-file"
+	q=\'
+	printf 'check x bash -c %s! "%s"$fv"%s" up%s\n' "$q" "$q" "$q" "$q" >"$FV_DIR/.spliced"
+	check guard-bash-c-takes-arguments-catches not no_spliced_bash_c "$FV_DIR/.spliced"
+	rm -f "$FV_DIR/.spliced"
 	curls() { ps -eo args | grep -F "$FV_DIR/evidence/streams/follow-$1" | grep -v grep | grep -c '^curl'; }
 	"$fv" follow g turn_state
 	"$fv" follow g turn_state
@@ -1696,9 +1717,9 @@ exit 0"
 	wait
 	check guard-concurrent-calls eq "$(grep -c bad "$FV_DIR/.guard")" 0
 	rm -f "$FV_DIR/.guard"
-	check guard-stream-missing-turn-fails bash -c '! "'"$fv"'" stream tu_nonexistent00'
-	check guard-blob-missing-turn-fails bash -c '! "'"$fv"'" blob tu_nonexistent00'
-	check guard-record-missing-turn-fails bash -c '! "'"$fv"'" record tu_nonexistent00 context'
+	check guard-stream-missing-turn-fails bash -c '! "$1" stream tu_nonexistent00' _ "$fv"
+	check guard-blob-missing-turn-fails bash -c '! "$1" blob tu_nonexistent00' _ "$fv"
+	check guard-record-missing-turn-fails bash -c '! "$1" record tu_nonexistent00 context' _ "$fv"
 	snap() { ls -laiR "$FV_DIR/devices" "$FV_DIR/pids" "$FV_DIR/pods" "$FV_DIR/evidence"; ls -lai "$FV_DIR/state.env"; wc -c <"$FV_DIR/evidence/transcript.md"; }
 	before=$(snap)
 	"$fv" doctor >/dev/null
@@ -2120,6 +2141,42 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		echo "skip guard-listed-quiet-*: no flock to make up's own down fail (the python3 lock is not shimmed)"
 	fi
 	rm -rf "$quiet"
+	# An up that gets INT or TERM once its server runs cleans up as a failed
+	# up does, and ends with 130 (F4b2 rationale 6-10: its EXIT trap saw 0,
+	# cleaned nothing, and factoryd ran on). up is started by python3, so
+	# that INT is not ignored as in a background job of this shell. The
+	# signal comes as soon as factoryd's pid is written; in -on-record a cat
+	# that takes 3s to read that pid (once) holds up between the pid and its
+	# start time, where a cleanup would not know factoryd as ours.
+	mkdir "$cl/cat-slow"
+	printf '#!/usr/bin/env bash\ncase $1 in */pids/factoryd) [ -e %q ] || { : >%q; sleep 3; } ;; esac\nexec %q "$@"\n' \
+		"$cl/cat-slow/once" "$cl/cat-slow/once" "$(command -v cat)" >"$cl/cat-slow/cat"
+	chmod +x "$cl/cat-slow/cat"
+	for c in INT TERM TERM-on-record; do
+		sig=${c%%-*} path=$PATH
+		[ "$c" = "$sig" ] || path=$cl/cat-slow:$PATH
+		listed "$cl/run-$c"
+		out=$(env -u FV_DIR PATH="$path" python3 -I -c '
+import os, signal, subprocess, sys, time
+fv, d, sig = sys.argv[1:]
+p = subprocess.Popen([fv, "up", d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+pidf = os.path.join(d, "pids", "factoryd")
+for _ in range(1800):
+    if p.poll() is not None or (os.path.exists(pidf) and open(pidf).read().strip()):
+        break
+    time.sleep(0.1)
+if p.poll() is not None:
+    print("up ended before factoryd started:", p.returncode); sys.exit(1)
+p.send_signal(getattr(signal, "SIG" + sig))
+rc = p.wait()
+print(rc if rc >= 0 else 128 - rc)
+' "$cfv" "$cl/run-$c" "$sig" 2>&1)
+		check "guard-up-$c-exit" eq "$out" 130
+		check "guard-up-$c-nothing-runs" eq "$(ps -eo args | grep -F "$cl/run-$c/" | grep -v grep | grep -c .)" 0
+		check "guard-up-$c-cleaned" bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ]' _ "$cl/run-$c"
+		downed "guard-up-$c-down"
+	done
+	check guard-up-TERM-on-record-held test -e "$cl/cat-slow/once"
 	# A down that fails in a check is not forgotten (review #152 r1: in_run
 	# listed its run in check's subshell; the first down failed, nothing
 	# tried again, and the directory with the server's pid was deleted). An
@@ -2633,7 +2690,7 @@ PYT
 	pr1=$(sed -n 's/^FACTORY_POD_RUN=//p' "$FV_DIR/pods/$ag/env")
 	"$fv" follow pods pod_stopped
 	pr2=$("$fv" runner "$ag")
-	check runner-replace-new-run bash -c '[ "'"$pr1"'" != "'"$pr2"'" ]'
+	check runner-replace-new-run bash -c '[ "$1" != "$2" ]' _ "$pr1" "$pr2"
 	# written by the operator command into the database: the server's feed
 	# polls it within a second (pollEvery in internal/api/streams.go)
 	for _ in $(seq 50); do grep -q pod_stopped "$FV_DIR/evidence/streams/follow-pods.current" && break; sleep 0.1; done

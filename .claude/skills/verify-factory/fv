@@ -169,6 +169,10 @@ launch() {
 	[ -z "$(procs "$name")" ] || die "$name still runs: stop it first"
 	forget "$name"
 	rm -f "$FV_DIR/pids/$name.exit"
+	# In up, a signal waits until the process is on record (its pid and
+	# start time): a cleanup between the start and the record would not
+	# know it as ours and leave it running.
+	[ -z "${up_signals:-}" ] || trap 'up_signal=1' INT TERM
 	local wrap='echo $$ >"$FV_PIDF"; "$@"; echo $? >"$FV_PIDF.exit"'
 	if [ -z "${FV_NO_SETSID:-}" ] && have setsid; then # FV_NO_SETSID=1: the python3 way, as on macOS
 		FV_PIDF="$FV_DIR/pids/$name" setsid sh -c "$wrap" sh "$@" </dev/null >>"$log" 2>&1 8>&- 9>&- &
@@ -184,6 +188,10 @@ launch() {
 	# A command that ends at once (a runner on a wrong spool) may be gone
 	# already: then there is no start time, and nothing of it to stop.
 	started_at "$pid" >"$FV_DIR/pids/$name.start" || true
+	if [ -n "${up_signals:-}" ]; then
+		trap 'exit 130' INT TERM
+		[ -z "${up_signal:-}" ] || exit 130
+	fi
 }
 
 # ---- factoryd serve ----------------------------------------------------------
@@ -555,6 +563,12 @@ cmd_up() {
 	# From here a failure stops what this up started and deletes what down
 	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
 	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
+	# A signal is a failure too: without these the shell ends by it and
+	# the EXIT trap sees 0, cleans nothing, and factoryd runs on (F4b2
+	# rationale 6-10). 130, as the CLI ends on INT and TERM. launch holds
+	# them while it puts a process on record.
+	up_signals=1
+	trap 'exit 130' INT TERM
 	chmod 700 "$FV_DIR" "$FV_DIR/devices" "$FV_DIR/pods"
 	# The four are built from one copy of the source, taken once, by one go
 	# command: go hashes a file and then compiles it, and a checkout that
@@ -611,7 +625,7 @@ EOF
 	pair_device verify >/dev/null
 	FV_AS=verify http GET /api/v1/devices >/dev/null 2>&1 || die "paired, but GET /api/v1/devices failed"
 	save_state
-	trap - EXIT
+	trap - EXIT INT TERM
 	echo "$me: up: api $FV_API, runner port $FV_RUNNER, rev $FV_REV, device verify" >&2
 	printf 'export FV_DIR=%q\n' "$FV_DIR"
 }
