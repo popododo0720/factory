@@ -20,7 +20,7 @@
 
 ## Driving it with fv
 
-`$fv cli NAME ARGS…` 는 `$FV_DIR/bin/factory` 를 `FACTORY_CONFIG=$FV_DIR/cli/NAME.json` 로, 파드 변수 없이 부른다. 코드는 표준 입력으로만 준다 (`--code` 는 `ps` 에 보여서 거절).
+`$fv cli NAME ARGS…` 는 `$FV_DIR/bin/factory` 를 `FACTORY_CONFIG=$FV_DIR/cli/NAME.json` 로, 파드 변수 없이 부른다. 코드는 표준 입력으로만 준다 (`--code` 는 `ps` 에 보여서 거절). `fvrun` 을 거쳐 앞에서 돈다 (SKILL.md 의 Drive): 기한 `FV_CLI_MAX` (기본 60초) 에 124, `fv cli` 에 온 INT·TERM 은 130, 돌아오면 `factory` 가 띄운 것은 안 남고, `down` 뒤면 125. 그래서 기다리기만 하는 명령(러너 없는 에이전트에 `ask`)도 `FV_CLI_MAX=2 $fv cli laptop ask …` 로 끝을 정해 부를 수 있다. 바이너리를 직접 백그라운드로 돌리는 것은 여정 밖의 일이다 (아래 **묻기**의 `kill -INT`).
 
 Preconditions: `$fv doctor` exit 0. `api=http://$FV_API` (`. $FV_DIR/state.env`).
 
