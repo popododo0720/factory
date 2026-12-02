@@ -20,6 +20,9 @@ jobs:
       - run: scripts/check-fmt.sh
       - run: scripts/check-no-env-test.sh
       - run: scripts/check-no-env.sh
+      # The gate check first: a wait it refuses would hang the runner's
+      # tests before their own failure says why (review #137 r1, r2).
+      - run: go test -count=1 ./internal/runner/gatecheck
       - run: go test -count=1 ./...
       - name: TestChart and TestChartAgents ran on charts/factory (a skip is a failure)
         shell: bash   # -eo pipefail: a failing go test fails the step through tee

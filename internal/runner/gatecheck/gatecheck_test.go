@@ -1,14 +1,18 @@
 //go:build unix
 
-package runner
-
-// TestGateTestsWaitThroughAwait and the checker it runs: the gate's file
-// waits on a channel only through await and has.
+// Package gatecheck checks internal/runner's gate_test.go: it waits on a
+// channel only through await and has. A package of its own, so that the
+// check reads the runner's source without running it: the runner's test
+// binary runs the package's initializers before any of its code, and a
+// wait there hung it before a check in it could say why (review #137 r2).
+// CI runs it before the other tests.
+package gatecheck
 
 import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -18,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -46,20 +51,28 @@ import (
 //     from a channel it is given (reflect's Select and text/template's range
 //     do).
 //
-// TestMain runs the check before any test (gateChecked), so a wait it
-// refuses cannot hang the run before it is said (review #137 r1); this
-// test says it again where -run picks it.
+// The check reads the package as go builds its tests: the files go list
+// picks, this architecture's sizes (review #137 r1). It refuses to check a
+// build it cannot see the same way: a file under a build tag that is not
+// the system's (go test -tags is not passed to the test), and an overlay
+// in GOFLAGS (it reads the files on disk) (review #137 r2).
 func TestGateTestsWaitThroughAwait(t *testing.T) {
-	if err := gateChecked("."); err != nil {
+	if err := gateChecked(runnerDir); err != nil {
 		t.Error(err)
 	}
 }
+
+// runnerDir is internal/runner, from this package's directory.
+const runnerDir = ".."
 
 // gateChecked is the check on the package in dir as go builds its tests
 // there: the files go list picks (its own tests, not an external test
 // package; build constraints applied) and this architecture's sizes
 // (review #137 r1). Nil if the zone keeps its rules.
 func gateChecked(dir string) error {
+	if err := sameBuild(dir); err != nil {
+		return fmt.Errorf("gate check: %v", err)
+	}
 	src, err := goBuildSource(dir)
 	if err != nil {
 		return fmt.Errorf("gate check: %v", err)
@@ -102,6 +115,87 @@ func goBuildSource(dir string) (map[string]string, error) {
 	return src, nil
 }
 
+// sameBuild: the files go list picks here are the files go test builds,
+// with what it builds them from: no file in dir is under a tag but the
+// system's (unix, an OS or architecture, cgo, gc, gccgo, a Go version),
+// and GOFLAGS has no -overlay. Else why not.
+func sameBuild(dir string) error {
+	out, err := exec.Command("go", "env", "GOFLAGS").Output()
+	if err != nil {
+		return fmt.Errorf("go env GOFLAGS: %v", err)
+	}
+	if strings.Contains(string(out), "-overlay") {
+		return errors.New("GOFLAGS has -overlay: the check reads the files on disk, not the overlay go builds")
+	}
+	names, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "package ") {
+				break
+			}
+			if !constraint.IsGoBuild(line) {
+				continue
+			}
+			expr, err := constraint.Parse(line)
+			if err != nil {
+				return fmt.Errorf("%s: %v", filepath.Base(name), err)
+			}
+			var odd []string
+			expr.Eval(func(tag string) bool {
+				if !systemTag(tag) {
+					odd = append(odd, tag)
+				}
+				return true
+			})
+			if len(odd) > 0 {
+				return fmt.Errorf("%s is under the build tag %s, which go test -tags may set and the check cannot see: "+
+					"use a system's tag (unix, an OS, an architecture), or none", filepath.Base(name), strings.Join(odd, ", "))
+			}
+		}
+	}
+	return nil
+}
+
+// systemTag: tag is set by the system go builds for, not by -tags.
+func systemTag(tag string) bool {
+	return slices.Contains(systemTags, tag) || goVersionTag.MatchString(tag)
+}
+
+var (
+	systemTags = []string{"unix", "cgo", "gc", "gccgo",
+		"aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows", "zos",
+		"386", "amd64", "arm", "arm64", "loong64", "mips", "mips64", "mips64le", "mipsle", "ppc64", "ppc64le", "riscv64", "s390x", "wasm"}
+	goVersionTag = regexp.MustCompile(`^go1\.[0-9]+$`)
+)
+
+// The check refuses a build it cannot see as go test does (review #137
+// r2): a file under a tag of -tags, and an overlay.
+func TestGateCheckRefusesABuildItCannotSee(t *testing.T) {
+	dir := gateModule(t, map[string]string{"tagged_test.go": "//go:build gateReview\n\npackage p\n"})
+	if err := gateChecked(dir); err == nil || !strings.Contains(err.Error(), "tagged_test.go is under the build tag gateReview") {
+		t.Errorf("a file under a tag: gateChecked = %v", err)
+	}
+	dir = gateModule(t, map[string]string{"system_test.go": "//go:build unix || windows || go1.22\n\npackage p\n"})
+	if err := gateChecked(dir); err == nil || strings.Contains(err.Error(), "gate check:") {
+		t.Errorf("a file under the system's tags: gateChecked = %v, want the zone's waits only", err)
+	}
+	overlay := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlay, []byte(`{"Replace":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOFLAGS", "-overlay="+overlay)
+	if err := gateChecked(dir); err == nil || !strings.Contains(err.Error(), "GOFLAGS has -overlay") {
+		t.Errorf("an overlay: gateChecked = %v", err)
+	}
+}
+
 // The check reads the package go builds: an external test package and a
 // file for another system are not the zone's package, and sizes are this
 // architecture's (review #137 r1); what the zone does is still found.
@@ -119,37 +213,34 @@ func TestGateCheckReadsWhatGoBuilds(t *testing.T) {
 		"size_test.go": fmt.Sprintf("package p\n\nimport \"unsafe\"\n\nvar _ [%d - unsafe.Sizeof(uintptr(0))]int\n", word),
 	})
 	err := gateChecked(dir)
-	if err == nil || !strings.Contains(err.Error(), "gate_test.go:3:25: a receive, in wait") || strings.Contains(err.Error(), "gate check:") {
-		t.Errorf("gateChecked = %v, want only the receive in wait", err)
+	if err == nil || !strings.Contains(err.Error(), gateModuleWaits) || strings.Contains(err.Error(), "gate check:") {
+		t.Errorf("gateChecked = %v, want only the zone's waits", err)
 	}
 }
 
-// The test binary checks the zone before it runs a test: one waiting on a
-// channel nobody closes would otherwise hang the run before the check is
-// said (review #137 r1).
-func TestTheCheckRunsBeforeTheTests(t *testing.T) {
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(self, "-test.run=^$")
-	cmd.Dir = gateModule(t, nil)
-	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "gate_test.go:3:25: a receive, in wait") {
-		t.Errorf("the test binary in a package whose gate file waits: %v\n%s", err, out)
+// A wait in an initializer is found: the check reads it, it does not run
+// it (review #137 r2: a test binary runs it before TestMain). gateModule's
+// package waits in one, and a run of the package's tests would hang.
+func TestTheCheckDoesNotRunThePackage(t *testing.T) {
+	err := gateChecked(gateModule(t, nil))
+	if err == nil || !strings.Contains(err.Error(), "gate_test.go:3:9: a receive, in a declaration") {
+		t.Errorf("gateChecked = %v, want the receive in the initializer", err)
 	}
 }
 
-// gateModule writes a module p whose gate_test.go receives outside await
-// (in wait, at 3:25), and files, and returns its directory.
+// gateModule writes a module p whose gate_test.go receives outside await,
+// in an initializer and in wait (gateModuleWaits), and files, and returns
+// its directory. Out of any Go workspace (GOWORK=off): it is not in one
+// (review #137 r2).
 func gateModule(t *testing.T, files map[string]string) string {
+	t.Setenv("GOWORK", "off")
 	dir := t.TempDir()
 	files = maps.Clone(files)
 	if files == nil {
 		files = map[string]string{}
 	}
 	files["go.mod"] = "module p\n\ngo 1.22\n"
-	files["gate_test.go"] = "package p\n\nfunc wait(c chan int) { <-c }\n"
+	files["gate_test.go"] = "package p\n\nvar _ = <-make(chan int)\n\nfunc wait(c chan int) { <-c }\n"
 	for name, text := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
@@ -157,6 +248,10 @@ func gateModule(t *testing.T, files map[string]string) string {
 	}
 	return dir
 }
+
+// gateModuleWaits are the lines gateChecked says for gateModule's gate file.
+const gateModuleWaits = "gate_test.go:3:9: a receive, in a declaration: wait with await(ch, end{what, theOtherSidesEnd}), which stops when that side ends, or look with has(ch)\n" +
+	"gate_test.go:5:25: a receive, in wait"
 
 // gateImports are the packages gate_test.go may import.
 var gateImports = []string{"errors", "go/ast", "go/parser", "go/token", "io", "maps", "net", "os", "os/exec",
@@ -339,7 +434,7 @@ func exportImporter(dir string) (gotypes.Importer, error) {
 
 // waitsIn: channelWaits as "FUNC: WHAT" lines, for the tests below.
 func waitsIn(t *testing.T, src map[string]string, zone string) []string {
-	imp, err := exportImporter(".")
+	imp, err := exportImporter(runnerDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +567,7 @@ func (ownReader) Read([]byte) (int, error) { select {} }
 // files, each of which the check of that round let through and the test it
 // was in hung on, are found in this package as it is.
 func TestTheRunnersFilesCatchReview124(t *testing.T) {
-	src, err := goBuildSource(".")
+	src, err := goBuildSource(runnerDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,6 +584,8 @@ func reviewCallsLined(c chan struct{})  { reviewLined(c) }
 func reviewReadsAliased()               { io.Copy(io.Discard, reviewTypedConst) }
 func reviewReadsGateType()              { io.Copy(io.Discard, reviewGateReader{}) }
 func reviewReadsImported()              { _ = reviewImportedConst }
+
+var reviewInitWait = func() int { <-make(chan int); return 0 }()
 
 type reviewGateReader struct{}
 `
@@ -526,6 +623,7 @@ const reviewImportedConst = websocket.MessageText
 		"reviewCallsLined: uses reviewLined from fake_test.go",
 		"reviewReadsAliased: uses reviewTypedConst from fake_test.go",
 		"reviewReadsImported: uses reviewImportedConst from fake_test.go",
+		"a declaration: a receive",
 		"reviewGateReader: has its method Read in fake_test.go",
 	}
 	if !slices.Equal(got, want) {
