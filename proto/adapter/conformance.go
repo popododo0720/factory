@@ -75,6 +75,13 @@ type Options struct {
 	// appended. Required on unix: an adapter is started only under a
 	// holder.
 	Hold []string
+	// Stop, when closed, ends the run: the adapter's process group is
+	// killed at once, and no other adapter starts (one whose start was
+	// already under way is killed as soon as it has started). A group
+	// whose leader has exited was killed then, Stop or not. Conformance
+	// then returns soon, with violations that say nothing about the
+	// adapter.
+	Stop <-chan struct{}
 }
 
 func (o *Options) defaults() {
@@ -194,7 +201,7 @@ func (c *checker) script(argv []string) {
 	if !ok {
 		return
 	}
-	defer func() { p.cleanup() }()
+	defer p.cleanup() // this process's: p is the second one later (review #136 r1)
 	t1 := Command{Type: CmdTurn, TurnID: "turn-1", SessionID: sessA, Model: m[0], Instructions: instr(1),
 		Input: fmt.Sprintf("Remember this code word: %s. Reply with OK.", word)}
 	if _, ok := c.wantCompleted(p, t1); !ok {
@@ -249,6 +256,7 @@ func (c *checker) script(argv []string) {
 	if !ok {
 		return
 	}
+	defer p.cleanup()
 	t4 := Command{Type: CmdTurn, TurnID: "turn-4", SessionID: sessA, Model: m[0], Instructions: instr(4), Input: recall}
 	if r, ok := c.wantCompleted(p, t4); !ok {
 		return

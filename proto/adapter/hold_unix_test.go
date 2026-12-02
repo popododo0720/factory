@@ -280,30 +280,67 @@ func TestAdaptersThatSignalTheirGroupPass(t *testing.T) {
 	}
 }
 
-// Review #157 r1: the group ends when the adapter exits (SPEC 1). A line
-// the adapter writes before it exits is judged; a child that would write
-// one 80 ms after it is ended first, as under the runner. With no holder
-// the checker read that line after the adapter's exit and failed it.
+// Review #157 r1, r2: what of a group's output is judged once the adapter
+// exits (SPEC 1), by what happened, not by time. Each fixture's adapter is
+// the shell ($$, the group's leader) around the fake adapter ($0), and $1
+// a path of the test's.
+//
+//   - The adapter writes a bad line before it exits: judged, line.json.
+//   - A child writes one once it sees the adapter gone (kill -0 fails: the
+//     holder has reaped it), then makes $1. The group ends at about that
+//     time; a line already on the pipe is judged. So a child that made $1
+//     wrote a line that is judged (review #157 r2: the line was judged 12
+//     times in 12; SPEC said it was not).
+//   - A child that would write only once the test lets it, after the run
+//     (it waits to open the FIFO $1 for reading): the group ended before,
+//     so it writes nothing, and nothing reads $1 any more.
 func TestLinesOnceTheAdapterExits(t *testing.T) {
-	for _, c := range []struct {
-		script string
-		bad    bool
-	}{
-		{`"$0"; echo '{bad'`, true},
-		{`"$0"; (sleep 0.08; echo '{bad') & exit 0`, false},
-	} {
-		t.Run(c.script, func(t *testing.T) {
-			t.Parallel()
-			vs := adapter.Conformance([]string{"sh", "-c", c.script, fakeBin}, testOptions(t))
-			bad := false
-			for _, v := range vs {
-				bad = bad || v.Rule == adapter.RuleLineJSON
-			}
-			if bad != c.bad || len(vs) > 0 && !c.bad {
-				t.Errorf("violations %v, want a %s one: %v", vs, adapter.RuleLineJSON, c.bad)
-			}
-		})
+	t.Run("the adapter's line", func(t *testing.T) {
+		t.Parallel()
+		vs := adapter.Conformance([]string{"sh", "-c", `"$0"; echo '{bad'`, fakeBin}, testOptions(t))
+		if !hasRule(vs, adapter.RuleLineJSON) {
+			t.Errorf("violations %v, want a %s one", vs, adapter.RuleLineJSON)
+		}
+	})
+	t.Run("a child's line once the adapter is gone", func(t *testing.T) {
+		t.Parallel()
+		wrote := filepath.Join(t.TempDir(), "wrote")
+		script := `"$0"; (while kill -0 $$ 2>/dev/null; do :; done; echo '{bad'; : >"$1") & exit 0`
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, wrote}, testOptions(t))
+		_, err := os.Stat(wrote)
+		t.Logf("the child wrote its line: %v; violations %v", err == nil, vs)
+		if err == nil && !hasRule(vs, adapter.RuleLineJSON) {
+			t.Errorf("the child's line was on the pipe, and violations are %v, want a %s one", vs, adapter.RuleLineJSON)
+		}
+	})
+	t.Run("a child's line after the run", func(t *testing.T) {
+		t.Parallel()
+		gate := filepath.Join(t.TempDir(), "gate")
+		mkfifo(t, gate)
+		script := `"$0"; (exec 3<"$1"; echo '{bad') & exit 0`
+		vs := adapter.Conformance([]string{"sh", "-c", script, fakeBin, gate}, testOptions(t))
+		if len(vs) > 0 {
+			t.Errorf("violations %v, want none", vs)
+		}
+		// A reader, waiting in open or not, takes a writer; none: ENXIO.
+		w, err := os.OpenFile(gate, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			w.Close() // lets it go
+			t.Fatal("the child still waits after the run: the group was not ended")
+		}
+		if !errors.Is(err, syscall.ENXIO) {
+			t.Fatalf("open %s for writing: %v, want ENXIO (no reader)", gate, err)
+		}
+	})
+}
+
+func hasRule(vs []adapter.Violation, rule string) bool {
+	for _, v := range vs {
+		if v.Rule == rule {
+			return true
+		}
 	}
+	return false
 }
 
 // P1a 5: the holder's control and report do not reach the adapter (its 3
@@ -441,5 +478,14 @@ printf '\177ELF\002\001\001\000\000\000' >elf; mkfifo fifo; chmod +x empty noint
 				t.Errorf("violations %v, want one: %s", vs, want)
 			}
 		})
+	}
+}
+
+// mkfifo makes a FIFO with mkfifo(1): Go's syscall has no Mkfifo on aix,
+// illumos and solaris, and these tests are for every unix.
+func mkfifo(t *testing.T, path string) {
+	t.Helper()
+	if out, err := exec.Command("mkfifo", "-m", "600", path).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v\n%s", err, out)
 	}
 }

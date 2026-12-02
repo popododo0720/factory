@@ -15,6 +15,14 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 	cmd.Dir = c.dirs[EnvWorkspace]
 	cmd.Env = c.env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	if startHook != nil {
+		startHook(c.opt.Stop)
+	}
+	select {
+	case <-c.opt.Stop:
+		return false
+	default:
+	}
 	if err := cmd.Start(); err != nil {
 		c.add(RuleProcessExit, "cannot start %q: %v", argv[0], err)
 		return false
@@ -26,5 +34,6 @@ func (c *checker) launch(p *proc, argv []string, stdin, stdout, stderr *os.File)
 		close(p.exited)
 		close(p.gone)
 	}()
+	go p.endOnStop()
 	return true
 }
