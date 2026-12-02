@@ -12,18 +12,40 @@ set -euo pipefail
 unset CDPATH # cd goes where it is told, and prints nothing
 
 me=$(basename "$0")
+run_locked= # run_lock's: this fv's own, never the caller's
 die() { echo "$me: $*" >&2; exit 1; }
 refuse() { echo "$me: $*" >&2; exit 2; } # what it was given is not taken
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # ---- the run -------------------------------------------------------------
 
-need_marker() { # FV_DIR is a directory `up` made (it may have failed half way)
+# need_marker [sh|ex [take]]: FV_DIR is a directory `up` made (it may
+# have failed half way). The marker is read under the run's lock, as up
+# writes it under that lock (claim): an up on its way holds the lock until
+# it ends, so this waits for it and then reads what it left. With ex the
+# lock is kept for the command (the commands that start or stop
+# processes, down among them); else it is given back once the marker is
+# read. A down that read the marker while an up was between its claim and
+# its lock deleted the run and returned, and the up then started factoryd
+# (review #179 r3). take (down): a .lock with no marker is an up that made
+# its .lock and not yet its marker (or ended there); down makes the
+# marker itself, under the lock, so that up stops at its claim and starts
+# nothing (review #191 r1: selftest's down passed over such a run, and
+# the up then served).
+need_marker() {
+	local had=$run_locked
 	[ -n "${FV_DIR:-}" ] || die "FV_DIR is not set (run: out=\$($me up) && eval \"\$out\")"
-	[ -f "$FV_DIR/.fv-run" ] || die "$FV_DIR is not a run of $me (no .fv-run marker)"
+	[ -f "$FV_DIR/.lock" ] || die "$FV_DIR is not a run of $me (no .lock)"
 	# Absolute from here on, as up made it: go is run in the checkout and
 	# is given $FV_DIR/bin (a relative one would be another directory there).
 	FV_DIR=$(cd -- "$FV_DIR" && pwd -P) || die "cannot enter $FV_DIR"
+	run_lock "${1:-sh}"
+	if [ ! -f "$FV_DIR/.fv-run" ]; then
+		[ "${2:-}" = take ] || die "$FV_DIR is not a run of $me (no .fv-run marker)"
+		(set -C && echo "taken by $me down before an up claimed it" >"$FV_DIR/.fv-run") 2>/dev/null ||
+			die "cannot make $FV_DIR/.fv-run"
+	fi
+	[ "${1:-sh}" = ex ] || [ "$had" = ex ] || run_unlock
 }
 
 need_run() { # FV_DIR is a run `up` finished
@@ -38,12 +60,28 @@ need_run() { # FV_DIR is a run `up` finished
 	. "$FV_DIR/state.env"
 }
 
-# lock: one command at a time starts or stops processes in this run (two
-# `follow ph` at once would each stop the old one and both start). flock on
-# fd 9, or python3's fcntl.flock on the same fd where there is no flock
-# (macOS): the lock belongs to the open file, so it holds until this fv
-# exits, however it exits. What fv starts does not get fd 9 (launch).
-lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
+# run_lock sh|ex [now]: the run's .lock on fd 9. One command at a time
+# starts or stops processes in this run (ex: two `follow ph` at once would
+# each stop the old one and both start), and up holds it ex from before
+# its claim to its end; the marker is read and written only under it
+# (need_marker, claim). flock on fd 9, or python3's fcntl.flock on the
+# same fd where there is no flock (macOS): the lock belongs to the open
+# file, so it holds until this fv exits or gives it back, however it
+# exits. What fv starts does not get fd 9 (launch). Held ex, it is not
+# taken again: up's cleanup runs down in a subshell that has it already
+# (run_locked: set to nothing where fv starts, never the caller's). now:
+# fail at once if it is held. The order is always .lock, then
+# .serve.lock: a command that holds .serve.lock never waits for .lock.
+run_lock() {
+	[ "$run_locked" != ex ] || return 0
+	# opened on a group: with POSIXLY_CORRECT an exec that cannot open
+	# ends the shell before the || (review #154 r1)
+	# read and write: an exclusive flock wants a file open for writing on
+	# some systems (NFS; review #191 r1)
+	{ exec 9<&0; } <>"$FV_DIR/.lock" || die "cannot open $FV_DIR/.lock"
+	flock_fd 9 "$1" "$FV_DIR/.lock" "${2:-}" && run_locked=$1
+}
+run_unlock() { exec 9<&-; run_locked=; }
 
 # serve_lock sh|ex: fd 8 on .serve.lock. A request takes it shared from
 # the check that the server is ours until it is connected; stopping
@@ -55,14 +93,21 @@ serve_unlock() { exec 8>&-; }
 # FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
 # unset; empty is refused). It is checked before any command does anything (below the
 # commands).
-flock_fd() { # FD sh|ex FILE
-	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT-120}
+flock_fd() { # FD sh|ex FILE [now]: now fails (1) at once if it is held
+	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT-120} opt
 	[ "$2" = sh ] && how=-s py=LOCK_SH
+	opt=(-w "$w")
+	if [ "${4:-}" = now ]; then
+		opt=(-n) py="$py | fcntl.LOCK_NB" w=0
+	fi
 	if have flock; then
-		flock "$how" -w "$w" "$1" || die "another $me command held $3 for ${w}s"
+		flock "$how" "${opt[@]}" "$1" && return
+		[ "${4:-}" != now ] || return 1
+		die "another $me command held $3 for ${w}s"
 	elif have python3; then
-		python3 -c "import fcntl, signal; signal.alarm($w); fcntl.flock($1, fcntl.$py)" ||
-			die "another $me command held $3 for ${w}s"
+		python3 -c "import fcntl, signal; signal.alarm($w); fcntl.flock($1, fcntl.$py)" 2>/dev/null && return
+		[ "${4:-}" != now ] || return 1
+		die "another $me command held $3 for ${w}s"
 	else
 		die "need flock or python3 to lock $3"
 	fi
@@ -588,13 +633,8 @@ cmd_up() {
 	# ..): go builds in the copy and is given $FV_DIR/bin, and the printed
 	# FV_DIR is used from other directories and shells.
 	FV_DIR=$(cd -- "$FV_DIR" && pwd -P) || die "cannot enter $FV_DIR"
-	# Claim it: the marker is created only if it is not there (noclobber is
-	# O_EXCL), so of two ups on one empty directory one wins and the other
-	# stops here, before it could clean up anything.
-	(set -C && echo "a run of $me; down deletes bin data pods devices pids tmp config.json here" >"$FV_DIR/.fv-run") 2>/dev/null ||
-		die "$FV_DIR was claimed by another $me up"
+	claim
 	mkdir -p "$FV_DIR"/{bin,data,pods,devices,pids,logs,evidence,tmp}
-	lock
 	# From here a failure stops what this up started and deletes what down
 	# deletes; stdout stays empty, so `out=$(fv up) && eval "$out"` stops.
 	trap 'rc=$?; [ $rc = 0 ] || up_failed' EXIT
@@ -665,6 +705,21 @@ EOF
 	# where).
 	printf 'export FV_DIR=%q\n' "$FV_DIR" || exit 1
 	trap - EXIT PIPE
+}
+
+# claim: the run's lock, then its marker. The lock comes first and up
+# holds it to its end, so a command that reads the marker (need_marker)
+# waits for this up, and a down never runs between the claim and the
+# lock (review #179 r3: a TERM there let selftest's down delete the run
+# and return; the up then served on). Of two ups on one empty directory
+# one gets the lock, at once or not at all (now), and makes the marker
+# only if it is not there (noclobber is O_EXCL): the other stops here,
+# before it could clean up anything.
+claim() {
+	: >>"$FV_DIR/.lock" || die "cannot make $FV_DIR/.lock"
+	run_lock ex now || die "$FV_DIR was claimed by another $me up"
+	(set -C && echo "a run of $me; down deletes bin data pods devices pids tmp config.json here" >"$FV_DIR/.fv-run") 2>/dev/null ||
+		die "$FV_DIR was claimed by another $me up, or taken by a down"
 }
 
 up_failed() {
@@ -1105,9 +1160,9 @@ c=${1//-/_}
 shift
 declare -F "cmd_$c" >/dev/null || usage
 case $c in # the commands that start or stop processes, one at a time (lock)
-follow | follow_stop | runner | runner_kill | runner_again | runner_pause | runner_resume | server_restart | server_stop | down)
-	need_marker
-	lock
+follow | follow_stop | runner | runner_kill | runner_again | runner_pause | runner_resume | server_restart | server_stop)
+	need_marker ex
 	;;
+down) need_marker ex take ;;
 esac
 "cmd_$c" "$@"
