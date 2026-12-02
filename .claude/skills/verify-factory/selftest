@@ -18,8 +18,10 @@ fails=0
 # check NAME COND...: COND is a command; its exit status is the check. A
 # failed one shows what COND printed (both streams, its last 40 lines) and
 # its exit status under the FAIL line: the next failure says why (F4, a
-# doctor that failed under load left nothing to read). So a check never
-# prints a secret it found: it names files or counts.
+# doctor that failed under load left nothing to read). Not its arguments,
+# and a token in what it printed shows as (hidden): a check that reads a
+# credential shows a safe value (a code, a count, a file name), and this is
+# the net under it (review #138 r1).
 check() {
 	local name=$1 out rc=0
 	shift
@@ -29,9 +31,26 @@ check() {
 	else
 		echo "FAIL $name"
 		fails=$((fails + 1))
-		[ -z "$out" ] || printf '%s\n' "$out" | tail -n 40 | sed 's/^/     | /'
-		echo "     | exit $rc: ${*//$'\n'/ }" | cut -c1-300
+		[ -z "$out" ] || printf '%s\n' "$out" | tail -n 40 | hide_tokens | sed 's/^/     | /'
+		echo "     | exit $rc"
 	fi
+}
+# hide_tokens: stdin with pod tokens and the values of "token" keys as
+# (hidden); a device token has no shape of its own but its key.
+hide_tokens() { sed -E 's/pod\.[A-Za-z0-9_-]+/pod.(hidden)/g; s/("token"[[:space:]]*:[[:space:]]*")[^"]*"/\1(hidden)"/g'; }
+# pair_refused ANSWER: a pairing was refused as pairing_code_invalid; shows
+# the code only (a wrong success carries a device token).
+pair_refused() { eq "$(jq -r .error.code <<<"$1" 2>/dev/null)" pairing_code_invalid; }
+# same_bytes A B: the files are the same; shows only that they differ (a
+# pod's env file holds its token).
+same_bytes() { cmp -s -- "$1" "$2" || { echo "$1 is not as $2"; false; }; }
+# no_token_in DIR...: no file under DIR has a token; names the files that
+# do. Only grep's "no match" passes: a DIR it cannot read fails (review
+# #138 r1).
+no_token_in() {
+	local rc=0
+	grep -rlE 'pod\.[A-Za-z0-9_-]{20,}|"token": *"[^"(]{5,}' "$@" || rc=$?
+	[ $rc = 1 ]
 }
 # must CMD...: CMD's stdout; if CMD fails, that is a failed check too (an
 # observation that did not happen proves nothing, also for lacks).
@@ -723,8 +742,8 @@ if on pairing; then
 	r=0
 	printf '{"code":"%s","name":"one"}' "$code" | "$fv" --as none call POST /api/v1/pair - >/dev/null 2>&1 || r=$?
 	check pair-once-first eq "$r" 0
-	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>&1)
-	check pair-once-second has "$out" pairing_code_invalid
+	out=$(printf '{"code":"%s","name":"two"}' "$code" | "$fv" --as none call POST /api/v1/pair - 2>/dev/null)
+	check pair-once-second pair_refused "$out"
 	"$fv" --as phone follow ph device_revoked
 	"$fv" follow v device_revoked
 	check device-revoke-204 "$fv" revoke phone
@@ -1015,7 +1034,30 @@ if on guards; then
 	# subshell: its count stays there).
 	check guard-check-shows-why eq "$(check shown sh -c 'echo said-why; exit 3')" "FAIL shown
      | said-why
-     | exit 3: sh -c echo said-why; exit 3"
+     | exit 3"
+	# A failed check does not show a token: not the two that read one (a
+	# changed env file, a second pairing that wrongly succeeds), not one
+	# whose arguments or output hold one (review #138 r1). Synthetic tokens.
+	ptok=pod.SyntheticPodToken0123456789abcdef dtok=SyntheticDeviceToken0123456789abcdef
+	tdir=$(mktemp -d)
+	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/a\n' "$ptok" >"$tdir/before"
+	printf 'FACTORY_TOKEN=%s\nFACTORY_SPOOL_DIR=/b\n' "$ptok" >"$tdir/after"
+	shown=$(
+		check probe-env same_bytes "$tdir/after" "$tdir/before"
+		check probe-pair pair_refused "{\"device\":{\"name\":\"two\"},\"token\":\"$dtok\"}"
+		check probe-args eq "FACTORY_TOKEN=$ptok" other
+		check probe-output has "{\"token\": \"$dtok\"}" pairing_code_invalid
+	)
+	check guard-check-hides-tokens-failed eq "$(grep -c '^FAIL probe-' <<<"$shown")" 4
+	check guard-check-hides-tokens eq "$(grep -cF -e "$ptok" -e "${ptok#pod.}" -e "$dtok" <<<"$shown")" 0
+	check guard-check-hides-tokens-still-says has "$shown" 'got  null'
+	# The token check: a clean directory passes, one with a token fails, and
+	# so does one it cannot read (review #138 r1).
+	mkdir "$tdir/clean"
+	check guard-no-token-clean no_token_in "$tdir/clean"
+	check guard-no-token-found not no_token_in "$tdir"
+	check guard-no-token-unreadable not no_token_in "$tdir/clean" "$tdir/missing"
+	rm -rf "$tdir"
 	# The live check (turns-stream-live) sees a failed state read: a fake fv
 	# whose turn prints a running body, with exit 0, 1, or a body jq refuses.
 	fake=$(mktemp -d)
@@ -1101,7 +1143,7 @@ exit 0"
 	check guard-pairing-query-paired has "$("$fv" call GET /api/v1/devices 2>/dev/null)" '"name":"query"'
 	check guard-pairing-code-argv-refused bash -c '! "$1" --as none call POST /api/v1/pair "{\"code\":\"x\",\"name\":\"y\"}"' _ "$fv"
 	# The files only: check shows what failed, and a token is not shown.
-	check guard-no-token-in-evidence bash -c '! grep -rlE "pod\.[A-Za-z0-9_-]{20,}|\"token\": *\"[^\"(]{5,}" "'"$FV_DIR"'/evidence" "'"$FV_DIR"'/logs"'
+	check guard-no-token-in-evidence no_token_in "$FV_DIR/evidence" "$FV_DIR/logs"
 	bad=0
 	for _ in $(seq 20); do
 		("$fv" call GET /api/v1/devices 2>/dev/null | jq -e .devices >/dev/null || echo bad) &
@@ -1264,10 +1306,10 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# settings stay as they were and the running runner goes on.
 	ag=$("$fv" spawn newline)
 	"$fv" runner "$ag" >/dev/null
-	before=$(cat "$FV_DIR/pods/$ag/env")
+	cp "$FV_DIR/pods/$ag/env" "$FV_DIR/.env-before"
 	check guard-spool-newline-refused bash -c '! "$1" runner-again "$2" --spool "$3"' _ "$fv" "$ag" "$FV_DIR/pods/$ag/a
 b"
-	check guard-spool-newline-settings-kept eq "$(cat "$FV_DIR/pods/$ag/env")" "$before"
+	check guard-spool-newline-settings-kept same_bytes "$FV_DIR/pods/$ag/env" "$FV_DIR/.env-before"
 	check guard-spool-newline-no-dir test ! -e "$FV_DIR/pods/$ag/a"
 	check guard-spool-newline-runner-running has "$("$fv" doctor)" "runner-$ag: running"
 	check guard-spool-newline-run-works has "$("$fv" wait "$("$fv" ask "$ag" hi 2>/dev/null | jq -r .id)" 20 2>/dev/null)" '"outcome":"completed"'
