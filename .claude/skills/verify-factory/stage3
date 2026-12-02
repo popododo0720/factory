@@ -66,7 +66,7 @@ run_cluster() {
 
 # ---- kind ----
 
-work= ns= agents= helm= factory= base= pf= fol= release_made= ns_made=
+work= ns= agents= helm= factory= base= pf= fol= ns_made= installed=
 k() { kubectl "$@"; }
 
 # guard: nothing is written before this holds. KUBECONFIG is a file (never
@@ -86,11 +86,14 @@ guard() {
 	trap 'cleanup; rm -rf "$work"' EXIT
 	(umask 077 && cp "$KUBECONFIG" "$work/kubeconfig") || stop "KUBECONFIG 를 못 읽음"
 	export KUBECONFIG=$work/kubeconfig
-	ids=$(k get nodes --request-timeout=20s -o jsonpath='{range .items[*]}{.spec.providerID}{"\n"}{end}' 2>&1) ||
-		stop "클러스터 없음: 노드를 못 읽음 ($ids)"
-	# No node is no kind node either: the here-string's one empty line.
-	! grep -qv '^kind://' <<<"$ids" ||
-		stop "kind 가 아님: 노드의 providerID '$(tr '\n' ' ' <<<"$ids")'. 아무것도 안 씀"
+	# The nodes as kubectl gives them, read by jq from the file: no shell
+	# step between drops a line (an empty last providerID passed, review
+	# #125 r1).
+	k get nodes --request-timeout=20s -o json >"$work/nodes" 2>"$work/err" ||
+		stop "클러스터 없음: 노드를 못 읽음 ($(cat "$work/err"))"
+	jq -e '(.items | length) > 0 and all(.items[]; .spec.providerID | type == "string" and startswith("kind://"))' \
+		"$work/nodes" >/dev/null 2>&1 ||
+		stop "kind 가 아님: 노드의 providerID $(jq -c '[.items[] | .spec.providerID]' "$work/nodes" 2>&1). 아무것도 안 씀"
 	k get runtimeclass "$STAGE3_RUNTIME_CLASS" --request-timeout=20s -o name >/dev/null 2>&1 ||
 		stop "RuntimeClass $STAGE3_RUNTIME_CLASS 가 없음"
 	if [ -n "${STAGE3_FACTORY:-}" ]; then
@@ -103,13 +106,22 @@ guard() {
 	fi
 }
 
-# cleanup: only what this run made, the release and its two namespaces
-# (the server's pods and claims are in the agents' one).
+# cleanup: only what this run made, as it can tell (review #125 r1): the
+# namespace it created (ns_made: kubectl create said so), the release in it
+# (only this run installs there), and the agents' namespace if that
+# release made it (helm's ownership annotations name it), read before the
+# release goes. The server's pods and claims are in the agents' one.
 cleanup() {
+	local owner=
 	[ -z "$fol" ] || kill "$fol" 2>/dev/null
 	[ -z "$pf" ] || kill "$pf" 2>/dev/null
-	[ -z "$release_made" ] || "$helm" uninstall factory -n "$ns" --wait --timeout 120s >/dev/null 2>&1
-	[ -z "$ns_made" ] || k delete namespace "$agents" "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
+	[ -n "$ns_made" ] || return 0
+	if [ -n "$installed" ]; then
+		owner=$(k get namespace "$agents" -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}' 2>/dev/null)
+		"$helm" uninstall factory -n "$ns" --wait --timeout 120s >/dev/null 2>&1
+		[ "$owner" != "factory $ns" ] || k delete namespace "$agents" --ignore-not-found --wait=false >/dev/null 2>&1
+	fi
+	k delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1
 }
 
 # install: the chart in namespaces of this run, the images and RuntimeClass
@@ -119,8 +131,14 @@ install() {
 	local run
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	ns=stage3-$run agents=stage3-$run-agents
-	ns_made=1 release_made=1
-	"$helm" install factory "$root/charts/factory" -n "$ns" --create-namespace \
+	# Made here or not at all: one that is there is not this run's.
+	k create namespace "$ns" >/dev/null 2>"$work/err" || stop "네임스페이스 $ns 를 못 만듦: $(cat "$work/err"). 아무것도 안 지움"
+	ns_made=1
+	local there
+	there=$(k get namespace "$agents" --ignore-not-found -o name 2>"$work/err") || stop "네임스페이스 $agents 를 못 읽음: $(cat "$work/err")"
+	[ -z "$there" ] || stop "네임스페이스 $agents 가 이미 있음: 이번 실행의 것이 아니라 안 건드림"
+	installed=1
+	"$helm" install factory "$root/charts/factory" -n "$ns" \
 		-f "$root/charts/factory/ci/example-values.yaml" \
 		--set server.image="$STAGE3_SERVER_IMAGE" --set agents.runnerImage="$STAGE3_RUNNER_IMAGE" \
 		--set harnesses.fake.image="$STAGE3_HARNESS_IMAGE" --set agents.runtimeClass="$STAGE3_RUNTIME_CLASS" \
@@ -158,7 +176,9 @@ connect() {
 		{ bad connect "factory connect: $(cat "$work/err")"; finish; }
 	(umask 077 && jq -r '"Authorization: Bearer " + .token' "$FACTORY_CONFIG" >"$work/auth")
 	mkfifo "$work/ev"
-	curl -sN -H @"$work/auth" -H 'Last-Event-ID: 0' "$base/api/v1/follow?types=pod_started,pod_stopped" |
+	# -q first: no .curlrc (its verbose would print the token); no proxy
+	# for a loopback port-forward.
+	curl -q -sN --noproxy '*' -H @"$work/auth" -H 'Last-Event-ID: 0' "$base/api/v1/follow?types=pod_started,pod_stopped" |
 		sed -un 's/^data: //p' | tee "$work/records" >"$work/ev" &
 	fol=$!
 	exec 3<"$work/ev"
@@ -241,8 +261,13 @@ item_3-always-past-limit() {
 		{ bad 3-always-past-limit "셋째 always: exit $rc, '$out' (exit 1 과 always_on_limit 이어야)"; return; }
 	"$factory" agent create s3-on-demand --harness fake --model m --pod on-demand >/dev/null 2>"$work/err" ||
 		{ bad 3-always-past-limit "대조: on-demand 가 거절됨: $(cat "$work/err")"; return; }
-	"$factory" agent ls >"$work/ls" 2>&1
-	! grep -q s3-always-3 "$work/ls" || { bad 3-always-past-limit "거절된 s3-always-3 이 agent ls 에 있음"; return; }
+	# The list, read whole and by name: a list that could not be read
+	# shows no agent, which is no proof (review #125 r1).
+	"$factory" agent ls --json >"$work/ls" 2>"$work/err" || { bad 3-always-past-limit "agent ls: $(cat "$work/err")"; return; }
+	jq -se 'any(.[]; .name == "s3-on-demand")' "$work/ls" >/dev/null ||
+		{ bad 3-always-past-limit "agent ls --json 에 s3-on-demand 가 없음: 목록을 못 읽음"; return; }
+	! jq -se 'any(.[]; .name == "s3-always-3")' "$work/ls" >/dev/null ||
+		{ bad 3-always-past-limit "거절된 s3-always-3 이 agent ls 에 있음"; return; }
 	ok "3-always-past-limit: 셋째 always 는 exit 1 always_on_limit, 같은 때 on-demand 는 만들어짐"
 }
 

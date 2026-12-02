@@ -9,10 +9,11 @@
 
 ## Sub-features
 
-- `stage3-guard`: 무엇을 쓰기 전에. `KUBECONFIG` 가 없거나 파일이 아니면 `클러스터 없음`, 값이 없으면 `환경 값 없음: <이름>`, 둘 다 `kubectl` 을 안 부르고 exit 2. 노드의 `providerID` 가 하나라도 `kind://` 로 시작하지 않으면(노드가 없어도) `kind 가 아님` 으로 exit 2, 그때까지 부른 것은 `get nodes` 뿐. RuntimeClass 가 없으면 exit 2. 맞으면 그 뒤의 모든 호출이 가드가 읽은 kubeconfig 의 복사본으로 간다. 인자가 틀리면 usage 와 exit 2.
+- `stage3-guard`: 무엇을 쓰기 전에. `KUBECONFIG` 가 없거나 파일이 아니면 `클러스터 없음`, 값이 없으면 `환경 값 없음: <이름>`, 둘 다 `kubectl` 을 안 부르고 exit 2. 노드 JSON 을 jq 가 파일에서 읽어, 노드가 없거나 하나라도 `providerID` 가 없거나 `kind://` 로 시작하지 않으면 `kind 가 아님` 으로 exit 2, 그때까지 부른 것은 `get nodes` 뿐(셸을 거치면 마지막 빈 줄이 지워져 빠진 `providerID` 가 통과했다, 리뷰 #125 r1). RuntimeClass 가 없으면 exit 2. 맞으면 그 뒤의 모든 호출이 가드가 읽은 kubeconfig 의 복사본으로 간다. 인자가 틀리면 usage 와 exit 2.
+- `stage3-owns`: 지우는 것은 이번 실행이 만든 것뿐이다. 자기 네임스페이스는 `kubectl create namespace` 가 성공해야 제 것이고(있으면 아무것도 안 지우고 exit 2), 에이전트 네임스페이스는 설치 전에 없어야 하며(있으면 자기 것만 지우고 exit 2), 설치 뒤에는 helm 소유 주석이 이 릴리스일 때만 지운다. helm 이 실패해도 그 규칙대로. Follow 의 curl 은 `-q`(`.curlrc` 안 읽음)·`--noproxy '*'`: 호출자의 `verbose` 가 토큰을 찍지 않는다.
 - `stage3-always-up` (7절 첫 줄): `--pod always` 로 만든 에이전트의 `pod_started` 가 Follow 에 오고, 그 run 의 파드(`run-` 과 run id 의 sha256 앞 32자리, `compute.Name`)가 생기고 Ready 가 되고, 에이전트가 턴 `first` 에 `Seen in this session: first` 로 답한다(가짜 어댑터는 세션의 입력을 다 나열한다). 에이전트의 상태(`idle`)는 아직 API 에 없어서, Ready 인 파드의 러너가 턴을 받는 것을 `idle` 로 본다.
 - `stage3-pod-deleted` (7절 둘째 줄): 그 파드를 `kubectl delete pod` 하면 그 run 의 `pod_stopped` reason `pod_gone`, 이어서 같은 에이전트의 새 run 의 `pod_started`, 새 이름의 파드가 Ready 가 되고 같은 대화로 답한다(답에 앞 턴의 입력 `first` 가 있다: 대화는 에이전트의 볼륨에 있다).
-- `stage3-always-limit` (7절 다섯째 줄): `maxAlwaysOnPods` 2 에서 둘째 `always` 는 만들어지고 셋째는 CLI exit 1 과 `always_on_limit`(서버가 거절), `agent ls` 에 없다. 대조: 같은 때 `on-demand` 는 만들어진다.
+- `stage3-always-limit` (7절 다섯째 줄): `maxAlwaysOnPods` 2 에서 둘째 `always` 는 만들어지고 셋째는 CLI exit 1 과 `always_on_limit`(서버가 거절), `agent ls --json` 을 끝까지 읽어 이름으로 본다(목록을 못 읽으면 FAIL, `s3-on-demand` 가 있어야 읽은 것). 대조: 같은 때 `on-demand` 는 만들어진다.
 
 ## How to get to it (user POV)
 

@@ -499,25 +499,57 @@ if on stage3; then
 	printf '#!/bin/sh\nexit 1\n' >"$s3/factory" && chmod +x "$s3/factory"
 	envs3=(STAGE3_SERVER_IMAGE=factoryd:x STAGE3_RUNNER_IMAGE=factory-runner:x STAGE3_HARNESS_IMAGE=factory-fakeadapter:x
 		STAGE3_RUNTIME_CLASS=runtime-under-test STAGE3_FACTORY="$s3/factory")
-	# kubectl: the nodes' providerIDs are $FAKE_IDS (one a line, exit
-	# $FAKE_RC); the RuntimeClass is there with FAKE_RC_OK; every other call
-	# fails. helm fails. Every call goes to the log with its KUBECONFIG.
+	# kubectl: the nodes are $FAKE_IDS (a providerID a line, "-" for a node
+	# without one; exit $FAKE_RC), as JSON; the RuntimeClass is there with
+	# FAKE_RC_OK. create namespace exits $FAKE_NS_RC. The agents' namespace
+	# is there before with FAKE_AGENTS_THERE; its helm owner is this run's
+	# release with FAKE_AGENTS_OWNED. With FAKE_PF_PORT the port-forward
+	# listens there (a local server) and exec prints a made-up code. Every
+	# other call fails. helm exits $FAKE_HELM_RC (default 1). Every call goes
+	# to the log with its KUBECONFIG.
 	cat >"$s3/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "${KUBECONFIG:-}|$*" >>"$FAKE_LOG"
 case " $* " in
-*" get nodes "*) printf '%b' "$FAKE_IDS"; exit "${FAKE_RC:-0}" ;;
+*" get nodes "*) printf '%b' "$FAKE_IDS" | jq -Rn '{items: [inputs | if . == "-" then {spec: {}} else {spec: {providerID: .}} end]}'; exit "${FAKE_RC:-0}" ;;
 *" get runtimeclass "*) [ -n "${FAKE_RC_OK:-}" ] && { echo runtimeclass.node.k8s.io/x; exit 0; }; exit 1 ;;
+*" create namespace "*) exit "${FAKE_NS_RC:-0}" ;;
+*" get namespace "*"--ignore-not-found"*) [ -z "${FAKE_AGENTS_THERE:-}" ] || echo "namespace/$3"; exit 0 ;;
+*" get namespace "*jsonpath*)
+	[ -n "${FAKE_AGENTS_OWNED:-}" ] && { echo "factory ${3%-agents}"; exit 0; }
+	[ -n "${FAKE_AGENTS_THERE:-}" ] && { echo " "; exit 0; }
+	exit 1 ;;
+*" delete namespace "*) exit 0 ;;
+*" port-forward "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "Forwarding from 127.0.0.1:$FAKE_PF_PORT -> 8080"; exec sleep 60 ;;
+*" exec "*) [ -n "${FAKE_PF_PORT:-}" ] || exit 1; echo "code: ABCD-EFGH" ;;
+*) exit 1 ;;
 esac
-exit 1
 EOF
 	cat >"$s3/bin/helm" <<'EOF'
 #!/usr/bin/env bash
 echo "${KUBECONFIG:-}|helm $*" >>"$FAKE_LOG"
+[ "$1" = install ] && [ "${FAKE_HELM_RC:-1}" = 0 ] && exit 0
 echo "Error: fake helm"
 exit 1
 EOF
-	chmod +x "$s3/bin/kubectl" "$s3/bin/helm"
+	# factory: connect saves a made-up token. Item 3's agents: the second
+	# always and the on-demand one are made, the third always is refused
+	# (always_on_limit); agent ls exits $FAKE_LS_RC (default 0) and lists
+	# the agents named in $FAKE_LS. Everything else is refused.
+	cat >"$s3/factory" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2 ${3:-}" in
+"connect "*) printf '{"server":"%s","token":"SYNTHETIC-stage3-token-7f3a"}' "$2" >"$FACTORY_CONFIG"; exit 0 ;;
+"agent create s3-always-2" | "agent create s3-on-demand") exit 0 ;;
+"agent create s3-always-3") echo "factory: the server refused: always_on_limit" >&2; exit 1 ;;
+"agent ls --json")
+	for n in ${FAKE_LS:-}; do printf '{"id":"ag_%s","name":"%s"}\n' "$n" "$n"; done
+	exit "${FAKE_LS_RC:-0}" ;;
+esac
+echo "factory: refused (fake)" >&2
+exit 1
+EOF
+	chmod +x "$s3/bin/kubectl" "$s3/bin/helm" "$s3/factory"
 	# st3 ENV... -- ARGS: stage3 with the fake tools first on PATH, none of
 	# the caller's stage3 settings; the output and "exit N" last.
 	st3() {
@@ -529,6 +561,13 @@ EOF
 		out=$(env "${u[@]}" "${e[@]}" PATH="$s3/bin:$PATH" FAKE_LOG="$s3/log" "$here/stage3" "$@" 2>&1) || rc=$?
 		printf '%s\nexit %s\n' "$out" "$rc"
 	}
+	# the deletes and uninstalls of the last run, its namespace as NS
+	removed() {
+		local n
+		n=$(cut -d'|' -f2- "$s3/log" | sed -n 's/^create namespace \(stage3-[0-9a-f]*\).*/\1/p')
+		cut -d'|' -f2- "$s3/log" | grep -E 'delete|uninstall' | sed "s/${n:-none}/NS/g"
+	}
+	kind1='kind://docker/kind/a\n'
 	out=$(st3 "${envs3[@]}" KUBECONFIG="$s3/kubeconfig" --)
 	check stage3-usage has "$out" 'usage: stage3 kind'
 	check stage3-usage-exit has "$out" 'exit 2$'
@@ -545,29 +584,73 @@ EOF
 		check "stage3-no-value-exit ($missing)" has "$out" 'exit 2$'
 		check "stage3-no-value-no-call ($missing)" eq "$(wc -c <"$s3/log")" 0
 	done
-	for ids in 'talos://node-1\n' 'kind://docker/kind/a\nk3s://b\n' ''; do
+	# Review #125 r1: a last node without a providerID ("-"), and one empty.
+	for ids in 'talos://node-1\n' 'kind://docker/kind/a\nk3s://b\n' '' 'kind://docker/kind/a\n-\n' 'kind://docker/kind/a\n\n'; do
 		out=$(st3 "${envs3[@]}" KUBECONFIG="$s3/kubeconfig" FAKE_IDS="$ids" FAKE_RC_OK=1 -- kind)
 		check "stage3-not-kind ($ids)" has "$out" 'kind 가 아님'
 		check "stage3-not-kind-exit ($ids)" has "$out" 'exit 2$'
 		check "stage3-not-kind-reads-only ($ids)" eq "$(cut -d'|' -f2- "$s3/log" | awk '{print $1, $2}' | sort -u)" "get nodes"
 	done
-	out=$(st3 "${envs3[@]}" KUBECONFIG="$s3/kubeconfig" FAKE_IDS='kind://docker/kind/a\n' FAKE_RC=1 -- kind)
+	out=$(st3 "${envs3[@]}" KUBECONFIG="$s3/kubeconfig" FAKE_IDS="$kind1" FAKE_RC=1 -- kind)
 	check stage3-unreachable has "$out" '클러스터 없음: 노드를 못 읽음'
-	out=$(st3 "${envs3[@]}" KUBECONFIG="$s3/kubeconfig" FAKE_IDS='kind://docker/kind/a\n' -- kind)
+	out=$(st3 "${envs3[@]}" KUBECONFIG="$s3/kubeconfig" FAKE_IDS="$kind1" -- kind)
 	check stage3-no-runtimeclass has "$out" 'RuntimeClass runtime-under-test 가 없음'
 	check stage3-no-runtimeclass-exit has "$out" 'exit 2$'
 	check stage3-no-runtimeclass-reads-only eq "$(cut -d'|' -f2- "$s3/log" | grep -cvE '^get (nodes|runtimeclass) ')" 0
-	# Past the guard: helm fails, so the install is a FAIL; every call went
-	# to the guard's copy of the kubeconfig, gone after; the cleanup removes
-	# this run's release and namespaces only.
-	out=$(st3 "${envs3[@]}" KUBECONFIG="$s3/kubeconfig" FAKE_IDS='kind://docker/kind/a\nkind://docker/kind/b\n' FAKE_RC_OK=1 -- kind)
+	# Past the guard, what is deleted is what this run made (review #125 r1).
+	# Its namespace cannot be created (there already): nothing is deleted.
+	ok3=("${envs3[@]}" KUBECONFIG="$s3/kubeconfig" FAKE_IDS='kind://docker/kind/a\nkind://docker/kind/b\n' FAKE_RC_OK=1)
+	out=$(st3 "${ok3[@]}" FAKE_NS_RC=1 -- kind)
+	check stage3-ns-there has "$out" '네임스페이스 stage3-[0-9a-f]* 를 못 만듦'
+	check stage3-ns-there-exit has "$out" 'exit 2$'
+	check stage3-ns-there-deletes-nothing eq "$(removed)" ""
+	# The agents' namespace is there before: only this run's is deleted.
+	out=$(st3 "${ok3[@]}" FAKE_AGENTS_THERE=1 -- kind)
+	check stage3-agents-there has "$out" '가 이미 있음'
+	check stage3-agents-there-exit has "$out" 'exit 2$'
+	check stage3-agents-there-deletes-its-own eq "$(removed)" "delete namespace NS --ignore-not-found --wait=false"
+	# helm fails before it made the agents' namespace: the release and the
+	# run's namespace go.
+	out=$(st3 "${ok3[@]}" -- kind)
 	check stage3-kind-proceeds has "$out" '^FAIL install: helm install --wait'
 	check stage3-kind-proceeds-exit has "$out" 'exit 1$'
 	kc=$(cut -d'|' -f1 "$s3/log" | sort -u)
 	check stage3-pinned-kubeconfig eq "$(wc -l <<<"$kc") $([ "$kc" != "$s3/kubeconfig" ] && [ ! -e "$kc" ] && echo copy)" "1 copy"
-	ns3=$(cut -d'|' -f2- "$s3/log" | sed -n 's/^helm install factory .* -n \(stage3-[0-9a-f]*\) .*/\1/p')
-	check stage3-deletes-what-it-made eq "$(cut -d'|' -f2- "$s3/log" | grep -E 'delete|uninstall' | sed "s/$ns3/NS/g")" "helm uninstall factory -n NS --wait --timeout 120s
-delete namespace NS-agents NS --ignore-not-found --wait=false"
+	check stage3-helm-failed-deletes-its-own eq "$(removed)" "helm uninstall factory -n NS --wait --timeout 120s
+delete namespace NS --ignore-not-found --wait=false"
+	# helm fails after its release made the agents' namespace: that goes too.
+	out=$(st3 "${ok3[@]}" FAKE_AGENTS_OWNED=1 -- kind)
+	check stage3-partial-deletes-what-it-made eq "$(removed)" "helm uninstall factory -n NS --wait --timeout 120s
+delete namespace NS-agents --ignore-not-found --wait=false
+delete namespace NS --ignore-not-found --wait=false"
+	# The Follow's curl reads no .curlrc and uses no proxy (review #125 r1):
+	# a caller's verbose and a proxy that points nowhere; real curl to a
+	# local server; the made-up token is nowhere in the output.
+	mkdir -p "$s3/home" "$s3/www"
+	printf 'verbose\n' >"$s3/home/.curlrc"
+	python3 -u -c 'import http.server,sys
+s=http.server.HTTPServer(("127.0.0.1",0),lambda *a: http.server.SimpleHTTPRequestHandler(*a, directory=sys.argv[1]))
+print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port" 2>"$s3/served" &
+	srv3=$!
+	for _ in $(seq 50); do [ -s "$s3/port" ] && break; sleep 0.1; done
+	out=$(st3 "${ok3[@]}" FAKE_HELM_RC=0 FAKE_PF_PORT="$(cat "$s3/port")" HOME="$s3/home" http_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 -- kind)
+	check stage3-follow-ran has "$(cat "$s3/served")" 'GET /api/v1/follow?types=pod_started,pod_stopped'
+	check stage3-follow-connected has "$out" '^ok   connect'
+	check stage3-follow-no-token lacks "$out" 'SYNTHETIC-stage3-token'
+	# Item 3 reads the list whole (review #125 r1): a list that fails, one
+	# without the on-demand agent, one with the refused agent, and the one
+	# that holds.
+	pf3=(FAKE_HELM_RC=0 FAKE_PF_PORT="$(cat "$s3/port")")
+	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RC=7 -- kind)
+	check stage3-list-failed has "$out" '^FAIL 3-always-past-limit: agent ls'
+	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="" -- kind)
+	check stage3-list-empty has "$out" '^FAIL 3-always-past-limit: .*s3-on-demand 가 없음'
+	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand s3-always-3" -- kind)
+	check stage3-list-has-refused has "$out" '^FAIL 3-always-past-limit: 거절된 s3-always-3'
+	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" -- kind)
+	check stage3-list-holds has "$out" '^ok   3-always-past-limit'
+	kill "$srv3" 2>/dev/null
+	wait "$srv3" 2>/dev/null
 	out=$(st3 -- cluster)
 	check stage3-cluster-placeholder eq "$(grep -c '^못함 ' <<<"$out") $(grep -c '^ok \|^FAIL ' <<<"$out")" "5 0"
 	check stage3-cluster-placeholder-exit has "$out" 'exit 3$'
