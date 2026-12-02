@@ -580,14 +580,16 @@ func TestTheZonesCatch(t *testing.T) {
 // testRules: in the test files, a process is reached by a number only
 // through own, which makes sure it is a fixture of theirs first (review #95
 // r1; #86 r3: a cleanup by number reached another run's process). Allowed:
-// pidfd_open in own and in groupSignalWorks (on the test itself), kill(2) in
-// the Ctrl-C test (to the group of fvrun, a child not yet waited for).
+// pidfd_open in own, in groupSignalWorks (on the test itself) and in
+// endBelow (subreap's children it has not waited for: a subreaper's, review
+// #150 r3), kill(2) in the Ctrl-C test (to the group of fvrun, a child not
+// yet waited for).
 // Processes the tests started themselves (exec.Cmd) are signaled through
 // os.Process. Every declaration of every test file, a package named by its
 // path (review #95 r2, r3).
 func testRules(fset *token.FileSet, files map[string]*ast.File) []string {
 	allowed := map[string][]string{
-		"sysPidfdOpen":       {"fv.own", "groupSignalWorks"},
+		"sysPidfdOpen":       {"fv.own", "groupSignalWorks", "endBelow"},
 		"syscall.Kill":       {"TestCtrlCReachesFvrunAndCMDGetsOneTERM"},
 		"syscall.Tgkill":     nil,
 		"os.FindProcess":     nil,

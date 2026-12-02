@@ -3,8 +3,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"reflect"
@@ -262,6 +264,11 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 // environment is more than any command line takes (padEnv), they pass. One
 // that gives fvrun the test's environment fails there with E2BIG (reviews
 // #148 r1-r3; #150 r1: TestArgsRefused did).
+//
+// That run has a limit of its own, under go test's: bound, or half the time
+// go test has left. It runs under subreap, so at the limit, or if this test
+// process ends first, it and every process below it end, also an fvrun in
+// a group of its own (review #150 r2, r3; #155 r1).
 func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
 	if os.Getenv(padEnv) != "" {
 		t.Skip("the run with the pad")
@@ -272,12 +279,124 @@ func TestArgsTestsKeepToTheirEnvironment(t *testing.T) {
 		// covered fvrun at limit 5 exits 2 (too few descriptors).
 		skip += "|TestArgsUnderEveryDescriptorLimit"
 	}
-	run := exec.Command(exe, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
+	limit := bound
+	if end, ok := t.Deadline(); ok && time.Until(end)/2 < limit {
+		limit = time.Until(end) / 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
 	// The pad is the run's own (TestMain): it starts with no more than
 	// coverage's directory, as fvrun does under only.
-	run.Env = append(coverEnv(), padEnv+"=1")
-	if out, err := run.CombinedOutput(); err != nil {
-		t.Errorf("the -args tests, in a test process with 7 MB more of environment: %v\n%s", err, out)
+	run := reaped(ctx, append(coverEnv(), padEnv+"=1"), exe, "-test.run", "^TestArgs", "-test.skip", "^("+skip+")$", "-test.count=1")
+	out, err := run.CombinedOutput()
+	if v := padVerdict(err, ctx.Err() != nil, limit); v != "" {
+		t.Errorf("the -args tests, in a test process with 7 MB more of environment: %s\n%s", v, out)
+	}
+}
+
+// padVerdict: what the end of the padded run says, "" if it passed. A pass
+// stays a pass when the limit came after it (review #150 r3: "killed
+// (<nil>)" beside the run's PASS).
+func padVerdict(err error, late bool, limit time.Duration) string {
+	switch {
+	case err == nil:
+		return ""
+	case late:
+		return fmt.Sprintf("did not end within %v: it and all below it were ended (%v)", limit, err)
+	default:
+		return err.Error()
+	}
+}
+
+func TestPadVerdictKeepsAPass(t *testing.T) {
+	failed := errors.New("exit status 1")
+	for _, c := range []struct {
+		err  error
+		late bool
+		want string
+	}{
+		{nil, false, ""},
+		{nil, true, ""}, // passed, and the limit came after
+		{failed, false, "exit status 1"},
+		{failed, true, "did not end within 1s: it and all below it were ended (exit status 1)"},
+	} {
+		if got := padVerdict(c.err, c.late, time.Second); got != c.want {
+			t.Errorf("padVerdict(%v, %v) = %q, want %q", c.err, c.late, got, c.want)
+		}
+	}
+}
+
+// Review #150 r3: at its limit a run under subreap ends with every process
+// below it, one stopped in a session of its own too (as the fvrun of a
+// padded run was), and nothing is left. They ignore HUP, as under nohup:
+// the kernel's HUP and CONT to an orphaned group with a stopped process
+// (one whose parent is gone) does not end them, nor would it where a
+// subreaper of the same session takes them in. Each of them holds the write
+// end of a pipe of this test's (descriptor 9, as a fixture's report): when
+// the read end sees its end, all of them have ended.
+func TestSubreapEndsEverythingBelow(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	out, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, limit := context.WithCancel(context.Background())
+	defer limit()
+	// PATH for stopkid's sleep, the same on every machine: no part of this
+	// test's environment.
+	run := reaped(ctx, append(coverEnv(), "PATH=/usr/bin:/bin"), fixtureArgv("ignhup", "spawn", "session", "{", "stopkid", "hang", "}", "hang")...)
+	run.Stdout, run.Stderr = out, out
+	run.ExtraFiles = make([]*os.File, reportFD-2)
+	run.ExtraFiles[reportFD-3] = w
+	if err := run.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	// The stopped one: its pid, then its state (T), read, not signaled.
+	r.SetReadDeadline(time.Now().Add(bound))
+	var got []byte
+	kid := 0
+	for kid == 0 {
+		b := make([]byte, 512)
+		n, err := r.Read(b)
+		got = append(got, b[:n]...)
+		if err != nil {
+			limit()
+			run.Wait()
+			t.Fatalf("no kid reported (%v): %q", err, got)
+		}
+		lines := strings.Split(string(got), "\n")
+		for _, l := range lines[:len(lines)-1] { // whole lines only
+			if v, ok := strings.CutPrefix(l, "kid "); ok {
+				kid, _ = strconv.Atoi(v)
+			}
+		}
+	}
+	stopped := func() bool {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", kid))
+		i := strings.LastIndexByte(string(b), ')')
+		return err == nil && i > 0 && len(b) > i+2 && b[i+2] == 'T'
+	}
+	for until := time.Now().Add(bound); !stopped(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			limit()
+			run.Wait()
+			t.Fatalf("%d is not stopped after %v", kid, bound)
+		}
+	}
+	limit()
+	err = run.Wait()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != subreapTERM {
+		t.Errorf("subreap ended %v, want exit %d (TERM)", err, subreapTERM)
+	}
+	r.SetReadDeadline(time.Now().Add(bound))
+	if b, err := io.ReadAll(r); err != nil {
+		t.Errorf("%v after subreap ended, a process below it still holds the pipe (%v; %q)", bound, err, b)
 	}
 }
 
