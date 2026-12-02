@@ -294,8 +294,10 @@ shown() {
 
 # http METHOD PATH [BODY]: one call as $FV_AS on the api port ($FV_PORT
 # runner: the runner port). The body goes on stdin, the answer to a file of
-# this call only. Prints the answer; the status goes to stderr and the
-# transcript. Exit 0 for a 2xx.
+# this call only. Prints the answer's bytes as they came, with a newline
+# after if it has none (not through a shell variable, which drops a NUL:
+# review #143 r3); the status goes to stderr and the transcript. Exit 0 for
+# a 2xx.
 http() {
 	local method=$1 path=$2 body=${3:-} host=$FV_API out status tok resp
 	[ "${FV_PORT:-api}" = runner ] && host=$FV_RUNNER
@@ -314,13 +316,14 @@ http() {
 	else
 		status=$(curl "${args[@]}" "http://$host$path") || status=000
 	fi
-	out=$(cat "$resp")
+	out=$(tr -d '\0' <"$resp")
+	echo "HTTP $status" >&2 # before the answer: callers read its last line
+	cat "$resp"
+	[ -s "$resp" ] && [ -z "$(tail -c 1 "$resp")" ] || echo
 	rm -f "$resp"
 	[ -z "${FV_AUTH_TMP:-}" ] || rm -f "${tok:-}"
 	serve_unlock # only now: a down deletes tmp/
 	note "- $(stamp) as ${FV_AS:-verify}: $method $path $(shown "$path" "$body")-> $status $(shown "$path" "$out")"
-	echo "HTTP $status" >&2
-	printf '%s\n' "$out"
 	[ "${status:0:1}" = 2 ]
 }
 
