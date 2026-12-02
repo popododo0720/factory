@@ -88,20 +88,33 @@ read_in() { echo "has its method Read in $1"; }
 # signal lost during the exec: Shared go-test-fvrun). signals_nothing
 # FILE: the lines of FILE, comments aside and continued lines joined, with
 # a kill or jobs word, or an exec of anything but descriptors (exec 8>&-).
-# Quotes and backslashes go first, as the shell drops them from a word
-# (k'ill', 'ex'ec: review #175 r1). After exec, a word is a redirection
-# (its target attached or next) up to a ; | or & of its own, which ends
-# the command (exec 8>&-; echo ok is descriptors only).
+# A line is read as the shell reads its words: a backslash-newline is
+# nothing (k\<newline>ill is kill), quotes and backslashes go (k'ill',
+# 'ex'ec: review #175 r1), and a ; | & quoted or escaped is a letter, not
+# the end of a command (exec 8>"a;b" /bin/true: #175 r2). After exec, a
+# word is a redirection (its target attached or next) up to a ; | or & of
+# its own, which ends the command (exec 8>&-; echo ok is descriptors only).
 signals_nothing() {
 	awk '
 	function flag() { printf "%d ", start; bad = 1 }
-	cont { line = line " " $0 }
+	function words(s,   out, i, c, q) {
+		out = ""; q = ""
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			if (q != "\047" && c == "\\") { i++; c = substr(s, i, 1); out = out (c ~ /[;|&]/ ? "_" : c); continue }
+			if (q == "" && (c == "\047" || c == "\"")) { q = c; continue }
+			if (q != "" && c == q) { q = ""; continue }
+			out = out (q != "" && c ~ /[;|&]/ ? "_" : c)
+		}
+		return out
+	}
+	cont { line = line $0 }
 	!cont { line = $0; start = FNR }
 	/\\$/ { sub(/\\$/, "", line); cont = 1; next }
 	{
 		cont = 0
 		if (line ~ /^[[:space:]]*#/) next
-		gsub(/[\047"\\]/, "", line)
+		line = words(line)
 		if (line ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); next }
 		rest = line
 		while (match(rest, /(^|[^[:alnum:]_-])exec([^[:alnum:]_-]|$)/)) {
@@ -145,12 +158,17 @@ exec 3> "$log" || exit 1
 k\ill 0
 "jobs"
 exec 8>&-;exec go
+exec 8>"file;name" /bin/true
+k\
+ill -TERM x
+exec 8>'a|b' 7<&-
+echo "a;b" ; exec 3>&-
 X
 bad=$(signals_nothing "$tmp/signals.sh") || :
-if [ "$bad" = "1 2 3 6 7 9 11 12 14 15 18 19 20 " ]; then
+if [ "$bad" = "1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 " ]; then
 	echo "ok   entry-signals-nothing-catches"
 else
-	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 14 15 18 19 20 '" >&2
+	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 '" >&2
 	fails=$((fails + 1))
 fi
 
@@ -709,6 +727,7 @@ for i in range(n):
             else:
                 t0 = time.time()
                 while os.path.exists("/proc/%d" % fv) and time.time() - t0 < 60: pass
+                if os.path.exists("/proc/%d" % fv): missed += 1  # its reaping was not seen (#175 r2)
                 spin(random.uniform(150, 700))
                 os.kill(p.pid, signal.SIGTERM)  # its own child, not reaped yet
     try: rc = p.wait(timeout=60)
@@ -734,25 +753,27 @@ else: print("ok   %s (%s)" % (name, took))
 sys.exit(1 if bad else 0)
 X
 # An onlooker, not below windows.py, names each round's TMPDIR: the
-# windows pass and leave it running (review #175 r1).
-python3 -I -c 'import time; time.sleep(600)' "$tmp/sig-windows/"{two-close,end-window,early,anytime}/tmp/ &
-onlooker=$!
+# windows pass and leave it running (review #175 r1). It reads a pipe
+# whose only writer is this shell, and ends at its end of file: when the
+# shell closes it below, or ends in any way (review #175 r2: it outlived
+# a TERM, and its number was signalled after it was reaped). It is alive
+# when a write to it does not fail; nothing here uses its number.
+exec {onlooker}> >(exec python3 -I -c 'import sys; sys.stdin.buffer.read()' "$tmp/sig-windows/"{two-close,end-window,early,anytime}/tmp/)
 for w in two-close:15 end-window:15 early:60 anytime:20; do
-	if python3 -I "$tmp/windows.py" "${w%:*}" "${w#*:}" "$tmp/sig-windows" >"$tmp/window.out" 2>&1; then
+	if python3 -I "$tmp/windows.py" "${w%:*}" "${w#*:}" "$tmp/sig-windows" >"$tmp/window.out" 2>&1 {onlooker}>&-; then
 		cat "$tmp/window.out"
 	else
 		cat "$tmp/window.out" >&2
 		fails=$((fails + 1))
 	fi
 done
-if alive "$onlooker"; then
+if (trap '' PIPE && printf x >&"$onlooker") 2>/dev/null; then
 	echo "ok   windows-leave-an-onlooker"
 else
 	echo "FAIL windows-leave-an-onlooker: a process that only names the rounds' TMPDIR was ended" >&2
 	fails=$((fails + 1))
 fi
-kill "$onlooker"
-wait "$onlooker" 2>/dev/null
+exec {onlooker}>&-
 set -e
 # This tree's fvrun turns every status into 0: its own tests fail below
 # it, and the entry must not say 0.
