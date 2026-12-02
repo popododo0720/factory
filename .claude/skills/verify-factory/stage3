@@ -12,10 +12,16 @@
 #       the real cluster's column (Kata, a real StorageClass): not written
 #       yet (unit E). Prints 못함 for each item and touches nothing.
 #   stage3 order ITEM RECORDS ARG...
-#       the order item ITEM (6; 3 and 4 are S7b′b's) asks of the Follow's
-#       records (the file RECORDS, one a line, in the server's order) with
-#       that item's ARGs (order_6): "ok", or why not and exit 1.
-#       Touches nothing; selftest feeds it the orders reviews found.
+#       the order item ITEM (3, 4 or 6) asks of the Follow's records (the
+#       file RECORDS, one a line, in the server's order) with that item's
+#       ARGs (order_3, order_4, order_6): "ok", or why not and exit 1, or
+#       "못함: " and why the records cannot tell, and exit 3 (3 and 4: the
+#       always pod went and came back between the ask and the eviction).
+#       Items 3 and 4 count the rooms and follow every turn after every
+#       record of the file (rooms), so RECORDS is the Follow from its first
+#       record, with the five types kind asks for. Touches nothing;
+#       selftest feeds it the real stories with one thing changed a time
+#       (stage3-streams.tsv).
 #
 # The environment's values never live in this repository: kind reads them
 # from the environment (CI's job sets them; a person sources a file kept
@@ -67,8 +73,9 @@ usage="usage: stage3 kind | stage3 cluster | stage3 order ITEM RECORDS ARG..."
 # evicting is the only way room is made; 6 needs a short sleepAfterIdle
 # and gets its own install, after the first is removed. 9 probes the pod 1
 # saw Ready, before 2 deletes it: a pod picked later may be one not Ready
-# yet, or none (a server that never brings it back: CI's contrast).
-items="1-always-up 9-isolation 2-pod-deleted-comes-back 5-always-past-limit"
+# yet, or none (a server that never brings it back: CI's contrast). 3
+# and 4 fill the rooms after 2, so the always pod 2 brought back holds one.
+items="1-always-up 9-isolation 2-pod-deleted-comes-back 3-full-evicts-idle 4-all-busy-waits 5-always-past-limit"
 items_short_sleep="6-on-demand-sleeps-same-folder"
 short_sleep=20 # sleepAfterIdle of their install, in seconds
 
@@ -82,6 +89,7 @@ run_cluster() {
 
 # ---- kind ----
 
+cap=3 # maxRunningPods of both installs, and the rooms items 3 and 4 count (order_3, order_4): one number
 work= ns= agents= helm= factory= base= pf= fol= ns_uid= agents_uid= cleaned= installs=0
 k() { kubectl "$@"; }
 
@@ -173,8 +181,9 @@ gone() {
 
 # install LIMIT=VALUE...: the chart in namespaces of this run, the images
 # and RuntimeClass given, the chart's made-up values for the rest, these
-# agents.limits, and the fake adapter's harness, fake. Ready (--wait) or a
-# stop: no item can run without it.
+# agents.limits, and two harnesses of the fake adapter: fake, and slow,
+# whose turns pause after step 1 until a file that is never made exists
+# (an abort ends them). Ready (--wait) or a stop: no item can run without it.
 install() {
 	local run
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
@@ -195,6 +204,7 @@ install() {
 		-f "$root/charts/factory/ci/example-values.yaml" \
 		--set server.image="$STAGE3_SERVER_IMAGE" --set agents.runnerImage="$STAGE3_RUNNER_IMAGE" \
 		--set harnesses.fake.image="$STAGE3_HARNESS_IMAGE" --set agents.runtimeClass="$STAGE3_RUNTIME_CLASS" \
+		--set harnesses.slow.image="$STAGE3_HARNESS_IMAGE" --set 'harnesses.slow.adapter={/usr/local/bin/fakeadapter,-hold,/nonexistent/never}' \
 		--set agents.namespace="$agents" "${sets[@]}" \
 		--wait --timeout 180s >"$work/helm" 2>&1 || {
 		sed 's/^/  | /' "$work/helm"
@@ -289,6 +299,10 @@ evidence() {
 	} 2>&1 | sed 's/^/  | /'
 }
 
+# read: the number of records await has read so far, for a wait on what
+# comes after now.
+read_so_far() { wc -l <"$work/records"; }
+
 # agent NAME HARNESS POD: a new agent's id.
 agent() {
 	"$factory" agent create "$1" --harness "$2" --model m --pod "$3" --json 2>"$work/err" | jq -er .id
@@ -355,12 +369,13 @@ item_2-pod-deleted-comes-back() {
 # 3: past maxAlwaysOnPods (2: s3-always and one more) an always agent is
 # refused, by the server (exit 1, always_on_limit); an on_demand one at the
 # same time is made (the contrast: the refusal is the limit's).
+a2= # s3-always-2, made by 4 (where it waits for room) or else by 5
 
 # 5: maxAlwaysOnPods is 2: the second always agent is made, the third is
 # refused by the server; an on-demand one is made as well.
 item_5-always-past-limit() {
 	local out rc=0
-	agent s3-always-2 fake always >/dev/null ||
+	[ -n "$a2" ] || a2=$(agent s3-always-2 fake always) ||
 		{ bad 5-always-past-limit "둘째 always 가 거절됨: $(cat "$work/err")"; return; }
 	out=$("$factory" agent create s3-always-3 --harness fake --model m --pod always 2>&1) || rc=$?
 	[ "$rc" = 1 ] && grep -q always_on_limit <<<"$out" ||
@@ -392,22 +407,246 @@ def ts($t): .type == "turn_state" and .turn == $t;
 def done($t): ts($t) and .payload.state.type == "done";
 def started($a): .type == "pod_started" and .agent == $a;
 def stopped($a; $why): .type == "pod_stopped" and .agent == $a and .payload.reason == $why;
+# owns($t; $a; who): why not, if turn $t is not one of agent $a (its records name
+# another agent; review #146 r1: a turn of another agent passed).
+def owns($t; $a; $who): ([$r[] | select(ts($t)) | .agent] | first) as $o
+	| if $o == null then "\($who) 의 턴 \($t) 의 기록이 없음" elif $o != $a then "턴 \($t) 이 \($who) 의 것이 아니라 \($o) 의 것" else empty end;
+# rooms: the account of the records, folded from the first line: who holds a
+# room, and where every turn stands, after each record.
+#   {why: null, at: [{RUN: AGENT, ...}, ...], open: [{TURN: {agent, type, reason}, ...}, ...]}
+# at[k]: the live pod runs after record k. open[k]: the turns that are
+# queued or running after record k. Or {why: "…"}: the records cannot be
+# the whole account of the server, and nothing else is read from them: an
+# order looks at a record only after rooms took the whole file.
+#
+# A room is a live pod run (a pod_runs row of the store with no end, what
+# domain.Schedule counts against maxRunningPods). The store writes
+# pod_started in the transaction that makes the row and pod_stopped in the
+# one that ends it, whatever the reason, once each: pod_started takes a
+# room, pod_stopped gives it back, nothing else does either.
+#
+# A turn stands where its last turn_state record put it, and only the
+# steps the server takes are read (step): its first record is its
+# acceptance (queued, no reason: store CreateTurn), so a turn that begins
+# otherwise means lines are missing, whoever its agent is (review of this
+# verdict, F3); done is the end; running goes to done, or back to queued
+# for a login (domain.OnTurnEnd), nowhere else. A turn_abort is written
+# once, for a turn that is open (store AbortTurn).
+#
+# A pod, turn_state or turn_abort record is the server own (source
+# "server"): one with their type from an adapter is refused. turn_end
+# touches neither rooms nor states. A type that is none of the five is not
+# known to touch none, so it is refused, not skipped. A time is a place in
+# the records (the order of the server, .id), never the clock: one pass
+# writes several records at one clock reading.
+def step($p; $s): if $p.type == "queued" then ($s.type != "queued" or $s.reason != $p.reason) and ($s.type != "done" or $s.outcome != "completed")
+	elif $p.type == "running" then $s.type == "done" or ($s.type == "queued" and $s.reason == "login_not_ready")
+	else false end;
+def rooms: reduce range(0; $r | length) as $k ({why: null, live: {}, seen: {}, turns: {}, last: null, at: [], open: []};
+	if .why != null then . else $r[$k] as $x
+	| if ($x | type) != "object" or ($x.id | type) != "number" then .why = "\($k + 1)번째 줄이 기록이 아니거나 id 가 없음"
+	elif .last != null and $x.id <= .last then .why = "기록이 서버의 순서가 아님: id \($x.id) 가 \(.last) 뒤에"
+	elif ($x.type | IN("pod_started", "pod_stopped", "turn_state", "turn_abort")) and $x.source != "server" then .why = "id \($x.id): \($x.type) 기록이 서버가 쓴 것이 아님 (source \($x.source | tojson))"
+	elif $x.type == "pod_started" or $x.type == "pod_stopped" then ($x.payload.pod_run? // null) as $run
+		| if ($run | type) != "string" or $run == "" or ($x.agent | type) != "string" or $x.agent == "" then .why = "id \($x.id) \($x.type) 에 pod_run 이나 agent 가 없음"
+		elif $x.type == "pod_started" then
+			if .seen[$run] then .why = "id \($x.id): run \($run) 이 두 번 시작됨"
+			elif any(.live[]; . == $x.agent) then .why = "id \($x.id): \($x.agent) 의 run 이 살아 있는데 또 시작됨"
+			else .live[$run] = $x.agent | .seen[$run] = true end
+		elif .live[$run] != $x.agent then .why = "id \($x.id): \($x.agent) 의 pod_stopped 가 가리키는 run \($run) 이 \(if .live[$run] == null then "살아 있지 않음 (시작 기록이 없거나 이미 끝남)" else "\(.live[$run]) 의 것" end)"
+		else del(.live[$run]) end
+	elif $x.type == "turn_state" or $x.type == "turn_abort" then
+		if ($x.turn | type) != "string" or $x.turn == "" or ($x.agent | type) != "string" or $x.agent == "" then .why = "id \($x.id) \($x.type) 에 turn 이나 agent 가 없음"
+		else $x.turn as $u | .turns[$u] as $p | ($x.payload.state? // null) as $s
+		| if $p != null and $p.agent != $x.agent then .why = "id \($x.id): 턴 \($u) 는 \($p.agent) 의 것인데 \($x.agent) 의 기록"
+		elif $x.type == "turn_abort" then
+			if $p == null or $p.type == "done" then .why = "id \($x.id): 열려 있지 않은 턴 \($u) 의 turn_abort (\(if $p == null then "그 턴의 기록이 없음" else "이미 끝남" end))"
+			elif $p.abort then .why = "id \($x.id): 턴 \($u) 의 turn_abort 가 두 번"
+			else .turns[$u].abort = true end
+		elif ($s | type) != "object" or ($s.type | IN("queued", "running", "done") | not) or ($s.reason != null and ($s.reason | type) != "string") then .why = "id \($x.id): turn_state 의 state 를 못 읽음"
+		else {type: $s.type, reason: ($s.reason // "")} as $n
+		| if $p == null then
+			if $n == {type: "queued", reason: ""} then .turns[$u] = $n + {agent: $x.agent}
+			else .why = "id \($x.id): 턴 \($u) 의 첫 기록이 접수(queued, 이유 없음)가 아님: 그 앞이 빠짐" end
+		elif step($p; $s + $n) | not then .why = "id \($x.id): 턴 \($u) 가 \($p.type) 에서 \($n.type)\(if $n.type == "queued" then "(\($n.reason))" elif $p.type == "queued" then "(\($s.outcome))" else "" end) 로 감: 서버가 하지 않는 일"
+		else .turns[$u] += $n end end end
+	elif $x.type == "turn_end" then .
+	else .why = "id \($x.id): 자리를 건드리는지 모르는 기록 종류 \($x.type | tojson)" end
+	| if .why != null then . else .last = $x.id | .at[$k] = .live | .open[$k] = (.turns | with_entries(select(.value.type != "done"))) end end)
+	| if .why != null then {why} else {why: null, at, open} end;
+def id($i): $r[$i].id;
+# held(T; i; j; agents): why not, if in any state from after record i to
+# before record j the rooms are not all taken ($cap of them) by one run of
+# each of agents. So a room given back and one taken in between both show:
+# every record is its own state.
+def held($T; $i; $j; $agents): first(range($i; $j) as $k | ($T.at[$k] | [.[]] | sort) as $in
+	| select(($in | length) != $cap or $in != ($agents | sort))
+	| "id \(id($k)) 뒤 자리 \($in | length)/\($cap): \($in | join(" ")) (id \(id($i)) 부터 id \(id($j)) 전까지 \($agents | sort | join(" ")) 로 꽉 차 있어야)");
+# heldbut(T; i; j; $always; others): held($T; i; j; [$always] + others),
+# but for states where the one room short is that of the always agent, before
+# the last state (the one the eviction ends): there it must be full. The
+# scheduler starts an always pod first, so a room the always pod left
+# free is its own to take again, and whether it was still free when the
+# server chose whom to evict is not in the records (rationale 9-1: an
+# honest server writes this when the always pod dies just then). The
+# order checks heldbut first and held last: a run that holds every other
+# condition and only this one is short of held cannot be told, 못함, never
+# ok, never FAIL.
+def heldbut($T; $i; $j; $always; $others): ([$always] + $others | sort) as $all
+	| first(range($i; $j) as $k | ($T.at[$k] | [.[]] | sort) as $in
+	| select(($in | length) != $cap or $in != $all)
+	| select($k == $j - 1 or ($in | length) != $cap - 1 or $in != ($others | sort))
+	| "id \(id($k)) 뒤 자리 \($in | length)/\($cap): \($in | join(" ")) (id \(id($i)) 부터 id \(id($j)) 전까지 \($all | join(" ")) 로 꽉 차 있어야\(if $k == $j - 1 then "" else ", 비면 \($always) 의 자리 하나만" end))");
+# alwaysgap(T; i; j; $always; others): 못함 and why, if held does not hold
+# (heldbut did, before it), and only for a gap a record explains: an always
+# run that ended pod_gone, restarted inside the interval. The pod lost is
+# the one case an honest server writes; an always run that ended for
+# another reason (evicted) is a FAIL (review #146 r1), and so is a gap no
+# end of an always run explains: the records of its run before are missing
+# (review #146 r2: with them dropped, always first came up inside the
+# interval, and it said 못함).
+def alwaysgap($T; $i; $j; $always; $others): held($T; $i; $j; [$always] + $others) as $why
+	| [range(0; $j) as $k | select($r[$k].type == "pod_stopped" and $r[$k].agent == $always)
+		| select((after($k; started($always)) // $j) > $i) | $r[$k]] as $gaps
+	| ($gaps | map(select(.payload.reason != "pod_gone")) | first) as $x
+	| ($gaps | map(select(.payload.reason == "pod_gone")) | first) as $g
+	| if $x != null then "\($why): always \($always) 의 run 이 pod_gone 이 아니라 \($x.payload.reason) 로 끝나 구간에 빠짐 (id \($x.id))"
+	elif $g == null then "\($why): always \($always) 의 자리가 구간에 비었는데 그것을 설명할 그 run 의 종료(pod_stopped) 기록이 없음: 앞 run 의 시작·종료 기록이 빠짐"
+	else "못함: \($why): always \($always) 의 run 이 구간 안에서 pod_gone 으로 내려갔다 (id \($g.id)) 퇴거 전에 다시 떴음. 빈자리는 always 가 먼저 갖지만, 서버가 퇴거를 정할 때 자리가 비어 있었는지는 기록에 없어 가릴 수 없음" end;
+# over(T): why not, if more runs than rooms were ever live.
+def over($T): first(range(0; $r | length) as $k | select(($T.at[$k] | length) > $cap)
+	| "id \(id($k)) 뒤 살아 있는 run 이 \($T.at[$k] | length) 개: maxRunningPods \($cap) 를 넘음");
+# quiet(i; j): why not, if a pod started or stopped strictly between them.
+def quiet($i; $j): first(range($i + 1; $j) as $k | select($r[$k].type == "pod_started" or $r[$k].type == "pod_stopped")
+	| "id \(id($i)) 와 id \(id($j)) 사이에 \($r[$k].type) \($r[$k].agent) \($r[$k].payload.reason // "")");
+# works(T; $t; i; j): turn $t is running in every state from after record
+# i to before record j.
+def works($T; $t; $i; $j): all(range($i; $j); $T.open[.][$t].type == "running");
+# firstrun($t; $st; who): why not, if turn $t first runs before record
+# $st, the new pod of its agent, or never, or after that run ended. With
+# $st after the eviction, the turn waited, queued, until then: it cannot
+# be done unless it ran (review #146 r1: the turn ran in the full rooms,
+# and passed), and it runs in that run (review #146 r2: the run ended
+# start_failed before the first running of the turn, and passed).
+def firstrun($t; $st; $who): (at(ts($t) and .payload.state.type == "running")) as $u
+	| if $u == null then "\($who) 의 턴 \($t) 이 running 이 된 적 없음" elif $u < $st then "\($who) 의 턴 \($t) 이 그 파드가 뜨기 전에 running (id \(id($u)))"
+	else last(range($st; $u) as $k | select($r[$k].type == "pod_started" and $r[$k].agent == $r[$st].agent) | $k) as $s
+		| first(range($s + 1; $u) as $k | select($r[$k].type == "pod_stopped" and $r[$k].agent == $r[$st].agent)
+		| "\($who) 의 턴 \($t) 이 running 이 되기 전에 그 run 이 \($r[$k].payload.reason) 로 끝남 (id \(id($k))): 첫 running 때 살아 있는 run 이 없음") end;
+# rests(T; $a; i; j): agent $a has no open turn (queued or running) in any
+# state from after record i to before record j.
+def rests($T; $a; $i; $j): all(range($i; $j); all($T.open[.][]; .agent != $a));
 # time: a time of the server as [seconds, nanoseconds] (what the store
-# keeps, and Go writes it whole), or null for anything else.
-def time: if type != "string" then null else (try ([capture("^(?<s>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.](?<f>[0-9]{1,9}))?Z$")] | .[0]) catch null) as $m
+# keeps, and Go writes it whole), or null for anything else. A date not
+# on the calendar is null too: jq would carry 2026-02-30 to March 2, so
+# the seconds must print back as the same text (review #142 r3). \A and
+# \z: in jq ^ and $ also match at a newline (review #146 r1).
+def time: if type != "string" then null else (try ([capture("\\A(?<s>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.](?<f>[0-9]{1,9}))?Z\\z")] | .[0]) catch null) as $m
 	| if $m == null then null else ($m.s + "Z" | try fromdateiso8601 catch null) as $s
-	| if $s == null then null else [$s, (($m.f // "") + "000000000" | .[:9] | tonumber)] end end end;
+	| if $s == null or ($s | todate) != $m.s + "Z" then null else [$s, (($m.f // "") + "000000000" | .[:9] | tonumber)] end end end;
 # since($a; $b): nanoseconds from time $a to time $b (both [s, ns]).
 def since($a; $b): ($b[0] - $a[0]) * 1000000000 + ($b[1] - $a[1]);
+def stamp: (.[0] | todate) + (if .[1] == 0 then "" else " +\(.[1])ns" end);
+# lastbusy(T; $a; i): since when agent $a, live and resting after record i,
+# rests, as the scheduler reads it (PodInfo.LastBusy, store qLastEnd): the
+# later of the start of its live run (the time of its pod_started record,
+# the same clock reading as the row) and the latest ended_at of its done
+# turns. Not the place of a record: a turn_end is stored when it arrives,
+# and says when the turn ended in its pod (review of this verdict, F1).
+# null when a time it needs is not in the records: then nobody can tell.
+def lastbusy($T; $a; $i): ($T.at[$i] | to_entries | map(select(.value == $a)) | .[0].key) as $run
+	| [$r[at(.type == "pod_started" and .payload.pod_run == $run)].at,
+		($r[:$i + 1][] | select(.type == "turn_state" and .agent == $a and .payload.state.type == "done") | .payload.state.ended_at)]
+	| map(time) | if any(.[]; . == null) then null else max end;
+# idler(T; $a; $b; i): why not, if of the two resting pods the scheduler
+# would not take $a first: the one that rests longer goes, and of two that
+# rest as long the one whose agent id sorts first (room() of
+# domain.Schedule).
+def idler($T; $a; $b; $i): lastbusy($T; $a; $i) as $ka | lastbusy($T; $b; $i) as $kb
+	| if $ka == null or $kb == null then "a 와 b 가운데 누가 더 오래 쉬었는지 기록으로 못 가림 (살아 있는 run 의 pod_started 의 at, 끝난 턴의 ended_at 이 있어야)"
+	elif $ka > $kb or ($ka == $kb and $a > $b) then "a 가 b 보다 오래 쉬지 않았음: 내릴 것은 가장 오래 쉰 것, 같으면 agent id 가 앞선 것 (a 는 \($ka | stamp) 부터, b 는 \($kb | stamp) 부터)"
+	else empty end;
 def says($i; $text): if $r[$i].payload.state.outcome != "completed" then "\($r[$i].turn) 가 completed 가 아님: \($r[$i].payload.state.outcome)"
 	elif $r[$i].payload.state.final_text != $text then "\($r[$i].turn) 의 답이 다름: \($r[$i].payload.state.final_text | tojson)"
 	else empty end;
 '
-order() { # RECORDS PROGRAM ARGS...: the program's line, if any, fails
+# order RECORDS PROGRAM ARGS...: the program's line, if any, fails
+# (exit 1), or says the records cannot tell (a line that begins "못함: ",
+# exit 3).
+order() {
 	local f=$1 prog=$2 why
 	shift 2
 	why=$(jq -n --slurpfile r "$f" "$@" "$order_jq$prog" -r 2>&1) || why="기록을 못 읽음: $why"
-	[ -z "$why" ] || { echo "$why"; return 1; }
+	[ -n "$why" ] || return 0
+	echo "$why"
+	case $why in 못함:*) return 3 ;; *) return 1 ;; esac
+}
+
+# order_3 RECORDS CAP ALWAYS A RUNA B C TC: C's turn TC was accepted while
+# ALWAYS, A and B held every room, A in its run RUNA; from then until RUNA
+# was evicted the rooms stayed so, all of them, and A and B rested (review
+# #133 r3: a room was free and A was evicted all the same); of the two A
+# had rested longer, by the scheduler's own reading (lastbusy); the next
+# pod record after the eviction is C's first pod_started; then TC was done,
+# completed, with C's answer.
+order_3() {
+	order "$1" 'rooms as $T | if $T.why != null then "기록으로 자리와 턴을 못 셈: \($T.why)" else
+	(at(ts($tc))) as $acc | (at(.type == "pod_stopped" and .payload.pod_run == $runa)) as $ev
+	| (at(started($c))) as $st | (at(done($tc))) as $dn
+	| first(over($T), owns($tc; $c; "c"),
+	if $T.at[$acc][$runa] != $a then "run \($runa) 은 c 의 턴 \($tc) 접수 때 a 의 살아 있는 run 이 아님"
+	elif $ev == null then "a 의 run \($runa) 의 pod_stopped evicted 가 없음"
+	elif $r[$ev].payload.reason != "evicted" then "a 의 run \($runa) 이 evicted 가 아니라 \($r[$ev].payload.reason) 로 끝남"
+	else empty end,
+	heldbut($T; $acc; $ev; $always; [$a, $b]),
+	if rests($T; $a; $acc; $ev) | not then "c 의 턴 접수부터 evicted 될 때까지 a 가 쉬고 있지 않음"
+	elif rests($T; $b; $acc; $ev) | not then "c 의 턴 접수부터 a 가 evicted 될 때까지 b 가 쉬고 있지 않음: 누가 내려가야 했는지 못 가림"
+	else empty end,
+	idler($T; $a; $b; $acc),
+	if $st == null or $st < $ev then "c 의 첫 pod_started 가 a 의 evicted 뒤가 아님" else empty end,
+	quiet($ev; $st), firstrun($tc; $st; "c"),
+	if $dn == null then "c 의 턴 \($tc) 이 c 의 파드가 뜬 뒤에 끝나지 않음" else says($dn; "Seen in this session: c") end,
+	alwaysgap($T; $acc; $ev; $always; [$a, $b])) end' \
+		--argjson cap "$2" --arg always "$3" --arg a "$4" --arg runa "$5" --arg b "$6" --arg c "$7" --arg tc "$8"
+}
+
+# order_4 RECORDS CAP ALWAYS S1 S2 T1 T2 A2 T3: T3 (A2's) queued for
+# capacity while ALWAYS, S1 and S2 held every room; from that record until
+# S1's run was evicted the rooms stayed so, all of them, and T2 (S2's) ran
+# (review #133 r3: a room S2 had given back was there, and the eviction
+# passed); in between, the abort of T1 (S1's), T1 running from the queue
+# record until it was done, aborted (not ended some other way), and S1
+# resting from then to the eviction; the next pod record after the
+# eviction is A2's first pod_started; then T3 done, completed. Each
+# record looked for is the first of its kind in the whole Follow, never
+# the first past another (review #133 r2).
+order_4() {
+	order "$1" 'rooms as $T | if $T.why != null then "기록으로 자리와 턴을 못 셈: \($T.why)" else
+	(at(ts($t3) and .payload.state.type == "queued" and .payload.state.reason == "capacity")) as $q
+	| (at(.type == "turn_abort" and .turn == $t1)) as $ab | (at(done($t1))) as $d1
+	| (if $q == null then null else $T.at[$q] | to_entries | map(select(.value == $s1)) | .[0].key end) as $run1
+	| (at(.type == "pod_stopped" and .payload.pod_run == $run1)) as $ev
+	| (at(started($a2))) as $st | (at(done($t3))) as $d3
+	| first(over($T), owns($t3; $a2; "always-2"), owns($t1; $s1; "slow-1"), owns($t2; $s2; "slow-2"),
+	if $q == null then "always-2 의 턴 \($t3) 이 capacity 로 기다리지 않음"
+	elif $run1 == null then "큐 기록 때 slow-1 의 살아 있는 run 이 없음"
+	elif $ab == null or $ab < $q then "큐 기록 뒤 slow-1 의 턴 \($t1) 의 turn_abort 가 없음\(if $ab == null then "" else ": 그 전에 있음 (id \(id($ab)))" end)"
+	elif $d1 == null then "abort 뒤 slow-1 의 턴 \($t1) 이 안 끝남"
+	elif works($T; $t1; $q; $d1) | not then "slow-1 의 턴 \($t1) 이 큐 기록부터 끝날 때까지 running 이 아님"
+	elif $r[$d1].payload.state.outcome != "aborted" then "slow-1 의 턴 \($t1) 이 aborted 로 끝나지 않음: \($r[$d1].payload.state.outcome)"
+	elif $ev == null then "slow-1 의 run \($run1) 의 pod_stopped evicted 가 없음"
+	elif $r[$ev].payload.reason != "evicted" then "slow-1 의 run \($run1) 이 evicted 가 아니라 \($r[$ev].payload.reason) 로 끝남"
+	elif $ev < $d1 then "slow-1 의 run 이 그 턴이 끝나기 전에 evicted"
+	else empty end,
+	heldbut($T; $q; $ev; $always; [$s1, $s2]),
+	if rests($T; $s1; $d1; $ev) | not then "턴 \($t1) 이 끝난 뒤 evicted 될 때까지 slow-1 이 쉬고 있지 않음"
+	elif works($T; $t2; $q; $ev) | not then "slow-2 의 턴 \($t2) 이 큐 기록부터 slow-1 이 evicted 될 때까지 running 이 아님: 자리는 abort 가 아니어도 났음"
+	elif $st == null or $st < $ev then "always-2 의 첫 pod_started 가 slow-1 의 evicted 뒤가 아님"
+	else empty end,
+	quiet($ev; $st), firstrun($t3; $st; "always-2"),
+	if $d3 == null then "always-2 의 턴 \($t3) 이 그 파드가 뜬 뒤에 끝나지 않음" else says($d3; "Seen in this session: after room") end,
+	alwaysgap($T; $q; $ev; $always; [$s1, $s2])) end' \
+		--argjson cap "$2" --arg always "$3" --arg s1 "$4" --arg s2 "$5" --arg t1 "$6" --arg t2 "$7" --arg a2 "$8" --arg t3 "$9"
 }
 
 # order_6 RECORDS A RUN T1 T2 SLEEP: A had no pod until T1 was accepted;
@@ -455,6 +694,76 @@ ask() {
 	ans=$(timeout 120 "$factory" ask "$1" "$2" 2>"$work/ask") ||
 		{ echo "factory ask $1 (120초 한도): $(tail -n 3 "$work/ask")"; return 1; }
 	[ "$ans" = "$3" ] || { echo "$1 의 답이 다름: '$ans', 기대 '$3'"; return 1; }
+}
+
+# 3: the room is full (s3-always and two idle on-demand pods, of 3): a turn
+# for a third on-demand agent evicts the longest idle (the first), then
+# its pod starts and it answers.
+item_3-full-evicts-idle() {
+	local a b c n why runa pa tc
+	[ -n "$a1run" ] || { cannot 3-full-evicts-idle "1 이 파드를 못 띄움"; return; }
+	for n in a b c; do
+		eval "$n=\$(agent s3-od-$n fake on-demand)" || { bad 3-full-evicts-idle "s3-od-$n 을 못 만듦: $(cat "$work/err")"; return; }
+	done
+	why=$(ask s3-od-a "a" "Seen in this session: a") && why=$(ask s3-od-b "b" "Seen in this session: b") ||
+		{ bad 3-full-evicts-idle "$why"; return; }
+	# s3-od-a's run and its pod, there now: the one the eviction takes down.
+	# Its live run is the last started before its turn was done (a first run
+	# that failed to start is not it); order_3 refuses a run that does not
+	# hold a's room when c's turn is accepted.
+	await 60 0 "select(.type == \"turn_state\" and .agent == \"$a\" and .payload.state.type == \"done\")" || { bad 3-full-evicts-idle "s3-od-a 의 턴이 끝난 기록이 없음"; return; }
+	runa=$(jq -rs --arg a "$a" '[.[] | select(.type == "pod_started" and .agent == $a)] | last | .payload.pod_run // empty' "$work/records")
+	[ -n "$runa" ] || { bad 3-full-evicts-idle "s3-od-a 의 pod_started 가 없음"; return; }
+	pa=$(pod "$runa")
+	k -n "$agents" get pod "$pa" -o name >/dev/null 2>"$work/err" || { bad 3-full-evicts-idle "s3-od-a 의 파드 $pa 를 못 읽음: $(cat "$work/err")"; return; }
+	tc=$("$factory" ask s3-od-c "c" --no-wait 2>"$work/err") || { bad 3-full-evicts-idle "factory ask --no-wait: $(cat "$work/err")"; return; }
+	await 120 0 "$(turn done "$c" "$tc")" || { evidence 0 "$a" "$c"; bad 3-full-evicts-idle "120초 안에 s3-od-c 의 턴 $tc 이 안 끝남"; return; }
+	# The order on the server: c's turn accepted, a's run evicted, c's pod
+	# started, c's turn done (review #133 r2: an eviction begun before the
+	# ask passed).
+	why=$(order_3 "$work/records" "$cap" "$a1" "$a" "$runa" "$b" "$c" "$tc") || {
+		[ $? = 3 ] && { cannot 3-full-evicts-idle "${why#못함: }"; return; }
+		evidence 0 "$a" "$c"
+		bad 3-full-evicts-idle "$why"
+		return
+	}
+	# The record says the run ended; the pod must go too (review #133 r1).
+	k -n "$agents" wait --for=delete "pod/$pa" --timeout=120s >/dev/null 2>"$work/err" ||
+		{ bad 3-full-evicts-idle "evicted 뒤 120초 안에 s3-od-a 의 파드 $pa 가 안 사라짐: $(cat "$work/err")"; return; }
+	ok "3-full-evicts-idle: 자리가 찬 때 s3-od-c 의 턴이 가장 오래 쉰 s3-od-a 를 evicted 로 내리고 (파드 $pa 사라짐) 뜸, 답함"
+}
+
+# 4: every pod in the room works (s3-always is always; two slow turns
+# hold the rest): a new always agent's turn waits (queued, capacity), and
+# once one slow turn is aborted its idle pod is evicted and the always
+# agent's pod starts and answers. The always agent waits as its turn does
+# (its status, starting, is not in the API).
+item_4-all-busy-waits() {
+	local s1 s2 t1 t2 t3 from why
+	[ -n "$a1run" ] || { cannot 4-all-busy-waits "1 이 파드를 못 띄움"; return; }
+	s1=$(agent s3-slow-1 slow on-demand) && s2=$(agent s3-slow-2 slow on-demand) ||
+		{ bad 4-all-busy-waits "slow 에이전트를 못 만듦: $(cat "$work/err")"; return; }
+	from=$(read_so_far)
+	t1=$("$factory" ask s3-slow-1 "slow 1" --no-wait 2>"$work/err") && t2=$("$factory" ask s3-slow-2 "slow 2" --no-wait 2>"$work/err") ||
+		{ bad 4-all-busy-waits "factory ask --no-wait: $(cat "$work/err")"; return; }
+	await 120 "$from" "$(turn running "$s1" "$t1")" && await 120 "$from" "$(turn running "$s2" "$t2")" ||
+		{ evidence "$from" "$s1" "$s2"; bad 4-all-busy-waits "120초 안에 slow 턴 둘이 running 이 안 됨"; return; }
+	a2=$(agent s3-always-2 fake always) || { bad 4-all-busy-waits "s3-always-2 를 못 만듦: $(cat "$work/err")"; return; }
+	t3=$("$factory" ask s3-always-2 "after room" --no-wait 2>"$work/err") || { bad 4-all-busy-waits "factory ask --no-wait: $(cat "$work/err")"; return; }
+	await 60 "$from" "$(turn queued "$a2" "$t3" ' and .payload.state.reason == "capacity"')" ||
+		{ bad 4-all-busy-waits "s3-always-2 의 턴이 capacity 로 기다리지 않음$(seen "$from" "$(started "$a2")" | grep -q . && echo ": 파드가 떴음")"; return; }
+	"$factory" abort "$t1" >/dev/null 2>"$work/err" || { bad 4-all-busy-waits "factory abort: $(cat "$work/err")"; return; }
+	await 180 "$from" "$(turn done "$a2" "$t3")" || { evidence "$from" "$s1" "$s2" "$a2"; bad 4-all-busy-waits "abort 뒤 180초 안에 s3-always-2 의 턴 $t3 이 안 끝남"; return; }
+	# The order on the server, every record from the Follow's start (review
+	# #133 r1, r2: records past a local wait, a first start before the
+	# eviction, a slow turn already over at the queue record passed).
+	why=$(order_4 "$work/records" "$cap" "$a1" "$s1" "$s2" "$t1" "$t2" "$a2" "$t3") || {
+		[ $? = 3 ] && { cannot 4-all-busy-waits "${why#못함: }"; return; }
+		evidence "$from" "$s1" "$s2" "$a2"
+		bad 4-all-busy-waits "$why"
+		return
+	}
+	ok "4-all-busy-waits: 모두 일할 때 s3-always-2 의 턴은 capacity 로 기다리고, slow 턴 하나를 abort 하자 그 파드가 evicted, s3-always-2 가 떠서 답함"
 }
 
 # probe_script HOST PORT: a script whose lines say which ports it reached:
@@ -559,14 +868,14 @@ item_6-on-demand-sleeps-same-folder() {
 run_kind() {
 	[ $# = 0 ] || stop "$usage"
 	guard
-	install maxRunningPods=3 maxAlwaysOnPods=2 sleepAfterIdle=10m
+	install maxRunningPods=$cap maxAlwaysOnPods=2 sleepAfterIdle=10m
 	connect
 	for i in $items; do "item_$i"; done
 	teardown
 	if [ -z "$a1run" ]; then
 		for i in $items_short_sleep; do cannot "$i" "1 이 파드를 못 띄움"; done
 	else
-		install maxRunningPods=3 maxAlwaysOnPods=2 sleepAfterIdle="${short_sleep}s"
+		install maxRunningPods=$cap maxAlwaysOnPods=2 sleepAfterIdle="${short_sleep}s"
 		connect
 		for i in $items_short_sleep; do "item_$i"; done
 	fi
@@ -580,10 +889,12 @@ kind | cluster)
 	"run_$m" "$@"
 	;;
 order)
-	[[ "${2:-}" =~ ^6$ ]] && [ -r "${3:-}" ] || stop "$usage"
+	[[ "${2:-}" =~ ^[346]$ ]] && [ -r "${3:-}" ] || stop "$usage"
 	m=$2
 	shift 2
-	"order_$m" "$@" || exit 1
+	rc=0
+	"order_$m" "$@" || rc=$?
+	[ "$rc" = 0 ] || exit "$rc"
 	echo ok
 	;;
 *) stop "$usage" ;;
