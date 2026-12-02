@@ -2593,11 +2593,13 @@ b"
 	# A bad FV_LOCK_WAIT is refused before up makes anything (review #156
 	# r1: up made the run and then failed at its first lock).
 	# The run's path is in a directory made here (review #156 r2: a name
-	# from mktemp -u is no one's, and rm -rf took another's).
+	# from mktemp -u is no one's, and rm -rf took another's). A failed
+	# mktemp ends selftest: its empty path made "$bp/run" /run, and that was
+	# listed and given to up and down (review #181 r2).
 	# Listed before the up, and deleted only once down took what it may
 	# have made (review #181 r1: an fv that took 0 left its factoryd, and
 	# the directory was deleted under it).
-	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX")
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
 	bad=$bp/run
 	extra_fvs+=("$fv") extra_dirs+=("$bad") # down, should up make it
 	rc=0
@@ -2610,7 +2612,7 @@ b"
 	# not a number, where a range [0-9] took it (review #167 r1), in each
 	# UTF-8 locale this system has.
 	for loc in C $(locale -a 2>/dev/null | grep -iE 'utf-?8$'); do
-		bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX")
+		bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockwait.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
 		extra_fvs+=("$fv") extra_dirs+=("$bp/run") # down, should up make it
 		rc=0
 		err=$(LC_ALL=$loc FV_LOCK_WAIT=$(printf '1\357\274\222') "$fv" up "$bp/run" 2>&1) || rc=$?
@@ -2624,7 +2626,7 @@ b"
 	# do nothing (review #167 r1: up built no fvrun on Linux, and doctor
 	# said up to date); down, which goes by the run's records, still stops
 	# a run (review #167 r2).
-	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-uname.XXXXXX")
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-uname.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
 	mkdir "$bp/bin" && printf '#!/bin/sh\nexit 71\n' >"$bp/bin/uname" && chmod +x "$bp/bin/uname"
 	extra_fvs+=("$fv" "$fv") extra_dirs+=("$bp/run" "$bp/up") # down, should up make it
 	rc=0
@@ -2644,31 +2646,36 @@ b"
 	# stand-in that held the lock and gave 130 passed the pid alone).
 	# fvrun is the child of a python3 that holds its handle: the TERM goes
 	# through it (Popen.send_signal: nothing to a child it has reaped), at
-	# a line or the end of its input, whichever comes first.
+	# a line or the end of its input, whichever comes first. Its input is
+	# a pipe with no name, this shell's descriptor 9 (a process
+	# substitution): nothing to open, and only that pipe is written (review
+	# #181 r2: a FIFO that could not be opened left 9 another file, and its
+	# open waited for a reader that had ended). It writes its code to rc.
 	# This shell signals no number (review #181 r1: the TERM went to the
 	# number of an fvrun that had ended and been reaped).
 	if $linux; then
-		mk=$(mktemp -d "${TMPDIR:-/tmp}/fv-mark.XXXXXX")
-		mkfifo "$mk/say"
+		mk=$(mktemp -d "${TMPDIR:-/tmp}/fv-mark.XXXXXX") && [ -d "$mk" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
 		check guard-fvrun-free-before fg_free "$FV_DIR"
-		python3 -c 'import signal, subprocess, sys
-p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+		if exec 9> >(python3 -c 'import signal, subprocess, sys
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL)
 sys.stdin.readline()
 p.send_signal(signal.SIGTERM)
 rc = p.wait()
-sys.exit(rc if rc >= 0 else 128 - rc)' "$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- \
-			sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" <"$mk/say" &
-		h=$!
-		exec 9>"$mk/say"
-		check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
-		cmd=$(cat "$mk/cmd" 2>/dev/null)
-		check guard-fvrun-holds fg_held "$FV_DIR"
-		check guard-fvrun-command-runs kill -0 "${cmd:-none}"
-		(echo TERM >&9) 2>/dev/null # a subshell: a supervisor gone is a PIPE there, not here
-		exec 9>&-
-		rc=0
-		wait "$h" || rc=$?
-		check guard-fvrun-term-130 eq "$rc" 130
+rc = rc if rc >= 0 else 128 - rc
+open(sys.argv[1], "w").write("%d\n" % rc)' "$mk/rc" "$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- \
+			sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" >/dev/null 2>&1); then
+			check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
+			cmd=$(cat "$mk/cmd" 2>/dev/null)
+			check guard-fvrun-holds fg_held "$FV_DIR"
+			check guard-fvrun-command-runs kill -0 "${cmd:-none}"
+			(echo TERM >&9) 2>/dev/null # a subshell: a supervisor gone is a PIPE there, not here
+			exec 9>&-
+		else
+			check guard-fvrun-supervised false
+		fi
+		check guard-fvrun-ends upto 15 test -s "$mk/rc"
+		rc=$(cat "$mk/rc" 2>/dev/null)
+		check guard-fvrun-term-130 eq "${rc:-none}" 130
 		check guard-fvrun-term-ends-its-command upto 10 not kill -0 "${cmd:-none}"
 		check guard-fvrun-then-free fg_free "$FV_DIR"
 		rm -rf "$mk"
