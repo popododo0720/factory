@@ -24,6 +24,8 @@
 #   STAGE3_HARNESS_IMAGE  the fake harness's image (fakeadapter) (required)
 #   STAGE3_RUNTIME_CLASS  a RuntimeClass of that cluster (required)
 #   STAGE3_FACTORY        a factory CLI binary (default: built from here)
+#   STAGE3_PROBE_IMAGE    an image with sh and nc (busybox), in the cluster,
+#                         for 9-isolation's probes (without it: 못함)
 #   FACTORY_HELM          helm (default: helm on PATH)
 #
 # A line per check: "ok   NAME", "FAIL NAME: …", "못함 NAME: …" (could not
@@ -53,9 +55,14 @@ finish() {
 }
 usage="usage: stage3 kind | stage3 cluster"
 
-# The kind column's items, in order: each has a NAME (its output line) and
-# a function. A step that fails ends its item with FAIL; the next one runs.
-items="1-always-up 2-pod-deleted-comes-back 3-always-past-limit"
+# The kind column's items (rationale.md §7, by row), in the order they
+# run: each has a NAME (its output line) and a function. A step that fails
+# ends its item with FAIL; the next one runs. The first install holds the
+# room small (maxRunningPods 3) and pods idle (sleepAfterIdle 10m) so that
+# evicting is the only way room is made; 6 needs a short sleepAfterIdle
+# and gets its own install, after the first is removed.
+items="1-always-up 2-pod-deleted-comes-back 3-full-evicts-idle 4-all-busy-waits 5-always-past-limit 9-isolation"
+items_short_sleep="6-on-demand-sleeps-same-folder"
 
 run_cluster() {
 	[ $# = 0 ] || stop "$usage"
@@ -67,7 +74,7 @@ run_cluster() {
 
 # ---- kind ----
 
-work= ns= agents= helm= factory= base= pf= fol= ns_uid= agents_uid= cleaned=
+work= ns= agents= helm= factory= base= pf= fol= ns_uid= agents_uid= cleaned= installs=0
 k() { kubectl "$@"; }
 
 # guard: nothing is written before this holds. KUBECONFIG is a file (never
@@ -140,13 +147,17 @@ gone() {
 	return 1
 }
 
-# install: the chart in namespaces of this run, the images and RuntimeClass
-# given, the chart's made-up values for the rest, and limits small enough
-# to reach. Ready (--wait) or a stop: no item can run without it.
+# install LIMIT=VALUE...: the chart in namespaces of this run, the images
+# and RuntimeClass given, the chart's made-up values for the rest, these
+# agents.limits, and two harnesses of the fake adapter: fake, and slow,
+# whose turns pause after step 1 until a file that is never made exists
+# (an abort ends them). Ready (--wait) or a stop: no item can run without it.
 install() {
 	local run
 	run=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 	ns=stage3-$run agents=stage3-$run-agents
+	local sets=() l
+	for l in "$@"; do sets+=(--set "agents.limits.$l"); done
 	# Made here or not at all, known by UID: one that is there is not this
 	# run's. The agents' one carries helm's ownership marks, so the release
 	# adopts it instead of making it.
@@ -161,13 +172,24 @@ install() {
 		-f "$root/charts/factory/ci/example-values.yaml" \
 		--set server.image="$STAGE3_SERVER_IMAGE" --set agents.runnerImage="$STAGE3_RUNNER_IMAGE" \
 		--set harnesses.fake.image="$STAGE3_HARNESS_IMAGE" --set agents.runtimeClass="$STAGE3_RUNTIME_CLASS" \
-		--set agents.namespace="$agents" --set agents.limits.maxAlwaysOnPods=2 \
+		--set harnesses.slow.image="$STAGE3_HARNESS_IMAGE" --set 'harnesses.slow.adapter={/usr/local/bin/fakeadapter,-hold,/nonexistent/never}' \
+		--set agents.namespace="$agents" "${sets[@]}" \
 		--wait --timeout 180s >"$work/helm" 2>&1 || {
 		sed 's/^/  | /' "$work/helm"
 		bad install "helm install --wait (위)"
 		finish
 	}
-	ok "install: release factory in $ns, agents in $agents"
+	installs=$((installs + 1))
+	ok "install$([ "$installs" = 1 ] || echo "-$installs"): release factory in $ns, agents in $agents, limits $*"
+}
+
+# teardown: what the last install made goes (a refused delete is a FAIL,
+# cleanup), and the next install starts from nothing.
+teardown() {
+	cleanup || bad cleanup "이번 실행이 만든 네임스페이스를 못 지움 (위)"
+	exec 3<&-
+	rm -f "$work/ev" "$work/records" "$FACTORY_CONFIG"
+	ns= agents= ns_uid= agents_uid= cleaned= pf= fol= base=
 }
 
 # connect: a port-forward of the API, a pairing code from the server pod
@@ -197,23 +219,53 @@ connect() {
 	mkfifo "$work/ev"
 	# -q first: no .curlrc (its verbose would print the token); no proxy
 	# for a loopback port-forward.
-	curl -q -sN --noproxy '*' -H @"$work/auth" -H 'Last-Event-ID: 0' "$base/api/v1/follow?types=pod_started,pod_stopped" |
-		sed -un 's/^data: //p' | tee "$work/records" >"$work/ev" &
+	curl -q -sN --noproxy '*' -H @"$work/auth" -H 'Last-Event-ID: 0' "$base/api/v1/follow?types=pod_started,pod_stopped,turn_state" |
+		sed -un 's/^data: //p' >"$work/ev" &
 	fol=$!
 	exec 3<"$work/ev"
-	ok "connect: factory connect through a port-forward, Follow of pod records open"
+	: >"$work/records"
+	ok "connect: factory connect through a port-forward, Follow of pod and turn records open"
 }
 
-# await BOUND JQ: the next record on the Follow for which JQ holds,
-# printed; fails if none comes within BOUND seconds or the Follow ends.
-# Records before it are passed over.
-await() {
-	local end=$((SECONDS + $1)) left line
-	while left=$((end - SECONDS)) && [ "$left" -gt 0 ] && IFS= read -r -t "$left" line <&3; do
-		jq -e "$2" <<<"$line" >/dev/null 2>&1 && { printf '%s\n' "$line"; return 0; }
-	done
-	return 1
+# The Follow's records as await read them, one a line, in the order the
+# server wrote them: $work/records. seen FROM JQ: the first of them past
+# line FROM for which JQ holds, as "LINE RECORD"; nothing if none.
+seen() {
+	tail -n +"$(($1 + 1))" "$work/records" |
+		jq -nr --argjson from "$1" "first([inputs] | to_entries[] | select(.value | $2)) | \"\\(.key + \$from + 1) \\(.value | tojson)\"" 2>/dev/null
 }
+
+# await BOUND FROM JQ: the first record past line FROM for which JQ holds,
+# read already or the next to come, in rec, and its line in rec_at; fails
+# if none comes within BOUND seconds or the Follow ends. Items pass the
+# line of the record their wait comes after: the order of two records is
+# the order of their lines.
+rec= rec_at=0
+await() {
+	local end=$((SECONDS + $1)) left hit line
+	hit=$(seen "$2" "$3")
+	while [ -z "$hit" ]; do
+		left=$((end - SECONDS))
+		[ "$left" -gt 0 ] && IFS= read -r -t "$left" line <&3 || return 1
+		printf '%s\n' "$line" >>"$work/records"
+		hit=$(seen "$2" "$3")
+	done
+	rec_at=${hit%% *} rec=${hit#* }
+}
+
+# read: the number of records await has read so far, for a wait on what
+# comes after now.
+read_so_far() { wc -l <"$work/records"; }
+
+# agent NAME HARNESS POD: a new agent's id.
+agent() {
+	"$factory" agent create "$1" --harness "$2" --model m --pod "$3" --json 2>"$work/err" | jq -er .id
+}
+
+# turn STATE AGENT TURN [MORE]: a JQ for a turn_state record of that turn.
+turn() { printf 'select(.type == "turn_state" and .agent == "%s" and .turn == "%s" and .payload.type == "%s"%s)' "$2" "$3" "$1" "${4:-}"; }
+started() { printf 'select(.type == "pod_started" and .agent == "%s")' "$1"; }
+stopped() { printf 'select(.type == "pod_stopped" and .agent == "%s" and .payload.reason == "%s")' "$1" "$2"; }
 
 # pod RUN: the pod's name, as compute.Name makes it.
 pod() { printf 'run-%s' "$(printf '%s' "$1" | sha256sum | cut -c1-32)"; }
@@ -234,15 +286,14 @@ up() {
 	[ "$ans" = "$4" ] || { echo "답이 다름: '$ans', 기대 '$4'"; return 1; }
 }
 
-a1= a1run=
+a1= a1run= # s3-always and its first run
 
 # 1: an always agent's pod starts as it is made, and works.
 item_1-always-up() {
 	local rec run why
 	a1=$("$factory" agent create s3-always --harness fake --model m --pod always --json 2>"$work/err" | jq -er .id) ||
 		{ bad 1-always-up "factory agent create --pod always: $(cat "$work/err")"; return; }
-	rec=$(await 60 "select(.type == \"pod_started\" and .agent == \"$a1\")") ||
-		{ bad 1-always-up "60초 안에 $a1 의 pod_started 가 없음"; return; }
+	await 60 0 "$(started "$a1")" || { bad 1-always-up "60초 안에 $a1 의 pod_started 가 없음"; return; }
 	run=$(jq -r .payload.pod_run <<<"$rec")
 	why=$(up s3-always "$run" "first" "Seen in this session: first") || { bad 1-always-up "$why"; return; }
 	a1run=$run
@@ -256,9 +307,9 @@ item_2-pod-deleted-comes-back() {
 	[ -n "$a1run" ] || { cannot 2-pod-deleted-comes-back "1 이 파드를 못 띄움"; return; }
 	p=$(pod "$a1run")
 	k -n "$agents" delete pod "$p" --wait=false >/dev/null 2>&1 || { bad 2-pod-deleted-comes-back "kubectl delete pod $p"; return; }
-	await 120 "select(.type == \"pod_stopped\" and .agent == \"$a1\" and .payload.pod_run == \"$a1run\" and .payload.reason == \"pod_gone\")" >/dev/null ||
+	await 120 0 "$(stopped "$a1" pod_gone) | select(.payload.pod_run == \"$a1run\")" ||
 		{ bad 2-pod-deleted-comes-back "120초 안에 $a1run 의 pod_stopped pod_gone 이 없음"; return; }
-	rec=$(await 120 "select(.type == \"pod_started\" and .agent == \"$a1\")") ||
+	await 120 "$rec_at" "$(started "$a1")" ||
 		{ bad 2-pod-deleted-comes-back "pod_gone 뒤 120초 안에 pod_started 가 없음"; return; }
 	run=$(jq -r .payload.pod_run <<<"$rec")
 	[ "$run" != "$a1run" ] && [ "$(pod "$run")" != "$p" ] || { bad 2-pod-deleted-comes-back "새 run 이 아님: $run"; return; }
@@ -271,32 +322,173 @@ item_2-pod-deleted-comes-back() {
 # 3: past maxAlwaysOnPods (2: s3-always and one more) an always agent is
 # refused, by the server (exit 1, always_on_limit); an on_demand one at the
 # same time is made (the contrast: the refusal is the limit's).
-item_3-always-past-limit() {
+a2= # s3-always-2, made by 4 (where it waits for room) or else by 5
+
+# 5: maxAlwaysOnPods is 2: the second always agent is made, the third is
+# refused by the server; an on-demand one is made as well.
+item_5-always-past-limit() {
 	local out rc=0
-	"$factory" agent create s3-always-2 --harness fake --model m --pod always >/dev/null 2>"$work/err" ||
-		{ bad 3-always-past-limit "둘째 always 가 거절됨: $(cat "$work/err")"; return; }
+	[ -n "$a2" ] || a2=$(agent s3-always-2 fake always) ||
+		{ bad 5-always-past-limit "둘째 always 가 거절됨: $(cat "$work/err")"; return; }
 	out=$("$factory" agent create s3-always-3 --harness fake --model m --pod always 2>&1) || rc=$?
 	[ "$rc" = 1 ] && grep -q always_on_limit <<<"$out" ||
-		{ bad 3-always-past-limit "셋째 always: exit $rc, '$out' (exit 1 과 always_on_limit 이어야)"; return; }
+		{ bad 5-always-past-limit "셋째 always: exit $rc, '$out' (exit 1 과 always_on_limit 이어야)"; return; }
 	"$factory" agent create s3-on-demand --harness fake --model m --pod on-demand >/dev/null 2>"$work/err" ||
-		{ bad 3-always-past-limit "대조: on-demand 가 거절됨: $(cat "$work/err")"; return; }
+		{ bad 5-always-past-limit "대조: on-demand 가 거절됨: $(cat "$work/err")"; return; }
 	# The list, read whole and by name: a list that could not be read
 	# shows no agent, which is no proof (review #125 r1).
-	"$factory" agent ls --json >"$work/ls" 2>"$work/err" || { bad 3-always-past-limit "agent ls: $(cat "$work/err")"; return; }
+	"$factory" agent ls --json >"$work/ls" 2>"$work/err" || { bad 5-always-past-limit "agent ls: $(cat "$work/err")"; return; }
 	why=$(jq -sr 'if any(.[]; type != "object" or (.name | type) != "string") then "agent ls --json 의 줄이 에이전트가 아님"
 		elif all(.[]; .name != "s3-on-demand") then "agent ls --json 에 s3-on-demand 가 없음: 목록을 못 읽음"
 		elif any(.[]; .name == "s3-always-3") then "거절된 s3-always-3 이 agent ls 에 있음"
 		else empty end' "$work/ls" 2>&1) || why="agent ls --json 을 못 읽음: $why"
-	[ -z "$why" ] || { bad 3-always-past-limit "$why"; return; }
-	ok "3-always-past-limit: 셋째 always 는 exit 1 always_on_limit, 같은 때 on-demand 는 만들어짐"
+	[ -z "$why" ] || { bad 5-always-past-limit "$why"; return; }
+	ok "5-always-past-limit: 셋째 always 는 exit 1 always_on_limit, 같은 때 on-demand 는 만들어짐"
+}
+
+# ask AGENT MESSAGE WANT: the agent answers MESSAGE with WANT.
+ask() {
+	local ans
+	ans=$(timeout 120 "$factory" ask "$1" "$2" 2>"$work/ask") ||
+		{ echo "factory ask $1 (120초 한도): $(tail -n 3 "$work/ask")"; return 1; }
+	[ "$ans" = "$3" ] || { echo "$1 의 답이 다름: '$ans', 기대 '$3'"; return 1; }
+}
+
+# 3: the room is full (s3-always and two idle on-demand pods, of 3): a turn
+# for a third on-demand agent evicts the longest idle (the first), then
+# its pod starts and it answers.
+item_3-full-evicts-idle() {
+	local a b c n why from out
+	[ -n "$a1run" ] || { cannot 3-full-evicts-idle "1 이 파드를 못 띄움"; return; }
+	for n in a b c; do
+		eval "$n=\$(agent s3-od-$n fake on-demand)" || { bad 3-full-evicts-idle "s3-od-$n 을 못 만듦: $(cat "$work/err")"; return; }
+	done
+	why=$(ask s3-od-a "a" "Seen in this session: a") && why=$(ask s3-od-b "b" "Seen in this session: b") ||
+		{ bad 3-full-evicts-idle "$why"; return; }
+	from=$(read_so_far)
+	why=$(ask s3-od-c "c" "Seen in this session: c") || { bad 3-full-evicts-idle "$why"; return; }
+	await 60 "$from" "$(stopped "$a" evicted)" || { bad 3-full-evicts-idle "s3-od-a 의 pod_stopped evicted 가 없음"; return; }
+	out=$rec_at
+	await 60 "$from" "$(started "$c")" || { bad 3-full-evicts-idle "s3-od-c 의 pod_started 가 없음"; return; }
+	[ "$out" -lt "$rec_at" ] || { bad 3-full-evicts-idle "s3-od-c 의 pod_started 가 s3-od-a 의 evicted 보다 먼저"; return; }
+	ok "3-full-evicts-idle: 자리가 찬 때 s3-od-c 의 턴이 가장 오래 쉰 s3-od-a 를 evicted 로 내리고 뜸, 답함"
+}
+
+# 4: every pod in the room works (s3-always is always; two slow turns
+# hold the rest): a new always agent's turn waits (queued, capacity), and
+# once one slow turn is aborted its idle pod is evicted and the always
+# agent's pod starts and answers. The always agent waits as its turn does
+# (its status, starting, is not in the API).
+item_4-all-busy-waits() {
+	local s1 s2 t1 t2 t3 from q out
+	[ -n "$a1run" ] || { cannot 4-all-busy-waits "1 이 파드를 못 띄움"; return; }
+	s1=$(agent s3-slow-1 slow on-demand) && s2=$(agent s3-slow-2 slow on-demand) ||
+		{ bad 4-all-busy-waits "slow 에이전트를 못 만듦: $(cat "$work/err")"; return; }
+	from=$(read_so_far)
+	t1=$("$factory" ask s3-slow-1 "slow 1" --no-wait 2>"$work/err") && t2=$("$factory" ask s3-slow-2 "slow 2" --no-wait 2>"$work/err") ||
+		{ bad 4-all-busy-waits "factory ask --no-wait: $(cat "$work/err")"; return; }
+	await 120 "$from" "$(turn running "$s1" "$t1")" && await 120 "$from" "$(turn running "$s2" "$t2")" ||
+		{ bad 4-all-busy-waits "120초 안에 slow 턴 둘이 running 이 안 됨"; return; }
+	a2=$(agent s3-always-2 fake always) || { bad 4-all-busy-waits "s3-always-2 를 못 만듦: $(cat "$work/err")"; return; }
+	t3=$("$factory" ask s3-always-2 "after room" --no-wait 2>"$work/err") || { bad 4-all-busy-waits "factory ask --no-wait: $(cat "$work/err")"; return; }
+	await 60 "$from" "$(turn queued "$a2" "$t3" ' and .payload.reason == "capacity"')" ||
+		{ bad 4-all-busy-waits "s3-always-2 의 턴이 capacity 로 기다리지 않음$(seen "$from" "$(started "$a2")" | grep -q . && echo ": 파드가 떴음")"; return; }
+	q=$rec_at
+	[ -z "$(seen "$from" "$(started "$a2")")" ] || { bad 4-all-busy-waits "s3-always-2 의 파드가 자리 없이 떴음"; return; }
+	"$factory" abort "$t1" >/dev/null 2>"$work/err" || { bad 4-all-busy-waits "factory abort: $(cat "$work/err")"; return; }
+	await 120 "$q" "$(stopped "$s1" evicted)" || { bad 4-all-busy-waits "abort 뒤 s3-slow-1 의 pod_stopped evicted 가 없음"; return; }
+	out=$rec_at
+	await 120 "$q" "$(started "$a2")" || { bad 4-all-busy-waits "abort 뒤 s3-always-2 의 pod_started 가 없음"; return; }
+	[ "$out" -lt "$rec_at" ] || { bad 4-all-busy-waits "s3-always-2 의 pod_started 가 s3-slow-1 의 evicted 보다 먼저"; return; }
+	await 120 "$q" "$(turn done "$a2" "$t3" ' and .payload.outcome == "completed"')" ||
+		{ bad 4-all-busy-waits "s3-always-2 의 턴이 completed 로 안 끝남"; return; }
+	ok "4-all-busy-waits: 모두 일할 때 s3-always-2 의 턴은 capacity 로 기다리고, slow 턴 하나를 abort 하자 그 파드가 evicted, s3-always-2 가 떠서 답함"
+}
+
+# probe POD CONTAINER: the probe's lines, from a container that ran it:
+# "runner open|closed", "api open|closed", "internet open|closed".
+probe_script() {
+	local host=$1 port=$2
+	printf 'for t in "runner %s %s" "api kubernetes.default.svc 443" "internet 1.1.1.1 443"; do set -- $t; if nc -z -w 5 "$2" "$3"; then echo "$1 open"; else echo "$1 closed"; fi; done' "$host" "$port"
+}
+
+# 9: from an agent pod only the server's runner port is reached, not the
+# API server, not the internet (the chart's NetworkPolicy); the same probe
+# from a pod of the server's namespace (no policy) reaches the API server,
+# which shows the probe sees an open port. The probe runs as an ephemeral
+# container in a Ready agent pod (its network), and as a pod in the
+# release's namespace for the contrast. A closed port is a connect that
+# gets no answer within nc's 5 seconds: a NetworkPolicy drops, it does not
+# refuse.
+item_9-isolation() {
+	local p url hp script got want ctl
+	[ -n "$a1run" ] || { cannot 9-isolation "1 이 파드를 못 띄움"; return; }
+	[ -n "${STAGE3_PROBE_IMAGE:-}" ] || { cannot 9-isolation "STAGE3_PROBE_IMAGE 없음 (sh 과 nc 가 있는 이미지)"; return; }
+	p=$(k -n "$agents" get pods -o json | jq -r 'first(.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name) // empty')
+	[ -n "$p" ] || { bad 9-isolation "Ready 인 에이전트 파드가 없음"; return; }
+	url=$(k -n "$agents" get pod "$p" -o json | jq -r '[.spec.containers[].env[]? | select(.name == "FACTORY_RUNNER_URL") | .value][0] // empty')
+	hp=$(sed -En 's#^wss?://([^/:]+):([0-9]+)(/.*)?$#\1 \2#p' <<<"$url")
+	[ -n "$hp" ] || { bad 9-isolation "파드 $p 의 FACTORY_RUNNER_URL 에서 호스트·포트를 못 읽음: '$url'"; return; }
+	script=$(probe_script $hp)
+	jq -n '{securityContext: {runAsUser: 65532, runAsGroup: 65532, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}}' >"$work/probe.json"
+	k -n "$agents" debug "pod/$p" --image="$STAGE3_PROBE_IMAGE" --container=probe --profile=restricted --custom="$work/probe.json" \
+		--attach=false -- sh -c "$script" >/dev/null 2>"$work/err" || { bad 9-isolation "kubectl debug: $(cat "$work/err")"; return; }
+	k -n "$agents" wait "pod/$p" --for=jsonpath='{.status.ephemeralContainerStatuses[0].state.terminated.reason}'=Completed --timeout=60s >/dev/null 2>&1 ||
+		{ bad 9-isolation "탐침이 60초 안에 안 끝남"; return; }
+	got=$(k -n "$agents" logs "$p" -c probe 2>&1)
+	k -n "$ns" run stage3-probe --image="$STAGE3_PROBE_IMAGE" --restart=Never \
+		--overrides="$(jq -c '{spec: {containers: [{name: "stage3-probe", image: $img, command: ["sh", "-c", $sh], securityContext: .securityContext}]}}' --arg img "$STAGE3_PROBE_IMAGE" --arg sh "$script" "$work/probe.json")" >/dev/null 2>"$work/err" ||
+		{ bad 9-isolation "대조 파드: $(cat "$work/err")"; return; }
+	k -n "$ns" wait pod/stage3-probe --for=jsonpath='{.status.phase}'=Succeeded --timeout=60s >/dev/null 2>&1 ||
+		{ bad 9-isolation "대조 파드가 60초 안에 안 끝남"; return; }
+	ctl=$(k -n "$ns" logs stage3-probe 2>&1)
+	want=$'runner open\napi closed\ninternet closed'
+	grep -qx 'api open' <<<"$ctl" || { cannot 9-isolation "대조: 서버 네임스페이스에서도 API 서버가 안 닿음 (탐침이 열린 포트를 못 봄): $(tr '\n' ' ' <<<"$ctl")"; return; }
+	[ "$got" = "$want" ] || { bad 9-isolation "에이전트 파드에서: $(tr '\n' ' ' <<<"$got")(기대: runner open, api closed, internet closed). 대조: $(tr '\n' ' ' <<<"$ctl")"; return; }
+	grep -qx 'internet open' <<<"$ctl" || { cannot 9-isolation "에이전트 파드는 runner 만 닿음, 그러나 대조도 인터넷에 안 닿아 인터넷 차단은 판단 못함"; return; }
+	ok "9-isolation: 에이전트 파드 $p 에서 runner 포트만 닿음 (API 서버·인터넷 안 닿음), 대조 파드는 API 서버·인터넷 닿음"
+}
+
+# 6 (an install whose sleepAfterIdle is 20s): an on-demand agent's pod
+# sleeps once idle (pod_stopped idle) and goes; asked again, a new pod
+# starts with the same volume claim (name and UID) and the conversation
+# goes on.
+item_6-on-demand-sleeps-same-folder() {
+	local a from run p claim uid run2 p2 claim2 uid2 why
+	a=$(agent s3-od-sleeps fake on-demand) || { bad 6-on-demand-sleeps-same-folder "에이전트를 못 만듦: $(cat "$work/err")"; return; }
+	why=$(ask s3-od-sleeps "first" "Seen in this session: first") || { bad 6-on-demand-sleeps-same-folder "$why"; return; }
+	await 60 0 "$(started "$a")" || { bad 6-on-demand-sleeps-same-folder "pod_started 가 없음"; return; }
+	run=$(jq -r .payload.pod_run <<<"$rec") p=$(pod "$(jq -r .payload.pod_run <<<"$rec")")
+	claim=$(k -n "$agents" get pod "$p" -o jsonpath='{.spec.volumes[*].persistentVolumeClaim.claimName}' 2>&1)
+	uid=$(k -n "$agents" get pvc "$claim" -o jsonpath='{.metadata.uid}' 2>&1) || { bad 6-on-demand-sleeps-same-folder "볼륨 요청 '$claim' 을 못 읽음: $uid"; return; }
+	from=$rec_at
+	await 120 "$from" "$(stopped "$a" idle) | select(.payload.pod_run == \"$run\")" ||
+		{ bad 6-on-demand-sleeps-same-folder "120초 안에 $run 의 pod_stopped idle 이 없음"; return; }
+	k -n "$agents" wait --for=delete "pod/$p" --timeout=120s >/dev/null 2>&1 || { bad 6-on-demand-sleeps-same-folder "파드 $p 가 안 사라짐"; return; }
+	why=$(ask s3-od-sleeps "again" "Seen in this session: first | again") || { bad 6-on-demand-sleeps-same-folder "$why"; return; }
+	await 60 "$from" "$(started "$a")" || { bad 6-on-demand-sleeps-same-folder "다시 물은 뒤 pod_started 가 없음"; return; }
+	run2=$(jq -r .payload.pod_run <<<"$rec") p2=$(pod "$(jq -r .payload.pod_run <<<"$rec")")
+	[ "$run2" != "$run" ] || { bad 6-on-demand-sleeps-same-folder "새 run 이 아님: $run2"; return; }
+	claim2=$(k -n "$agents" get pod "$p2" -o jsonpath='{.spec.volumes[*].persistentVolumeClaim.claimName}' 2>&1)
+	uid2=$(k -n "$agents" get pvc "$claim2" -o jsonpath='{.metadata.uid}' 2>&1)
+	[ "$claim2 $uid2" = "$claim $uid" ] || { bad 6-on-demand-sleeps-same-folder "볼륨 요청이 다름: '$claim $uid' 뒤 '$claim2 $uid2'"; return; }
+	ok "6-on-demand-sleeps-same-folder: 쉬자 pod_stopped idle 로 파드가 사라지고, 다시 물으니 새 파드 $p2 가 같은 볼륨 요청 $claim (uid 같음) 으로 떠서 같은 대화로 답함"
 }
 
 run_kind() {
 	[ $# = 0 ] || stop "$usage"
 	guard
-	install
+	install maxRunningPods=3 maxAlwaysOnPods=2 sleepAfterIdle=10m
 	connect
 	for i in $items; do "item_$i"; done
+	teardown
+	if [ -z "$a1run" ]; then
+		for i in $items_short_sleep; do cannot "$i" "1 이 파드를 못 띄움"; done
+	else
+		install maxRunningPods=3 maxAlwaysOnPods=2 sleepAfterIdle=20s
+		connect
+		for i in $items_short_sleep; do "item_$i"; done
+	fi
 	finish
 }
 

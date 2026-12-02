@@ -561,7 +561,7 @@ EOF
 #!/usr/bin/env bash
 case "$1 $2 ${3:-}" in
 "connect "*) printf '{"server":"%s","token":"SYNTHETIC-stage3-token-7f3a"}' "$2" >"$FACTORY_CONFIG"; exit 0 ;;
-"agent create s3-always-2" | "agent create s3-on-demand") exit 0 ;;
+"agent create s3-always-2" | "agent create s3-on-demand") printf '{"id":"ag_%s","name":"%s"}\n' "$3" "$3"; exit 0 ;;
 "agent create s3-always-3") echo "factory: the server refused: always_on_limit" >&2; exit 1 ;;
 "agent ls --json")
 	for n in ${FAKE_LS:-}; do printf '{"id":"ag_%s","name":"%s"}\n' "$n" "$n"; done
@@ -686,19 +686,19 @@ print(s.server_address[1], flush=True); s.serve_forever()' "$s3/www" >"$s3/port"
 	# that holds.
 	pf3=(FAKE_HELM_RC=0 FAKE_PF_PORT="$(cat "$s3/port")")
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RC=7 -- kind)
-	check stage3-list-failed has "$out" '^FAIL 3-always-past-limit: agent ls'
+	check stage3-list-failed has "$out" '^FAIL 5-always-past-limit: agent ls'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="" -- kind)
-	check stage3-list-empty has "$out" '^FAIL 3-always-past-limit: .*s3-on-demand 가 없음'
+	check stage3-list-empty has "$out" '^FAIL 5-always-past-limit: .*s3-on-demand 가 없음'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand s3-always-3" -- kind)
-	check stage3-list-has-refused has "$out" '^FAIL 3-always-past-limit: 거절된 s3-always-3'
+	check stage3-list-has-refused has "$out" '^FAIL 5-always-past-limit: 거절된 s3-always-3'
 	# A row that is not an agent between them (review #125 r2), and a list
 	# that is not JSON.
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RAW='"row"\n{"name":"s3-always-3"}\n' -- kind)
-	check stage3-list-not-agents has "$out" '^FAIL 3-always-past-limit: agent ls --json 의 줄이 에이전트가 아님'
+	check stage3-list-not-agents has "$out" '^FAIL 5-always-past-limit: agent ls --json 의 줄이 에이전트가 아님'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-on-demand" FAKE_LS_RAW='{\n' -- kind)
-	check stage3-list-not-json has "$out" '^FAIL 3-always-past-limit: agent ls --json 을 못 읽음'
+	check stage3-list-not-json has "$out" '^FAIL 5-always-past-limit: agent ls --json 을 못 읽음'
 	out=$(st3 "${ok3[@]}" "${pf3[@]}" FAKE_LS="s3-always-2 s3-on-demand" -- kind)
-	check stage3-list-holds has "$out" '^ok   3-always-past-limit'
+	check stage3-list-holds has "$out" '^ok   5-always-past-limit'
 	kill "$srv3" 2>/dev/null
 	wait "$srv3" 2>/dev/null
 	out=$(st3 -- cluster)

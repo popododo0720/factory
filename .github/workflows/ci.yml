@@ -61,6 +61,7 @@ jobs:
       STAGE3_RUNNER_IMAGE: factory-runner:ci
       STAGE3_HARNESS_IMAGE: factory-fakeadapter:ci
       STAGE3_RUNTIME_CLASS: runtime-under-test
+      STAGE3_PROBE_IMAGE: stage3-probe:ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -75,11 +76,14 @@ jobs:
           docker build -f build/factoryd.Dockerfile -t factoryd:ci .
           docker build -f build/runner.Dockerfile -t factory-runner:ci .
           docker build -f build/fakeadapter.Dockerfile -t factory-fakeadapter:ci .
+          # 9-isolation's probe (sh, nc), pinned
+          docker pull busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          docker tag busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec stage3-probe:ci
       - name: kind cluster with the images, a RuntimeClass on runc and one on no handler
         run: |
           kind create cluster --wait 120s \
             --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
-          kind load docker-image factoryd:ci factory-runner:ci factory-fakeadapter:ci
+          kind load docker-image factoryd:ci factory-runner:ci factory-fakeadapter:ci stage3-probe:ci
           kubectl apply -f - <<'EOF'
           apiVersion: node.k8s.io/v1
           kind: RuntimeClass
@@ -113,18 +117,29 @@ jobs:
             echo "::endgroup::"
           }
           STAGE3_RUNTIME_CLASS=runtime-missing contrast "pods that never run" \
-            "FAIL 1-always-up: 파드 run-[0-9a-f]* 가 Ready 가 안 됨" "못함 2-pod-deleted-comes-back" "ok   3-always-past-limit"
-          # A server that never sees a pod gone, and lets always agents past
-          # the limit.
-          perl -0pi -e 's{gone\[run\] = GonePod}{_ = GonePod}' internal/compute/judge.go
-          perl -0pi -e 's{w.AlwaysOnPods >= w.Limits.MaxAlwaysOnPods}{w.AlwaysOnPods > w.Limits.MaxAlwaysOnPods}' internal/domain/spawn.go
-          git diff --stat --exit-code -- internal/compute/judge.go internal/domain/spawn.go && { echo "the mutation changed nothing"; exit 1; }
-          git diff -- internal/compute/judge.go internal/domain/spawn.go
+            "FAIL 1-always-up: 파드 run-[0-9a-f]* 가 Ready 가 안 됨" "못함 2-pod-deleted-comes-back" "ok   5-always-past-limit"
+          # mutate FILE PERL: the change must change FILE.
+          mutate() {
+            perl -0pi -e "$2" "$1"
+            git diff --quiet -- "$1" && { echo "the mutation of $1 changed nothing"; exit 1; }
+            git diff -- "$1"
+          }
+          # A server that never sees a pod gone, lets always agents past the
+          # limit, never evicts and never sleeps an idle pod; a chart whose
+          # agents' namespace has no NetworkPolicy.
+          mutate internal/compute/judge.go 's{gone\[run\] = GonePod}{_ = GonePod}'
+          mutate internal/domain/spawn.go 's{w.AlwaysOnPods >= w.Limits.MaxAlwaysOnPods}{w.AlwaysOnPods > w.Limits.MaxAlwaysOnPods}'
+          mutate internal/domain/schedule.go 's{if evictable\(id\) &&}{if false && evictable(id) &&}; s{if idleOnDemand\(id\) && s.Now.Sub}{if false && idleOnDemand(id) && s.Now.Sub}'
+          mutate charts/factory/templates/agents-namespace.yaml 's{\n---\n# Default deny.*}{\n}s'
           docker build -f build/factoryd.Dockerfile -t factoryd:mutant .
-          git checkout -- internal/compute/judge.go internal/domain/spawn.go
+          git checkout -- internal/compute/judge.go internal/domain/spawn.go internal/domain/schedule.go
           kind load docker-image factoryd:mutant
-          STAGE3_SERVER_IMAGE=factoryd:mutant contrast "a server blind to gone pods, past the always limit" \
-            "ok   1-always-up" "FAIL 2-pod-deleted-comes-back: 120초 안에 [^ ]* 의 pod_stopped pod_gone 이 없음" "FAIL 3-always-past-limit: 셋째 always"
+          STAGE3_SERVER_IMAGE=factoryd:mutant contrast "a server blind to gone pods, past the always limit, never evicting or sleeping; no NetworkPolicy" \
+            "ok   1-always-up" "FAIL 2-pod-deleted-comes-back: 120초 안에 [^ ]* 의 pod_stopped pod_gone 이 없음" \
+            "FAIL 3-full-evicts-idle: factory ask s3-od-c (120초 한도)" "FAIL 4-all-busy-waits: 120초 안에 slow 턴 둘이 running 이 안 됨" \
+            "FAIL 5-always-past-limit: 셋째 always" "FAIL 9-isolation: 에이전트 파드에서: runner open api open" \
+            "FAIL 6-on-demand-sleeps-same-folder: 120초 안에 [^ ]* 의 pod_stopped idle 이 없음"
+          git checkout -- charts/factory/templates/agents-namespace.yaml
       - name: the runs deleted what they made
         run: |
           # Each run deletes its two namespaces by the UID it made them with:
