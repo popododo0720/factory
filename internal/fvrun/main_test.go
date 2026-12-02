@@ -96,7 +96,7 @@ func TestMain(m *testing.M) {
 //	FVRUN_TEST_NOFILE=N            fvrun's soft RLIMIT_NOFILE is N from its start (the hard limit stays: the fixtures, Go, raise theirs to it)
 //	FVRUN_TEST_CHURN=1             threads of fvrun end all the time
 //	FVRUN_TEST_NONBLOCK=N          descriptor N is made non-blocking (O_NONBLOCK) before fvrun starts
-//	FVRUN_TEST_EINTR=N[,K]         reads of the -args file give at most K bytes in all (default 0), then N fail with EINTR; a read at any offset but where the last ended fails
+//	FVRUN_TEST_EINTR=N[,K]         reads of the -args file give at most K bytes in all (default 0), then N fail with EINTR, each said on stderr ("test: EINTR at OFFSET"); a read at any offset but where the last ended fails
 func playFvrun(args []string) {
 	if n, err := strconv.Atoi(os.Getenv("FVRUN_TEST_NOFILE")); err == nil {
 		var l syscall.Rlimit
@@ -183,6 +183,7 @@ func playFvrun(args []string) {
 			}
 			if fails < n {
 				fails++
+				fmt.Fprintf(os.Stderr, "test: EINTR at %d\n", off)
 				return 0, syscall.EINTR
 			}
 			m, err := read(fd, p, off)
@@ -472,6 +473,7 @@ func fvrunArgs(opts []string, cmd ...string) []string {
 
 type setup struct {
 	env    []string // FVRUN_TEST_* and others for fvrun
+	only   bool     // env is fvrun's whole environment, not added to the test's
 	stdin  *os.File
 	stdout *os.File // nil: a file of the test's
 	stderr *os.File
@@ -509,6 +511,9 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 	}
 	f.cmd = exec.Command(exe, append([]string{role}, args...)...)
 	f.cmd.Env = append(os.Environ(), s.env...)
+	if s.only {
+		f.cmd.Env = s.env
+	}
 	f.cmd.Stdin, f.cmd.Stdout, f.cmd.Stderr = s.stdin, f.out, f.errf
 	f.cmd.ExtraFiles = make([]*os.File, reportFD-2)
 	f.cmd.ExtraFiles[reportFD-3] = w

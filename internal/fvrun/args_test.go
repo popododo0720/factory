@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"reflect"
@@ -73,11 +74,14 @@ func TestArgsFromAFile(t *testing.T) {
 			}
 		}
 	})
+	// The two byte comparisons run in a small environment of their own: what
+	// they check does not depend on the room the test's leaves (review #148 r1).
+	small := setup{env: []string{"LC_ALL=C"}, only: true}
 	t.Run("CMD gets the same bytes", func(t *testing.T) {
 		t.Parallel()
-		direct := runFv(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
+		direct := runFv(t, small, fvrunArgs(nil, echoArgv(tricky...)...))
 		direct.wantCode(0)
-		f := viaFile(t, setup{}, fvrunArgs(nil, echoArgv(tricky...)...))
+		f := viaFile(t, small, fvrunArgs(nil, echoArgv(tricky...)...))
 		f.wantCode(0)
 		f.nothingLeft()
 		if want := string(nulled(tricky)); direct.stdout() != want || f.stdout() != want {
@@ -87,7 +91,7 @@ func TestArgsFromAFile(t *testing.T) {
 	t.Run("with -run and -note", func(t *testing.T) {
 		t.Parallel()
 		dir := runDir(t)
-		f := viaFile(t, setup{}, fvrunArgs([]string{"-run", dir, "-note", "cli x", "-tail", "stderr"}, echoArgv(tricky...)...))
+		f := viaFile(t, small, fvrunArgs([]string{"-run", dir, "-note", "cli x", "-tail", "stderr"}, echoArgv(tricky...)...))
 		f.wantCode(0)
 		if f.stdout() != string(nulled(tricky)) {
 			t.Errorf("CMD got %q", f.stdout())
@@ -260,15 +264,25 @@ func TestArgsTooLongForTheKernel(t *testing.T) {
 // made again, however many times: CMD runs as with no EINTR.
 func TestArgsReadAgainAfterEINTR(t *testing.T) {
 	// N,K: K bytes read first, then N reads fail; each read again must be at
-	// the offset where the last one ended (review #147 r1).
-	for _, n := range []string{"1", "3", "1000", "1,4", "3,4", "3,1", "1000,40"} {
-		t.Run(n, func(t *testing.T) {
+	// the offset where the last one ended (review #147 r1). The file is over
+	// 100 bytes on any path of the test binary, so K < 100 is a short read
+	// (review #148 r1), and each of the N is said on stderr.
+	label := strings.Repeat("read-again-", 10)
+	args := fvrunArgs(nil, fixtureArgv("me", label)...)
+	for _, c := range []struct{ n, k int }{{1, 0}, {3, 0}, {1000, 0}, {1, 4}, {3, 4}, {3, 1}, {1000, 99}} {
+		t.Run(fmt.Sprintf("%d,%d", c.n, c.k), func(t *testing.T) {
 			t.Parallel()
-			f := viaFile(t, setup{env: []string{"FVRUN_TEST_EINTR=" + n}}, fvrunArgs(nil, fixtureArgv("pid")...))
+			if size := len(nulled(args)); size <= c.k || size < 100 {
+				t.Fatalf("the file is %d bytes: no short read of %d", size, c.k)
+			}
+			f := viaFile(t, setup{env: []string{fmt.Sprintf("FVRUN_TEST_EINTR=%d,%d", c.n, c.k)}}, args)
 			f.wantCode(0)
 			f.nothingLeft()
-			if len(f.all) != 1 || !strings.HasPrefix(f.all[0], "pid ") {
+			if len(f.all) != 1 || !strings.HasPrefix(f.all[0], label+" ") {
 				t.Errorf("CMD did not run: %q; stderr: %s", f.all, f.stderr())
+			}
+			if want := strings.Repeat(fmt.Sprintf("test: EINTR at %d\n", c.k), c.n); f.stderr() != want {
+				t.Errorf("stderr %q, want %d EINTRs at %d", f.stderr(), c.n, c.k)
 			}
 		})
 	}
