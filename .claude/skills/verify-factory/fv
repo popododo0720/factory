@@ -44,13 +44,11 @@ serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.
 serve_unlock() { exec 8>&-; }
 
 # FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
-# unset): selftest's guards make down give up on a held lock sooner. At
-# most nine digits: flock cannot set a timer from 2^63 s on, nor python3's
-# alarm from 2^31 s on, and either would fail as if the lock were held.
+# unset): selftest's guards make down give up on a held lock sooner. It is
+# checked before any command does anything (below the commands).
 flock_fd() { # FD sh|ex FILE
 	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT:-120}
 	[ "$2" = sh ] && how=-s py=LOCK_SH
-	[[ $w =~ ^[1-9][0-9]{0,8}$ ]] || die "FV_LOCK_WAIT=$w: not a whole number of seconds from 1 to 999999999"
 	if have flock; then
 		flock "$how" -w "$w" "$1" || die "another $me command held $3 for ${w}s"
 	elif have python3; then
@@ -852,6 +850,12 @@ usage() {
 }
 
 [ $# -gt 0 ] || usage
+# FV_LOCK_WAIT, before any command makes or changes anything (review #156
+# r1: up refused it at its first lock, with the run already made). At most
+# nine digits: flock cannot set a timer from 2^63 s on, nor python3's alarm
+# from 2^31 s on, and either failed as if the lock were held.
+[[ ${FV_LOCK_WAIT:-120} =~ ^[1-9][0-9]{0,8}$ ]] ||
+	die "FV_LOCK_WAIT=$FV_LOCK_WAIT: not a whole number of seconds from 1 to 999999999"
 # --as NAME | pod:AGENT  and  --runner-port  may come first.
 while [ $# -gt 0 ]; do
 	case $1 in
