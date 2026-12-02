@@ -162,7 +162,14 @@ count() {
 extra_fvs=() extra_dirs=()
 # listed DIR: the run $cfv up makes (or made) in DIR goes down with
 # down_extra; listed before the up, so an up that is cut short too.
-listed() { extra_fvs+=("$cfv") extra_dirs+=("$1"); }
+# FV: the fv that ups it, $cfv when not given.
+listed() { extra_fvs+=("${2:-$cfv}") extra_dirs+=("$1"); }
+# is_listed DIR: DIR is listed still (it did not go down: keep it).
+is_listed() {
+	local d
+	for d in ${extra_dirs[@]+"${extra_dirs[@]}"}; do [ "$d" = "$1" ] && return 0; done
+	return 1
+}
 # down_extra: each listed run down by its fv; a DIR up never claimed (no
 # .fv-run: refused before) has nothing to stop. Fails if one stays.
 down_extra() {
@@ -244,13 +251,17 @@ prog() {
 	case $p in /*) ;; *) p=$PWD/$p ;; esac
 	printf '%s\n' "$p"
 }
-# unused DOUBLE LOG: LOG after DOUBLE is called once more, with "probe".
-# A double that logs its calls says it was never called by a LOG that
-# holds only that probe: an empty LOG may be a log it could not write
-# (#161: the stage0 loggers).
+# unused DOUBLE LOG STATUS: DOUBLE, called once more with "probe", ends
+# with its STATUS, and LOG is then exactly that probe's line. A double that
+# logs its calls says it was never called so: an empty LOG may be a log it
+# could not write (#161: the stage0 loggers), and a log cut short after
+# "probe" is not the line (review #179 r1: the probe's 97 was dropped and
+# $(...) took off what was missing).
 unused() {
-	"$1" probe >/dev/null 2>&1
-	cat "$2" 2>/dev/null
+	local rc=0
+	"$1" probe >/dev/null 2>&1 || rc=$?
+	[ "$rc" = "$3" ] || { echo "the probe ended $rc, not $3"; return 1; }
+	printf 'probe\n' | cmp -s - "$2" || { printf 'the log is not the probe line alone: %q\n' "$(cat "$2" 2>&1)"; return 1; }
 }
 musts=$(mktemp) # the failed observations (must), counted at the end
 
@@ -558,14 +569,16 @@ EOF
 	# The calling shell is set up for a real cluster, with a talosctl on its
 	# PATH: the case gets none of it (#90 r2).
 	mkdir "$s0/state" "$s0/py"
-	printf '#!/bin/sh\necho "$*" >>"%s/talos.log" || exit 97\nexit 0\n' "$s0/state" >"$s0/py/talosctl"
+	# Paths go in as shell words (%q): in double quotes a $ in TMPDIR was
+	# expanded by the double (review #179 r1).
+	printf '#!/bin/sh\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/talos.log" >"$s0/py/talosctl"
 	printf '#!/bin/sh\necho 401\n' >"$s0/py/curl"
 	printf '#!/bin/sh\necho 0\n' >"$s0/py/id"
-	printf '#!/bin/sh\necho "$*" >>"%s/ip.log" || exit 97\nexit 0\n' "$s0/state" >"$s0/py/ip"
-	printf '#!/bin/sh\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" "%s/ip.log" 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state" >"$s0/py/python3"
+	printf '#!/bin/sh\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/ip.log" >"$s0/py/ip"
+	printf '#!/bin/sh\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" %q 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state/ip.log" >"$s0/py/python3"
 	chmod +x "$s0/py/"*
 	out=$(export STAGE0_PV=caller-pv STAGE0_PV_SIZE=1Gi STAGE0_TALOS_VOLUME=caller-volume TALOSCONFIG="$s0/talosconfig" STAGE0_NAMESPACE=caller-ns; FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
-	check stage0-pod-anew-no-caller-talos eq "$(unused "$s0/py/talosctl" "$s0/state/talos.log")" probe
+	check stage0-pod-anew-no-caller-talos unused "$s0/py/talosctl" "$s0/state/talos.log" 0
 	check stage0-pod-anew-no-caller-settings lacks "$(cat "$s0/log")" caller-
 	check stage0-pod-anew-data has "$out" '^ok   2-data-on-volume'
 	check stage0-pod-anew-pod-ip has "$out" '^ok   4na-pod-ip'
@@ -651,11 +664,11 @@ route del 198.51.100.8/32 via 192.0.2.10"
 	check stage0-render-no-helm has "$out" 'helm 없음'
 	# The calling shell names its own helm: the case uses the stand-in
 	# (#90 r3).
-	printf '#!/bin/sh\necho "$*" >>"%s/caller-helm.log" || exit 97\nexit 1\n' "$s0" >"$s0/caller-helm"
+	printf '#!/bin/sh\necho "$*" >>%q || exit 97\nexit 1\n' "$s0/caller-helm.log" >"$s0/caller-helm"
 	chmod +x "$s0/caller-helm"
 	out=$(export FACTORY_HELM="$s0/caller-helm"; st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-ok has "$out" 'ok   3-and-4ga-render'
-	check stage0-render-no-caller-helm eq "$(unused "$s0/caller-helm" "$s0/caller-helm.log")" probe
+	check stage0-render-no-caller-helm unused "$s0/caller-helm" "$s0/caller-helm.log" 1
 	check stage0-render-ok-exit has "$out" 'exit 0$'
 	out=$(st0 FAKE_BAD=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-hostport has "$out" 'hostPort'
@@ -1846,6 +1859,7 @@ exit 0"
 	# An up that fails half way (its api port taken) stops what it started,
 	# prints nothing on stdout, and leaves a directory down still takes.
 	d=$(mktemp -d)/run
+	listed "$d" "$fv"
 	python3 -c 'import socket, sys, time
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
 print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
@@ -1859,9 +1873,10 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-up-failed-no-stdout eq "$out" ""
 	check guard-up-failed-nothing-runs eq "$(ps -eo args | grep -F "$d/" | grep -v grep | grep -c .)" 0
 	check guard-up-failed-cleaned bash -c '[ -f "$1/.fv-run" ] && [ ! -e "$1/bin" ] && [ ! -e "$1/state.env" ] && [ -f "$1/logs/factoryd.log" ]' _ "$d"
-	check guard-up-failed-down-ok env FV_DIR="$d" "$fv" down
+	downed guard-up-failed-down-ok
 	check guard-up-failed-other-refuse bash -c '! FV_DIR="$1" "$2" doctor' _ "$d" "$fv"
-	rm -rf "$(dirname "$d")" "$FV_DIR/.port"
+	is_listed "$d" || rm -rf "$(dirname "$d")"
+	rm -f "$FV_DIR/.port"
 	# An up whose last check fails after pairing (the port check finds no
 	# listener, as when another process took the port): it cleans up at
 	# once and the port is closed. A shim stands in for the port lister:
@@ -1875,7 +1890,11 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	printf '#!/usr/bin/env bash\nn=$(( $(cat %q 2>/dev/null || echo 0) + 1 )); echo $n >%q || exit 2\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
 		"$shim/n" "$shim/n" "$(prog $lister)" >"$shim/$lister"
 	chmod +x "$shim/$lister"
+	# Listed from the start: a down that fails here is tried again at the
+	# end (review #179 r1: kept, but not listed, its server served on after
+	# selftest).
 	d=$(mktemp -d)/run
+	listed "$d" "$fv"
 	rc=0 t0=$(now)
 	out=$(PATH="$shim:$PATH" within 90 "$fv" up "$d" 2>/dev/null) || rc=$?
 	check guard-up-ready-failed-exit eq "$rc" 1
@@ -1888,13 +1907,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	check guard-up-ready-failed-asked-again bash -c '[ "$(cat "$1")" -ge 2 ]' _ "$shim/n"
 	# Deleted only once down: the run's directory holds what down needs
 	# (review #161 r1: deleted with its server running).
-	if FV_DIR="$d" "$fv" down >/dev/null 2>&1; then
-		echo "ok   guard-up-ready-failed-down"
-		rm -rf "$(dirname "$d")" "$shim"
-	else
-		echo "FAIL guard-up-ready-failed-down: kept $d"
-		fails=$((fails + 1))
-	fi
+	downed guard-up-ready-failed-down
+	is_listed "$d" || rm -rf "$(dirname "$d")" "$shim"
 	# A relative run path, from a directory that is not the repo root, with
 	# a CDPATH that has the same name elsewhere: the run is made where it was
 	# asked for, the build goes into it (not into the repo root or the CDPATH
@@ -2034,18 +2048,33 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# The bytes go back by its EXIT trap, set before the first edit: a
 	# second write that failed ended it with the mark still in the clone's
 	# main.go, which later guards build (review #161 r1).
+	# A restore that fails is the wrapper's failure (24): the bytes put back
+	# and the assembly file gone, each (review #179 r1: a cp that failed
+	# there ended it 0, and the mark stayed).
 	printf '%s\n' '#!/usr/bin/env bash' \
-		"trap $(printf %q "cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go"); rm -f $(printf %q "$cl/repo/internal/domain/zz_during.s")") EXIT" \
+		"trap $(printf %q "r=0; cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go") || r=24; rm -f $(printf %q "$cl/repo/internal/domain/zz_during.s") || r=24; [ \$r = 0 ] || exit \$r") EXIT" \
 		"printf '\\nfunc init() { println(\"SELFTEST-MARK\") }\\n' >>$(printf %q "$cl/repo/cmd/factory/main.go") || exit 23" \
 		"printf 'TEXT ·zzDuring(SB),4,\$0\\n\\tRET\\n' >$(printf %q "$cl/repo/internal/domain/zz_during.s") || exit 23" \
 		"$(printf %q "$(prog go)") \"\$@\"" >"$cl/go/go"
 	chmod +x "$cl/go/go"
-	# A directory at the assembly path: the wrapper ends with 23 before go,
-	# and main.go is as it was.
+	# A directory at the assembly path: its write fails before go, and
+	# main.go is as it was; rm -f cannot take that directory, so 24.
 	mkdir "$cl/repo/internal/domain/zz_during.s"
 	"$cl/go/go" version >/dev/null 2>&1 && rc=0 || rc=$?
 	rmdir "$cl/repo/internal/domain/zz_during.s"
-	check guard-go-wrapper-restores bash -c '[ "$1" = 23 ] && cmp -s "$2" "$3"' _ "$rc" "$cl/main.go" "$cl/repo/cmd/factory/main.go"
+	check guard-go-wrapper-restores bash -c '[ "$1" = 24 ] && cmp -s "$2" "$3"' _ "$rc" "$cl/main.go" "$cl/repo/cmd/factory/main.go"
+	# Its cp, then its rm, failing (a double first on its PATH): go ran and
+	# was 0, the wrapper is 24. Then put back here.
+	for t in cp rm; do
+		mkdir "$cl/fails-$t"
+		printf '#!/bin/sh\nexit 23\n' >"$cl/fails-$t/$t"
+		chmod +x "$cl/fails-$t/$t"
+		PATH="$cl/fails-$t:$PATH" "$cl/go/go" version >/dev/null 2>&1 && rc=0 || rc=$?
+		check "guard-go-wrapper-$t-fails" eq "$rc" 24
+		cp "$cl/main.go" "$cl/repo/cmd/factory/main.go" && rm -f "$cl/repo/internal/domain/zz_during.s"
+		check "guard-go-wrapper-$t-fails-put-back" bash -c 'cmp -s "$1" "$2" && [ ! -e "$3" ]' _ "$cl/main.go" "$cl/repo/cmd/factory/main.go" "$cl/repo/internal/domain/zz_during.s"
+		rm -rf "$cl/fails-$t"
+	done
 	listed "$cl/run2"
 	PATH="$cl/go:$PATH" "$cfv" up "$cl/run2" >/dev/null 2>&1
 	check guard-doctor-edit-during-build env FV_DIR="$cl/run2" "$cfv" doctor
