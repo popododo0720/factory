@@ -56,6 +56,16 @@ not() { ! "$@"; }
 two_sessions() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; }
 one_turn="turn_input turn_state:queued turn_state:running context step_start tool_start tool_end step_end step_start step_end turn_end turn_state:done/completed "
 lacks() { ! grep -q -- "$2" <<<"$1"; }
+# not_go DIR: "PACKAGE: FILE" for each file go builds under DIR's cmd
+# internal proto that is not plain Go (cgo, assembly, C, a header, syso...),
+# as go list reads them with cgo on; "go list failed" if it cannot say.
+not_go() {
+	local out
+	out=$(cd "$1" && CGO_ENABLED=1 GOWORK=off GOFLAGS= go list -json=ImportPath,CgoFiles,CFiles,CXXFiles,MFiles,HFiles,FFiles,SFiles,SwigFiles,SwigCXXFiles,SysoFiles ./cmd/... ./internal/... ./proto/... 2>/dev/null) ||
+		{ echo "go list failed"; return; }
+	jq -r '.ImportPath as $p | [.CgoFiles, .CFiles, .CXXFiles, .MFiles, .HFiles, .FFiles, .SFiles, .SwigFiles, .SwigCXXFiles, .SysoFiles] | add // [] | .[] | "\($p): \(.)"' <<<"$out" ||
+		echo "go list failed"
+}
 eq() { [ "$1" = "$2" ]; }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
@@ -1293,13 +1303,48 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 		g checkout -q -- go.mod
 		rm -rf "$cl/run-replace"
 	done
+	# Where up is called from does not change what it builds (review #140
+	# r1): a run in the checkout's cmd/ (cmd was copied into itself), a
+	# relative TMPDIR (go could not open it in the copy), a caller in a
+	# module of a Go that is not here (go picked its toolchain there).
+	touch "$cl/.where"
+	out=$(env -u FV_DIR "$cfv" up "$cl/repo/cmd/.selftest-run" 2>/dev/null) && (eval "$out" && "$cfv" doctor >/dev/null && "$cfv" down >/dev/null 2>&1)
+	check guard-up-in-cmd eq "$?" 0
+	mkdir "$cl/user-tmp"
+	out=$(cd "$cl" && env -u FV_DIR TMPDIR=user-tmp "$cfv" up 2>/dev/null) && (eval "$out" && "$cfv" doctor >/dev/null && "$cfv" down >/dev/null 2>&1)
+	check guard-up-relative-tmpdir eq "$?" 0
+	mkdir "$cl/go99" && printf 'module other\n\ngo 1.99\n' >"$cl/go99/go.mod"
+	out=$(cd "$cl/go99" && env -u FV_DIR GOPROXY=off "$cfv" up "$cl/run-go99" 2>/dev/null) &&
+		(eval "$out" && cd "$cl/go99" && GOPROXY=off "$cfv" doctor >/dev/null && "$cfv" down >/dev/null 2>&1)
+	check guard-up-from-another-module eq "$?" 0
+	check guard-up-copy-gone eq "$(find "${TMPDIR:-/tmp}" "$cl/user-tmp" -maxdepth 1 -name 'factory-verify-src-*' -newer "$cl/.where" 2>/dev/null | grep -c .)" 0
 	check guard-doctor-clone-nothing-runs eq "$(ps -eo args | grep -F "$cl/" | grep -v grep | grep -c .)" 0
 	rm -rf "$cl"
-	# Go only: no assembly, C or cgo under cmd internal proto. go does not
-	# count a header an .s includes from elsewhere, or cgo's, as a build
-	# input, so doctor could say up to date over one (rationale 6, limit 1).
-	# Not a proof: when this fails, look at that limit again before going on.
-	check guard-go-only eq "$(cd "$root" && { find cmd internal proto -type f \( -name '*.s' -o -name '*.S' -o -name '*.c' -o -name '*.h' -o -name '*.syso' \); grep -rlE '^import "C"|^[[:space:]]*"C"$' --include='*.go' cmd internal proto; } | grep -c .)" 0
+	# Go only: no file go builds under cmd internal proto is cgo, assembly,
+	# C or another non-Go input. go does not count a header such a file
+	# includes from elsewhere as a build input, so doctor could say up to
+	# date over one (rationale 6, limit 1). Not a proof: when this fails,
+	# look at that limit again before going on. Which files go builds is
+	# go list's to say, with cgo on (review #140 r1: a grouped import "C"
+	# with a comment passed a hand-made pattern, and doctor said up to date
+	# over a changed header).
+	check guard-go-only eq "$(not_go "$root")" ""
+	gm=$(mktemp -d)
+	mkdir -p "$gm/cmd/m" "$gm/internal/x" "$gm/proto/p"
+	printf 'module m\n\ngo 1.22\n' >"$gm/go.mod"
+	printf 'package main\n\nfunc main() {}\n' >"$gm/cmd/m/main.go"
+	printf 'package p\n' >"$gm/proto/p/p.go"
+	check guard-go-only-clean eq "$(not_go "$gm")" ""
+	printf 'package x\n\nimport (\n\t"C" // cgo\n\t"fmt"\n)\n\nvar _ = fmt.Sprint\n' >"$gm/internal/x/x.go"
+	check guard-go-only-grouped-cgo has "$(not_go "$gm")" "^m/internal/x: x.go$"
+	rm "$gm/internal/x/x.go"
+	printf 'package x\n\nfunc f()\n' >"$gm/internal/x/x.go"
+	printf 'TEXT ·f(SB),0,$0\n\tRET\n' >"$gm/internal/x/x_amd64.s"
+	printf 'TEXT ·f(SB),0,$0\n\tRET\n' >"$gm/internal/x/x_arm64.s"
+	check guard-go-only-assembly has "$(not_go "$gm")" "^m/internal/x: x_[a-z0-9]*.s$"
+	printf 'not go\n' >"$gm/cmd/m/main.go"
+	check guard-go-only-unread has "$(not_go "$gm")" "^go list failed"
+	rm -rf "$gm"
 	# Two ups on one empty directory: one claims it and runs; the other
 	# stops before it touches anything of the winner's.
 	d=$(mktemp -d)

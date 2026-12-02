@@ -404,6 +404,17 @@ cmd_up() {
 	FV_REV=$(git -C "$FV_REPO" rev-parse --short HEAD)
 	[ -z "$(git -C "$FV_REPO" status --porcelain -- cmd internal proto)" ] || FV_REV="$FV_REV+dirty"
 	have setsid || have python3 || die "need setsid or python3 (each process gets a session of its own)"
+	up_src= # the copy go builds from, while there is one (up_failed deletes it)
+	# go builds in another directory: a relative TMPDIR or GOTMPDIR given
+	# here is taken from here (review #140 r1: a relative TMPDIR, which go
+	# could not open in the copy).
+	local v p
+	for v in TMPDIR GOTMPDIR; do
+		p=${!v:-}
+		case $p in "" | /*) continue ;; esac
+		p=$(cd -- "$p" && pwd -P) || die "cannot enter $v=${!v}"
+		export "$v=$p"
+	done
 	if [ $# -gt 0 ]; then
 		# Only a new or empty directory: down deletes what is in it.
 		FV_DIR=$1
@@ -434,18 +445,22 @@ cmd_up() {
 	# changes between the two and back would be built as one content under
 	# the ID of the other. Nobody writes the copy. What the copy lacks fails
 	# the build; it cannot make doctor say up to date (the ID is go's, of
-	# what it compiled). In tmp/, which down deletes.
-	local src=$FV_DIR/tmp/src
-	mkdir "$src" && (cd "$FV_REPO" && cp -RL cmd internal proto go.mod go.sum "$src/") || die "cannot copy the source of $FV_REPO"
+	# what it compiled). Outside what it copies (review #140 r1: a run in
+	# cmd/ had cmd copied into itself), gone when up ends either way.
+	up_src=$(mktemp -d "${TMPDIR:-/tmp}/factory-verify-src-XXXXXX") || die "cannot make a directory for the copy"
+	(cd "$FV_REPO" && cp -RL cmd internal proto go.mod go.sum "$up_src/") || die "cannot copy the source of $FV_REPO"
 	# A module replaced by a directory would be built from outside the copy:
-	# not supported, said here and not by a build that cannot find it.
-	local local_mods
-	local_mods=$(fvgo mod edit -json "$src/go.mod" | jq -r '.Replace[]? | select(.New.Version == null) | .New.Path') ||
+	# not supported, said here and not by a build that cannot find it. Asked
+	# in the copy, as the install is: go picks its toolchain by the module
+	# where it runs (review #140 r1).
+	local mod local_mods
+	mod=$(cd "$up_src" && fvgo mod edit -json) && local_mods=$(jq -r '.Replace[]? | select(.New.Version == null) | .New.Path' <<<"$mod") ||
 		die "cannot read $FV_REPO/go.mod"
 	[ -z "$local_mods" ] || die "go.mod replaces a module with a directory ($(echo $local_mods)): $me builds only what is in the checkout"
 	# shellcheck disable=SC2086
-	(cd "$src" && fvgo install $mains) >&2 || die "build failed"
-	rm -rf "$src"
+	(cd "$up_src" && fvgo install $mains) >&2 || die "build failed"
+	rm -rf "$up_src"
+	up_src=
 	cat >"$FV_DIR/config.json" <<'EOF'
 {"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}
 EOF
@@ -463,6 +478,7 @@ EOF
 }
 
 up_failed() {
+	[ -z "${up_src:-}" ] || rm -rf "$up_src"
 	serve_unlock # a request that failed may still hold it shared; down takes it exclusive
 	echo "$me: up failed; cleaning $FV_DIR (logs and evidence stay)" >&2
 	(cmd_down) || echo "$me: could not clean it: FV_DIR=$FV_DIR $me down" >&2
