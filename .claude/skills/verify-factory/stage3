@@ -259,11 +259,13 @@ await() {
 evidence() {
 	local from=$1
 	shift
-	tail -n +"$((from + 1))" "$work/records" | jq -rc '. as $r | select(any($ARGS.positional[]; . == $r.agent))
-		| [.type, .agent, .turn, .payload.type, .payload.reason, .payload.outcome, .payload.pod_run] | map(select(. != null)) | join(" ")' --args "$@" 2>&1
-	k -n "$agents" get pods -o json 2>&1 | jq -r '.items[]? | "\(.metadata.name) \(.status.phase) \([.status.containerStatuses[]?.state | keys[0]] | join(","))"' 2>&1
-	k -n "$ns" logs factory-server-0 --tail=20 2>&1
-} 2>&1 | sed 's/^/  | /'
+	{
+		tail -n +"$((from + 1))" "$work/records" | jq -rc '. as $r | select(any($ARGS.positional[]; . == $r.agent))
+			| [.type, .agent, .turn, .payload.type, .payload.reason, .payload.outcome, .payload.pod_run] | map(select(. != null)) | join(" ")' --args "$@"
+		k -n "$agents" get pods -o json | jq -r '.items[]? | "\(.metadata.name) \(.status.phase) \([.status.containerStatuses[]?.state | keys[0]] | join(","))"'
+		k -n "$ns" logs factory-server-0 --tail=20
+	} 2>&1 | sed 's/^/  | /'
+}
 
 # read: the number of records await has read so far, for a wait on what
 # comes after now.
