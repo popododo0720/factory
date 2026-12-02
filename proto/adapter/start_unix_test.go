@@ -17,8 +17,8 @@ import (
 // The word is the test binary's first argument, in the holder and in the
 // process that becomes the adapter (Hold passes it on), as holdArg is.
 const (
-	holdSlowArg = "adapter-test-hold-slow:"          // + a duration: join and exec each take it
-	holdStopArg = "adapter-test-hold-stops-after-go" // the holder stops itself once it gave go
+	holdSlowArg = "adapter-test-hold-slow:"           // + a duration: join and exec each take it
+	holdStopArg = "adapter-test-hold-stops-after-go:" // + a path: the holder makes it, then stops itself, once it gave go
 )
 
 func init() {
@@ -36,9 +36,11 @@ func init() {
 				time.Sleep(d)
 			}
 		})
-	case arg == holdStopArg:
+	case strings.HasPrefix(arg, holdStopArg):
+		mark := strings.TrimPrefix(arg, holdStopArg)
 		adapter.SetHoldStep(func(step string) {
 			if step == adapter.StepGone {
+				os.WriteFile(mark, nil, 0o600)
 				syscall.Kill(os.Getpid(), syscall.SIGSTOP) // itself: the checker's wake continues it
 			}
 		})
@@ -49,24 +51,31 @@ func init() {
 }
 
 // Review #177 r1: after go, the start has one deadline, holdWait from go,
-// for joined and the why together. Each of the two here takes 3/4 of it:
-// joined comes in time, and the why ends after the deadline. The adapter
-// must not run (its first act makes a mark). With a deadline for each
-// wait, it ran at 3/2 of holdWait. Not parallel: holdWait is the package's.
+// for joined and the why together. Each of the two here takes 3/4 of it.
+// What is checked, apart (review #183 r1):
+//   - joined came in time: the start failed in the read of the why ("did
+//     not run within"), not in the wait for joined;
+//   - that read ended at the deadline from go: the run took less than 3/2
+//     of holdWait, where the exec comes. With a deadline for each wait the
+//     read went on to 7/4 of it, and the adapter ran.
+//
+// That the adapter never runs is not checked: the deadline bounds the
+// checker's wait, and an exec between it and the cleanup's end of the group
+// runs until that end (launch; review #183 r1). Not parallel: holdWait is
+// the package's.
 func TestTheStartAfterGoHasOneDeadline(t *testing.T) {
 	const bound = 2 * time.Second
 	defer adapter.SetHoldWait(bound)()
-	mark := filepath.Join(t.TempDir(), "ran")
 	opt := testOptions(t)
 	opt.Hold = []string{hold[0], holdSlowArg + (bound * 3 / 4).String()}
 	start := time.Now()
-	vs := adapter.Conformance([]string{"sh", "-c", `: >"$0"; exec "$1"`, mark, fakeBin}, opt)
+	vs := adapter.Conformance([]string{fakeBin}, opt)
 	took := time.Since(start)
-	if len(vs) != 1 || vs[0].Rule != adapter.RuleProcessExit || !strings.Contains(vs[0].Detail, "cannot start") {
-		t.Errorf("violations %v, want one %s: cannot start", vs, adapter.RuleProcessExit)
+	if len(vs) != 1 || vs[0].Rule != adapter.RuleProcessExit || !strings.Contains(vs[0].Detail, "did not run within") {
+		t.Errorf("violations %v, want one %s: it did not run within (joined in time, the why not)", vs, adapter.RuleProcessExit)
 	}
-	if _, err := os.Stat(mark); err == nil {
-		t.Error("the adapter ran after the start's deadline")
+	if took >= bound*3/2 {
+		t.Errorf("took %s: the read of the why did not end at the deadline, %s from go", took, bound)
 	}
 	t.Logf("took %s with a deadline of %s", took, bound)
 }
@@ -75,14 +84,25 @@ func TestTheStartAfterGoHasOneDeadline(t *testing.T) {
 // gave go, as it does when the adapter stops its group then. The start does
 // not wait for the holder: the adapter runs and is judged. Before #177 the
 // holder said started after the exec, and a stopped one was "did not say
-// started within 10s".
+// started within 10s". The holder must have reached that step (its mark),
+// and the adapter must have run (its first act makes a mark): a holder
+// that ends before it says held passed a check of the violations alone
+// (review #183 r1).
 func TestAHolderStoppedAfterGo(t *testing.T) {
 	t.Parallel()
+	dir := t.TempDir()
+	stopped, ran := filepath.Join(dir, "stopped"), filepath.Join(dir, "ran")
 	opt := testOptions(t)
-	opt.Hold = []string{hold[0], holdStopArg}
+	opt.Hold = []string{hold[0], holdStopArg + stopped}
 	start := time.Now()
-	vs := adapter.Conformance([]string{fakeBin}, opt)
+	vs := adapter.Conformance([]string{"sh", "-c", `: >"$0"; exec "$1"`, ran, fakeBin}, opt)
 	t.Logf("took %s: %v", time.Since(start), vs)
+	if _, err := os.Stat(stopped); err != nil {
+		t.Errorf("the holder did not reach the step after go: %v", err)
+	}
+	if _, err := os.Stat(ran); err != nil {
+		t.Errorf("the adapter did not run: %v", err)
+	}
 	for _, v := range vs {
 		if strings.Contains(v.Detail, "cannot start") {
 			t.Errorf("violation %v: the start waited for a stopped holder", v)
