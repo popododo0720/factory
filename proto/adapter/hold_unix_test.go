@@ -1,0 +1,445 @@
+//go:build unix
+
+package adapter_test
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/popododo0720/factory/proto/adapter"
+)
+
+// A holder started by hand (P1a, rationale 9 P1a 3): this test binary
+// with the holder's argument, a control and a report as its descriptors 3
+// and 4, and a life pipe as 5 (descriptors from 5 on go to the adapter and
+// what it starts).
+type byHand struct {
+	t      *testing.T
+	cmd    *exec.Cmd
+	ctl    *os.File // the control's write end: this test's alone
+	words  chan string
+	lifeR  *os.File
+	waited chan error
+}
+
+func holdByHand(t *testing.T, leads bool, argv ...string) *byHand {
+	t.Helper()
+	pipe := func() (*os.File, *os.File) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close(); w.Close() })
+		return r, w
+	}
+	ctlR, ctlW := pipe()
+	repR, repW := pipe()
+	lifeR, lifeW := pipe()
+	h := &byHand{t: t, ctl: ctlW, words: make(chan string, 8), lifeR: lifeR, waited: make(chan error, 1)}
+	h.cmd = exec.Command(hold[0], append(slices.Clone(hold[1:]), argv...)...)
+	h.cmd.ExtraFiles = []*os.File{ctlR, repW, lifeW}
+	if leads {
+		h.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	if err := h.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctlR.Close()
+	repW.Close()
+	lifeW.Close()
+	go func() {
+		sc := bufio.NewScanner(repR)
+		for sc.Scan() {
+			h.words <- sc.Text()
+		}
+		close(h.words)
+	}()
+	go func() { h.waited <- h.cmd.Wait() }()
+	t.Cleanup(func() {
+		h.ctl.Close()
+		select {
+		case <-h.waited:
+		case <-time.After(10 * time.Second):
+			h.cmd.Process.Kill()
+		}
+	})
+	return h
+}
+
+// say: the holder's next word is want (within 10 s).
+func (h *byHand) say(want string) {
+	h.t.Helper()
+	select {
+	case w, ok := <-h.words:
+		if !ok || w != want {
+			h.t.Fatalf("the holder said %q (%v), want %q", w, ok, want)
+		}
+	case <-time.After(10 * time.Second):
+		h.t.Fatalf("the holder did not say %q in 10 s", want)
+	}
+}
+
+// exit: the holder's end, within 10 s: its exit code, or -1 for a signal.
+func (h *byHand) exit() int {
+	h.t.Helper()
+	select {
+	case err := <-h.waited:
+		h.waited <- err
+		var ee *exec.ExitError
+		switch {
+		case err == nil:
+			return 0
+		case errors.As(err, &ee) && ee.ExitCode() >= 0:
+			return ee.ExitCode()
+		default:
+			return -1
+		}
+	case <-time.After(10 * time.Second):
+		h.t.Fatal("the holder still runs 10 s later")
+		return 0
+	}
+}
+
+// alive: the holder has not exited.
+func (h *byHand) alive() bool {
+	select {
+	case err := <-h.waited:
+		h.waited <- err
+		return false
+	default:
+		return true
+	}
+}
+
+// lives: something that has the life pipe (the adapter, its child) still
+// runs d later.
+func (h *byHand) lives(d time.Duration) bool {
+	h.lifeR.SetReadDeadline(time.Now().Add(d))
+	_, err := io.Copy(io.Discard, h.lifeR)
+	return errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// The adapter command of the holder tests: it marks that it ran, starts a
+// child and waits for ever (its stdin is not read).
+func marking(mark string) []string {
+	return []string{"sh", "-c", `echo ran >"$0"; sleep 300 & exec sleep 300`, mark}
+}
+
+func ran(mark string) bool {
+	_, err := os.Stat(mark)
+	return err == nil
+}
+
+// P1a 3: the holder alone. Nothing runs before go; after go, the control's
+// end ends the adapter's group, and that group only.
+func TestHolderByHand(t *testing.T) {
+	t.Run("the control ends with no byte", func(t *testing.T) {
+		t.Parallel()
+		mark := filepath.Join(t.TempDir(), "mark")
+		h := holdByHand(t, false, marking(mark)...)
+		h.say("held")
+		h.ctl.Close()
+		if code := h.exit(); code != 0 || ran(mark) {
+			t.Errorf("exit %d, adapter ran %v; want 0, false", code, ran(mark))
+		}
+	})
+	t.Run("a byte that is not go", func(t *testing.T) {
+		t.Parallel()
+		mark := filepath.Join(t.TempDir(), "mark")
+		h := holdByHand(t, false, marking(mark)...)
+		h.say("held")
+		h.ctl.Write([]byte("x"))
+		if code := h.exit(); code != 0 || ran(mark) {
+			t.Errorf("exit %d, adapter ran %v; want 0, false", code, ran(mark))
+		}
+	})
+	t.Run("go, then the control ends", func(t *testing.T) {
+		t.Parallel()
+		mark := filepath.Join(t.TempDir(), "mark")
+		h := holdByHand(t, false, marking(mark)...)
+		h.say("held")
+		h.ctl.Write([]byte("g"))
+		h.say("started")
+		h.ctl.Close()
+		if h.lives(10 * time.Second) {
+			t.Error("the adapter's group is left 10 s after the control ended")
+		}
+		if code := h.exit(); code != -1 {
+			t.Errorf("the holder exited %d, want ended by its own SIGKILL", code)
+		}
+	})
+	t.Run("a holder that led a group of its own", func(t *testing.T) {
+		t.Parallel()
+		mark := filepath.Join(t.TempDir(), "mark")
+		h := holdByHand(t, true, marking(mark)...)
+		h.say("held")
+		bystander := exec.Command("sleep", "300")
+		bystander.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: h.cmd.Process.Pid}
+		if err := bystander.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer bystander.Process.Kill()
+		waited := make(chan struct{})
+		go func() { bystander.Wait(); close(waited) }()
+		h.ctl.Write([]byte("g"))
+		h.say("started")
+		h.ctl.Close()
+		if h.lives(10 * time.Second) {
+			t.Error("the adapter's group is left 10 s after the control ended")
+		}
+		h.exit()
+		select {
+		case <-waited:
+			t.Error("a process of the group the holder led was ended")
+		case <-time.After(500 * time.Millisecond):
+		}
+	})
+	t.Run("no descriptors 3 and 4", func(t *testing.T) {
+		t.Parallel()
+		mark := filepath.Join(t.TempDir(), "mark")
+		cmd := exec.Command(hold[0], append(slices.Clone(hold[1:]), marking(mark)...)...)
+		if err := cmd.Run(); err != nil || ran(mark) {
+			t.Errorf("%v, adapter ran %v; want exit 0, false", err, ran(mark))
+		}
+	})
+	t.Run("the process that becomes the adapter, its go ends with no byte", func(t *testing.T) {
+		t.Parallel()
+		mark := filepath.Join(t.TempDir(), "mark")
+		goR, goW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		whyR, whyW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer whyR.Close()
+		cmd := exec.Command(hold[0], append(slices.Clone(hold[1:]), append([]string{"--become-the-adapter"}, marking(mark)...)...)...)
+		cmd.ExtraFiles = []*os.File{goR, whyW}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		goR.Close()
+		whyW.Close()
+		goW.Close()
+		if err := cmd.Wait(); err != nil || ran(mark) {
+			t.Errorf("%v, adapter ran %v; want exit 0, false", err, ran(mark))
+		}
+	})
+}
+
+// P1a 4: after started, the holder takes and drops the signals that can be
+// taken: it and its adapter go on.
+func TestHolderDropsSignals(t *testing.T) {
+	t.Parallel()
+	mark := filepath.Join(t.TempDir(), "mark")
+	h := holdByHand(t, false, marking(mark)...)
+	h.say("held")
+	h.ctl.Write([]byte("g"))
+	h.say("started")
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGPIPE, syscall.SIGTSTP} {
+		if err := h.cmd.Process.Signal(sig); err != nil {
+			t.Fatalf("%v: %v", sig, err)
+		}
+	}
+	if !h.lives(500*time.Millisecond) || !h.alive() {
+		t.Errorf("after the signals: the holder runs %v, the adapter's group runs %v; want both", h.alive(), h.lives(0))
+	}
+	h.ctl.Close()
+	if h.lives(10 * time.Second) {
+		t.Error("the adapter's group is left 10 s after the control ended")
+	}
+}
+
+// P1a 4: adapters that signal their own process group (the holder is in
+// it) pass, as they do with no holder.
+func TestAdaptersThatSignalTheirGroupPass(t *testing.T) {
+	for _, script := range []string{
+		`trap : USR1; kill -USR1 0; exec "$0"`,
+		`trap : HUP; kill -HUP 0; exec "$0"`,
+		`trap '' TSTP; kill -TSTP 0; exec "$0"`,
+		`trap '' TERM; "$0"; kill -TERM 0`,
+	} {
+		t.Run(script, func(t *testing.T) {
+			t.Parallel()
+			wantPass(t, []string{"sh", "-c", script, fakeBin}, testOptions(t))
+		})
+	}
+}
+
+// Review #157 r1: the group ends when the adapter exits (SPEC 1). A line
+// the adapter writes before it exits is judged; a child that would write
+// one 80 ms after it is ended first, as under the runner. With no holder
+// the checker read that line after the adapter's exit and failed it.
+func TestLinesOnceTheAdapterExits(t *testing.T) {
+	for _, c := range []struct {
+		script string
+		bad    bool
+	}{
+		{`"$0"; echo '{bad'`, true},
+		{`"$0"; (sleep 0.08; echo '{bad') & exit 0`, false},
+	} {
+		t.Run(c.script, func(t *testing.T) {
+			t.Parallel()
+			vs := adapter.Conformance([]string{"sh", "-c", c.script, fakeBin}, testOptions(t))
+			bad := false
+			for _, v := range vs {
+				bad = bad || v.Rule == adapter.RuleLineJSON
+			}
+			if bad != c.bad || len(vs) > 0 && !c.bad {
+				t.Errorf("violations %v, want a %s one: %v", vs, adapter.RuleLineJSON, c.bad)
+			}
+		})
+	}
+}
+
+// P1a 5: the holder's control and report do not reach the adapter (its 3
+// and 4 are closed). And a holder ended alone by SIGKILL (a stated limit:
+// its group is left) does not make the checker hang: one violation, at
+// once.
+func TestHolderDescriptorsStayTheHolders(t *testing.T) {
+	t.Parallel()
+	seen := filepath.Join(t.TempDir(), "seen")
+	wantPass(t, []string{"sh", "-c", `for n in 3 4; do if (: <&$n) 2>/dev/null; then echo $n; fi; done >>"$1"; exec "$0"`, fakeBin, seen}, testOptions(t))
+	if b, err := os.ReadFile(seen); err != nil || len(b) != 0 {
+		t.Errorf("the adapters had descriptors %q (%v), want none", b, err)
+	}
+}
+
+func TestHolderKilledAlone(t *testing.T) {
+	t.Parallel()
+	pids := filepath.Join(t.TempDir(), "pids")
+	opt := testOptions(t)
+	opt.ReadyTimeout = 60 * time.Second
+	done := make(chan []adapter.Violation, 1)
+	go func() {
+		done <- adapter.Conformance([]string{"sh", "-c", `echo "$$ $PPID" >"$1.tmp"; mv "$1.tmp" "$1"; exec "$0" -break=no-ready`, fakeBin, pids}, opt)
+	}()
+	var adapterPid, holderPid int
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if b, err := os.ReadFile(pids); err == nil {
+			fmt.Sscan(string(b), &adapterPid, &holderPid)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the adapter did not start in 10 s")
+		}
+	}
+	// Left by the stated limit: this test ends it.
+	defer syscall.Kill(-adapterPid, syscall.SIGKILL)
+	syscall.Kill(holderPid, syscall.SIGKILL)
+	select {
+	case vs := <-done:
+		if len(vs) != 1 || vs[0].Rule != adapter.RuleReadyFirst || !strings.Contains(vs[0].Detail, "its holder reported no exit status") {
+			t.Errorf("violations %v, want one: ready.first, its holder reported no exit status", vs)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the checker still runs 10 s after the holder was killed")
+	}
+}
+
+// P1a 6: Options.Hold that names no holder: an options violation, and what
+// it started is ended. No Options.Hold: an options violation.
+func TestHoldOptions(t *testing.T) {
+	t.Run("not a holder", func(t *testing.T) {
+		t.Parallel()
+		pid := filepath.Join(t.TempDir(), "pid")
+		opt := testOptions(t)
+		opt.Hold = []string{"sh", "-c", `echo $$ >"` + pid + `"; exec sleep 300`}
+		vs := adapter.Conformance([]string{fakeBin}, opt)
+		if len(vs) != 1 || vs[0].Rule != adapter.RuleOptions || !strings.Contains(vs[0].Detail, "did not hold") {
+			t.Errorf("violations %v, want one: options, did not hold", vs)
+		}
+		b, err := os.ReadFile(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+		for deadline := time.Now().Add(5 * time.Second); syscall.Kill(n, 0) != syscall.ESRCH; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the process Options.Hold named (%d) still runs", n)
+			}
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		t.Parallel()
+		opt := testOptions(t)
+		opt.Hold = nil
+		vs := adapter.Conformance([]string{fakeBin}, opt)
+		if len(vs) != 1 || vs[0].Rule != adapter.RuleOptions {
+			t.Errorf("violations %v, want one: options", vs)
+		}
+	})
+}
+
+// P1a 7 (module-map rule 2): of proto/adapter's files that are not tests,
+// only hold.go imports syscall or os/signal: every signal this package
+// sends is there.
+func TestOnlyHoldSignals(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		ast, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range ast.Imports {
+			if p, _ := strconv.Unquote(imp.Path.Value); p == "syscall" || p == "os/signal" {
+				got = append(got, f)
+				break
+			}
+		}
+	}
+	if !slices.Equal(got, []string{"hold.go"}) {
+		t.Errorf("files that import syscall or os/signal: %q, want hold.go only", got)
+	}
+}
+
+// P1a 7g: an adapter file that cannot be run FAILs with the line the
+// checker wrote when it started the adapter itself: cannot start "X":
+// fork/exec X: why.
+func TestAdapterFilesThatCannotRun(t *testing.T) {
+	dir := t.TempDir()
+	// Made by a child, not written here: a fork of another test while this
+	// process held one of them open for writing would make its exec fail
+	// with "text file busy" (rationale 10).
+	files := `: >empty; printf '#!/no/such/interpreter\n' >nointerp; printf 'echo hi\n' >text
+printf '\177ELF\002\001\001\000\000\000' >elf; mkfifo fifo; chmod +x empty nointerp text elf fifo`
+	if out, err := exec.Command("sh", "-c", "cd \"$0\" && "+files, dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	for _, name := range []string{"empty", "nointerp", "text", "elf", "fifo"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bin := filepath.Join(dir, name)
+			why := exec.Command(bin).Start() // as the checker did with no holder
+			if why == nil {
+				t.Fatalf("%s runs", name)
+			}
+			want := fmt.Sprintf("cannot start %q: %v", bin, why)
+			vs := adapter.Conformance([]string{bin}, testOptions(t))
+			if len(vs) != 1 || vs[0].Detail != want {
+				t.Errorf("violations %v, want one: %s", vs, want)
+			}
+		})
+	}
+}

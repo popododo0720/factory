@@ -69,6 +69,12 @@ type Options struct {
 	// Log, when set, receives the transcript: "> " lines sent, "< " lines
 	// received, "! " the adapter's stderr.
 	Log io.Writer
+	// Hold is the command line that runs Hold in a process of its own: the
+	// caller's own executable and the argument that makes its main call
+	// Hold with the arguments after it. The adapter's command line is
+	// appended. Required on unix: an adapter is started only under a
+	// holder.
+	Hold []string
 }
 
 func (o *Options) defaults() {

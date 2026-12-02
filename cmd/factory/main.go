@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/popododo0720/factory/proto/adapter"
 	"github.com/popododo0720/factory/proto/api"
 )
 
@@ -74,7 +75,15 @@ type env struct {
 	interrupts func() (sigs <-chan os.Signal, stop func())
 }
 
+// holdArg makes this binary an adapter's holder (adapter.Hold): adapter-test
+// starts it, nobody types it. It is not a command: no signal is hooked, no
+// configuration is read, and what follows it is the adapter's command line.
+const holdArg = "adapter-test-hold"
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == holdArg {
+		os.Exit(adapter.Hold(os.Args[2:]))
+	}
 	os.Exit(run(context.Background(), os.Args[1:], env{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr,
 		getenv: os.Getenv, configDir: os.UserConfigDir, http: &http.Client{}, interrupts: interrupts}))
 }

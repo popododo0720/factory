@@ -13,7 +13,20 @@ import (
 
 var fakeBin string
 
+// holdArg makes the test binary an adapter's holder, as factory's is.
+const holdArg = "adapter-test-hold"
+
+var hold []string // Options.Hold of every run: this binary
+
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == holdArg {
+		os.Exit(adapter.Hold(os.Args[2:]))
+	}
+	self, err := os.Executable()
+	if err != nil {
+		panic(err)
+	}
+	hold = []string{self, holdArg}
 	dir, err := os.MkdirTemp("", "fakeadapter-")
 	if err != nil {
 		panic(err)
@@ -37,6 +50,7 @@ func testOptions(t *testing.T) adapter.Options {
 		AbortTimeout: 5 * time.Second,
 		ExitTimeout:  2 * time.Second,
 		Log:          testLog{t},
+		Hold:         hold,
 	}
 }
 
