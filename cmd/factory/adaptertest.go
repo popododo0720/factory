@@ -6,6 +6,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/popododo0720/factory/proto/adapter"
@@ -51,6 +54,11 @@ func adapterTest(_ context.Context, e env, _ *client, args []string) error {
 		fs.Usage()
 		return quiet{errUsage}
 	}
+	self, err := running()
+	if err != nil {
+		return fmt.Errorf("adapter-test: cannot find this program to hold the adapter: %w", err)
+	}
+	opt.Hold = []string{self, holdArg}
 	opt.Env = env
 	if *verbose {
 		opt.Log = stderr
@@ -76,4 +84,29 @@ func adapterTest(_ context.Context, e env, _ *client, args []string) error {
 		return quiet{errViolations}
 	}
 	return nil
+}
+
+// running names the program this process runs, to start it again as an
+// adapter's holder. Where there is /proc/self/exe (Linux) that is the name:
+// it is the file this process runs even when the path it was started from
+// has since been replaced or removed. Elsewhere it is that path, and where
+// the system does not tell it (Linux with no /proc), the path this process
+// was started by.
+func running() (string, error) {
+	const exe = "/proc/self/exe"
+	if _, err := os.Stat(exe); err == nil {
+		return exe, nil
+	}
+	if self, err := os.Executable(); err == nil {
+		return self, nil
+	}
+	self, err := exec.LookPath(os.Args[0])
+	if err != nil || filepath.IsAbs(self) {
+		return self, err
+	}
+	wd, err := os.Getwd() // the holder is started in the adapter's workspace
+	if err != nil {
+		return "", err
+	}
+	return joinRaw(wd, self), nil
 }

@@ -102,17 +102,27 @@ func TestCtrlCWhileAFileIsRead(t *testing.T) {
 // Review #61 r1 and r3, #62 r1: adapter-test does not take the signal;
 // SIGINT ends it as the OS does, while it waits for an adapter that is up
 // (stdout open) and has not said ready. The adapter is in a process group
-// of its own, so the terminal's SIGINT does not reach it; it ends because
-// its stdin closes with adapter-test, as the adapter protocol says an
-// adapter does: it says so in a file of the test's (a pid that answers
-// kill 0 may be a zombie nobody has reaped).
+// of its own, so the terminal's SIGINT does not reach it; it ends with
+// adapter-test: its holder kills the group when adapter-test ends (P1a),
+// and its stdin closes, as the adapter protocol says an adapter ends.
+// Either may come first, so the test waits for the adapter to be gone,
+// not for one of the two: the adapter holds the write end of a pipe of the
+// test's (descriptor 5, which reaches it), and that end closes when the
+// last process that has it, the adapter, ends.
 func TestCtrlCDuringAdapterTest(t *testing.T) {
 	dir := t.TempDir()
-	pidFile, endFile := filepath.Join(dir, "pid"), filepath.Join(dir, "end")
+	pidFile := filepath.Join(dir, "pid")
+	gone, alive, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gone.Close()
 	cmd := exec.Command(build(t, "."), "adapter-test", "-ready-timeout=60s", "--",
-		"sh", "-c", `echo $$ > "$0"; read x; echo "$?" > "$1"`, pidFile, endFile)
+		"sh", "-c", `echo $$ > "$0"; read x`, pidFile)
+	cmd.ExtraFiles = []*os.File{nil, nil, alive} // descriptor 5
 	start := time.Now()
-	err := interrupt(t, cmd, syscall.SIGINT)
+	err = interrupt(t, cmd, syscall.SIGINT)
+	alive.Close()
 	var ee *exec.ExitError
 	ws, ok := syscall.WaitStatus(0), errors.As(err, &ee)
 	if ok {
@@ -129,14 +139,10 @@ func TestCtrlCDuringAdapterTest(t *testing.T) {
 	if err != nil || pid == 0 {
 		t.Fatalf("the adapter did not start: %v", err)
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if _, err := os.Stat(endFile); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			syscall.Kill(pid, syscall.SIGKILL)
-			t.Fatal("the adapter's stdin did not close with adapter-test")
-		}
+	gone.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := io.Copy(io.Discard, gone); err != nil || n != 0 {
+		syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("the adapter did not end with adapter-test: %d bytes, %v", n, err)
 	}
 }
 

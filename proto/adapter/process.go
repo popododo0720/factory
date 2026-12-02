@@ -34,16 +34,22 @@ type item struct {
 // the adapter can keep stdout open after the adapter exited.
 type proc struct {
 	c        *checker
-	cmd      *exec.Cmd
 	stdin    io.WriteCloser
 	outR     *os.File
 	errR     *os.File
-	lines    chan item     // closed at stdout EOF or after kill
+	lines    chan item     // closed at stdout EOF or after cleanup
 	quit     chan struct{} // closed by cleanup: readers stop delivering
-	exited   chan struct{} // closed when the process has been reaped
 	broken   bool          // a fatal stream violation was already recorded
 	exitedAt time.Time     // when the exit was first seen by next
 	done     bool          // cleanup ran
+
+	// launch's (launch_unix.go, launch_other.go): how this adapter process
+	// is ended, and how its end is told.
+	end     func()        // ends the adapter and what it started; safe to call again, and from two goroutines
+	exited  chan struct{} // closed when the adapter has ended
+	exitOK  bool          // exit status 0; set before exited closes
+	exitMsg string        // the exit in words; set before exited closes
+	gone    chan struct{} // closed when nothing is left to wait for: end has done its work
 }
 
 // resolveCommand makes argv[0] independent of the adapter's working
@@ -59,42 +65,40 @@ func resolveCommand(argv0 string) (string, error) {
 	return exec.LookPath(argv0)
 }
 
+// start starts one adapter process (launch) and waits for its ready line.
 func (c *checker) start(argv []string) (*proc, bool) {
-	cmd := exec.Command(c.bin, argv[1:]...)
-	cmd.Dir = c.dirs[EnvWorkspace]
-	cmd.Env = c.env
-	setProcessGroup(cmd)
-	outR, outW, err := os.Pipe()
-	if err != nil {
-		c.add(RuleProcessExit, "stdout pipe: %v", err)
+	var pipes [3][2]*os.File // stdin, stdout, stderr: [read, write]
+	closeAll := func() {
+		for _, p := range pipes {
+			if p[0] != nil {
+				p[0].Close()
+				p[1].Close()
+			}
+		}
+	}
+	for i := range pipes {
+		r, w, err := os.Pipe()
+		if err != nil {
+			closeAll()
+			c.add(RuleProcessExit, "pipe: %v", err)
+			return nil, false
+		}
+		pipes[i] = [2]*os.File{r, w}
+	}
+	p := &proc{c: c, stdin: pipes[0][1], outR: pipes[1][0], errR: pipes[2][0],
+		lines: make(chan item), quit: make(chan struct{}), exited: make(chan struct{}), gone: make(chan struct{})}
+	ok := c.launch(p, argv, pipes[0][0], pipes[1][1], pipes[2][1])
+	pipes[0][0].Close()
+	pipes[1][1].Close()
+	pipes[2][1].Close()
+	if !ok {
+		if p.end == nil { // nothing was started
+			p.end = func() {}
+			close(p.gone)
+		}
+		p.cleanup()
 		return nil, false
 	}
-	errR, errW, err := os.Pipe()
-	if err != nil {
-		outR.Close()
-		outW.Close()
-		c.add(RuleProcessExit, "stderr pipe: %v", err)
-		return nil, false
-	}
-	cmd.Stdout, cmd.Stderr = outW, errW
-	stdin, err := cmd.StdinPipe()
-	if err == nil {
-		err = cmd.Start()
-	}
-	outW.Close()
-	errW.Close()
-	if err != nil {
-		outR.Close()
-		errR.Close()
-		c.add(RuleProcessExit, "cannot start %q: %v", argv[0], err)
-		return nil, false
-	}
-	p := &proc{c: c, cmd: cmd, stdin: stdin, outR: outR, errR: errR,
-		lines: make(chan item), quit: make(chan struct{}), exited: make(chan struct{})}
-	go func() {
-		cmd.Wait()
-		close(p.exited)
-	}()
 	go p.readStdout()
 	go p.readStderr()
 
@@ -210,17 +214,18 @@ func (c *checker) sendFailed(p *proc, turn, what string, timeout time.Duration, 
 	c.add(RuleProcessExit, "%s: adapter stopped reading stdin: %v (%s)", turn, err, p.exitText())
 }
 
-// cleanup kills the adapter and everything it started, and stops the
-// readers. It never waits longer than a few seconds.
+// cleanup ends the adapter and everything it started (launch says how
+// far that goes), and stops the readers. It never waits longer than a few
+// seconds.
 func (p *proc) cleanup() {
 	if p.done {
 		return
 	}
 	p.done = true
-	killProcessTree(p.cmd)
+	p.end()
 	close(p.quit)
 	select {
-	case <-p.exited:
+	case <-p.gone:
 	case <-time.After(5 * time.Second):
 	}
 	p.stdin.Close()
@@ -232,7 +237,7 @@ func (p *proc) cleanup() {
 func (p *proc) exitText() string {
 	select {
 	case <-p.exited:
-		return p.cmd.ProcessState.String()
+		return p.exitMsg
 	default:
 		return "process still running"
 	}
@@ -326,8 +331,8 @@ func (c *checker) stop(p *proc) {
 		c.add(RuleProcessExit, "adapter did not exit within %s after stdin closed", c.opt.ExitTimeout)
 		return
 	}
-	if !p.broken && !p.cmd.ProcessState.Success() {
-		c.add(RuleProcessExit, "adapter exited with %s after stdin closed, want exit status 0", p.cmd.ProcessState)
+	if !p.broken && !p.exitOK {
+		c.add(RuleProcessExit, "adapter exited with %s after stdin closed, want exit status 0", p.exitMsg)
 	}
 }
 
