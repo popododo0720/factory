@@ -1706,9 +1706,13 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	case $(cd "$cl/repo" && go env GOARCH) in
 	amd64) [ "$(cd "$cl/repo" && go env GOAMD64)" = v1 ] && other=GOAMD64=v2 || other=GOAMD64=v1 ;;
 	arm64) [ "$(cd "$cl/repo" && go env GOARM64)" = v8.0 ] && other=GOARM64=v8.1 || other=GOARM64=v8.0 ;;
-	*) other=CGO_ENABLED=$((1 - $(cd "$cl/repo" && go env CGO_ENABLED))) ;;
+	*) other= ;; # fvgo fixes CGO_ENABLED (F4b2): no setting known to differ here
 	esac
-	check "guard-doctor-other-setting-rebuild ($other)" not env "$other" FV_DIR="$cl/run" "$cfv" doctor
+	if [ -n "$other" ]; then
+		check "guard-doctor-other-setting-rebuild ($other)" not env "$other" FV_DIR="$cl/run" "$cfv" doctor
+	else
+		echo "skip guard-doctor-other-setting-rebuild: no instruction-set level known for $(cd "$cl/repo" && go env GOARCH)"
+	fi
 	# A main package left with only _test.go files: go says it is not stale
 	# and would not install it; that is not up to date (rationale 6, B).
 	mkdir "$cl/held"
@@ -1744,14 +1748,20 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# An edit made while go builds and undone after: up builds from a copy,
 	# so the CLI has no trace of it and doctor says up to date (review #131
 	# r1: the CLI had it and doctor said as built). go is a wrapper that
-	# edits the checkout, runs go, and puts the bytes back.
+	# edits the checkout, runs go, and puts the bytes back. While go runs
+	# the checkout also has an assembly file: up asks go about the build in
+	# the copy, where it builds (asked in the checkout, this up would be
+	# refused as not Go: the question and the build apart, F4b2 rationale
+	# 3-1).
 	mkdir "$cl/go"
 	cp "$cl/repo/cmd/factory/main.go" "$cl/main.go"
 	printf '%s\n' '#!/usr/bin/env bash' \
 		"printf '\\nfunc init() { println(\"SELFTEST-MARK\") }\\n' >>$(printf %q "$cl/repo/cmd/factory/main.go")" \
+		"printf 'TEXT ·zzDuring(SB),4,\$0\\n\\tRET\\n' >$(printf %q "$cl/repo/internal/domain/zz_during.s")" \
 		'rc=0' \
 		"$(printf %q "$(command -v go)") \"\$@\" || rc=\$?" \
 		"cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go")" \
+		"rm -f $(printf %q "$cl/repo/internal/domain/zz_during.s")" \
 		'exit $rc' >"$cl/go/go"
 	chmod +x "$cl/go/go"
 	listed "$cl/run2"
@@ -1871,6 +1881,33 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# install with GOBIN installs nothing for another target).
 	case $(cd "$cl/repo" && go env GOHOSTARCH) in amd64) xarch=arm64 ;; *) xarch=amd64 ;; esac
 	odd other-target "GOOS/GOARCH $(cd "$cl/repo" && go env GOHOSTOS)/$xarch is not this host's" GOARCH=$xarch CGO_ENABLED=0
+	# Go only (review #140 r1 to r3; F4b rationale 6, limit 1: go does not
+	# count a header that assembly includes from elsewhere as a build input,
+	# so doctor could say up to date over a changed one). up itself refuses a
+	# source of this module that is not Go, naming it, whatever the caller
+	# exports or go env -w saved: it asks the go that builds, through fvgo.
+	# So these drive the real up; a go list of the selftest's own would be a
+	# second description of the build (it differed from it in a setting each
+	# round: a pattern, the saved flags, cgo). Assembly in internal/domain,
+	# which the four import, built only under a constraint: NAME CONSTRAINT
+	# SETTING.
+	printf 'GOFLAGS=-tags=selftestsaved\n' >"$cl/goenv-tags"
+	for how in 'cgo-off !cgo CGO_ENABLED=0' 'cgo-on !cgo CGO_ENABLED=1' "saved-tags !selftestsaved GOENV=$cl/goenv-tags"; do
+		read -r name tag setting <<<"$how"
+		printf '//go:build %s\n\npackage domain\n\nfunc zzSelftest()\n' "$tag" >"$cl/repo/internal/domain/zz_selftest.go"
+		printf '//go:build %s\n\nTEXT ·zzSelftest(SB),4,$0\n\tRET\n' "$tag" >"$cl/repo/internal/domain/zz_selftest.s"
+		odd "assembly-$name" "not Go: [^ ]*/internal/domain: zz_selftest.s: " "$setting"
+	done
+	rm "$cl/repo/internal/domain/zz_selftest.go" "$cl/repo/internal/domain/zz_selftest.s"
+	# A Go file that imports "C" (in a group, with a comment: review #140 r1)
+	# is not built, also for a caller with cgo on, and doctor agrees: the
+	# binary says CGO_ENABLED=0 and has no mark of the file.
+	printf 'package domain\n\nimport (\n\t"C" // cgo\n\t"os"\n)\n\nfunc init() {\n\tif os.Getenv("SELFTEST") == "never" {\n\t\tprintln("SELFTEST-CGO-MARK")\n\t}\n}\n' >"$cl/repo/internal/domain/zz_selftest_cgo.go"
+	listed "$cl/run-cgo"
+	out=$(env -u FV_DIR CGO_ENABLED=1 "$cfv" up "$cl/run-cgo" 2>/dev/null)
+	run_check guard-up-builds-without-cgo "$out" bash -c 'go version -m "$1" | grep -q "CGO_ENABLED=0" && ! grep -aq SELFTEST-CGO-MARK "$1" && cd "$2" && CGO_ENABLED=1 "$3" doctor >/dev/null' _ "$cl/run-cgo/bin/factoryd" "$cl/repo" "$cfv"
+	rm "$cl/repo/internal/domain/zz_selftest_cgo.go"
+	[ ${#extra_dirs[@]} != 0 ] || rm -rf "$cl/run-cgo"
 	# go's work directory is in GOTMPDIR, else TMPDIR: each relative in
 	# turn, the other unset (a caller's absolute GOTMPDIR hid TMPDIR's, and
 	# the guard passed on 772c9ff), with a source no cache has seen.
