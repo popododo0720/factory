@@ -1739,6 +1739,63 @@ b"
 	rm -f "$FV_DIR/.taken"
 	"$fv" server-restart TERM 0 >/dev/null 2>&1
 	check guard-server-back "$fv" doctor
+	# ---- the run's side of the foreground commands (Shared fv-foreground
+	# rationale 5 and 11 U2; module-map rules 2 and 3): up builds fvrun, and
+	# down takes its two locks. fv cli and fv adapter-test do not go
+	# through fvrun yet.
+	# fn_naming FV REGEX: the functions of fv FV with a line (not a comment;
+	# continued lines joined) that matches REGEX; "top" outside any.
+	fn_naming() {
+		RE=$2 awk '{ while (/\\$/ && (getline n) > 0) { sub(/\\$/, ""); $0 = $0 n } }
+		/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { f = $1; sub(/\(\)$/, "", f) }
+		/^\}/ { f = ""; next }
+		/^[ \t]*#/ { next }
+		$0 ~ ENVIRON["RE"] { print (f == "" ? "top" : f) }' "$1" | sort -u | paste -sd ' '
+	}
+	check guard-fvrun-only-in-up eq "$(fn_naming "$fv" 'bin/fvrun"')" "cmd_up"
+	check guard-fg-locks-only-in-down eq "$(fn_naming "$fv" '\.fg\.(gate|lock)')" "cmd_down"
+	check guard-up-builds-fvrun test -x "$FV_DIR/bin/fvrun"
+	upto() { # SECONDS CMD...: until CMD holds, polled; 1 if not by then
+		local end
+		end=$(awk -v a="$(now)" -v s="$1" 'BEGIN{printf "%.3f\n", a+s}')
+		shift
+		until "$@"; do lt "$(now)" "$end" || return 1; sleep 0.05; done
+	}
+	fg_free() { python3 -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$1/.fg.lock" 2>/dev/null; }
+	fg_held() { ! fg_free "$1"; }
+	# A lock that stays held: down fails, says so, and deletes nothing.
+	coproc HOLD { python3 -c 'import fcntl, sys
+f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_SH); print("held", flush=True); sys.stdin.read()' "$FV_DIR/.fg.lock"; }
+	read -r -t 10 -u "${HOLD[0]}" said || said=
+	check guard-down-held-holder eq "$said" held
+	rc=0
+	err=$(FV_LOCK_WAIT=1 "$fv" down 2>&1) || rc=$?
+	check guard-down-held-fails eq "$rc" 1
+	check guard-down-held-says has "$err" 'held .*\.fg\.lock'
+	check guard-down-held-deletes-nothing test -x "$FV_DIR/bin/factory" -a -x "$FV_DIR/bin/fvrun" -a -d "$FV_DIR/data" -a -d "$FV_DIR/devices"
+	# A wait flock cannot set a timer for (2^63 s) is refused as a bad
+	# FV_LOCK_WAIT, not taken for a held lock, and down deletes nothing.
+	rc=0
+	err=$(FV_LOCK_WAIT=9223372036854775808 "$fv" down 2>&1) || rc=$?
+	check guard-lock-wait-too-long-fails eq "$rc" 1
+	check guard-lock-wait-too-long-says has "$err" 'FV_LOCK_WAIT=9223372036854775808: not a whole number'
+	check guard-lock-wait-too-long-deletes-nothing test -x "$FV_DIR/bin/factory" -a -x "$FV_DIR/bin/fvrun" -a -d "$FV_DIR/data" -a -d "$FV_DIR/devices"
+	eval "exec ${HOLD[1]}>&-"
+	wait "$HOLD_PID"
+	# The same with what up built: a fvrun on this run holds the lock, down
+	# does not end it, and its end lets the lock go.
+	"$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- sleep 300 &
+	h=$!
+	check guard-down-fvrun-holds upto 10 fg_held "$FV_DIR"
+	rc=0
+	FV_LOCK_WAIT=1 "$fv" down >/dev/null 2>&1 || rc=$?
+	check guard-down-fvrun-held-fails eq "$rc" 1
+	check guard-down-fvrun-still-runs kill -0 $h
+	kill -TERM $h
+	rc=0
+	wait $h || rc=$?
+	check guard-down-fvrun-term-130 eq "$rc" 130
+	check guard-down-fvrun-then-free fg_free "$FV_DIR"
 fi
 
 if on cli; then

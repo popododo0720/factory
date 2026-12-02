@@ -43,14 +43,19 @@ lock() { exec 9>>"$FV_DIR/.lock" && flock_fd 9 ex "$FV_DIR/.lock"; }
 serve_lock() { exec 8>>"$FV_DIR/.serve.lock" && flock_fd 8 "$1" "$FV_DIR/.serve.lock"; }
 serve_unlock() { exec 8>&-; }
 
+# FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
+# unset): selftest's guards make down give up on a held lock sooner. At
+# most nine digits: flock cannot set a timer from 2^63 s on, nor python3's
+# alarm from 2^31 s on, and either would fail as if the lock were held.
 flock_fd() { # FD sh|ex FILE
-	local how=-x py=LOCK_EX
+	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT:-120}
 	[ "$2" = sh ] && how=-s py=LOCK_SH
+	[[ $w =~ ^[1-9][0-9]{0,8}$ ]] || die "FV_LOCK_WAIT=$w: not a whole number of seconds from 1 to 999999999"
 	if have flock; then
-		flock "$how" -w 120 "$1" || die "another $me command held $3 for 120s"
+		flock "$how" -w "$w" "$1" || die "another $me command held $3 for ${w}s"
 	elif have python3; then
-		python3 -c "import fcntl, signal; signal.alarm(120); fcntl.flock($1, fcntl.$py)" ||
-			die "another $me command held $3 for 120s"
+		python3 -c "import fcntl, signal; signal.alarm($w); fcntl.flock($1, fcntl.$py)" ||
+			die "another $me command held $3 for ${w}s"
 	else
 		die "need flock or python3 to lock $3"
 	fi
@@ -413,7 +418,9 @@ cmd_up() {
 		go build -o "$FV_DIR/bin/factoryd" ./cmd/factoryd &&
 		go build -o "$FV_DIR/bin/factory-runner" ./cmd/factory-runner &&
 		go build -o "$FV_DIR/bin/fakeadapter" ./proto/adapter/fakeadapter &&
-		go build -o "$FV_DIR/bin/factory" ./cmd/factory) >&2 || die "build failed"
+		go build -o "$FV_DIR/bin/factory" ./cmd/factory &&
+		# fvrun is Linux's only (internal/fvrun): elsewhere it is not built.
+		if [ "$(uname -s)" = Linux ]; then go build -o "$FV_DIR/bin/fvrun" ./internal/fvrun; fi) >&2 || die "build failed"
 	cat >"$FV_DIR/config.json" <<'EOF'
 {"harnesses":{"pi":{}},"limits":{"maxRunningPods":6,"maxAlwaysOnPods":3,"maxDepth":3,"maxChildren":8,"sleepAfterIdle":"10m"}}
 EOF
@@ -806,6 +813,19 @@ cmd_log() { # [NAME]: the log of factoryd or of runner-AGENT
 
 cmd_down() { # stop what this run started; keep logs/ and evidence/
 	need_marker # also a run whose up failed half way
+	# No command of bin/fvrun on this run runs, and none
+	# starts: each holds .fg.lock shared, with its command, while it lives,
+	# and passes .fg.gate to take it. The gate first, so no new one gets in
+	# while this waits for the ones that run (flock does not serve waiters
+	# first). Both before .serve.lock: the server is up while down waits,
+	# and a command that is finishing can finish. down does not end such a
+	# command, it waits for it (its limit ends it at the latest);
+	# if the lock stays held (FV_LOCK_WAIT, 120s) down fails and deletes
+	# nothing. Nobody else opens these two files; their content means
+	# nothing. Order: .lock (the dispatcher), .fg.gate, .fg.lock, .serve.lock.
+	exec 6>>"$FV_DIR/.fg.gate" 7>>"$FV_DIR/.fg.lock"
+	flock_fd 6 ex "$FV_DIR/.fg.gate"
+	flock_fd 7 ex "$FV_DIR/.fg.lock"
 	serve_lock ex
 	# All at once: a runner whose server is gone gives its last flush the
 	# runner's ExitGrace (10s) before it exits, so one after another adds up.
