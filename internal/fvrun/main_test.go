@@ -91,6 +91,64 @@ func TestMain(m *testing.M) {
 			}
 			syscall.Exec(exe, append([]string{exe, "fvrun"}, os.Args[2:]...), os.Environ())
 			os.Exit(98)
+		case "limitrun":
+			// Re-exec the test binary under RLIMIT_NOFILE 42 with only 0..2 and
+			// the descriptors given up to FVRUN_TEST_GIVEN_LAST kept open: any
+			// leaked descriptor from the outer shell above that is closed first.
+			last, _ := strconv.Atoi(os.Getenv("FVRUN_TEST_GIVEN_LAST"))
+			var r syscall.Rlimit
+			if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
+				fmt.Fprintln(os.Stderr, "limitrun:", err)
+				os.Exit(99)
+			}
+			if r.Cur < 42 {
+				r.Cur = 42
+				if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
+					fmt.Fprintln(os.Stderr, "limitrun:", err)
+					os.Exit(99)
+				}
+			}
+			fds, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "limitrun:", err)
+				os.Exit(99)
+			}
+			for _, e := range fds {
+				if fd, err := strconv.Atoi(e.Name()); err == nil && fd > last {
+					syscall.Close(fd)
+				}
+			}
+			if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: 42, Max: 42}); err != nil {
+				fmt.Fprintln(os.Stderr, "limitrun:", err)
+				os.Exit(99)
+			}
+			syscall.Exec(exe, append([]string{exe}, os.Args[2:]...), os.Environ())
+			os.Exit(98)
+		case "rlimit":
+			// Re-exec the test binary with inherited descriptors >= 3 closed and
+			// RLIMIT_NOFILE set to (cur, max).
+			cur, err1 := strconv.ParseUint(os.Args[2], 10, 64)
+			mx, err2 := strconv.ParseUint(os.Args[3], 10, 64)
+			if err1 != nil || err2 != nil {
+				fmt.Fprintln(os.Stderr, "rlimit: bad limits")
+				os.Exit(99)
+			}
+			fds, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "rlimit:", err)
+				os.Exit(99)
+			}
+			for _, e := range fds {
+				if fd, err := strconv.Atoi(e.Name()); err == nil && fd >= 3 {
+					syscall.Close(fd)
+				}
+			}
+			if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: cur, Max: mx}); err != nil {
+				fmt.Fprintln(os.Stderr, "rlimit:", err)
+				os.Exit(99)
+			}
+			syscall.Exec(exe, append([]string{exe}, os.Args[4:]...), os.Environ())
+			os.Exit(98)
 		case "coverexit":
 			// See coverExit.
 			n, _ := strconv.Atoi(os.Args[2])
@@ -772,6 +830,10 @@ type setup struct {
 	// test process (it was given many) is a skip that says so, not a
 	// failure (review #176 r2).
 	skipEMFILE bool
+	// beforeStart, when set, runs in startFv after the report pipe and
+	// output files are ready and before f.cmd.Start (tests that a setup
+	// exiting via FailNow/SkipNow still closes both ends of the report pipe).
+	beforeStart func()
 }
 
 // coverEnv: the coverage directory of a go test -cover run and what its
@@ -803,10 +865,13 @@ func (s setup) failed(t *testing.T, what string, err error) {
 }
 
 // startFv starts fvrun. Every step of its setup may fail for too few
-// descriptors, not the start only: each closes what was opened before it,
-// and the cleanup that ends fvrun is there only once fvrun was started
-// (review #176 r3: an EMFILE at the output file's open left a cleanup
-// with no command, and it panicked).
+// descriptors, not the start only, and the cleanup that ends fvrun is
+// there only once fvrun was started (review #176 r3: an EMFILE at the
+// output file's open left a cleanup with no command, and it panicked).
+// From the report pipe's making on, a setup that ends, however it ends
+// (a failure, a skip), closes both its ends; f owns the read end only once
+// fvrun started (review #188 r1: a temporary directory that could not be
+// made ended the test before the closes, and both ends were left).
 func startFv(t *testing.T, s setup, args []string) *fv {
 	t.Helper()
 	rp, err := reportPipe(uint(s.report))
@@ -814,13 +879,18 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 		s.failed(t, "the report pipe", err)
 	}
 	w := os.NewFile(uintptr(rp.w), "report")
+	started := false
+	defer func() {
+		w.Close() // fvrun has its own once started
+		if !started {
+			syscall.Close(rp.r)
+		}
+	}()
 	f := &fv{t: t, rep: rp.r, pipe: rp.name, capacity: rp.capacity, owned: map[int]int{}}
 	f.out, f.errf = s.stdout, s.stderr
 	for _, out := range []**os.File{&f.out, &f.errf} {
 		if *out == nil {
 			if *out, err = newTempFile(t); err != nil {
-				w.Close()
-				syscall.Close(rp.r)
 				s.failed(t, "fvrun's output file", err)
 			}
 		}
@@ -846,13 +916,14 @@ func startFv(t *testing.T, s setup, args []string) *fv {
 	if s.sys != nil {
 		f.cmd.SysProcAttr = s.sys
 	}
+	if s.beforeStart != nil {
+		s.beforeStart()
+	}
 	f.began = time.Now()
-	err = f.cmd.Start()
-	w.Close()
-	if err != nil {
-		syscall.Close(rp.r)
+	if err := f.cmd.Start(); err != nil {
 		s.failed(t, fmt.Sprintf("the start of fvrun given %d descriptors", len(f.cmd.ExtraFiles)+3), err)
 	}
+	started = true
 	t.Cleanup(func() { f.cleanup() })
 	return f
 }
@@ -911,11 +982,15 @@ func tempFile(t *testing.T) *os.File {
 	return f
 }
 
-// newTempFile is tempFile's file, or why not: closed when the test ends.
+// newTempFile is tempFile's file, or why not, in the directory
+// t.TempDir would use (GOTMPDIR, else the system's): closed and removed
+// when the test ends. t.TempDir is not used: it ends the test when it
+// cannot make its directory, and the caller's error path was never taken
+// (review #188 r1).
 func newTempFile(t *testing.T) (*os.File, error) {
-	f, err := os.CreateTemp(t.TempDir(), "out")
+	f, err := os.CreateTemp(os.Getenv("GOTMPDIR"), "fvrun-out-*")
 	if err == nil {
-		t.Cleanup(func() { f.Close() })
+		t.Cleanup(func() { f.Close(); os.Remove(f.Name()) })
 	}
 	return f, err
 }
@@ -2260,10 +2335,23 @@ func TestCoverExitTakesItsOwnEnvironment(t *testing.T) {
 // room for every case: each that has none is a skip that says why, none
 // fails, nothing panics (review #176 r3: an EMFILE at the output file's
 // open panicked in the cleanup, exit 2).
+// The runs need a hard limit of 42 or more, the caller's: under a lower
+// one they cannot be made, and that is a skip that says so; so is a
+// caller whose soft limit leaves no room to give the descriptors or start
+// the run (review #188 r1: under hard and soft limits of 40, 3 to 26
+// failed with EPERM, and 3 to 32 with EMFILE before the shell started).
 func TestTheLimitCasesUnderGivenDescriptors(t *testing.T) {
 	if exe == "" {
 		t.Skip("no /proc: the test binary cannot be found")
 	}
+	var r syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Max < 42 {
+		t.Skipf("the caller's hard limit on descriptors is %d: these runs are made under 42", r.Max)
+	}
+	room := setup{skipEMFILE: true}
 	for _, c := range []struct {
 		last  int  // descriptors 3 to last are given
 		skips bool // a case may be a skip, with its reason
@@ -2273,15 +2361,21 @@ func TestTheLimitCasesUnderGivenDescriptors(t *testing.T) {
 			for range c.last - 2 {
 				f, err := os.Open(os.DevNull)
 				if err != nil {
-					t.Fatal(err)
+					room.failed(t, fmt.Sprintf("descriptors 3 to %d to give the run", c.last), err)
 				}
 				defer f.Close()
 				files = append(files, f)
 			}
-			cmd := exec.Command("sh", "-c", `ulimit -n 42 && exec "$0" "$@"`, exe, "-test.run=^TestNofileOverTheHardLimitIsSaid$", "-test.v", "-test.count=1")
+			cmd := exec.Command(exe, "limitrun", "-test.run=^TestNofileOverTheHardLimitIsSaid$", "-test.v", "-test.count=1")
+			cmd.Env = append(os.Environ(), "FVRUN_TEST_GIVEN_LAST="+strconv.Itoa(c.last))
 			cmd.ExtraFiles = files
-			out, err := cmd.CombinedOutput()
-			text := string(out)
+			var b bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &b, &b
+			if err := cmd.Start(); err != nil {
+				room.failed(t, fmt.Sprintf("the start of the run given descriptors 3 to %d", c.last), err)
+			}
+			err := cmd.Wait()
+			text := b.String()
 			ran := strings.Count(text, "--- PASS: TestNofileOverTheHardLimitIsSaid/")
 			skipped := strings.Count(text, "--- SKIP: TestNofileOverTheHardLimitIsSaid/")
 			switch {
@@ -2295,6 +2389,118 @@ func TestTheLimitCasesUnderGivenDescriptors(t *testing.T) {
 			t.Logf("%d ran, %d skips", ran, skipped)
 		})
 	}
+}
+
+// Under a caller hard limit below 42, or a soft limit without room for
+// 3 to 32 given descriptors, TestTheLimitCasesUnderGivenDescriptors skips
+// with its reason rather than failing (review #188 r1; repeat: encode
+// #176 r1).
+func TestTheLimitCasesRespectTheCallersLimits(t *testing.T) {
+	if exe == "" {
+		t.Skip("no /proc: the test binary cannot be found")
+	}
+	var r syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("hard 40", func(t *testing.T) {
+		if r.Max < 40 {
+			t.Skipf("the caller's hard limit on descriptors is %d: need 40", r.Max)
+		}
+		cmd := exec.Command(exe, "rlimit", "40", "40", "-test.run=^TestTheLimitCasesUnderGivenDescriptors$", "-test.v", "-test.count=1")
+		var b bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &b, &b
+		if err := cmd.Start(); err != nil {
+			setup{skipEMFILE: true}.failed(t, "the start of the hard 40 run", err)
+		}
+		err := cmd.Wait()
+		text := b.String()
+		if err != nil || !strings.Contains(text, "--- SKIP: TestTheLimitCasesUnderGivenDescriptors ") || !strings.Contains(text, "hard limit on descriptors is 40") || strings.Contains(text, "--- FAIL:") {
+			t.Fatalf("the run: %v, want a skip saying the hard limit is 40\n%s", err, text)
+		}
+	})
+	t.Run("soft 32", func(t *testing.T) {
+		if r.Max < 42 {
+			t.Skipf("the caller's hard limit on descriptors is %d: need 42", r.Max)
+		}
+		cmd := exec.Command(exe, "rlimit", "32", "42", "-test.run=^TestTheLimitCasesUnderGivenDescriptors$", "-test.v", "-test.count=1")
+		var b bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &b, &b
+		if err := cmd.Start(); err != nil {
+			setup{skipEMFILE: true}.failed(t, "the start of the soft 32 run", err)
+		}
+		err := cmd.Wait()
+		text := b.String()
+		if err != nil || !strings.Contains(text, "--- SKIP: TestTheLimitCasesUnderGivenDescriptors/3_to_32_given") || !strings.Contains(text, "too few free descriptors") || strings.Contains(text, "--- FAIL:") {
+			t.Fatalf("the run: %v, want 3_to_32_given to skip for too few free descriptors\n%s", err, text)
+		}
+	})
+}
+
+// A setup of fvrun that fails once the report pipe is made closes both of
+// the pipe's ends, whether the failure returns an error (GOTMPDIR is a
+// file so newTempFile fails instead of t.TempDir ending the test) or
+// exits the test directly before fvrun starts (review #188 r1; repeat:
+// encode #176 r3).
+func TestASetupThatFailsClosesItsPipe(t *testing.T) {
+	if mode := os.Getenv("FVRUN_TEST_SETUP_FAILS"); mode != "" {
+		before := pipesOpen(t)
+		t.Cleanup(func() { // the last to run: after startFv's
+			left := 0
+			for fd, l := range pipesOpen(t) {
+				if before[fd] != l {
+					left++
+				}
+			}
+			fmt.Printf("report pipe ends left open: %d\n", left)
+		})
+		switch mode {
+		case "output":
+			startFv(t, setup{}, []string{"--", "true"})
+		case "abort":
+			startFv(t, setup{beforeStart: func() { t.Fatal("setup aborted") }}, []string{"--", "true"})
+		default:
+			t.Fatalf("unknown FVRUN_TEST_SETUP_FAILS mode %q", mode)
+		}
+		return
+	}
+	if exe == "" {
+		t.Skip("no /proc: the test binary cannot be found")
+	}
+	t.Run("output file fails", func(t *testing.T) {
+		notDir := filepath.Join(t.TempDir(), "a-file")
+		if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+			return strings.HasPrefix(kv, "GOTMPDIR=") || strings.HasPrefix(kv, "FVRUN_TEST_SETUP_FAILS=")
+		})
+		cmd := exec.Command(exe, "-test.run=^TestASetupThatFailsClosesItsPipe$", "-test.v", "-test.count=1")
+		cmd.Env = append(env, "FVRUN_TEST_SETUP_FAILS=output", "GOTMPDIR="+notDir)
+		out, err := cmd.CombinedOutput()
+		text := string(out)
+		if err == nil || !strings.Contains(text, "fvrun's output file: ") {
+			t.Errorf("the run: %v, want a failure at fvrun's output file\n%s", err, text)
+		}
+		if !strings.Contains(text, "report pipe ends left open: 0\n") {
+			t.Errorf("the failed setup left its report pipe open\n%s", text)
+		}
+	})
+	t.Run("setup aborts before start", func(t *testing.T) {
+		env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+			return strings.HasPrefix(kv, "FVRUN_TEST_SETUP_FAILS=")
+		})
+		cmd := exec.Command(exe, "-test.run=^TestASetupThatFailsClosesItsPipe$", "-test.v", "-test.count=1")
+		cmd.Env = append(env, "FVRUN_TEST_SETUP_FAILS=abort")
+		out, err := cmd.CombinedOutput()
+		text := string(out)
+		if err == nil || !strings.Contains(text, "setup aborted") {
+			t.Errorf("the run: %v, want setup aborted\n%s", err, text)
+		}
+		if !strings.Contains(text, "report pipe ends left open: 0\n") {
+			t.Errorf("the aborted setup left its report pipe open\n%s", text)
+		}
+	})
 }
 
 // Review #171 r1: a limit that, with what the coverage writer takes, is
