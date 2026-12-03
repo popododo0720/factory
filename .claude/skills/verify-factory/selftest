@@ -357,60 +357,110 @@ chosen_ran() {
 # needs it only where there is no setsid or flock): without it the checks
 # would not run, so there is no selftest.
 command -v python3 >/dev/null || { echo "selftest: needs python3 (fv does not)" >&2; exit 2; }
-# prog NAME: the program file PATH finds for NAME, as an absolute path; a
-# NAME it finds none for is said, and fails. A double runs it from
-# elsewhere and a link points at it from another directory: a path found
-# through a relative PATH entry is then another file or none (review #161
-# r1: jq found through PATH=./tools was linked as ./tools/jq, a link to
-# nothing). Only a file: command -v gives a function's or a builtin's name
-# (#189 r1: a cat function exported by the caller made $PWD/cat, and the
-# double ended 127). Each use is `VAR=$(prog NAME) || exit 2`, before the
+# prog NAME: the executable program file PATH finds for NAME, as an
+# absolute path; a NAME it finds none (or only a non-executable) for is
+# said, and fails. A double runs it from elsewhere and a link points at
+# it from another directory: a path found through a relative PATH entry
+# is then another file or none (review #161 r1: jq found through
+# PATH=./tools was linked as ./tools/jq, a link to nothing). Only an
+# executable regular file: command -v gives a function's or a builtin's
+# name (#189 r1), and type -P returns a non-executable match (#198 r1:
+# 126 on run). Each use is `VAR=$(prog NAME) || exit 2`, before the
 # double is made (prog_uses holds the selftest to it).
 prog() {
 	local p
-	p=$(type -P "$1") && [ -n "$p" ] || { echo "selftest: no program $1 on PATH for a double" >&2; return 1; }
-	case $p in /*) ;; *) p=$PWD/$p ;; esac
-	printf '%s\n' "$p"
+	if [ -n "${1:-}" ] && p=$(type -P -- "$1") && [ -n "$p" ]; then
+		case $p in /*) ;; *) p=$PWD/$p ;; esac
+		if [ -f "$p" ] && [ -x "$p" ]; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+	fi
+	echo "selftest: no program $1 on PATH for a double" >&2
+	return 1
 }
 # prog_uses FILE...: lines that take a path from a lookup other than
-# `VAR=$(prog NAME) || exit 2`: $(command -v ...), $(which ...), or prog
-# in any other form (in printf's arguments its failure was not seen, #189
-# r1). prog's own lookup is not looked at. A file it cannot read is a
-# line too.
+# `VAR=$(prog NAME) || exit 2`: $(command -v ...), $(which ...),
+# $(type -p/-P ...), backtick lookups, or prog in any other form (#189 r1,
+# #198 r1: spaces after $( or extra commands inside $(prog ...; :)).
+# Lines continued with \ are joined first (comment lines skipped); prog's
+# own lookup is not looked at. A file it cannot read is a line too.
 prog_uses() {
 	unreadable "$@"
 	awk '
-	/^prog\(\) \{$/ { own = 1 }
+	function check(fn, ln, t) {
+		if (t ~ /(\$\(|`)([^)#`]*[^[:alnum:]_#`-])?(command[[:space:]]+-[vV]|which|type[[:space:]]+-[[:alpha:]]*[pP])([[:space:]]|$)/)
+			print fn ":" ln ": " t
+		else if (t ~ /(\$\(|`)([^)#`]*[^[:alnum:]_#`-])?prog([[:space:])`;|&]|$)/ &&
+			t !~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=\$\(prog ([A-Za-z0-9._+-]+|"\$[A-Za-z_][A-Za-z0-9_]*"|\$[A-Za-z_][A-Za-z0-9_]*)\) \|\| exit 2$/)
+			print fn ":" ln ": " t
+	}
+	FNR == 1 {
+		if (pending) { check(fn, n, t); pending = 0 }
+		own = 0; fn = FILENAME
+	}
+	/^prog\(\) \{$/ { own = 1; next }
 	own { if ($0 == "}") own = 0; next }
-	/^[[:space:]]*#/ { next }
-	/\$\((command[[:space:]]+-[vV]|which|type[[:space:]]+-[pP])[[:space:]]/ { print FILENAME ":" FNR ": " $0; next }
-	/\$\(prog[[:space:]]/ && $0 !~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=\$\(prog [^()$]*(\$[A-Za-z_][A-Za-z0-9_]*|"\$[A-Za-z_][A-Za-z0-9_]*")?\) \|\| exit 2$/ { print FILENAME ":" FNR ": " $0 }
+	{
+		if (!pending) {
+			if (/^[[:space:]]*#/) next
+			n = FNR; t = $0
+		} else {
+			t = t $0
+		}
+		if (t ~ /(^|[^\\])(\\\\)*\\$/) { sub(/\\$/, "", t); pending = 1; next }
+		pending = 0
+		check(FILENAME, n, t)
+	}
+	END { if (pending) check(fn, n, t) }
 	' "$@" 2>&1 || echo "awk: exit $?"
 }
-# echo_args FILE...: lines that echo the arguments ("$*", "$@"; also in
-# the text of a double, after a \n): echo takes a first -n or -e as its
-# own, and a call with -n left no line (#189 r1: talosctl -n passed for
-# never called). Write them with printf. A file it cannot read is a line
-# too.
+# echo_args FILE...: logical lines (trailing \ joined, comment lines
+# skipped first) that echo the arguments ("$*", "$@"; also in the text
+# of a double, after a \n or \\\n): echo takes a first -n or -e as its
+# own, and a call with -n left no line (#189 r1, #198 r1: echo \ then
+# "$*" bypassed single-line lint). Write them with printf. A file it
+# cannot read is a line too.
 echo_args() {
 	unreadable "$@"
 	awk '
-	/^[[:space:]]*#/ { next }
-	/(^|[^[:alnum:]_]|\\n)echo([[:space:]]+-[[:alpha:]]+)*[[:space:]]+"?\$(\{)?[*@]/ { print FILENAME ":" FNR ": " $0 " (printf \"%s\\n\" \"$*\")" }
+	function check(fn, ln, t,   l) {
+		l = t
+		gsub(/\\\\\\n/, "", l)
+		if (l ~ /(^|[^[:alnum:]_]|\\n)echo([[:space:]]+-[[:alpha:]]+)*[[:space:]]+"?\$(\{)?[*@]/)
+			print fn ":" ln ": " t " (printf \"%s\\n\" \"$*\")"
+	}
+	FNR == 1 {
+		if (pending) { check(fn, n, t); pending = 0 }
+		fn = FILENAME
+	}
+	{
+		if (!pending) {
+			if (/^[[:space:]]*#/) next
+			n = FNR; t = $0
+		} else {
+			t = t $0
+		}
+		if (t ~ /(^|[^\\])(\\\\)*\\$/) { sub(/\\$/, "", t); pending = 1; next }
+		pending = 0
+		check(FILENAME, n, t)
+	}
+	END { if (pending) check(fn, n, t) }
 	' "$@" 2>&1 || echo "awk: exit $?"
 }
 # lister_once DIR: a stand-in for the port lister ($lister) at DIR/$lister:
 # its first call gets the real answer, later calls none, counted in DIR/n.
-# Only a count that is not there is the first call: one it cannot read or
-# that is not an ASCII decimal number fails the call (2), as one it
-# cannot write does (#189 r1: a count it could not read was 0 every time
-# and every call got the real answer; #161 r1 the same for one it could
-# not write).
+# Only a missing count is 0: an existing count is read as raw bytes and
+# must be a bounded unsigned decimal (0..999999998, no NUL, no leading
+# zeros other than 0, not >8 bytes/overflow); any read, format, range, or
+# write failure exits 2 before writing DIR/n or execing the real lister
+# (#189 r1, #198 r1).
 lister_once() {
-	local p
+	local p py
 	p=$(prog "$lister") || exit 2
-	printf '#!/usr/bin/env bash\nn=0\nif [ -e %q ]; then n=$(cat %q) || exit 2; case $n in ""|*[!0123456789]*) exit 2 ;; esac; fi\nn=$((n + 1))\necho $n >%q || exit 2\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
-		"$1/n" "$1/n" "$1/n" "$p" >"$1/$lister" && chmod +x "$1/$lister" || exit 2
+	py=$(prog python3) || exit 2
+	printf '#!/usr/bin/env bash\nexec %q -I -c '\''import os, re, stat, sys\ncf, prog, args = sys.argv[1], sys.argv[2], sys.argv[3:]\nif not os.path.lexists(cf):\n    n = 0\nelse:\n    try:\n        if not stat.S_ISREG(os.lstat(cf).st_mode):\n            sys.exit(2)\n        fd = os.open(cf, os.O_RDONLY | os.O_NOFOLLOW)\n        try:\n            raw = os.read(fd, 64)\n        finally:\n            os.close(fd)\n    except OSError:\n        sys.exit(2)\n    if len(raw) >= 64 or not re.fullmatch(rb"(0|[1-9][0-9]{0,8})\\n?", raw):\n        sys.exit(2)\n    n = int(raw.strip())\nif n >= 999999999:\n    sys.exit(2)\nn += 1\ntry:\n    fd = os.open(cf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)\n    try:\n        data = f"{n}\\n".encode("ascii")\n        while data:\n            w = os.write(fd, data)\n            if w <= 0:\n                sys.exit(2)\n            data = data[w:]\n    finally:\n        os.close(fd)\nexcept OSError:\n    sys.exit(2)\nif n == 1:\n    try:\n        os.execv(prog, [prog] + args)\n    except OSError:\n        sys.exit(2)\nsys.exit(0)'\'' %q %q "$@"\n' \
+		"$py" "$1/n" "$p" >"$1/$lister" && chmod +x "$1/$lister" || exit 2
 }
 # unused DOUBLE LOG STATUS: DOUBLE, called once more with "probe", ends
 # with its STATUS, and LOG is then exactly that probe's line. A double that
@@ -1901,14 +1951,26 @@ exec %q "$@"
 	# of this file the lints find.
 	c=command pr=prog wh=which ty=type e=echo
 	printf '%s\n' "p=\$($c -v cat)" "	x=\$($pr cat) || exit 2" "printf %q \"\$($pr cat)\"" "local y=\$($pr jq) || exit 2" \
-		"# p=\$($c -v cat)" "z=\$($pr \"\$c\") || exit 2" "w=\$($wh ls)" "v=\$($pr cat)" "u=\$($ty -P cat)" >"$tdir/prog-uses"
-	check guard-prog-uses-catches eq "$(prog_uses "$tdir/prog-uses" | cut -d: -f2 | paste -sd ' ')" "1 3 4 7 8 9"
+		"# p=\$($c -v cat)" "z=\$($pr \"\$c\") || exit 2" "w=\$($wh ls)" "v=\$($pr cat)" "u=\$($ty -P cat)" \
+		"p=\$( $c -v cat )" "p=\$($pr missing; :) || exit 2" "p=\$( $pr cat ) || exit 2" "p=\$($pr cat extra) || exit 2" \
+		"p=\$(: ; $c -v cat)" "p=\$( $ty -aP cat )" "p=\`$wh cat\`" "p=\$($pr missing || :) || exit 2" \
+		"p=\$( \\" "$c -v cat )" "# note \\" "p=\$( $c -v cat )" "p=\$(cat /tmp/no-exec-$pr)" >"$tdir/prog-uses"
+	check guard-prog-uses-catches eq "$(prog_uses "$tdir/prog-uses" | cut -d: -f2 | paste -sd ' ')" "1 3 4 7 8 9 10 11 12 13 14 15 16 17 18 21"
 	printf '%s\n' "$e \"\$*\" >>l" "printf '#!/bin/sh\\n$e \"\$@\"'" "$e -n \"\$*\"" "# $e \"\$*\"" "printf \"%s\\n\" \"\$*\"" \
-		"$e \"\$1\"" "$e \${*}" "x=1; $e \"\${@}\"" "n$e \"\$*\"" >"$tdir/echo-args"
-	check guard-echo-args-catches eq "$(echo_args "$tdir/echo-args" | cut -d: -f2 | paste -sd ' ')" "1 2 3 7 8"
-	check guard-prog-not-a-function bash -c '[ "${1:0:1}" = / ] && [ -f "$1" ] && [ -x "$1" ]' _ "$(cat() { :; }; prog cat 2>&1)"
+		"$e \"\$1\"" "$e \${*}" "x=1; $e \"\${@}\"" "n$e \"\$*\"" \
+		"$e \\" '"$*"' "$e -n \\" '"$@"' "# note \\" "$e \"\$*\"" \
+		"printf '#!/bin/sh\\n$e \\\\\\n\"\$@\"'" "# $e \\" "printf '%s\\n' ok" >"$tdir/echo-args"
+	check guard-echo-args-catches eq "$(echo_args "$tdir/echo-args" | cut -d: -f2 | paste -sd ' ')" "1 2 3 7 8 10 12 15 16"
+	check guard-prog-not-a-function bash -c '[ "${1:0:1}" = / ] && [ -f "$1" ] && [ -x "$1" ]' _ "$(cat() { :; }; "$pr" cat 2>&1)"
 	out=$("$pr" no-such-program-here 2>&1) && rc=0 || rc=$?
 	check guard-prog-none-says bash -c '[ "$1" != 0 ] && [ "$2" = "selftest: no program no-such-program-here on PATH for a double" ]' _ "$rc" "$out"
+	mkdir "$tdir/noexec"
+	printf '#!/bin/sh\nexit 0\n' >"$tdir/noexec/no-exec-prog"
+	chmod 644 "$tdir/noexec/no-exec-prog"
+	out=$(PATH="$tdir/noexec:$PATH" "$pr" no-exec-prog 2>&1) && rc=0 || rc=$?
+	check guard-prog-needs-exec bash -c '[ "$1" != 0 ] && [ "$2" = "selftest: no program no-exec-prog on PATH for a double" ]' _ "$rc" "$out"
+	out=$(cd "$tdir" && PATH="./noexec:$PATH" "$pr" no-exec-prog 2>&1) && rc=0 || rc=$?
+	check guard-prog-needs-exec-relative bash -c '[ "$1" != 0 ] && [ "$2" = "selftest: no program no-exec-prog on PATH for a double" ]' _ "$rc" "$out"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
 		mkdir "$tdir/curl-noread"
 		sed 's/^cat "$FAKE_ANSWER" >"$o" || exit 23$/cat "$FAKE_ANSWER" >"$o" || exit 23; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
@@ -2166,20 +2228,54 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# answer, and up was 0 (review #161 r1).
 	lister=lsof
 	command -v ss >/dev/null && lister=ss
-	shim=$(mktemp -d)
-	lister_once "$shim"
-	# Its count: one it cannot read, or that is not an ASCII number, fails
-	# the call; it does not start again at the first (#189 r1: a count it
-	# could not read was 0 every time, and every call got the real answer).
-	printf 'x\n' >"$shim/n"
-	check guard-lister-count-not-a-number bash -c '"$1" >/dev/null 2>&1; [ $? = 2 ]' _ "$shim/$lister"
+	# Its count: raw bytes, bounded unsigned decimal (no NUL, leading-zero
+	# octal, overflow, empty, dir, or unreadable/unwritable), fails the call
+	# with 2 before writing or execing the real lister (#189 r1, #198 r1).
+	shim2=$(mktemp -d)
+	mkdir "$shim2/bin"
+	printf '#!/usr/bin/env bash\n: >%q\n' "$shim2/ran" >"$shim2/bin/$lister"
+	chmod +x "$shim2/bin/$lister"
+	PATH="$shim2/bin:$PATH" lister_once "$shim2"
+	rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-once-first bash -c '[ "$1" = 0 ] && [ -e "$2/ran" ] && [ "$(cat "$2/n")" = 1 ]' _ "$rc" "$shim2"
+	rm -f "$shim2/ran"
+	rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-once-second bash -c '[ "$1" = 0 ] && [ ! -e "$2/ran" ] && [ "$(cat "$2/n")" = 2 ]' _ "$rc" "$shim2"
+	for case_spec in \
+		'not-a-number:x\n' \
+		'nul:0\000' \
+		'octal:08\n' \
+		'overflow:18446744073709551616\n' \
+		'max:999999999\n' \
+		'empty:'; do
+		cname=${case_spec%%:*}
+		cbytes=${case_spec#*:}
+		printf "$cbytes" >"$shim2/n"
+		cp "$shim2/n" "$shim2/want"
+		rm -f "$shim2/ran"
+		rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+		check "guard-lister-count-$cname" bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ] && cmp -s "$2/want" "$2/n"' _ "$rc" "$shim2"
+	done
+	rm -f "$shim2/n" "$shim2/want" "$shim2/ran"
+	mkdir "$shim2/n"
+	rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-count-dir bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ] && [ -d "$2/n" ]' _ "$rc" "$shim2"
+	rmdir "$shim2/n"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
-		echo 0 >"$shim/n" && chmod 200 "$shim/n"
-		check guard-lister-count-unreadable bash -c '"$1" >/dev/null 2>&1; [ $? = 2 ]' _ "$shim/$lister"
+		printf '0\n' >"$shim2/n" && chmod 200 "$shim2/n"
+		rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+		check guard-lister-count-unreadable bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ]' _ "$rc" "$shim2"
+		chmod 400 "$shim2/n"
+		rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+		check guard-lister-count-unwritable bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ]' _ "$rc" "$shim2"
 	else
 		echo "skip guard-lister-count-unreadable: uid 0 reads any file"
+		echo "skip guard-lister-count-unwritable: uid 0 writes any file"
 	fi
-	rm -f "$shim/n"
+	chmod -R u+rwX "$shim2" 2>/dev/null || :
+	rm -rf "$shim2"
+	shim=$(mktemp -d)
+	lister_once "$shim"
 	d=$(mktemp -d)/run
 	rc=0 t0=$(now)
 	out=$(PATH="$shim:$PATH" within 90 "$fv" up "$d" 2>/dev/null) || rc=$?
