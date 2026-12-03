@@ -82,6 +82,312 @@ X
 }
 read_in() { echo "has its method Read in $1"; }
 
+# ---- review #153 r1: the entry signals nothing, reads no job number and
+# never becomes another program; fvrun does the signalling. Its own
+# kill, jobs and exec of fvrun broke it (reused numbers, stopped jobs, a
+# signal lost during the exec: Shared go-test-fvrun). signals_nothing
+# FILE: the lines of FILE, comments aside and continued lines joined (incl.
+# a trailing backslash at EOF), with a kill or jobs word, or an exec of
+# anything but redirections (exec 8>&-, exec >|/dev/null). A shell lexer
+# distinguishes control operators (;|&()) from redirections (>|, &>, &>>),
+# a space quoted or escaped is part of its word, and multi-line quoted
+# strings stay part of one logical command until closed (unclosed quote at
+# EOF refused). Here-documents (<<, <<-) and ANSI-C quoting ($'...') are
+# refused outright (the entry uses neither). Returns 0 when clean (empty
+# stdout), 1 with flagged line numbers, 2 if unreadable.
+signals_nothing() {
+	[ -f "$1" ] && [ -r "$1" ] || { echo "unreadable "; return 2; }
+	awk '
+	function flag() { printf "%d ", start; bad = 1 }
+	# lex(s): split s into shell tokens tt[1..nt], tv[1..nt], ts[1..nt];
+	# sets cont = 1 on trailing unquoted or double-quoted \, openq to any
+	# unclosed quote at end of s, heredoc = 1 on << / <<-, and ansic = 1 on
+	# unquoted $'\''...'\''. Single-quoted and escaped (, ), ` are literal; in
+	# double quotes only $( and ` mark substitutions.
+	function lex(s,   i, n, c, c2, c3, q, inw, wval, wsub, wq, fd, op) {
+		nt = 0; cont = 0; ansic = 0; openq = ""; heredoc = 0
+		n = length(s); q = ""; inw = 0; wval = ""; wsub = 0; wq = 0
+		for (i = 1; i <= n; i++) {
+			c = substr(s, i, 1)
+			if (q == "\047") {
+				if (c == "\047") q = ""
+				else wval = wval c
+				continue
+			}
+			if (q == "\"") {
+				if (c == "\"") { q = ""; continue }
+				if (c == "\\") {
+					if (i == n) { cont = 1; break }
+					c2 = substr(s, i + 1, 1)
+					if (index("$\"`\\", c2) > 0) { wval = wval c2; i++ }
+					else wval = wval c
+					continue
+				}
+				if (c == "`") { wsub = 1; wval = wval c; continue }
+				if (c == "$" && substr(s, i + 1, 1) == "(") { wsub = 1; wval = wval "$("; i++; continue }
+				wval = wval c
+				continue
+			}
+			if (c == "\\") {
+				if (i == n) { cont = 1; break }
+				if (!inw) { inw = 1; wval = ""; wsub = 0 }
+				wq = 1; i++; wval = wval substr(s, i, 1); continue
+			}
+			if (c ~ /[[:space:]]/) {
+				if (inw) { nt++; tt[nt] = "WORD"; tv[nt] = wval; ts[nt] = wsub; inw = 0; wval = ""; wsub = 0; wq = 0 }
+				continue
+			}
+			if (!inw && c == "#") break
+			if (c == "$" && substr(s, i + 1, 1) == "\047") {
+				ansic = 1
+				for (i += 2; i <= n; i++) {
+					if (substr(s, i, 1) == "\\") i++
+					else if (substr(s, i, 1) == "\047") break
+				}
+				continue
+			}
+			if (c == "$" && substr(s, i + 1, 1) == "\"") {
+				if (!inw) { inw = 1; wval = ""; wsub = 0 }
+				wq = 1; q = "\""; i++; continue
+			}
+			if (c == "\047" || c == "\"") {
+				if (!inw) { inw = 1; wval = ""; wsub = 0 }
+				wq = 1; q = c; continue
+			}
+			c2 = substr(s, i + 1, 1)
+			if ((c == "$" || c == ">" || c == "<") && c2 == "(") {
+				if (inw) { nt++; tt[nt] = "WORD"; tv[nt] = wval; ts[nt] = wsub; inw = 0; wval = ""; wsub = 0; wq = 0 }
+				nt++; tt[nt] = "SUB"; tv[nt] = c "("; ts[nt] = 1; i++; continue
+			}
+			if (c == "`") {
+				if (inw) { nt++; tt[nt] = "WORD"; tv[nt] = wval; ts[nt] = wsub; inw = 0; wval = ""; wsub = 0; wq = 0 }
+				nt++; tt[nt] = "SUB"; tv[nt] = "`"; ts[nt] = 1; continue
+			}
+			if (c == "&" && c2 == ">") {
+				if (inw) { nt++; tt[nt] = "WORD"; tv[nt] = wval; ts[nt] = wsub; inw = 0; wval = ""; wsub = 0; wq = 0 }
+				if (substr(s, i + 2, 1) == ">") { op = "&>>"; i += 2 }
+				else { op = "&>"; i++ }
+				nt++; tt[nt] = "REDIR"; tv[nt] = op; ts[nt] = 0; continue
+			}
+			if (c == "<" || c == ">") {
+				fd = ""
+				if (inw) {
+					if (!wq && wval ~ /^[0-9]+$/) fd = wval
+					else { nt++; tt[nt] = "WORD"; tv[nt] = wval; ts[nt] = wsub }
+					inw = 0; wval = ""; wsub = 0; wq = 0
+				}
+				c3 = substr(s, i + 2, 1)
+				if (c == "<" && c2 == "<" && c3 != "<") {
+					heredoc = 1
+					if (c3 == "-") { op = "<<-"; i += 2 }
+					else { op = "<<"; i++ }
+				} else if (c == "<" && c2 == "<" && c3 == "<") { op = "<<<"; i += 2 }
+				else if (c == "<" && (c2 == ">" || c2 == "&")) { op = c c2; i++ }
+				else if (c == ">" && (c2 == ">" || c2 == "&" || c2 == "|")) { op = c c2; i++ }
+				else op = c
+				nt++; tt[nt] = "REDIR"; tv[nt] = fd op; ts[nt] = 0; continue
+			}
+			if (c ~ /[;|&()]/) {
+				if (inw) { nt++; tt[nt] = "WORD"; tv[nt] = wval; ts[nt] = wsub; inw = 0; wval = ""; wsub = 0; wq = 0 }
+				c3 = substr(s, i + 2, 1)
+				if (c == ";" && c2 == ";" && c3 == "&") { op = ";;&"; i += 2 }
+				else if (c == ";" && (c2 == ";" || c2 == "&")) { op = ";" c2; i++ }
+				else if (c == "|" && (c2 == "|" || c2 == "&")) { op = "|" c2; i++ }
+				else if (c == "&" && c2 == "&") { op = "&&"; i++ }
+				else op = c
+				nt++; tt[nt] = "OP"; tv[nt] = op; ts[nt] = 0; continue
+			}
+			if (!inw) { inw = 1; wval = ""; wsub = 0; wq = 0 }
+			wval = wval c
+		}
+		if (inw) { nt++; tt[nt] = "WORD"; tv[nt] = wval; ts[nt] = wsub }
+		openq = q
+	}
+	function check_tokens(   k, j) {
+		if (ansic || heredoc) { flag(); return }
+		for (k = 1; k <= nt; k++) {
+			if (tt[k] != "WORD") continue
+			if (tv[k] ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); return }
+			if (ts[k] && tv[k] ~ /(^|[^[:alnum:]_-])exec([^[:alnum:]_-]|$)/) { flag(); return }
+		}
+		for (k = 1; k <= nt; k++) {
+			if (tt[k] != "WORD" || tv[k] != "exec") continue
+			for (j = k + 1; j <= nt; j++) {
+				if (tt[j] == "OP" && tv[j] != "(") break
+				if (tt[j] != "REDIR") { flag(); return }
+				j++
+				if (j > nt || tt[j] != "WORD" || ts[j]) { flag(); return }
+			}
+			k = j
+		}
+	}
+	{
+		if (!pending) { raw = ""; start = FNR }
+		raw = raw $0
+		lex(raw)
+		if (ansic || heredoc) { pending = 0; flag(); next }
+		if (cont) { sub(/\\$/, "", raw); pending = 1; next }
+		if (openq != "") { raw = raw "\n"; pending = 1; next }
+		pending = 0
+		check_tokens()
+	}
+	END {
+		if (pending) {
+			lex(raw)
+			if (openq != "") flag()
+			else check_tokens()
+		}
+		exit bad
+	}' "$1"
+}
+rc=0; bad=$(signals_nothing "$root/scripts/go-test.sh") || rc=$?
+if [ "$rc" = 0 ] && [ -z "$bad" ]; then
+	echo "ok   entry-signals-nothing"
+else
+	echo "FAIL entry-signals-nothing: rc=$rc lines='$bad' (the signalling is fvrun's)" >&2
+	fails=$((fails + 1))
+fi
+for u in "$tmp/no-such-file" "$tmp"; do
+	rc=0; bad=$(signals_nothing "$u") || rc=$?
+	if [ "$rc" = 2 ] && [ "$bad" = "unreadable " ]; then
+		echo "ok   entry-signals-nothing-unreadable ($(basename "$u"))"
+	else
+		echo "FAIL entry-signals-nothing-unreadable ($(basename "$u")): rc=$rc bad='$bad'" >&2
+		fails=$((fails + 1))
+	fi
+done
+cat >"$tmp/signals-clean.sh" <<'X'
+exec 8>&-
+exec >|/dev/null
+exec >|/dev/null && echo ok
+exec 8>"file(name)"
+exec 8>'file`name'
+exec 8>"\$(cmd)"
+exec 8>file\(name\)
+exec 8<<<word
+exec 8>"one
+two"
+exec 8>&- \
+X
+rc=0; bad=$(signals_nothing "$tmp/signals-clean.sh") || rc=$?
+if [ "$rc" = 0 ] && [ -z "$bad" ]; then
+	echo "ok   entry-signals-nothing-clean"
+else
+	echo "FAIL entry-signals-nothing-clean: rc=$rc bad='$bad'" >&2
+	fails=$((fails + 1))
+fi
+cat >"$tmp/signals.sh" <<'X'
+kill -TERM "$pid"
+x=$(jobs -p)
+exec "$tmp/fvrun" -- go test
+exec 8>&- 7<&-
+# kill, jobs and exec fvrun in a comment
+/bin/kill 0
+exec \
+	bash
+command exec go
+echo killed skill execs
+{ exec 8<>"$f" ; kill 0; }
+bash -c 'kill $$'
+exec 8<>"$tmp/stop" 7<"$tmp/stop"
+k'ill' -TERM x
+'ex'ec /bin/true
+exec 8>&-; echo ok
+exec 3> "$log" || exit 1
+k\ill 0
+"jobs"
+exec 8>&-;exec go
+exec 8>"file;name" /bin/true
+k\
+ill -TERM x
+exec 8>'a|b' 7<&-
+echo "a;b" ; exec 3>&-
+exec 8>"two words"
+# a note that ends in a backslash \
+jobs
+exec 8>two\ words 7<&-
+echo ok # a note \
+exec /bin/true
+exec 8> >(:;:) /bin/true
+$'\x6aobs'
+printf 'jobs\n'
+echo $"a note"
+exec &>/dev/null /bin/true
+exec &>/dev/null
+exec &>>"$log" /bin/true
+exec 8>"" /bin/true
+exec '' /bin/true
+k''ill 0
+exec 8>&- && echo ok
+exec &>/dev/null && echo ok
+exec >|/dev/null /bin/false
+exec 2>|/dev/null /bin/false
+exec >| /dev/null /bin/false
+exec >|/dev/null
+exec >|/dev/null && echo ok
+exec 8>"file(name)"
+exec 8>'file`name'
+exec 8>"\$(cmd)"
+exec 8>"$(cmd)"
+exec 8>"`cmd`"
+exec 8>"\\$(cmd)"
+exec "8">/dev/null
+exec 8>f>|g /bin/false
+exec 8<<<word /bin/false
+X
+want_lines="1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 32 33 34 36 38 39 40 41 44 45 46 52 53 54 55 56 57 "
+rc=0; bad=$(signals_nothing "$tmp/signals.sh") || rc=$?
+if [ "$rc" = 1 ] && [ "$bad" = "$want_lines" ]; then
+	echo "ok   entry-signals-nothing-catches"
+else
+	echo "FAIL entry-signals-nothing-catches: rc=$rc flagged lines '$bad', want '$want_lines'" >&2
+	fails=$((fails + 1))
+fi
+printf 'exec /bin/false \\\n' >"$tmp/signals-eof-1.sh"
+printf 'exec \\\n/bin/false \\\n' >"$tmp/signals-eof-2.sh"
+for f in signals-eof-1.sh signals-eof-2.sh; do
+	rc=0; bad=$(signals_nothing "$tmp/$f") || rc=$?
+	if [ "$rc" = 1 ] && [ "$bad" = "1 " ]; then
+		echo "ok   entry-signals-nothing-eof-continuation ($f)"
+	else
+		echo "FAIL entry-signals-nothing-eof-continuation ($f): rc=$rc bad='$bad'" >&2
+		fails=$((fails + 1))
+	fi
+done
+printf 'exec 8>"one\ntwo" /bin/false\n' >"$tmp/signals-ml-dq.sh"
+printf "exec 8>'one\ntwo' /bin/false\n" >"$tmp/signals-ml-sq.sh"
+printf 'echo "one\n# not a comment\n" ; exec /bin/false\n' >"$tmp/signals-ml-comment.sh"
+printf 'exec 8>"one\n' >"$tmp/signals-ml-unclosed.sh"
+for f in signals-ml-dq.sh signals-ml-sq.sh signals-ml-comment.sh signals-ml-unclosed.sh; do
+	rc=0; bad=$(signals_nothing "$tmp/$f") || rc=$?
+	if [ "$rc" = 1 ] && [ "$bad" = "1 " ]; then
+		echo "ok   entry-signals-nothing-multiline-quote ($f)"
+	else
+		echo "FAIL entry-signals-nothing-multiline-quote ($f): rc=$rc bad='$bad'" >&2
+		fails=$((fails + 1))
+	fi
+done
+printf "exec 8<<'EOF'\necho ok\nEOF\n" >"$tmp/signals-hd-1.sh"
+printf 'exec 8<<-EOF\n\techo ok\nEOF\n' >"$tmp/signals-hd-2.sh"
+printf "exec 8<<'EOF'\nexec /bin/false\nEOF\nexit 42\n" >"$tmp/signals-hd-3.sh"
+for f in signals-hd-1.sh signals-hd-2.sh; do
+	rc=0; bad=$(signals_nothing "$tmp/$f") || rc=$?
+	if [ "$rc" = 1 ] && [ "$bad" = "1 " ]; then
+		echo "ok   entry-signals-nothing-heredoc ($f)"
+	else
+		echo "FAIL entry-signals-nothing-heredoc ($f): rc=$rc bad='$bad'" >&2
+		fails=$((fails + 1))
+	fi
+done
+rc=0; bad=$(signals_nothing "$tmp/signals-hd-3.sh") || rc=$?
+case "$rc:$bad" in
+1:1\ *) echo "ok   entry-signals-nothing-heredoc (signals-hd-3.sh)" ;;
+*)
+	echo "FAIL entry-signals-nothing-heredoc (signals-hd-3.sh): rc=$rc bad='$bad'" >&2
+	fails=$((fails + 1))
+	;;
+esac
+
 # ---- review #137 r3: files go picks that a tag check missed
 tree r3-plus-build
 gate_reads
