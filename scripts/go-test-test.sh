@@ -82,6 +82,158 @@ X
 }
 read_in() { echo "has its method Read in $1"; }
 
+# ---- review #153 r1: the entry signals nothing, reads no job number and
+# never becomes another program; fvrun does the signalling. Its own
+# kill, jobs and exec of fvrun broke it (reused numbers, stopped jobs, a
+# signal lost during the exec: Shared go-test-fvrun). signals_nothing
+# FILE: the lines of FILE, comments aside and continued lines joined, with
+# a kill or jobs word, or an exec of anything but descriptors (exec 8>&-).
+# A line is read as the shell reads its words: a backslash-newline is
+# nothing (k\<newline>ill is kill), quotes and backslashes go (k'ill',
+# 'ex'ec: review #175 r1), and a ; | & quoted or escaped is a letter, not
+# the end of a command (exec 8>"a;b" /bin/true: #175 r2), and a space
+# quoted or escaped is part of its word (exec 8>"two words": #175 r3). A
+# standalone empty quote (exec 8>"" /bin/true, exec '' /bin/true) keeps a
+# word placeholder rather than vanishing. A comment ends the line where
+# the shell starts one (a # that begins a word, unquoted), and a
+# backslash in it continues nothing (# note \ then jobs: #175 r3). After
+# exec, a word is a redirection (including &> / &>>, its target attached
+# or next) up to a ; | or & of its own, which ends the command (exec 8>&-;
+# echo ok and exec 8>&- && echo ok are descriptors only). Its scope is
+# words, not commands: a kill or jobs word is flagged wherever it is, in
+# a string too (printf 'jobs'), since it cannot tell a command from an
+# argument; and it does not follow what the shell makes of a variable,
+# eval or a function. The two forms that make a word it cannot read are
+# refused outright (the entry uses neither; #184 r1): ANSI-C quoting
+# ($'...', where \x6a is a j), and a substitution among exec's words
+# (exec 8> >(cmd) runs cmd: a ( ) or `). An unreadable or non-regular path
+# returns non-zero instead of passing.
+signals_nothing() {
+	[ -f "$1" ] && [ -r "$1" ] || { echo "unreadable "; return 2; }
+	awk '
+	function flag() { printf "%d ", start; bad = 1 }
+	# words(s): s as the shell reads it, up to a comment; cont = 1 when it
+	# ends in an unquoted backslash (the line goes on). A quoted or escaped
+	# ; | & is "_" (a letter), a quoted or escaped blank "\001" (not a
+	# blank, and not a letter of the word kill). A standalone empty quote
+	# ("", '\'''\'') bounded on both sides emits "\001" so exec cannot swallow
+	# the following word.
+	function words(s,   out, i, c, q, prev, qlen, qprev) {
+		out = ""; q = ""; cont = 0; ansic = 0; prev = " "; qlen = 0; qprev = " "
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			if (q == "" && c == "$" && substr(s, i + 1, 1) == "\047") ansic = 1
+			if (q == "" && c == "$" && substr(s, i + 1, 1) ~ /["\047]/) continue
+			if (q != "\047" && c == "\\") {
+				if (i == length(s)) { cont = 1; break }
+				i++; c = substr(s, i, 1)
+				c = c ~ /[;|&]/ ? "_" : c ~ /[[:space:]]/ ? "\001" : c
+				out = out c; prev = c; qlen++; continue
+			}
+			if (q == "" && c == "#" && prev ~ /[[:space:];|&()]/) break
+			if (q == "" && (c == "\047" || c == "\"")) { q = c; qlen = 0; qprev = prev; prev = "_"; continue }
+			if (q != "" && c == q) {
+				if (qlen == 0 && qprev ~ /[[:space:];|&<>()]/ && (i == length(s) || substr(s, i + 1, 1) ~ /[[:space:];|&<>()]/)) {
+					out = out "\001"
+				}
+				q = ""; prev = "_"; continue
+			}
+			if (q != "") { c = c ~ /[;|&]/ ? "_" : c ~ /[[:space:]]/ ? "\001" : c; qlen++ }
+			out = out c; prev = c
+		}
+		return out
+	}
+	{
+		if (!pending) { raw = ""; start = FNR }
+		raw = raw $0
+		line = words(raw)
+		if (cont) { sub(/\\$/, "", raw); pending = 1; next }
+		pending = 0
+		if (ansic || line ~ /(^|[^[:alnum:]_-])(kill|jobs)([^[:alnum:]_-]|$)/) { flag(); next }
+		rest = line
+		while (match(rest, /(^|[^[:alnum:]_-])exec([^[:alnum:]_-]|$)/)) {
+			at = substr(rest, RSTART, 4) == "exec" ? RSTART : RSTART + 1
+			rest = substr(rest, at + 4)
+			n = split(rest, w, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) {
+				if (w[i] == "") continue
+				if (w[i] ~ /^[;|]/ || (w[i] ~ /^&/ && w[i] !~ /^&>/)) break
+				if (!match(w[i], /^(&>>|&>|[0-9]*(<>|<&|>&|>>|<|>))/)) { flag(); next }
+				target = substr(w[i], RLENGTH + 1)
+				if (target == "") { i++; target = (i <= n ? w[i] : "") }
+				if (w[i] ~ /[()`]/ || target ~ /[()`]/) { flag(); next }
+				if (target ~ /[;|]/ || target ~ /&([^>]|$)/) break
+			}
+		}
+	}
+	END { exit bad }' "$1"
+}
+bad=$(signals_nothing "$root/scripts/go-test.sh") && echo "ok   entry-signals-nothing" || {
+	echo "FAIL entry-signals-nothing: scripts/go-test.sh has a kill, jobs or exec of a program in its lines $bad (the signalling is fvrun's)" >&2
+	fails=$((fails + 1))
+}
+for u in "$tmp/no-such-file" "$tmp"; do
+	rc=0; bad=$(signals_nothing "$u") || rc=$?
+	if [ "$rc" != 0 ] && [ "$bad" = "unreadable " ]; then
+		echo "ok   entry-signals-nothing-unreadable ($(basename "$u"))"
+	else
+		echo "FAIL entry-signals-nothing-unreadable ($(basename "$u")): rc=$rc bad='$bad'" >&2
+		fails=$((fails + 1))
+	fi
+done
+cat >"$tmp/signals.sh" <<'X'
+kill -TERM "$pid"
+x=$(jobs -p)
+exec "$tmp/fvrun" -- go test
+exec 8>&- 7<&-
+# kill, jobs and exec fvrun in a comment
+/bin/kill 0
+exec \
+	bash
+command exec go
+echo killed skill execs
+{ exec 8<>"$f" ; kill 0; }
+bash -c 'kill $$'
+exec 8<>"$tmp/stop" 7<"$tmp/stop"
+k'ill' -TERM x
+'ex'ec /bin/true
+exec 8>&-; echo ok
+exec 3> "$log" || exit 1
+k\ill 0
+"jobs"
+exec 8>&-;exec go
+exec 8>"file;name" /bin/true
+k\
+ill -TERM x
+exec 8>'a|b' 7<&-
+echo "a;b" ; exec 3>&-
+exec 8>"two words"
+# a note that ends in a backslash \
+jobs
+exec 8>two\ words 7<&-
+echo ok # a note \
+exec /bin/true
+exec 8> >(:;:) /bin/true
+$'\x6aobs'
+printf 'jobs\n'
+echo $"a note"
+exec &>/dev/null /bin/true
+exec &>/dev/null
+exec &>>"$log" /bin/true
+exec 8>"" /bin/true
+exec '' /bin/true
+k''ill 0
+exec 8>&- && echo ok
+exec &>/dev/null && echo ok
+X
+bad=$(signals_nothing "$tmp/signals.sh") || :
+if [ "$bad" = "1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 32 33 34 36 38 39 40 41 " ]; then
+	echo "ok   entry-signals-nothing-catches"
+else
+	echo "FAIL entry-signals-nothing-catches: flagged lines '$bad', want '1 2 3 6 7 9 11 12 14 15 18 19 20 21 22 28 31 32 33 34 36 38 39 40 41 '" >&2
+	fails=$((fails + 1))
+fi
+
 # ---- review #137 r3: files go picks that a tag check missed
 tree r3-plus-build
 gate_reads
