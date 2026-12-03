@@ -332,6 +332,21 @@ run_check() {
 doctor_in() { (cd "$1" && shift && env "$@" "$cfv" doctor >/dev/null); }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
 now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
+# lock_now FILE ex|sh: "free" if that lock on FILE can be taken now, "held"
+# if another's lock stops it. Any other end (no python3, a file it cannot
+# open) prints neither and fails: a check that wants one of the two fails.
+# The one probe of a lock here (guard-lock-probes-through-lock-now): an
+# observation that fails is not a lock (review #156 r2, #128 r1).
+lock_now() {
+	python3 -c 'import fcntl, sys
+f = open(sys.argv[1], "a")
+try:
+    fcntl.flock(f, {"ex": fcntl.LOCK_EX, "sh": fcntl.LOCK_SH}[sys.argv[2]] | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("held")
+else:
+    print("free")' "$1" "$2"
+}
 
 features_all="pairing ask follow abort change records cli stage2 adapter guards restarts stage0 stage3"
 features=${*:-$features_all}
@@ -380,6 +395,10 @@ unused() {
 	[ "$rc" = "$3" ] || { echo "the probe ended $rc, not $3"; return 1; }
 	printf 'probe\n' | cmp -s - "$2" || { printf 'the log is not the probe line alone: %q\n' "$(cat "$2" 2>&1)"; return 1; }
 }
+# os_name: this system's name, asked once, as fv's host_os asks it: an uname
+# that fails or names nothing is no system, and nothing is checked (review
+# #186 r1: an empty name was another system's).
+os_name=$(uname -s) && [ -n "${os_name//[[:space:]]/}" ] || { echo "selftest: uname -s failed or named no system" >&2; exit 2; }
 musts=$(mktemp) # the failed observations (must), counted at the end
 
 # taker ADDR SECONDS: listen on ADDR (port 0: any) for SECONDS, print
@@ -2150,11 +2169,11 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# flags here), installing into $cl/again/bin.
 	# The names that are the same; fvrun is one of them on Linux.
 	# shellcheck disable=SC2086
-	same=$(eval "$(sed -n '/^fvgo() /p; /^mains=/p; /^die() /p; /^host_mains() {/,/^}/p' "$cfv")" && host_mains && cd "$cl/repo" &&
+	same=$(eval "$(sed -n '/^fvgo() /p; /^mains=/p; /^die() /p; /^host_mains() {/,/^}/p; /^host_os() {/,/^}/p' "$cfv")" && host_mains && cd "$cl/repo" &&
 		FV_DIR=$cl/again fvgo install $mains >/dev/null 2>&1 &&
 		for m in $mains; do cmp -s "$cl/run/bin/${m##*/}" "$cl/again/bin/${m##*/}" && echo "${m##*/}"; done | paste -sd ' ')
 	made='factoryd factory-runner fakeadapter factory'
-	[ "$(uname -s)" != Linux ] || made="$made fvrun"
+	[ "$os_name" != Linux ] || made="$made fvrun"
 	check guard-doctor-same-bytes eq "$same" "$made"
 	echo "// edited" >>"$cl/repo/internal/domain/agent.go"
 	check guard-doctor-edit-rebuild not env FV_DIR="$cl/run" "$cfv" doctor
@@ -2818,10 +2837,10 @@ b"
 	# it and doctor asks go about it as about the others, with no build of
 	# its own.
 	check guard-fvrun-only-in-mains eq "$(fn_naming "$fv" 'fvrun')" "host_mains"
-	# up builds fvrun on Linux only (fvrun is Linux's), and elsewhere none
-	# (review #156 r1).
+	# up builds fvrun on Linux only (fvrun is Linux's): elsewhere the guards
+	# that run it do not run, and the others do (review #156 r1).
 	linux=false
-	[ "$(uname -s)" = Linux ] && linux=true
+	[ "$os_name" = Linux ] && linux=true
 	if $linux; then
 		check guard-up-builds-fvrun test -x "$FV_DIR/bin/fvrun"
 	else
@@ -2829,6 +2848,17 @@ b"
 	fi
 	# whole RUN: what down deletes is all there.
 	whole() { test -x "$1/bin/factory" -a -d "$1/data" -a -d "$1/devices" && { ! $linux || test -x "$1/bin/fvrun"; }; }
+	upto() { # SECONDS CMD...: until CMD holds, polled; 1 if not by then
+		local end
+		end=$(awk -v a="$(now)" -v s="$1" 'BEGIN{printf "%.3f\n", a+s}')
+		shift
+		until "$@"; do lt "$(now)" "$end" || return 1; sleep 0.05; done
+	}
+	check guard-lock-probes-through-lock-now eq "$(fn_naming "$here/selftest" 'LOCK''_NB')" "lock_now"
+	# An observation holds only when lock_now both said the word and ended
+	# well: a word from a probe that failed is not a lock (review #156 r3).
+	fg_free() { local o; o=$(lock_now "$1/.fg.lock" ex) && [ "$o" = free ]; }
+	fg_held() { local o; o=$(lock_now "$1/.fg.lock" ex) && [ "$o" = held ]; }
 	# A wait flock cannot set a timer for (2^63 s) is refused as a bad
 	# FV_LOCK_WAIT, not taken for a held lock, and down deletes nothing.
 	rc=0
@@ -2893,6 +2923,153 @@ b"
 	check guard-uname-fails-down-stops env -u FV_DIR PATH="$bp/bin:$PATH" FV_DIR="$bp/up" "$fv" down
 	check guard-uname-fails-down-deleted test ! -e "$bp/up/bin"
 	downed guard-uname-fails-downed && rm -rf "$bp"
+	# An uname that names nothing, with exit 0, is no system either: up and
+	# doctor do nothing (review #186 r1: up built no fvrun on Linux, and
+	# doctor said up to date). fv asks uname in host_os only.
+	check guard-uname-only-in-host-os eq "$(fn_naming "$fv" 'uname')" "host_os"
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-uname.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+	mkdir "$bp/bin" && printf '#!/bin/sh\nexit 0\n' >"$bp/bin/uname" && chmod +x "$bp/bin/uname"
+	extra_fvs+=("$fv") extra_dirs+=("$bp/run") # down, should up make it
+	rc=0
+	err=$(PATH="$bp/bin:$PATH" "$fv" up "$bp/run" 2>&1) || rc=$?
+	check guard-uname-empty-up-fails eq "$rc" 1
+	check guard-uname-empty-up-says has "$err" 'uname -s failed or named no system'
+	check guard-uname-empty-up-makes-nothing test ! -e "$bp/run"
+	rc=0
+	err=$(PATH="$bp/bin:$PATH" "$fv" doctor 2>&1) || rc=$?
+	check guard-uname-empty-doctor-fails eq "$rc" 1
+	check guard-uname-empty-doctor-says has "$err" 'uname -s failed or named no system'
+	downed guard-uname-empty-downed && rm -rf "$bp"
+	# With .lock held, FV_LOCK_WAIT=1 is the wait on both of fv's lock
+	# ways, flock and python3 (FV_NO_FLOCK=1), also when fv's caller gave
+	# it an ignored SIGALRM: down ends 1 after about a second, says why, and
+	# deletes nothing (review #186 r1: the guards above checked refused
+	# values only, and python3 waited on with an ignored SIGALRM). The run
+	# is one made here, a marker and records, with nothing to stop; fv's
+	# python3 is one that leaves a mark, so each way is the one named. The
+	# holder lets the lock go once done is there or hold s have passed: a
+	# down that waits on still ends, and its wait shows.
+	within() { # LO HI S: LO <= S < HI
+		! lt "$3" "$1" && lt "$3" "$2" || { echo "took ${3}s, want from $1 to under $2"; false; }
+	}
+	hold=20
+	ways="python3 python3-alrm-ignored"
+	command -v flock >/dev/null 2>&1 && ways="flock python3 flock-alrm-ignored python3-alrm-ignored"
+	for way in $ways; do
+		bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockheld.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+		mkdir -p "$bp/bin" "$bp/run/evidence" "$bp/run/data" && : >"$bp/run/.fv-run" && echo kept >"$bp/run/evidence/transcript.md"
+		printf '#!/usr/bin/env bash\n: >>%q || exit 23\nexec %q "$@"\n' "$bp/py" "$(prog python3)" >"$bp/bin/python3" && chmod +x "$bp/bin/python3"
+		python3 -c 'import fcntl, os, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+end = time.time() + float(sys.argv[4])
+while not os.path.exists(sys.argv[3]) and time.time() < end:
+    time.sleep(0.05)' "$bp/run/.lock" "$bp/held" "$bp/done" "$hold" &
+		hp=$!
+		check "guard-lock-held-$way-held" upto 10 test -e "$bp/held"
+		nf= ign=
+		case $way in python3*) nf=1 ;; esac
+		case $way in *-alrm-ignored) ign=1 ;; esac
+		rc=0 t0=$(now)
+		err=$(
+			[ -z "$ign" ] || trap '' ALRM
+			env -u FV_DIR PATH="$bp/bin:$PATH" FV_DIR="$bp/run" FV_LOCK_WAIT=1 ${nf:+FV_NO_FLOCK=1} "$fv" down 2>&1
+		) || rc=$?
+		took=$(awk -v a="$t0" -v b="$(now)" 'BEGIN{printf "%.2f\n", b-a}')
+		: >"$bp/done"
+		wait "$hp"
+		check "guard-lock-held-$way-fails" eq "$rc" 1
+		check "guard-lock-held-$way-says" has "$err" "held $bp/run/.lock for 1s"
+		check "guard-lock-held-$way-about-1s" within 1 $((hold / 2)) "$took"
+		check "guard-lock-held-$way-deletes-nothing" test -s "$bp/run/evidence/transcript.md" -a -d "$bp/run/data"
+		if [ -n "$nf" ]; then
+			check "guard-lock-held-$way-way" test -e "$bp/py"
+		else
+			check "guard-lock-held-$way-way" test ! -e "$bp/py"
+		fi
+		rm -rf "$bp"
+	done
+	# The fvrun up built, run as itself: its command starts (a mark with
+	# its pid), it holds this run's .fg.lock while the command runs, and
+	# TERM ends both, with 130, and lets the lock go (review #167 r1: a
+	# stand-in that held the lock and gave 130 passed the pid alone).
+	# fvrun is the child of a python3 that holds its handle: the TERM goes
+	# through it (Popen.send_signal: nothing to a child it has reaped), at
+	# a line or the end of its input, whichever comes first. Its input is
+	# a pipe with no name (a process substitution): nothing to open, and
+	# only that pipe is written (review #181 r2: a FIFO that could not be
+	# opened left 9 another file, and its open waited for a reader that
+	# had ended). The pipe is the descriptor 9 of a group of commands: one
+	# that cannot be made is that group's failure, said here also in POSIX
+	# mode, and this shell's own 9 is not touched (review #181 r3: exec 9>
+	# ended a POSIX shell). This shell signals no number (review #181 r1:
+	# the TERM went to the number of an fvrun that had ended and been
+	# reaped).
+	# The supervisor is bounded. Once it sent the TERM it waits lim s for
+	# fvrun; then it kills fvrun. The command, should it outlive fvrun, is
+	# its own then (it is a child subreaper: fvrun's orphans come to it),
+	# unreaped, so its number is it: the supervisor kills and reaps it.
+	# Only then it writes rc: fvrun's code, ended or killed (fvrun), and
+	# gone or killed (the command). This shell waits lim+5 s for rc, longer
+	# than the supervisor takes: the guard does not end with fvrun or its
+	# command running (review #181 r3: past the wait for rc the guard
+	# failed, and fvrun, its command and the lock were left).
+	if $linux; then
+		mk=$(mktemp -d "${TMPDIR:-/tmp}/fv-mark.XXXXXX") && [ -d "$mk" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+		lim=10
+		check guard-fvrun-free-before fg_free "$FV_DIR"
+		sup_py='import ctypes, os, signal, subprocess, sys
+rcf, lim, cmdf = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+p = subprocess.Popen(sys.argv[4:], stdin=subprocess.DEVNULL)
+sys.stdin.readline()
+p.send_signal(signal.SIGTERM)
+fvrun = "ended"
+try:
+    rc = p.wait(lim)
+except subprocess.TimeoutExpired:
+    p.kill()
+    rc, fvrun = p.wait(), "killed"
+rc = rc if rc >= 0 else 128 - rc
+command = "gone"
+try:
+    cmd = int(open(cmdf).read())
+    with open("/proc/%d/stat" % cmd) as f:
+        ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+except (OSError, ValueError, IndexError):
+    ppid = 0
+if ppid == os.getpid():
+    os.kill(cmd, signal.SIGKILL)
+    os.waitpid(cmd, 0)
+    command = "killed"
+open(rcf + ".new", "w").write("%d %s %s\n" % (rc, fvrun, command))
+os.rename(rcf + ".new", rcf)'
+		sup=false
+		{
+			sup=true
+			check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
+			cmd=$(cat "$mk/cmd" 2>/dev/null)
+			check guard-fvrun-holds fg_held "$FV_DIR"
+			check guard-fvrun-command-runs kill -0 "${cmd:-none}"
+			(echo TERM >&9) 2>/dev/null # a subshell: a supervisor gone is a PIPE there, not here
+		} 9> >(python3 -c "$sup_py" "$mk/rc" "$lim" "$mk/cmd" "$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- \
+			sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" >/dev/null 2>&1) || :
+		if $sup; then
+			check guard-fvrun-supervised true
+			check guard-fvrun-ends upto $((lim + 5)) test -s "$mk/rc"
+			rc= fv_end= cmd_end=
+			read -r rc fv_end cmd_end <<<"$(cat "$mk/rc" 2>/dev/null)"
+			check guard-fvrun-term-130 eq "${rc:-none}" 130
+			check guard-fvrun-ends-itself eq "${fv_end:-none}" ended
+			check guard-fvrun-term-ends-its-command eq "${cmd_end:-none}" gone
+			check guard-fvrun-command-gone not kill -0 "${cmd:-none}" # 0 only for a process that runs, or one not yet reaped
+			check guard-fvrun-then-free fg_free "$FV_DIR"
+		else
+			check guard-fvrun-supervised false
+		fi
+		rm -rf "$mk"
+	fi
 fi
 
 if on cli; then

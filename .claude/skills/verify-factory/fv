@@ -67,14 +67,16 @@ serve_unlock() { exec 8>&-; }
 
 # FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
 # unset; empty is refused). It is checked before any command does anything (below the
-# commands).
+# commands). FV_NO_FLOCK=1: the python3 way, as on macOS. python3 sets
+# SIGALRM's default itself: an ignored SIGALRM it got from its caller did
+# not end its wait (review #186 r1).
 flock_fd() { # FD sh|ex FILE
 	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT-120}
 	[ "$2" = sh ] && how=-s py=LOCK_SH
-	if have flock; then
+	if [ -z "${FV_NO_FLOCK:-}" ] && have flock; then
 		flock "$how" -w "$w" "$1" || die "another $me command held $3 for ${w}s"
 	elif have python3; then
-		python3 -c "import fcntl, signal; signal.alarm($w); fcntl.flock($1, fcntl.$py)" ||
+		python3 -c "import fcntl, signal; signal.signal(signal.SIGALRM, signal.SIG_DFL); signal.alarm($w); fcntl.flock($1, fcntl.$py)" ||
 			die "another $me command held $3 for ${w}s"
 	else
 		die "need flock or python3 to lock $3"
@@ -278,12 +280,18 @@ mains='./cmd/factoryd ./cmd/factory-runner ./proto/adapter/fakeadapter ./cmd/fac
 # by the one go command, and doctor asks about it as about the others. Only
 # up and doctor ask, before they do anything: down goes by what the run
 # recorded (review #167 r2: asked by every command, a failing uname kept
-# down from stopping a run). An uname that fails is not another system
-# (review #167 r1).
+# down from stopping a run).
 host_mains() {
-	local os
-	os=$(uname -s) || die "uname -s failed: cannot tell whether this is Linux, where fvrun is built"
-	[ "$os" != Linux ] || mains="$mains ./internal/fvrun"
+	host_os
+	[ "$os_name" != Linux ] || mains="$mains ./internal/fvrun"
+}
+# host_os: os_name is this system's name (uname -s), Linux or another's. An
+# uname that fails or names nothing is no system: fv ends (review #167 r1;
+# #186 r1: an empty name with exit 0 was another system's, and up built no
+# fvrun on Linux). The one place fv asks uname (guard-uname-only-in-host-os).
+host_os() {
+	os_name=$(uname -s) && [ -n "${os_name//[[:space:]]/}" ] ||
+		die "uname -s failed or named no system: cannot tell whether this is Linux"
 }
 # copy_source: the checkout's source, copied for go to build from, into a
 # new directory in the run's tmp/ ($up_src). Ends up when it cannot.
