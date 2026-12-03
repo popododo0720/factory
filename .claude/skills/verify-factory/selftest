@@ -331,7 +331,7 @@ run_check() {
 # doctor_in DIR [ENV=V...]: $cfv doctor, run from DIR.
 doctor_in() { (cd "$1" && shift && env "$@" "$cfv" doctor >/dev/null); }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<b)}'; }
-now() { date +%s.%N 2>/dev/null | grep -v N || date +%s; }
+now() { python3 -I -c 'import time; print("%.6f" % time.monotonic())'; }
 # lock_now FILE ex|sh: "free" if that lock on FILE can be taken now, "held"
 # if another's lock stops it. Any other end (no python3, a file it cannot
 # open) prints neither and fails: a check that wants one of the two fails.
@@ -2825,13 +2825,550 @@ b"
 	# of fv's mains. down does not take its locks yet, and fv cli and fv
 	# adapter-test do not go through fvrun yet.
 	# fn_naming FV REGEX: the functions of fv FV with a line (not a comment;
-	# continued lines joined) that matches REGEX; "top" outside any.
+	# continued lines joined, quotes and backslashes stripped) that matches
+	# REGEX; "top" outside any.
 	fn_naming() {
 		RE=$2 awk '{ while (/\\$/ && (getline n) > 0) { sub(/\\$/, ""); $0 = $0 n } }
 		/^[A-Za-z_][A-Za-z0-9_]*\(\) \{/ { f = $1; sub(/\(\)$/, "", f) }
 		/^\}/ { f = ""; next }
 		/^[ \t]*#/ { next }
-		$0 ~ ENVIRON["RE"] { print (f == "" ? "top" : f) }' "$1" | sort -u | paste -sd ' '
+		{ line = $0; gsub(/["\047\\]/, "", line) }
+		line ~ ENVIRON["RE"] { print (f == "" ? "top" : f) }' "$1" | sort -u | paste -sd ' '
+	}
+	# shell_lint_scopes MODE FILE: list sorted scopes (function name or "top")
+	# in FILE where shell execution reaches a checked operation, decoding
+	# quotes, ANSI-C escapes, backslashes, line continuations, $(), backticks,
+	# sh/bash -c, and wrapper commands (command without -v/-V, env, exec, nohup,
+	# nice, builtin, check, not, within). Fails non-zero if FILE cannot be read.
+	shell_lint_scopes() {
+		[ -f "$2" ] && [ -r "$2" ] || { echo "$2: cannot be read" >&2; return 2; }
+		python3 -I -c 'import ast, os, re, sys
+
+mode, path, nb = sys.argv[1], sys.argv[2], sys.argv[3]
+src = open(path, encoding="utf-8", errors="replace").read()
+hits = set()
+
+def decode_ansic(s, i):
+    buf = []
+    ln = len(s)
+    simple = {"a":"\a","b":"\b","e":"\x1b","E":"\x1b","f":"\f","n":"\n","r":"\r","t":"\t","v":"\v","\\":"\\","'\''":"'\''","\"":"\"","?":"?"}
+    while i < ln:
+        c = s[i]; i += 1
+        if c == "'\''":
+            return "".join(buf), i
+        if c == "\\" and i < ln:
+            e = s[i]; i += 1
+            if e in simple:
+                buf.append(simple[e])
+            elif e == "x":
+                m = re.match(r"[0-9a-fA-F]{1,2}", s[i:])
+                if m:
+                    buf.append(chr(int(m.group(0), 16))); i += len(m.group(0))
+                else:
+                    buf.append("\\x")
+            elif e == "u":
+                m = re.match(r"[0-9a-fA-F]{1,4}", s[i:])
+                if m:
+                    buf.append(chr(int(m.group(0), 16))); i += len(m.group(0))
+            elif e == "U":
+                m = re.match(r"[0-9a-fA-F]{1,8}", s[i:])
+                if m:
+                    buf.append(chr(int(m.group(0), 16))); i += len(m.group(0))
+            elif e in "01234567":
+                m = re.match(r"[0-7]{0,2}", s[i:])
+                val = e + (m.group(0) if m else "")
+                i += len(m.group(0)) if m else 0
+                buf.append(chr(int(val, 8)))
+            else:
+                buf.append("\\" + e)
+        else:
+            buf.append(c)
+    return "".join(buf), i
+
+def scan_arith(s, i):
+    depth, ln = 2, len(s)
+    while i < ln and depth > 0:
+        if s[i] == "\\" and i + 1 < ln:
+            i += 2; continue
+        if s[i] == "(":
+            depth += 1
+        elif s[i] == ")":
+            depth -= 1
+        i += 1
+    return i
+
+def extract_paren(s, i):
+    start, depth, ln = i, 1, len(s)
+    while i < ln and depth > 0:
+        c = s[i]
+        if c == "\\" and i + 1 < ln:
+            i += 2
+        elif s[i:i+2] == "$'\''":
+            _, i = decode_ansic(s, i + 2)
+        elif c == "'\''":
+            j = s.find("'\''", i + 1)
+            i = j + 1 if j != -1 else ln
+        elif c == "\"":
+            i += 1
+            while i < ln and s[i] != "\"":
+                if s[i] == "\\" and i + 1 < ln:
+                    i += 2
+                elif s[i:i+3] == "$((":
+                    i = scan_arith(s, i + 3)
+                elif s[i:i+2] == "$(":
+                    _, i = extract_paren(s, i + 2)
+                else:
+                    i += 1
+            i += 1
+        elif c == "#" and (i == start or s[i-1] in " \t\n;|&()"):
+            nl = s.find("\n", i)
+            i = nl if nl != -1 else ln
+        elif c == "(":
+            depth += 1; i += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return s[start:i], i + 1
+            i += 1
+        else:
+            i += 1
+    return s[start:], i
+
+def eval_str(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        a, b = eval_str(node.left), eval_str(node.right)
+        if a is not None and b is not None:
+            return a + b
+    return None
+
+def eval_int(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        a, b = eval_int(node.left), eval_int(node.right)
+        if a is not None and b is not None:
+            return a | b
+        if a is not None and (a & 4):
+            return a
+        if b is not None and (b & 4):
+            return b
+    return None
+
+def py_uses_lock_nb(code):
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return nb in code
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == nb:
+            return True
+        if isinstance(node, ast.Name) and node.id == nb:
+            return True
+        if isinstance(node, ast.Call):
+            if eval_str(node.func) == nb:
+                return True
+            fn = node.func
+            is_flock = (isinstance(fn, ast.Name) and fn.id == "flock") or (isinstance(fn, ast.Attribute) and fn.attr == "flock")
+            if is_flock and len(node.args) >= 2:
+                v = eval_int(node.args[1])
+                if v is not None and (v & 4):
+                    return True
+        if eval_str(node) == nb:
+            return True
+    return False
+
+def is_flock_probe(args):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a == "--nonblock":
+            return True
+        if a.startswith("--timeout=") and a.split("=", 1)[1] == "0":
+            return True
+        if a in ("-c", "--command"):
+            break
+        if a in ("-w", "--timeout"):
+            if i + 1 < len(args) and args[i+1] == "0":
+                return True
+            i += 2; continue
+        if a in ("-E", "--conflict-exit-code"):
+            i += 2; continue
+        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch == "n":
+                    return True
+                if ch in ("w", "E", "c"):
+                    rest = a[j+1:]
+                    if ch == "w" and (rest == "0" or (not rest and i + 1 < len(args) and args[i+1] == "0")):
+                        return True
+                    if not rest:
+                        i += 1
+                    if ch == "c":
+                        return False
+                    break
+                j += 1
+        i += 1
+    return False
+
+def is_python_probe(args):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a == "-c":
+            return i + 1 < len(args) and py_uses_lock_nb(args[i+1])
+        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            if a in ("-W", "-X", "-Q"):
+                i += 2; continue
+            if "c" in a[1:]:
+                idx = a.index("c", 1)
+                if idx + 1 < len(a):
+                    return py_uses_lock_nb(a[idx+1:])
+                return i + 1 < len(args) and py_uses_lock_nb(args[i+1])
+        else:
+            break
+        i += 1
+    return False
+
+def inspect_cmd(scope, words):
+    # Strip redirection targets already marked or remaining tokens, and unwrap wrappers.
+    while words:
+        w0 = words[0]
+        if w0 in ("[[", "(("):
+            return
+        if w0 in ("if", "then", "elif", "else", "do", "while", "until", "!", "time", "builtin", "nohup", "not"):
+            words = words[1:]; continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w0):
+            words = words[1:]; continue
+        if w0 == "command":
+            i = 1
+            inspect_only = False
+            while i < len(words) and words[i].startswith("-") and words[i] != "--":
+                if words[i] in ("-v", "-V") or (not words[i].startswith("--") and ("v" in words[i] or "V" in words[i])):
+                    inspect_only = True
+                i += 1
+            if i < len(words) and words[i] == "--":
+                i += 1
+            if inspect_only:
+                return
+            words = words[i:]; continue
+        if w0 == "env":
+            i = 1
+            while i < len(words):
+                a = words[i]
+                if a == "--":
+                    i += 1; break
+                if a in ("-u", "-C", "--unset", "--chdir"):
+                    i += 2; continue
+                if a.startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", a):
+                    i += 1; continue
+                break
+            words = words[i:]; continue
+        if w0 == "exec":
+            i = 1
+            while i < len(words):
+                a = words[i]
+                if a == "--":
+                    i += 1; break
+                if a == "-a":
+                    i += 2; continue
+                if a.startswith("-"):
+                    i += 1; continue
+                break
+            words = words[i:]; continue
+        if w0 == "nice":
+            i = 1
+            while i < len(words) and words[i].startswith("-"):
+                if words[i] == "-n":
+                    i += 2
+                else:
+                    i += 1
+            words = words[i:]; continue
+        if w0 == "check":
+            words = words[2:]; continue
+        if w0 == "within":
+            words = words[2:]; continue
+        break
+    if not words:
+        return
+    c0, args = words[0], words[1:]
+    base = os.path.basename(c0)
+    if base in ("bash", "sh"):
+        i = 0
+        cflag = False
+        while i < len(args) and args[i].startswith(("+", "-")):
+            a = args[i]
+            if a == "--":
+                i += 1; break
+            if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", a):
+                cflag = True; i += 1; break
+            if a in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                i += 2
+            else:
+                i += 1
+        if cflag and i < len(args):
+            parse_block(args[i], scope)
+        return
+    if mode == "uname":
+        if base == "uname":
+            hits.add(scope)
+    elif mode == "lock-probe":
+        if base == "flock" and is_flock_probe(args):
+            hits.add(scope)
+        elif base in ("python", "python3") and is_python_probe(args):
+            hits.add(scope)
+
+def parse_block(s, scope_override=None):
+    ln = len(s)
+    i = 0
+    func_stack = []
+    brace_depth = 0
+    cmd = [] # list of (is_redir_op, val, heredoc_info)
+    pending_heredocs = []
+
+    def cur_scope():
+        if scope_override is not None:
+            return scope_override
+        return func_stack[-1][0] if func_stack else "top"
+
+    def scan_param(idx):
+        depth = 1
+        while idx < ln and depth > 0:
+            ch = s[idx]
+            if ch == "\\" and idx + 1 < ln:
+                idx += 2
+            elif s[idx:idx+2] == "$'\''":
+                _, idx = decode_ansic(s, idx + 2)
+            elif ch == "'\''":
+                j = s.find("'\''", idx + 1)
+                idx = j + 1 if j != -1 else ln
+            elif ch == "\"":
+                idx += 1
+                while idx < ln and s[idx] != "\"":
+                    if s[idx] == "\\" and idx + 1 < ln:
+                        idx += 2
+                    elif s[idx:idx+3] == "$((":
+                        idx = scan_arith(s, idx + 3)
+                    elif s[idx:idx+2] == "$(":
+                        sub, idx = extract_paren(s, idx + 2)
+                        parse_block(sub, cur_scope())
+                    elif s[idx:idx+2] == "${":
+                        idx = scan_param(idx + 2)
+                    else:
+                        idx += 1
+                idx += 1
+            elif s[idx:idx+3] == "$((":
+                idx = scan_arith(s, idx + 3)
+            elif s[idx:idx+2] == "$(":
+                sub, idx = extract_paren(s, idx + 2)
+                parse_block(sub, cur_scope())
+            elif s[idx:idx+2] == "${":
+                idx = scan_param(idx + 2)
+            elif ch == "{":
+                depth += 1; idx += 1
+            elif ch == "}":
+                depth -= 1; idx += 1
+            else:
+                idx += 1
+        return idx
+
+    def consume_heredocs(idx):
+        nonlocal pending_heredocs
+        if not pending_heredocs:
+            return idx
+        hds = pending_heredocs
+        pending_heredocs = []
+        for delim, strip_tab in hds:
+            while idx < ln:
+                nl = s.find("\n", idx)
+                line = s[idx:nl] if nl != -1 else s[idx:]
+                idx = nl + 1 if nl != -1 else ln
+                chk = line.lstrip("\t") if strip_tab else line
+                if chk.rstrip("\r") == delim:
+                    break
+        return idx
+
+    def flush_cmd():
+        nonlocal cmd
+        if not cmd:
+            return
+        words = []
+        skip_next = False
+        for is_r, val, raw in cmd:
+            if skip_next:
+                skip_next = False
+                continue
+            if is_r:
+                # only standalone <, >, >> etc. take next token as filename (not 2>&1 / >&-)
+                if not re.match(r"^[0-9]*(>&|<&)[0-9]*-?$", raw):
+                    skip_next = True
+                continue
+            words.append(val)
+        cmd = []
+        if words:
+            inspect_cmd(cur_scope(), words)
+
+    while i < ln:
+        c = s[i]
+        if c == "\\" and i + 1 < ln and s[i+1] == "\n":
+            i += 2; continue
+        if c in " \t":
+            i += 1; continue
+        if c == "\n":
+            flush_cmd()
+            i = consume_heredocs(i + 1)
+            continue
+        if c in ";&|":
+            if c == "|" and s[i:i+2] == "||":
+                i += 2
+            elif c == "&" and s[i:i+2] in ("&&",):
+                i += 2
+            elif c == "&" and s[i:i+2] in ("&>", "&>>"):
+                op = "&>>" if s[i:i+3] == "&>>" else "&>"
+                cmd.append((True, op, op))
+                i += len(op)
+                continue
+            elif s[i:i+2] in (";;", ";&", "|&"):
+                i += 2
+            else:
+                i += 1
+            flush_cmd()
+            continue
+        if c == "#":
+            nl = s.find("\n", i)
+            i = nl if nl != -1 else ln
+            continue
+        if c in "<>" and i + 1 < ln and s[i+1] == "(":
+            sub, i = extract_paren(s, i + 2)
+            parse_block(sub, cur_scope())
+            cmd.append((False, "<procsub>", "<procsub>"))
+            continue
+        if c in "()":
+            if c == "(" and len(cmd) == 1 and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", cmd[0][1]) and i + 1 < ln and s[i+1] == ")":
+                fname = cmd[0][1]
+                cmd = []
+                i += 2
+                while i < ln and s[i] in " \t\n":
+                    i += 1
+                if i < ln and s[i] == "{":
+                    brace_depth += 1
+                    func_stack.append((fname, brace_depth))
+                    i += 1
+                continue
+            flush_cmd()
+            i += 1
+            continue
+
+        raw_parts = []
+        val_parts = []
+        is_redir = False
+        while i < ln:
+            c = s[i]
+            if c == "\\" and i + 1 < ln and s[i+1] == "\n":
+                i += 2; continue
+            if c in " \t\n;|&()":
+                break
+            if c in "<>":
+                if not raw_parts or "".join(raw_parts).isdigit():
+                    m = re.match(r"(<<<|<<-|<<|<>|>>|>\||>&[0-9]*-?|<&[0-9]*-?|>|<)", s[i:])
+                    if m:
+                        op = m.group(0)
+                        raw_parts.append(op); val_parts.append(op)
+                        i += len(op)
+                        is_redir = True
+                        break
+                break
+            if c == "'\''":
+                j = s.find("'\''", i + 1)
+                if j == -1:
+                    raw_parts.append(s[i:]); val_parts.append(s[i+1:]); i = ln
+                else:
+                    raw_parts.append(s[i:j+1]); val_parts.append(s[i+1:j]); i = j + 1
+            elif s[i:i+2] == "$'\''":
+                dec, j = decode_ansic(s, i + 2)
+                raw_parts.append(s[i:j]); val_parts.append(dec); i = j
+            elif c == "\"":
+                raw_parts.append("\""); i += 1
+                while i < ln and s[i] != "\"":
+                    dc = s[i]
+                    if dc == "\\" and i + 1 < ln:
+                        nx = s[i+1]
+                        if nx == "\n":
+                            i += 2; continue
+                        if nx in "$`\"\\":
+                            raw_parts.append("\\" + nx); val_parts.append(nx); i += 2; continue
+                        raw_parts.append("\\" + nx); val_parts.append("\\" + nx); i += 2
+                    elif s[i:i+3] == "$((":
+                        j = scan_arith(s, i + 3)
+                        raw_parts.append(s[i:j]); val_parts.append(s[i:j]); i = j
+                    elif s[i:i+2] == "$(":
+                        sub, j = extract_paren(s, i + 2)
+                        parse_block(sub, cur_scope())
+                        raw_parts.append(s[i:j]); val_parts.append(s[i:j]); i = j
+                    elif s[i:i+2] == "${":
+                        j = scan_param(i + 2)
+                        raw_parts.append(s[i:j]); val_parts.append(s[i:j]); i = j
+                    elif dc == "`":
+                        j = i + 1
+                        while j < ln and s[j] != "`":
+                            j += 2 if s[j] == "\\" else 1
+                        parse_block(s[i+1:j], cur_scope())
+                        raw_parts.append(s[i:j+1]); val_parts.append(s[i:j+1])
+                        i = j + 1 if j < ln else ln
+                    else:
+                        raw_parts.append(dc); val_parts.append(dc); i += 1
+                if i < ln and s[i] == "\"":
+                    raw_parts.append("\""); i += 1
+            elif c == "\\" and i + 1 < ln:
+                raw_parts.append(s[i:i+2]); val_parts.append(s[i+1]); i += 2
+            elif s[i:i+3] == "$((":
+                j = scan_arith(s, i + 3)
+                raw_parts.append(s[i:j]); val_parts.append(s[i:j]); i = j
+            elif s[i:i+2] == "$(":
+                sub, j = extract_paren(s, i + 2)
+                parse_block(sub, cur_scope())
+                raw_parts.append(s[i:j]); val_parts.append(s[i:j]); i = j
+            elif s[i:i+2] == "${":
+                j = scan_param(i + 2)
+                raw_parts.append(s[i:j]); val_parts.append(s[i:j]); i = j
+            elif c == "`":
+                j = i + 1
+                while j < ln and s[j] != "`":
+                    j += 2 if s[j] == "\\" else 1
+                parse_block(s[i+1:j], cur_scope())
+                raw_parts.append(s[i:j+1]); val_parts.append(s[i:j+1])
+                i = j + 1 if j < ln else ln
+            else:
+                raw_parts.append(c); val_parts.append(c); i += 1
+
+        raw, val = "".join(raw_parts), "".join(val_parts)
+        if not cmd:
+            if raw == "{":
+                brace_depth += 1; continue
+            if raw == "}":
+                if func_stack and func_stack[-1][1] == brace_depth:
+                    func_stack.pop()
+                if brace_depth > 0:
+                    brace_depth -= 1
+                continue
+        if len(cmd) >= 2 and cmd[-2][1] == "function" and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", cmd[-1][1]) and raw == "{":
+            brace_depth += 1
+            func_stack.append((cmd[-1][1], brace_depth))
+            cmd = []; continue
+        if cmd and cmd[-1][0] and cmd[-1][1] in ("<<", "<<-"):
+            pending_heredocs.append((val, cmd[-1][1] == "<<-"))
+        cmd.append((is_redir, val, raw))
+    flush_cmd()
+
+parse_block(src)
+print(" ".join(sorted(hits)))' "$1" "$2" "LOCK""_NB"
 	}
 	# fv names fvrun once, where it joins the mains (host_mains): up builds
 	# it and doctor asks go about it as about the others, with no build of
@@ -2848,13 +3385,39 @@ b"
 	fi
 	# whole RUN: what down deletes is all there.
 	whole() { test -x "$1/bin/factory" -a -d "$1/data" -a -d "$1/devices" && { ! $linux || test -x "$1/bin/fvrun"; }; }
-	upto() { # SECONDS CMD...: until CMD holds, polled; 1 if not by then
-		local end
-		end=$(awk -v a="$(now)" -v s="$1" 'BEGIN{printf "%.3f\n", a+s}')
+	upto() { # SECONDS CMD...: until CMD holds, polled against a monotonic clock; 1 if not by then
+		local t0 t1 end
+		t0=$(now) || return 1
+		end=$(awk -v a="$t0" -v s="$1" 'BEGIN{printf "%.6f\n", a+s}')
 		shift
-		until "$@"; do lt "$(now)" "$end" || return 1; sleep 0.05; done
+		until "$@"; do
+			t1=$(now) || return 1
+			lt "$t1" "$end" || return 1
+			sleep 0.05
+		done
 	}
-	check guard-lock-probes-through-lock-now eq "$(fn_naming "$here/selftest" 'LOCK''_NB')" "lock_now"
+	check guard-lock-probes-through-lock-now eq "$(shell_lint_scopes lock-probe "$here/selftest")" "lock_now"
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lint-lock.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+	check guard-lock-probe-lint-unreadable not shell_lint_scopes lock-probe "$bp/no-such-file"
+	printf '%s\n' \
+		'# flock -n f' \
+		'command -v flock' \
+		'ok_ex() { flock -x -w 1 "$1"; }' \
+		'ok_py() { python3 -c "import fcntl; fcntl.flock(f, fcntl.LOCK_EX)"; }' \
+		'lock_now() { python3 -c "import fcntl; fcntl.flock(f, fcntl.LOCK_NB)"; }' \
+		'f_top() { flock -n f; }' \
+		'f_esc() { fl\ock -xn f; }' \
+		'f_q() { "flock" --nonblock f; }' \
+		'f_w0() { /usr/bin/flock -w 0 f; }' \
+		'f_cmd() { command flock -n f; }' \
+		'f_env() { env X=1 flock -n f; }' \
+		'f_sub() { x=$(fl\ock -n f); }' \
+		'f_shc() { sh -c '\''flock -n f'\''; }' \
+		'f_py() { python3 -I -c '\''import fcntl; fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)'\''; }' \
+		'f_pybit() { python3 -c '\''import fcntl; fcntl.flock(f, 2 | 4)'\''; }' \
+		'flock -w0 f' >"$bp/lint-lock-probes"
+	check guard-lock-probe-lint-catches eq "$(shell_lint_scopes lock-probe "$bp/lint-lock-probes")" "f_cmd f_env f_esc f_py f_pybit f_q f_shc f_sub f_top f_w0 lock_now top"
+	rm -rf "$bp"
 	# An observation holds only when lock_now both said the word and ended
 	# well: a word from a probe that failed is not a lock (review #156 r3).
 	fg_free() { local o; o=$(lock_now "$1/.fg.lock" ex) && [ "$o" = free ]; }
@@ -2926,7 +3489,28 @@ b"
 	# An uname that names nothing, with exit 0, is no system either: up and
 	# doctor do nothing (review #186 r1: up built no fvrun on Linux, and
 	# doctor said up to date). fv asks uname in host_os only.
-	check guard-uname-only-in-host-os eq "$(fn_naming "$fv" 'uname')" "host_os"
+	check guard-uname-only-in-host-os eq "$(shell_lint_scopes uname "$fv")" "host_os"
+	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lint-uname.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
+	check guard-uname-lint-unreadable not shell_lint_scopes uname "$bp/no-such-file"
+	printf '%s\n' \
+		'# uname -s' \
+		'command -v uname' \
+		'die "uname -s failed"' \
+		'host_os() { uname -s; }' \
+		'u_bs() { u\name -s; }' \
+		'u_dq() { "u"name -s; }' \
+		'u_sq() { '\''u'\''name -s; }' \
+		'u_ac() { u$'\''n'\''ame -s; }' \
+		'u_path() { /usr/bin/uname -s; }' \
+		'u_cmd() { command -p uname -s; }' \
+		'u_env() { env FOO=1 uname -s; }' \
+		'u_sub() { x=$(u\name -s); }' \
+		'u_shc() { sh -c '\''u\name -s'\''; }' \
+		'u_cont() { u\' \
+		'name -s; }' \
+		'u\name -s' >"$bp/lint-uname"
+	check guard-uname-lint-catches eq "$(shell_lint_scopes uname "$bp/lint-uname")" "host_os top u_ac u_bs u_cmd u_cont u_dq u_env u_path u_shc u_sq u_sub"
+	rm -rf "$bp"
 	bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-uname.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
 	mkdir "$bp/bin" && printf '#!/bin/sh\nexit 0\n' >"$bp/bin/uname" && chmod +x "$bp/bin/uname"
 	extra_fvs+=("$fv") extra_dirs+=("$bp/run") # down, should up make it
@@ -2942,46 +3526,52 @@ b"
 	downed guard-uname-empty-downed && rm -rf "$bp"
 	# With .lock held, FV_LOCK_WAIT=1 is the wait on both of fv's lock
 	# ways, flock and python3 (FV_NO_FLOCK=1), also when fv's caller gave
-	# it an ignored SIGALRM: down ends 1 after about a second, says why, and
-	# deletes nothing (review #186 r1: the guards above checked refused
-	# values only, and python3 waited on with an ignored SIGALRM). The run
-	# is one made here, a marker and records, with nothing to stop; fv's
-	# python3 is one that leaves a mark, so each way is the one named. The
-	# holder lets the lock go once done is there or hold s have passed: a
-	# down that waits on still ends, and its wait shows.
-	within() { # LO HI S: LO <= S < HI
+	# it an ignored or blocked SIGALRM: down ends 1 after about a second,
+	# says why, and deletes nothing (reviews #186 r1, #194 r1). Each case
+	# clears any caller FV_NO_FLOCK before choosing the way. The run is one
+	# made here, a marker and records, with nothing to stop; fv's python3
+	# is one that leaves a mark, so each way is the one named. The holder
+	# lets the lock go once done is there or hold s have passed: a down that
+	# waits on still ends, and its wait shows.
+	between() { # LO HI S: LO <= S < HI (distinct name: never shadow global within)
 		! lt "$3" "$1" && lt "$3" "$2" || { echo "took ${3}s, want from $1 to under $2"; false; }
 	}
 	hold=20
-	ways="python3 python3-alrm-ignored"
-	command -v flock >/dev/null 2>&1 && ways="flock python3 flock-alrm-ignored python3-alrm-ignored"
+	real_py3=$(prog python3)
+	ways="python3 python3-alrm-ignored python3-alrm-blocked"
+	command -v flock >/dev/null 2>&1 && ways="flock python3 flock-alrm-ignored python3-alrm-ignored flock-alrm-blocked python3-alrm-blocked"
 	for way in $ways; do
 		bp=$(mktemp -d "${TMPDIR:-/tmp}/fv-lockheld.XXXXXX") && [ -d "$bp" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
 		mkdir -p "$bp/bin" "$bp/run/evidence" "$bp/run/data" && : >"$bp/run/.fv-run" && echo kept >"$bp/run/evidence/transcript.md"
-		printf '#!/usr/bin/env bash\n: >>%q || exit 23\nexec %q "$@"\n' "$bp/py" "$(prog python3)" >"$bp/bin/python3" && chmod +x "$bp/bin/python3"
+		printf '#!/usr/bin/env bash\n: >>%q || exit 23\nexec %q "$@"\n' "$bp/py" "$real_py3" >"$bp/bin/python3" && chmod +x "$bp/bin/python3"
 		python3 -c 'import fcntl, os, sys, time
 f = open(sys.argv[1], "a")
 fcntl.flock(f, fcntl.LOCK_EX)
 open(sys.argv[2], "w").close()
-end = time.time() + float(sys.argv[4])
-while not os.path.exists(sys.argv[3]) and time.time() < end:
+end = time.monotonic() + float(sys.argv[4])
+while not os.path.exists(sys.argv[3]) and time.monotonic() < end:
     time.sleep(0.05)' "$bp/run/.lock" "$bp/held" "$bp/done" "$hold" &
 		hp=$!
 		check "guard-lock-held-$way-held" upto 10 test -e "$bp/held"
-		nf= ign=
+		nf= ign= blk=
 		case $way in python3*) nf=1 ;; esac
-		case $way in *-alrm-ignored) ign=1 ;; esac
+		case $way in *-alrm-ignored) ign=1 ;; *-alrm-blocked) blk=1 ;; esac
 		rc=0 t0=$(now)
-		err=$(
-			[ -z "$ign" ] || trap '' ALRM
-			env -u FV_DIR PATH="$bp/bin:$PATH" FV_DIR="$bp/run" FV_LOCK_WAIT=1 ${nf:+FV_NO_FLOCK=1} "$fv" down 2>&1
-		) || rc=$?
+		if [ -n "$blk" ]; then
+			err=$("$real_py3" -I -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM}); os.execvp(sys.argv[1], sys.argv[1:])' \
+				env -u FV_DIR -u FV_NO_FLOCK PATH="$bp/bin:$PATH" FV_DIR="$bp/run" FV_LOCK_WAIT=1 ${nf:+FV_NO_FLOCK=1} "$fv" down 2>&1) || rc=$?
+		else
+			err=$(
+				[ -z "$ign" ] || trap '' ALRM
+				env -u FV_DIR -u FV_NO_FLOCK PATH="$bp/bin:$PATH" FV_DIR="$bp/run" FV_LOCK_WAIT=1 ${nf:+FV_NO_FLOCK=1} "$fv" down 2>&1
+			) || rc=$?
+		fi
 		took=$(awk -v a="$t0" -v b="$(now)" 'BEGIN{printf "%.2f\n", b-a}')
 		: >"$bp/done"
 		wait "$hp"
 		check "guard-lock-held-$way-fails" eq "$rc" 1
 		check "guard-lock-held-$way-says" has "$err" "held $bp/run/.lock for 1s"
-		check "guard-lock-held-$way-about-1s" within 1 $((hold / 2)) "$took"
+		check "guard-lock-held-$way-about-1s" between 1 $((hold / 2)) "$took"
 		check "guard-lock-held-$way-deletes-nothing" test -s "$bp/run/evidence/transcript.md" -a -d "$bp/run/data"
 		if [ -n "$nf" ]; then
 			check "guard-lock-held-$way-way" test -e "$bp/py"
@@ -2994,70 +3584,162 @@ while not os.path.exists(sys.argv[3]) and time.time() < end:
 	# its pid), it holds this run's .fg.lock while the command runs, and
 	# TERM ends both, with 130, and lets the lock go (review #167 r1: a
 	# stand-in that held the lock and gave 130 passed the pid alone).
-	# fvrun is the child of a python3 that holds its handle: the TERM goes
-	# through it (Popen.send_signal: nothing to a child it has reaped), at
-	# a line or the end of its input, whichever comes first. Its input is
-	# a pipe with no name (a process substitution): nothing to open, and
-	# only that pipe is written (review #181 r2: a FIFO that could not be
-	# opened left 9 another file, and its open waited for a reader that
-	# had ended). The pipe is the descriptor 9 of a group of commands: one
-	# that cannot be made is that group's failure, said here also in POSIX
-	# mode, and this shell's own 9 is not touched (review #181 r3: exec 9>
-	# ended a POSIX shell). This shell signals no number (review #181 r1:
-	# the TERM went to the number of an fvrun that had ended and been
-	# reaped).
-	# The supervisor is bounded. Once it sent the TERM it waits lim s for
-	# fvrun; then it kills fvrun. The command, should it outlive fvrun, is
-	# its own then (it is a child subreaper: fvrun's orphans come to it),
-	# unreaped, so its number is it: the supervisor kills and reaps it.
-	# Only then it writes rc: fvrun's code, ended or killed (fvrun), and
-	# gone or killed (the command). This shell waits lim+5 s for rc, longer
-	# than the supervisor takes: the guard does not end with fvrun or its
-	# command running (review #181 r3: past the wait for rc the guard
-	# failed, and fvrun, its command and the lock were left).
+	# fvrun is the child of a python3 supervisor wrapped in a function so
+	# fd 9 closes cleanly in both Bash 5 and Bash 3.2: it takes a blocking
+	# sup.lock first, asserts PR_SET_CHILD_SUBREAPER + PR_GET_CHILD_SUBREAPER,
+	# writes sup.ready, waits for "GO" (or stops cleanly before starting
+	# fvrun on signal/EOF), then waits for "TERM"/EOF. Once signaled it
+	# sends TERM, waits lim s (monotonic), kills fvrun if needed, then
+	# kills and reaps ALL direct/adopted children via /proc + waitpid(-1)
+	# regardless of marker files, writes rc atomically, and holds sup.lock
+	# until exit so selftest never inspects or deletes $mk early (#194 r1).
 	if $linux; then
 		mk=$(mktemp -d "${TMPDIR:-/tmp}/fv-mark.XXXXXX") && [ -d "$mk" ] || { echo "selftest: mktemp -d failed" >&2; exit 2; }
 		lim=10
 		check guard-fvrun-free-before fg_free "$FV_DIR"
-		sup_py='import ctypes, os, signal, subprocess, sys
-rcf, lim, cmdf = sys.argv[1], float(sys.argv[2]), sys.argv[3]
-ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
-p = subprocess.Popen(sys.argv[4:], stdin=subprocess.DEVNULL)
-sys.stdin.readline()
-p.send_signal(signal.SIGTERM)
-fvrun = "ended"
+		sup_py='import ctypes, fcntl, os, select, signal, subprocess, sys, time
+rcf, lim, lockf, readyf = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+argv = sys.argv[5:]
+
+def write_atomic(path, text):
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+lock_fp = open(lockf, "a")
+fcntl.flock(lock_fp, fcntl.LOCK_EX)
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+libc.prctl.restype = ctypes.c_int
+got = ctypes.c_int(0)
+if libc.prctl(36, 1, 0, 0, 0) != 0 or libc.prctl(37, ctypes.addressof(got), 0, 0, 0) != 0 or got.value != 1:
+    write_atomic(rcf, "0 subreaper-failed gone\n")
+    sys.exit(1)
+
+r_sig, w_sig = os.pipe()
+os.set_blocking(w_sig, False)
+signal.set_wakeup_fd(w_sig, warn_on_full_buffer=False)
+stopped = False
+def on_sig(sig, frame):
+    global stopped
+    stopped = True
+for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(s, on_sig)
+
+def read_cmd():
+    buf = bytearray()
+    while not stopped:
+        rr, _, _ = select.select([0, r_sig], [], [])
+        if stopped or r_sig in rr:
+            return ""
+        b = os.read(0, 1)
+        if not b:
+            return buf.decode("utf-8", "replace")
+        buf.extend(b)
+        if b == b"\n":
+            return buf.decode("utf-8", "replace")
+    return ""
+
+def reap_all():
+    killed_any = False
+    reaped = 0
+    me = os.getpid()
+    while True:
+        while True:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return "killed" if (killed_any or reaped > 0) else "gone"
+            if pid == 0:
+                break
+            reaped += 1
+        try:
+            ents = os.listdir("/proc")
+        except OSError:
+            return "proc-failed"
+        for ent in ents:
+            if not ent.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % ent) as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                state, ppid = fields[0], int(fields[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            if ppid == me and state != "Z":
+                try:
+                    os.kill(int(ent), signal.SIGKILL)
+                    killed_any = True
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    pass
+        time.sleep(0.01)
+
+write_atomic(readyf, "ready\n")
+p = None
+rc, fv_end, cmd_end = 0, "aborted", "gone"
 try:
-    rc = p.wait(lim)
-except subprocess.TimeoutExpired:
-    p.kill()
-    rc, fvrun = p.wait(), "killed"
-rc = rc if rc >= 0 else 128 - rc
-command = "gone"
-try:
-    cmd = int(open(cmdf).read())
-    with open("/proc/%d/stat" % cmd) as f:
-        ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-except (OSError, ValueError, IndexError):
-    ppid = 0
-if ppid == os.getpid():
-    os.kill(cmd, signal.SIGKILL)
-    os.waitpid(cmd, 0)
-    command = "killed"
-open(rcf + ".new", "w").write("%d %s %s\n" % (rc, fvrun, command))
-os.rename(rcf + ".new", rcf)'
-		sup=false
-		{
-			sup=true
-			check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
-			cmd=$(cat "$mk/cmd" 2>/dev/null)
-			check guard-fvrun-holds fg_held "$FV_DIR"
-			check guard-fvrun-command-runs kill -0 "${cmd:-none}"
-			(echo TERM >&9) 2>/dev/null # a subshell: a supervisor gone is a PIPE there, not here
-		} 9> >(python3 -c "$sup_py" "$mk/rc" "$lim" "$mk/cmd" "$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- \
-			sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" >/dev/null 2>&1) || :
+    go = read_cmd()
+    if go == "GO\n" and not stopped:
+        try:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+            fv_end = "ended"
+        except OSError:
+            fv_end = "start-failed"
+            p = None
+        if p is not None and not stopped:
+            read_cmd()
+finally:
+    for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, signal.SIG_IGN)
+    if p is not None:
+        if p.poll() is None:
+            try:
+                p.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        end = time.monotonic() + lim
+        while p.poll() is None:
+            rem = end - time.monotonic()
+            if rem <= 0:
+                try:
+                    p.kill()
+                except ProcessLookupError:
+                    pass
+                fv_end = "killed"
+                break
+            time.sleep(min(0.05, rem))
+        rc = p.wait()
+        rc = rc if rc >= 0 else 128 - rc
+    cmd_end = reap_all()
+    write_atomic(rcf, "%d %s %s\n" % (rc, fv_end, cmd_end))'
+		sup_started() { test -s "$mk/sup.ready" -o -s "$mk/rc"; }
+		sup=false sup_ready=false
+		fvrun_guard() {
+			{
+				sup=true
+				if upto 10 sup_started && test -s "$mk/sup.ready"; then
+					sup_ready=true
+					(echo GO >&9) 2>/dev/null || :
+					check guard-fvrun-starts-its-command upto 10 test -s "$mk/cmd"
+					cmd=$(cat "$mk/cmd" 2>/dev/null)
+					check guard-fvrun-holds fg_held "$FV_DIR"
+					check guard-fvrun-command-runs kill -0 "${cmd:-none}"
+					(echo TERM >&9) 2>/dev/null || : # a subshell: a supervisor gone is a PIPE there, not here
+				fi
+			} 9> >("$real_py3" -I -c "$sup_py" "$mk/rc" "$lim" "$mk/sup.lock" "$mk/sup.ready" "$FV_DIR/bin/fvrun" -run "$FV_DIR" -max 60 -- \
+				sh -c 'echo $$ >"$0.new" && mv "$0.new" "$0" && exec sleep 300' "$mk/cmd" >/dev/null 2>&1) || :
+		}
+		fvrun_guard
 		if $sup; then
 			check guard-fvrun-supervised true
 			check guard-fvrun-ends upto $((lim + 5)) test -s "$mk/rc"
+			if $sup_ready; then
+				"$real_py3" -I -c 'import fcntl, sys; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX)' "$mk/sup.lock"
+			fi
 			rc= fv_end= cmd_end=
 			read -r rc fv_end cmd_end <<<"$(cat "$mk/rc" 2>/dev/null)"
 			check guard-fvrun-term-130 eq "${rc:-none}" 130

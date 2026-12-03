@@ -65,19 +65,62 @@ serve_lock() {
 }
 serve_unlock() { exec 8>&-; }
 
+# mono_cs: monotonic clock in whole centiseconds (immune to wall-clock jumps).
+mono_cs() {
+	local t sec frac
+	if [ -r /proc/uptime ] && read -r t _ </proc/uptime; then
+		sec=${t%%.*}
+		case $t in *.*) frac=${t#*.}00 ;; *) frac=00 ;; esac
+		printf '%s\n' "$((10#$sec * 100 + 10#${frac:0:2}))"
+	elif have python3; then
+		python3 -I -c 'import time; print(int(time.monotonic() * 100))'
+	else
+		printf '%s\n' "$(($(date +%s) * 100))"
+	fi
+}
+
 # FV_LOCK_WAIT: how long a lock is waited for, in whole seconds (120 if
 # unset; empty is refused). It is checked before any command does anything (below the
-# commands). FV_NO_FLOCK=1: the python3 way, as on macOS. python3 sets
-# SIGALRM's default itself: an ignored SIGALRM it got from its caller did
-# not end its wait (review #186 r1).
+# commands). FV_NO_FLOCK=1: the python3 way, as on macOS. Both ways poll a
+# non-blocking flock against a monotonic clock rather than SIGALRM, so neither
+# an ignored or blocked SIGALRM nor a wall-clock jump changes the wait (reviews
+# #186 r1, #194 r1).
 flock_fd() { # FD sh|ex FILE
-	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT-120}
+	local how=-x py=LOCK_EX w=${FV_LOCK_WAIT-120} rc start end
 	[ "$2" = sh ] && how=-s py=LOCK_SH
 	if [ -z "${FV_NO_FLOCK:-}" ] && have flock; then
-		flock "$how" -w "$w" "$1" || die "another $me command held $3 for ${w}s"
+		rc=0
+		flock "$how" -n -E75 "$1" || rc=$?
+		[ "$rc" = 0 ] && return 0
+		[ "$rc" = 75 ] || die "cannot lock $3 (flock exit $rc)"
+		start=$(mono_cs)
+		end=$((start + w * 100))
+		while [ "$(mono_cs)" -le "$end" ]; do
+			sleep 0.05
+			rc=0
+			flock "$how" -n -E75 "$1" || rc=$?
+			[ "$rc" = 0 ] && return 0
+			[ "$rc" = 75 ] || die "cannot lock $3 (flock exit $rc)"
+		done
+		die "another $me command held $3 for ${w}s"
 	elif have python3; then
-		python3 -c "import fcntl, signal; signal.signal(signal.SIGALRM, signal.SIG_DFL); signal.alarm($w); fcntl.flock($1, fcntl.$py)" ||
-			die "another $me command held $3 for ${w}s"
+		rc=0
+		python3 -I -c 'import errno, fcntl, sys, time
+fd, op, end = int(sys.argv[1]), getattr(fcntl, sys.argv[2]), time.monotonic() + float(sys.argv[3])
+while True:
+    try:
+        fcntl.flock(fd, op | fcntl.LOCK_NB)
+        break
+    except OSError as e:
+        if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            sys.exit(2)
+        rem = end - time.monotonic()
+        if rem <= 0:
+            sys.exit(1)
+        time.sleep(min(0.05, rem))' "$1" "$py" "$w" || rc=$?
+		[ "$rc" = 0 ] && return 0
+		[ "$rc" = 1 ] && die "another $me command held $3 for ${w}s"
+		die "cannot lock $3 (python3 exit $rc)"
 	else
 		die "need flock or python3 to lock $3"
 	fi

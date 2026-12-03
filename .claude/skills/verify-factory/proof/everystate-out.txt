@@ -1,0 +1,699 @@
+=== FvrunSupervisor (fixed: CheckSubreaper=TRUE, MarkerOnlyReap=FALSE, WaitSupLock=TRUE) ===
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.6)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 16 workers on 16 cores with 0MB heap and 0MB offheap memory (everystate 0.4.6, Rust, HashFPSet, MemStateQueue).
+Parsing file /var/lib/openbot/OpenBot/Agents/agent-2c07b1d1-3ed5-4554-a383-a130b91d822b/factory-u2b1a2-main/.claude/skills/verify-factory/proof/FvrunSupervisor.tla
+Semantic processing of module FvrunSupervisor
+Starting... (2026-12-03 05:06:57)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-12-03 05:06:57.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 1.0E-15
+275 states generated, 153 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 15.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 4 and the 95th percentile is 3).
+Finished in 00s at (2026-12-03 05:06:57)
+EXIT:0
+
+=== FvrunSupervisor_bug_marker_only.cfg (expected exit 12) ===
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.6)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 16 workers on 16 cores with 0MB heap and 0MB offheap memory (everystate 0.4.6, Rust, HashFPSet, MemStateQueue).
+Parsing file /var/lib/openbot/OpenBot/Agents/agent-2c07b1d1-3ed5-4554-a383-a130b91d822b/factory-u2b1a2-main/.claude/skills/verify-factory/proof/FvrunSupervisor.tla
+Semantic processing of module FvrunSupervisor
+Starting... (2026-12-03 05:06:57)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-12-03 05:06:57.
+Error: Invariant CleanAtInspect is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "start"
+/\ supReady = FALSE
+/\ supLockHeld = FALSE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = TRUE
+/\ guardPC = "init"
+
+State 2: <SupAcquireLock line 58, col 5 to line 61, col 149 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "check_sub"
+/\ supReady = FALSE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = TRUE
+/\ guardPC = "init"
+
+State 3: <SupCheckSubreaper line 64, col 5 to line 76, col 115 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "init"
+
+State 4: <GuardStart line 171, col 5 to line 173, col 160 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_ready"
+
+State 5: <GuardReadyAndGo line 176, col 5 to line 187, col 137 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_cmd"
+
+State 6: <SupStartFvrun line 79, col 5 to line 84, col 144 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "running"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "running"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_cmd"
+
+State 7: <FvExternallyStopped line 121, col 5 to line 124, col 160 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "running"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "stopped"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_cmd"
+
+State 8: <GuardWallJumpOrEarlyTimeout line 211, col 5 to line 216, col 132 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "running"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "stopped"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_barrier"
+
+State 9: <SupTimeoutKillsFvrun line 137, col 5 to line 144, col 153 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "reap"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_barrier"
+
+State 10: <SupReap line 147, col 5 to line 160, col 144 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "write_rc"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_barrier"
+
+State 11: <SupWriteRcAndExit line 163, col 5 to line 167, col 138 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = TRUE
+/\ supPC = "exited"
+/\ supReady = TRUE
+/\ supLockHeld = FALSE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_barrier"
+
+State 12: <GuardPassBarrier line 219, col 5 to line 222, col 160 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = TRUE
+/\ supPC = "exited"
+/\ supReady = TRUE
+/\ supLockHeld = FALSE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "inspect"
+
+262 states generated, 151 distinct states found, 12 states left on queue.
+The depth of the complete state graph search is 12.
+Finished in 00s at (2026-12-03 05:06:57)
+EXIT:12
+
+=== FvrunSupervisor_bug_no_barrier.cfg (expected exit 12) ===
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.6)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 16 workers on 16 cores with 0MB heap and 0MB offheap memory (everystate 0.4.6, Rust, HashFPSet, MemStateQueue).
+Parsing file /var/lib/openbot/OpenBot/Agents/agent-2c07b1d1-3ed5-4554-a383-a130b91d822b/factory-u2b1a2-main/.claude/skills/verify-factory/proof/FvrunSupervisor.tla
+Semantic processing of module FvrunSupervisor
+Starting... (2026-12-03 05:06:58)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-12-03 05:06:58.
+Error: Invariant CleanAtInspect is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "start"
+/\ supReady = FALSE
+/\ supLockHeld = FALSE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = TRUE
+/\ guardPC = "init"
+
+State 2: <SupAcquireLock line 58, col 5 to line 61, col 149 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "check_sub"
+/\ supReady = FALSE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = TRUE
+/\ guardPC = "init"
+
+State 3: <SupCheckSubreaper line 64, col 5 to line 76, col 115 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "init"
+
+State 4: <GuardStart line 171, col 5 to line 173, col 160 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_ready"
+
+State 5: <GuardReadyAndGo line 176, col 5 to line 187, col 137 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "wait_cmd"
+
+State 6: <GuardWallJumpOrEarlyTimeout line 211, col 5 to line 216, col 132 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "idle"
+/\ isSubreaper = TRUE
+/\ subreaperOk = TRUE
+/\ guardPC = "inspect"
+
+84 states generated, 53 distinct states found, 17 states left on queue.
+The depth of the complete state graph search is 6.
+Finished in 00s at (2026-12-03 05:06:58)
+EXIT:12
+
+=== FvrunSupervisor_bug_unchecked_subreaper.cfg (expected exit 12) ===
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.6)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 16 workers on 16 cores with 0MB heap and 0MB offheap memory (everystate 0.4.6, Rust, HashFPSet, MemStateQueue).
+Parsing file /var/lib/openbot/OpenBot/Agents/agent-2c07b1d1-3ed5-4554-a383-a130b91d822b/factory-u2b1a2-main/.claude/skills/verify-factory/proof/FvrunSupervisor.tla
+Semantic processing of module FvrunSupervisor
+Starting... (2026-12-03 05:06:58)
+Computing initial states...
+Finished computing initial states: 2 distinct states generated at 2026-12-03 05:06:58.
+Error: Invariant CleanAtInspect is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "start"
+/\ supReady = FALSE
+/\ supLockHeld = FALSE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "init"
+
+State 2: <SupAcquireLock line 58, col 5 to line 61, col 149 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "check_sub"
+/\ supReady = FALSE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "init"
+
+State 3: <SupCheckSubreaper line 64, col 5 to line 76, col 115 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "init"
+
+State 4: <GuardStart line 171, col 5 to line 173, col 160 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = FALSE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_ready"
+
+State 5: <GuardReadyAndGo line 176, col 5 to line 187, col 137 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "idle"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "wait_go"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "idle"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_cmd"
+
+State 6: <SupStartFvrun line 79, col 5 to line 84, col 144 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "running"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "running"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_cmd"
+
+State 7: <FvExternallyStopped line 121, col 5 to line 124, col 160 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "running"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = FALSE
+/\ clockJumped = FALSE
+/\ fvState = "stopped"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_cmd"
+
+State 8: <GuardWallJumpOrEarlyTimeout line 211, col 5 to line 216, col 132 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "running"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "stopped"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_barrier"
+
+State 9: <SupTimeoutKillsFvrun line 137, col 5 to line 144, col 153 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "reap"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_barrier"
+
+State 10: <SupReap line 147, col 5 to line 160, col 144 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = FALSE
+/\ supPC = "write_rc"
+/\ supReady = TRUE
+/\ supLockHeld = TRUE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_barrier"
+
+State 11: <SupWriteRcAndExit line 163, col 5 to line 167, col 138 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = TRUE
+/\ supPC = "exited"
+/\ supReady = TRUE
+/\ supLockHeld = FALSE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "wait_barrier"
+
+State 12: <GuardPassBarrier line 219, col 5 to line 222, col 160 of module FvrunSupervisor>
+/\ mvState = "idle"
+/\ cmdMarker = FALSE
+/\ shState = "before_mv"
+/\ goSent = TRUE
+/\ rcWritten = TRUE
+/\ supPC = "exited"
+/\ supReady = TRUE
+/\ supLockHeld = FALSE
+/\ termOrEofSent = TRUE
+/\ clockJumped = TRUE
+/\ fvState = "dead"
+/\ isSubreaper = FALSE
+/\ subreaperOk = FALSE
+/\ guardPC = "inspect"
+
+392 states generated, 232 distinct states found, 25 states left on queue.
+The depth of the complete state graph search is 12.
+Finished in 00s at (2026-12-03 05:06:58)
+EXIT:12
+
+=== LockWait (fixed: UseSigalrm=FALSE, ResetSigalrmDfl=TRUE) ===
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.6)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 16 workers on 16 cores with 0MB heap and 0MB offheap memory (everystate 0.4.6, Rust, HashFPSet, MemStateQueue).
+Parsing file /var/lib/openbot/OpenBot/Agents/agent-2c07b1d1-3ed5-4554-a383-a130b91d822b/factory-u2b1a2-main/.claude/skills/verify-factory/proof/LockWait.tla
+Semantic processing of module LockWait
+Starting... (2026-12-03 05:06:58)
+Computing initial states...
+Finished computing initial states: 6 distinct states generated at 2026-12-03 05:06:58.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 2.8E-15
+454 states generated, 252 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 8.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 3 and the 95th percentile is 2).
+Finished in 00s at (2026-12-03 05:06:58)
+EXIT:0
+
+=== LockWait_bug_alrm_blocked.cfg (expected exit 12) ===
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.6)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 16 workers on 16 cores with 0MB heap and 0MB offheap memory (everystate 0.4.6, Rust, HashFPSet, MemStateQueue).
+Parsing file /var/lib/openbot/OpenBot/Agents/agent-2c07b1d1-3ed5-4554-a383-a130b91d822b/factory-u2b1a2-main/.claude/skills/verify-factory/proof/LockWait.tla
+Semantic processing of module LockWait
+Starting... (2026-12-03 05:06:58)
+Computing initial states...
+Finished computing initial states: 6 distinct states generated at 2026-12-03 05:06:58.
+Error: Invariant NoDataDeleteWhileLockHeldPastDeadline is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 0
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = FALSE
+
+State 2: <MonoAdvanceBeforeDeadline line 45, col 5 to line 47, col 84 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 1
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = FALSE
+
+State 3: <MonoReachDeadline line 50, col 5 to line 53, col 66 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 2
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+State 4: <AdvanceToHoldEnd line 81, col 5 to line 84, col 84 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 3
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+State 5: <HolderReleasesAtHoldEnd line 88, col 5 to line 91, col 84 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 3
+/\ lockHeld = FALSE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+State 6: <AcquireLock line 94, col 5 to line 97, col 88 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "acquired"
+/\ monoTick = 3
+/\ lockHeld = FALSE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+253 states generated, 168 distinct states found, 51 states left on queue.
+The depth of the complete state graph search is 6.
+Finished in 00s at (2026-12-03 05:06:58)
+EXIT:12
+
+=== LockWait_bug_alrm_ignored.cfg (expected exit 12) ===
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.6)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with 16 workers on 16 cores with 0MB heap and 0MB offheap memory (everystate 0.4.6, Rust, HashFPSet, MemStateQueue).
+Parsing file /var/lib/openbot/OpenBot/Agents/agent-2c07b1d1-3ed5-4554-a383-a130b91d822b/factory-u2b1a2-main/.claude/skills/verify-factory/proof/LockWait.tla
+Semantic processing of module LockWait
+Starting... (2026-12-03 05:06:58)
+Computing initial states...
+Finished computing initial states: 6 distinct states generated at 2026-12-03 05:06:58.
+Error: Invariant NoDataDeleteWhileLockHeldPastDeadline is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 0
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = FALSE
+
+State 2: <MonoAdvanceBeforeDeadline line 45, col 5 to line 47, col 84 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 1
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = FALSE
+
+State 3: <MonoReachDeadline line 50, col 5 to line 53, col 66 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 2
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+State 4: <AdvanceToHoldEnd line 81, col 5 to line 84, col 84 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 3
+/\ lockHeld = TRUE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+State 5: <HolderReleasesAtHoldEnd line 88, col 5 to line 91, col 84 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "waiting"
+/\ monoTick = 3
+/\ lockHeld = FALSE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+State 6: <AcquireLock line 94, col 5 to line 97, col 88 of module LockWait>
+/\ sigalrmState = "blocked"
+/\ way = "flock"
+/\ fvPC = "acquired"
+/\ monoTick = 3
+/\ lockHeld = FALSE
+/\ wallJumped = FALSE
+/\ heldPastDeadline = TRUE
+
+251 states generated, 167 distinct states found, 50 states left on queue.
+The depth of the complete state graph search is 6.
+Finished in 00s at (2026-12-03 05:06:58)
+EXIT:12
+
