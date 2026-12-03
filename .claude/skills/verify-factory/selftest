@@ -357,16 +357,43 @@ chosen_ran() {
 # needs it only where there is no setsid or flock): without it the checks
 # would not run, so there is no selftest.
 command -v python3 >/dev/null || { echo "selftest: needs python3 (fv does not)" >&2; exit 2; }
-# prog NAME: the file PATH finds for NAME, as an absolute path. A double
-# runs it from elsewhere and a link points at it from another directory:
-# a path found through a relative PATH entry is then another file or
-# none (review #161 r1: jq found through PATH=./tools was linked as
-# ./tools/jq, a link to nothing).
+# prog NAME: the executable program file PATH finds for NAME, as an
+# absolute path; a NAME it finds none (or only a non-executable) for is
+# said, and fails. A double runs it from elsewhere and a link points at
+# it from another directory: a path found through a relative PATH entry
+# is then another file or none (review #161 r1: jq found through
+# PATH=./tools was linked as ./tools/jq, a link to nothing). Only an
+# executable regular file: command -v gives a function's or a builtin's
+# name (#189 r1), and type -P returns a non-executable match (#198 r1:
+# 126 on run). Each use is `VAR=$(prog NAME) || exit 2`, before the
+# double is made.
 prog() {
 	local p
-	p=$(command -v "$1") || return
-	case $p in /*) ;; *) p=$PWD/$p ;; esac
-	printf '%s\n' "$p"
+	if [ -n "${1:-}" ] && p=$(type -P -- "$1") && [ -n "$p" ]; then
+		case $p in /*) ;; *) p=$PWD/$p ;; esac
+		if [ -f "$p" ] && [ -x "$p" ]; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+	fi
+	echo "selftest: no program $1 on PATH for a double" >&2
+	return 1
+}
+# lister_once DIR: a stand-in for the port lister ($lister) at DIR/$lister:
+# its first call gets the real answer, later calls none, counted in DIR/n.
+# Only a missing count is 0: an existing count is read as raw bytes and
+# must be a bounded unsigned decimal (0..999999998, no NUL, no leading
+# zeros other than 0, not overflow), written atomically via temp file
+# after checking write permission (so write failure leaves existing bytes
+# untouched); any error exits 2 before replacing DIR/n or running the real
+# lister. The first call handoff runs Bash `exec` so shebangless shell
+# scripts execute (#189 r1, #198 r1-r2).
+lister_once() {
+	local p py
+	p=$(prog "$lister") || exit 2
+	py=$(prog python3) || exit 2
+	printf '#!/usr/bin/env bash\nrc=0\n%q -I -c '\''import os, re, signal, stat, sys, tempfile\nsignal.signal(signal.SIGXFSZ, signal.SIG_IGN)\ncf = sys.argv[1]\nmode = None\nif not os.path.lexists(cf):\n    n = 0\nelse:\n    try:\n        st = os.lstat(cf)\n        if not stat.S_ISREG(st.st_mode):\n            sys.exit(2)\n        mode = stat.S_IMODE(st.st_mode)\n        fd = os.open(cf, os.O_RDONLY | os.O_NOFOLLOW)\n        try:\n            raw = os.read(fd, 64)\n        finally:\n            os.close(fd)\n    except OSError:\n        sys.exit(2)\n    if len(raw) >= 64 or not re.fullmatch(rb"(0|[1-9][0-9]{0,8})\\n?", raw):\n        sys.exit(2)\n    n = int(raw.strip())\n    if n >= 999999999:\n        sys.exit(2)\n    try:\n        wfd = os.open(cf, os.O_WRONLY | os.O_NOFOLLOW)\n        os.close(wfd)\n    except OSError:\n        sys.exit(2)\nn += 1\nd = os.path.dirname(cf) or "."\ntfd, tp = None, None\ntry:\n    tfd, tp = tempfile.mkstemp(prefix=".n.", dir=d)\n    data = f"{n}\\n".encode("ascii")\n    while data:\n        w = os.write(tfd, data)\n        if w <= 0:\n            raise OSError("short write")\n        data = data[w:]\n    os.close(tfd); tfd = None\n    if mode is not None:\n        os.chmod(tp, mode)\n    os.replace(tp, cf); tp = None\nexcept OSError:\n    if tfd is not None:\n        try:\n            os.close(tfd)\n        except OSError:\n            pass\n    if tp is not None:\n        try:\n            os.unlink(tp)\n        except OSError:\n            pass\n    sys.exit(2)\nsys.exit(10 if n == 1 else 0)'\'' %q || rc=$?\ncase $rc in\n10) exec %q "$@" ;;\n0) exit 0 ;;\n*) exit 2 ;;\nesac\n' \
+		"$py" "$1/n" "$p" >"$1/$lister" && chmod +x "$1/$lister" || exit 2
 }
 # unused DOUBLE LOG STATUS: DOUBLE, called once more with "probe", ends
 # with its STATUS, and LOG is then exactly that probe's line. A double that
@@ -690,14 +717,21 @@ EOF
 	# all of %q's forms: in double quotes a $ in TMPDIR was expanded by the
 	# double (review #179 r1), and sh does not read the $'...' %q gives for
 	# a tab (r2).
-	printf '#!/usr/bin/env bash\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/talos.log" >"$s0/py/talosctl"
+	printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>%q || exit 97\nexit 0\n' "$s0/state/talos.log" >"$s0/py/talosctl"
 	printf '#!/bin/sh\necho 401\n' >"$s0/py/curl"
 	printf '#!/bin/sh\necho 0\n' >"$s0/py/id"
-	printf '#!/usr/bin/env bash\necho "$*" >>%q || exit 97\nexit 0\n' "$s0/state/ip.log" >"$s0/py/ip"
+	printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>%q || exit 97\nexit 0\n' "$s0/state/ip.log" >"$s0/py/ip"
 	printf '#!/usr/bin/env bash\nshift 2\ncase "$1" in 198.51.100.8) grep -q "route add 198.51.100.8/32" %q 2>/dev/null && echo 8080 ;; esac\nexit 0\n' "$s0/state/ip.log" >"$s0/py/python3"
 	chmod +x "$s0/py/"*
 	out=$(export STAGE0_PV=caller-pv STAGE0_PV_SIZE=1Gi STAGE0_TALOS_VOLUME=caller-volume TALOSCONFIG="$s0/talosconfig" STAGE0_NAMESPACE=caller-ns; FAKE_PATH="$s0/py:" st0 "${c2[@]}" FAKE_STATE="$s0/state" -- cluster 2 4)
 	check stage0-pod-anew-no-caller-talos unused "$s0/py/talosctl" "$s0/state/talos.log" 0
+	# A logger called with -n still writes a line (#189 r1: echo "$*"
+	# treated -n as its option and left nothing, so unused passed).
+	: >"$s0/state/talos.log"
+	"$s0/py/talosctl" -n >/dev/null 2>&1
+	check stage0-talos-logger-dash-n not unused "$s0/py/talosctl" "$s0/state/talos.log" 0
+	check stage0-talos-logger-dash-n-bytes bash -c 'printf -- "-n\nprobe\n" | cmp -s - "$1"' _ "$s0/state/talos.log"
+	: >"$s0/state/talos.log"
 	check stage0-pod-anew-no-caller-settings lacks "$(cat "$s0/log")" caller-
 	check stage0-pod-anew-data has "$out" '^ok   2-data-on-volume'
 	check stage0-pod-anew-pod-ip has "$out" '^ok   4na-pod-ip'
@@ -783,11 +817,16 @@ route del 198.51.100.8/32 via 192.0.2.10"
 	check stage0-render-no-helm has "$out" 'helm 없음'
 	# The calling shell names its own helm: the case uses the stand-in
 	# (#90 r3).
-	printf '#!/usr/bin/env bash\necho "$*" >>%q || exit 97\nexit 1\n' "$s0/caller-helm.log" >"$s0/caller-helm"
+	printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>%q || exit 97\nexit 1\n' "$s0/caller-helm.log" >"$s0/caller-helm"
 	chmod +x "$s0/caller-helm"
 	out=$(export FACTORY_HELM="$s0/caller-helm"; st0 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-ok has "$out" 'ok   3-and-4ga-render'
 	check stage0-render-no-caller-helm unused "$s0/caller-helm" "$s0/caller-helm.log" 1
+	: >"$s0/caller-helm.log"
+	"$s0/caller-helm" -n >/dev/null 2>&1 || true
+	check stage0-caller-helm-dash-n not unused "$s0/caller-helm" "$s0/caller-helm.log" 1
+	check stage0-caller-helm-dash-n-bytes bash -c 'printf -- "-n\nprobe\n" | cmp -s - "$1"' _ "$s0/caller-helm.log"
+	rm -f "$s0/caller-helm.log"
 	check stage0-render-ok-exit has "$out" 'exit 0$'
 	out=$(st0 FAKE_BAD=1 -- render --values "$s0/values.yaml" --expose "$s0/lan.yaml" "$s0/chart")
 	check stage0-render-hostport has "$out" 'hostPort'
@@ -1647,7 +1686,8 @@ if on guards; then
 	# python3 they run writing down its arguments (review #138 r3).
 	mkdir "$tdir/argv"
 	for c in grep sed cat cmp tr head tail awk jq python3; do
-		printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$0" "$@" >>%q || exit 23\nexec %q "$@"\n' "$tdir/argv.log" "$(prog "$c")" >"$tdir/argv/$c"
+		p=$(prog "$c") || exit 2
+		printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$0" "$@" >>%q || exit 23\nexec %q "$@"\n' "$tdir/argv.log" "$p" >"$tdir/argv/$c"
 		chmod +x "$tdir/argv/$c"
 	done
 	printf '%s' "${dtok%?}Q" >"$tdir/synthetic.token"
@@ -1761,10 +1801,11 @@ if on guards; then
 	# alone passed as an empty 200 with nothing noted; an answer file that
 	# could not be opened left it and the token's file).
 	mkdir "$tdir/tr"
+	p=$(prog tr) || exit 2
 	printf '#!/usr/bin/env bash
 [ "$1 $2" = "-d \\0" ] && exit 23
 exec %q "$@"
-' "$(prog tr)" >"$tdir/tr/tr"
+' "$p" >"$tdir/tr/tr"
 	chmod +x "$tdir/tr/tr"
 	unread_call() { # PATHDIR WHY [ENV=V...]: fv call with PATHDIR first fails saying WHY, noted, tmp/ clean
 		local err rc=0 dir=$1 why=$2
@@ -1831,6 +1872,19 @@ exec %q "$@"
 		printf '%s\n' "check x $b -c 'echo \"\$1\"'>&2; $b -c 'x'y"               # 31 glued after the quote
 	} >"$tdir/spliced"
 	check guard-bash-c-takes-arguments-catches eq "$(no_spliced_bash_c "$tdir/spliced" | cut -d: -f1 | paste -sd ' ')" "1 2 3 5 7 8 10 11 14 15 16 17 20 21 24 25 26 28 29 31"
+	# prog resolves only an executable regular file on PATH (not functions,
+	# builtins, or non-executable files) and says when none fits (#189 r1,
+	# #198 r1: a cat function or non-exec match made doubles fail 127/126).
+	check guard-prog-not-a-function bash -c '[ "${1:0:1}" = / ] && [ -f "$1" ] && [ -x "$1" ]' _ "$(cat() { :; }; prog cat 2>&1)"
+	out=$(prog no-such-program-here 2>&1) && rc=0 || rc=$?
+	check guard-prog-none-says bash -c '[ "$1" != 0 ] && [ "$2" = "selftest: no program no-such-program-here on PATH for a double" ]' _ "$rc" "$out"
+	mkdir "$tdir/noexec"
+	printf '#!/bin/sh\nexit 0\n' >"$tdir/noexec/no-exec-prog"
+	chmod 644 "$tdir/noexec/no-exec-prog"
+	out=$(PATH="$tdir/noexec:$PATH" prog no-exec-prog 2>&1) && rc=0 || rc=$?
+	check guard-prog-needs-exec bash -c '[ "$1" != 0 ] && [ "$2" = "selftest: no program no-exec-prog on PATH for a double" ]' _ "$rc" "$out"
+	out=$(cd "$tdir" && PATH="./noexec:$PATH" prog no-exec-prog 2>&1) && rc=0 || rc=$?
+	check guard-prog-needs-exec-relative bash -c '[ "$1" != 0 ] && [ "$2" = "selftest: no program no-exec-prog on PATH for a double" ]' _ "$rc" "$out"
 	if [ "$(id -u)" != 0 ]; then # root reads any file
 		mkdir "$tdir/curl-noread"
 		sed 's/^cat "$FAKE_ANSWER" >"$o" || exit 23$/cat "$FAKE_ANSWER" >"$o" || exit 23; chmod 000 "$o"/' "$tdir/curl/curl" >"$tdir/curl-noread/curl"
@@ -1847,7 +1901,8 @@ exec %q "$@"
 	# caller tests it (doctor's if, pair's ||): doctor says why and exits 1,
 	# pair writes no token (review #154 r1: token works, an empty token).
 	mkdir "$tdir/cat"
-	printf '#!/usr/bin/env bash\n[ $# = 0 ] && exit 23\nexec %q "$@"\n' "$(prog cat)" >"$tdir/cat/cat"
+	p=$(prog cat) || exit 2
+	printf '#!/usr/bin/env bash\n[ $# = 0 ] && exit 23\nexec %q "$@"\n' "$p" >"$tdir/cat/cat"
 	chmod +x "$tdir/cat/cat"
 	out=$(PATH=$tdir/cat:$PATH "$fv" doctor 2>&1) && rc=0 || rc=$?
 	check guard-http-not-given-out-doctor-exit eq "$rc" 1
@@ -1874,7 +1929,9 @@ exec %q "$@"
 	# a directory with a space (review #159 r1: jq's path went in unquoted).
 	cad="$tdir/cat all"
 	mkdir "$cad"
-	ln -s "$(prog jq)" "$cad/jq"
+	p=$(prog jq) || exit 2
+	ln -s "$p" "$cad/jq"
+	p=$(prog cat) || exit 2
 	printf '#!/usr/bin/env bash
 [ $# = 0 ] || exec %q "$@"
 a=$(%q && echo x) || exit 22
@@ -1883,7 +1940,7 @@ printf %%s "$a" || exit 22
 if %q -e %q <<<"$a" >/dev/null 2>&1; then w="gave out a paired answer"; else w="gave out another answer"; fi
 echo "$w, then failed" >>%q || exit 22
 exit 23
-' "$(prog cat)" "$(prog cat)" "$cad/jq" \
+' "$p" "$p" "$cad/jq" \
 		'(.token | type == "string" and test("^[A-Za-z0-9_-]{43,}$")) and (.device.id | type == "string")' \
 		"$cad/mark" >"$cad/cat"
 	chmod +x "$cad/cat"
@@ -2085,10 +2142,80 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# answer, and up was 0 (review #161 r1).
 	lister=lsof
 	command -v ss >/dev/null && lister=ss
+	# Its count: raw bytes, bounded unsigned decimal (no NUL, leading-zero
+	# octal, overflow, empty, dir, or unreadable/unwritable), fails the call
+	# with 2 before writing or execing the real lister (#189 r1, #198 r1).
+	shim2=$(mktemp -d)
+	mkdir "$shim2/bin"
+	printf '#!/usr/bin/env bash\n: >%q\n' "$shim2/ran" >"$shim2/bin/$lister"
+	chmod +x "$shim2/bin/$lister"
+	PATH="$shim2/bin:$PATH" lister_once "$shim2"
+	rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-once-first bash -c '[ "$1" = 0 ] && [ -e "$2/ran" ] && [ "$(cat "$2/n")" = 1 ]' _ "$rc" "$shim2"
+	rm -f "$shim2/ran"
+	rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-once-second bash -c '[ "$1" = 0 ] && [ ! -e "$2/ran" ] && [ "$(cat "$2/n")" = 2 ]' _ "$rc" "$shim2"
+	for case_spec in \
+		'not-a-number:x\n' \
+		'nul:0\000' \
+		'octal:08\n' \
+		'overflow:18446744073709551616\n' \
+		'max:999999999\n' \
+		'empty:'; do
+		cname=${case_spec%%:*}
+		cbytes=${case_spec#*:}
+		printf "$cbytes" >"$shim2/n"
+		cp "$shim2/n" "$shim2/want"
+		rm -f "$shim2/ran"
+		rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+		check "guard-lister-count-$cname" bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ] && cmp -s "$2/want" "$2/n"' _ "$rc" "$shim2"
+	done
+	rm -f "$shim2/n" "$shim2/want" "$shim2/ran"
+	mkdir "$shim2/n"
+	rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-count-dir bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ] && [ -d "$2/n" ]' _ "$rc" "$shim2"
+	rmdir "$shim2/n"
+	if [ "$(id -u)" != 0 ]; then # root reads any file
+		printf '0\n' >"$shim2/n" && chmod 200 "$shim2/n"
+		rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+		check guard-lister-count-unreadable bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ]' _ "$rc" "$shim2"
+		chmod 400 "$shim2/n"
+		cp "$shim2/n" "$shim2/want"
+		rc=0; "$shim2/$lister" >/dev/null 2>&1 || rc=$?
+		check guard-lister-count-unwritable bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ] && cmp -s "$2/want" "$2/n" && [ -z "$(ls -A "$2" | grep "^\\.n\\.")" ]' _ "$rc" "$shim2"
+	else
+		echo "skip guard-lister-count-unreadable: uid 0 reads any file"
+		echo "skip guard-lister-count-unwritable: uid 0 writes any file"
+	fi
+	chmod 600 "$shim2/n" 2>/dev/null || :
+	printf '0\n' >"$shim2/n"
+	cp "$shim2/n" "$shim2/want"
+	rm -f "$shim2/ran"
+	rc=0; (ulimit -f 0; "$shim2/$lister") >/dev/null 2>&1 || rc=$?
+	check guard-lister-count-write-limit bash -c '[ "$1" = 2 ] && [ ! -e "$2/ran" ] && cmp -s "$2/want" "$2/n" && [ -z "$(ls -A "$2" | grep "^\\.n\\.")" ]' _ "$rc" "$shim2"
+	mkdir "$shim2/nosh" "$shim2/nosh-bin"
+	printf ': >%q\n' "$shim2/ran-nosh" >"$shim2/nosh-bin/$lister"
+	chmod +x "$shim2/nosh-bin/$lister"
+	PATH="$shim2/nosh-bin:$PATH" lister_once "$shim2/nosh"
+	rc=0; "$shim2/nosh/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-once-no-shebang-first bash -c '[ "$1" = 0 ] && [ -e "$2/ran-nosh" ] && [ "$(cat "$2/nosh/n")" = 1 ]' _ "$rc" "$shim2"
+	rm -f "$shim2/ran-nosh"
+	rc=0; "$shim2/nosh/$lister" >/dev/null 2>&1 || rc=$?
+	check guard-lister-once-no-shebang-second bash -c '[ "$1" = 0 ] && [ ! -e "$2/ran-nosh" ] && [ "$(cat "$2/nosh/n")" = 2 ]' _ "$rc" "$shim2"
+	if [ -n "${FV_SELFTEST_BASH32:-}" ]; then
+		mkdir "$shim2/nosh32"
+		PATH="$shim2/nosh-bin:$PATH" lister_once "$shim2/nosh32"
+		rm -f "$shim2/ran-nosh"
+		rc=0; "$FV_SELFTEST_BASH32" "$shim2/nosh32/$lister" >/dev/null 2>&1 || rc=$?
+		check guard-lister-once-no-shebang-bash32-first bash -c '[ "$1" = 0 ] && [ -e "$2/ran-nosh" ] && [ "$(cat "$2/nosh32/n")" = 1 ]' _ "$rc" "$shim2"
+		rm -f "$shim2/ran-nosh"
+		rc=0; "$FV_SELFTEST_BASH32" "$shim2/nosh32/$lister" >/dev/null 2>&1 || rc=$?
+		check guard-lister-once-no-shebang-bash32-second bash -c '[ "$1" = 0 ] && [ ! -e "$2/ran-nosh" ] && [ "$(cat "$2/nosh32/n")" = 2 ]' _ "$rc" "$shim2"
+	fi
+	chmod -R u+rwX "$shim2" 2>/dev/null || :
+	rm -rf "$shim2"
 	shim=$(mktemp -d)
-	printf '#!/usr/bin/env bash\nn=$(( $(cat %q 2>/dev/null || echo 0) + 1 )); echo $n >%q || exit 2\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
-		"$shim/n" "$shim/n" "$(prog $lister)" >"$shim/$lister"
-	chmod +x "$shim/$lister"
+	lister_once "$shim"
 	d=$(mktemp -d)/run
 	rc=0 t0=$(now)
 	out=$(PATH="$shim:$PATH" within 90 "$fv" up "$d" 2>/dev/null) || rc=$?
@@ -2244,11 +2371,12 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# A restore that fails is the wrapper's failure (24): the bytes put back
 	# and the assembly file gone, each (review #179 r1: a cp that failed
 	# there ended it 0, and the mark stayed).
+	p=$(prog go) || exit 2
 	printf '%s\n' '#!/usr/bin/env bash' \
 		"trap $(printf %q "r=0; cp $(printf %q "$cl/main.go") $(printf %q "$cl/repo/cmd/factory/main.go") || r=24; rm -f $(printf %q "$cl/repo/internal/domain/zz_during.s") || r=24; [ \$r = 0 ] || exit \$r") EXIT" \
 		"printf '\\nfunc init() { println(\"SELFTEST-MARK\") }\\n' >>$(printf %q "$cl/repo/cmd/factory/main.go") || exit 23" \
 		"printf 'TEXT ·zzDuring(SB),4,\$0\\n\\tRET\\n' >$(printf %q "$cl/repo/internal/domain/zz_during.s") || exit 23" \
-		"$(printf %q "$(prog go)") \"\$@\"" >"$cl/go/go"
+		"$(printf %q "$p") \"\$@\"" >"$cl/go/go"
 	chmod +x "$cl/go/go"
 	# A directory at the assembly path: its write fails before go, and
 	# main.go is as it was; rm -f cannot take that directory, so 24.
@@ -2414,7 +2542,8 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# awk fails in the copy, where up asks and builds, and works elsewhere:
 	# an up that builds anyway still goes down (an awk failing everywhere
 	# left an old fv's server running, its pid file gone).
-	mkdir "$cl/awk-fails" && printf '#!/usr/bin/env bash\ncase $PWD in */tmp/src.*) exit 23 ;; esac\nexec %q "$@"\n' "$(prog awk)" >"$cl/awk-fails/awk" && chmod +x "$cl/awk-fails/awk"
+	p=$(prog awk) || exit 2
+	mkdir "$cl/awk-fails" && printf '#!/usr/bin/env bash\ncase $PWD in */tmp/src.*) exit 23 ;; esac\nexec %q "$@"\n' "$p" >"$cl/awk-fails/awk" && chmod +x "$cl/awk-fails/awk"
 	odd assembly-awk-fails "not Go: [^ ]*/internal/domain: zz_selftest.s: " PATH="$cl/awk-fails:$PATH"
 	rm -rf "$cl/awk-fails"
 	# And by what bash 3.2 (macOS) has: fv's bash without bash 4's array
@@ -2481,10 +2610,10 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' >"$FV_DIR/.port" &
 	# up fail after the server started; a flock that refuses the exclusive
 	# serve lock makes up's own down fail.
 	quiet=$(mktemp -d)
-	printf '#!/usr/bin/env bash\nn=$(( $(cat %q 2>/dev/null || echo 0) + 1 )); echo $n >%q || exit 2\n[ $n = 1 ] && exec %q "$@"\nexit 0\n' \
-		"$quiet/n" "$quiet/n" "$(prog $lister)" >"$quiet/$lister"
+	lister_once "$quiet"
 	if command -v flock >/dev/null; then
-		printf '#!/usr/bin/env bash\n[ "$1 $4" = "-x 8" ] && exit 1\nexec %q "$@"\n' "$(prog flock)" >"$quiet/flock"
+		p=$(prog flock) || exit 2
+		printf '#!/usr/bin/env bash\n[ "$1 $4" = "-x 8" ] && exit 1\nexec %q "$@"\n' "$p" >"$quiet/flock"
 		chmod +x "$quiet"/*
 		listed "$cl/run-quiet"
 		out=$(env -u FV_DIR PATH="$quiet:$PATH" "$cfv" up "$cl/run-quiet" 2>/dev/null) && rc=0 || rc=$?
@@ -2522,8 +2651,9 @@ print(p.returncode if p.returncode >= 0 else "signal %d" % -p.returncode)
 	# is 3.2.57). In a restart: its locks come before factoryd stops (it
 	# runs on), its gate after (no up's cleanup deletes pids/ after it).
 	mkdir "$cl/nofifo-fails" "$cl/nofifo-dir"
+	p=$(prog mkdir) || exit 2
 	printf '#!/usr/bin/env bash\nexit 23\n' >"$cl/nofifo-fails/mkfifo"
-	printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$(command -v mkdir)" >"$cl/nofifo-dir/mkfifo"
+	printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$p" >"$cl/nofifo-dir/mkfifo"
 	chmod +x "$cl/nofifo-fails/mkfifo" "$cl/nofifo-dir/mkfifo"
 	for c in bash posix bash32; do
 		pre=()
@@ -2581,10 +2711,12 @@ print(p.returncode, p.stdout.decode().strip())
 	# that ps returned to the wrapper, and a second more (the wrapper writes
 	# its record then).
 	mkdir "$cl/late"
+	p=$(prog ps) || exit 2
+	q=$(prog rm) || exit 2
 	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) if [ ! -e %q ]; then : >%q; for _ in $(seq 300); do [ -e %q ] && break; sleep 0.1; done; %q "$@"; rc=$?; : >%q; exit $rc; fi ;; esac\nexec %q "$@"\n' \
-		"$cl/late/ps-held" "$cl/late/ps-held" "$cl/late/rm-held" "$(prog ps)" "$cl/late/ps-done" "$(prog ps)" >"$cl/late/ps"
+		"$cl/late/ps-held" "$cl/late/ps-held" "$cl/late/rm-held" "$p" "$cl/late/ps-done" "$p" >"$cl/late/ps"
 	printf '#!/usr/bin/env bash\ncase " $* " in *%q*) : >%q; for _ in $(seq 300); do [ -e %q ] && break; sleep 0.1; done; sleep 1 ;; esac\nexec %q "$@"\n' \
-		"/run-late-record/bin " "$cl/late/rm-held" "$cl/late/ps-done" "$(prog rm)" >"$cl/late/rm"
+		"/run-late-record/bin " "$cl/late/rm-held" "$cl/late/ps-done" "$q" >"$cl/late/rm"
 	chmod +x "$cl/late/ps" "$cl/late/rm"
 	listed "$cl/run-late-record"
 	out=$(env -u FV_DIR PATH="$cl/late:$PATH" "$cfv" up "$cl/run-late-record" 2>/dev/null) && rc=0 || rc=$?
@@ -2602,8 +2734,9 @@ print(p.returncode, p.stdout.decode().strip())
 	listed "$cl/run-relaunch"
 	out=$(env -u FV_DIR "$cfv" up "$cl/run-relaunch" 2>/dev/null)
 	mkdir "$cl/relaunch"
+	p=$(prog ps) || exit 2
 	printf '#!/usr/bin/env bash\ncase " $* " in *lstart*) if [ -n "${FV_PIDF:-}" ] && mkdir %q 2>/dev/null; then for _ in $(seq 600); do [ -e %q ] && break; sleep 0.1; done; %q "$@"; rc=$?; : >%q; exit $rc; fi ;; esac\nexec %q "$@"\n' \
-		"$cl/relaunch/held" "$cl/relaunch/go-on" "$(prog ps)" "$cl/relaunch/ps-done" "$(prog ps)" >"$cl/relaunch/ps"
+		"$cl/relaunch/held" "$cl/relaunch/go-on" "$p" "$cl/relaunch/ps-done" "$p" >"$cl/relaunch/ps"
 	chmod +x "$cl/relaunch/ps"
 	r1=0 r2=0
 	env FV_DIR="$cl/run-relaunch" PATH="$cl/relaunch:$PATH" "$cfv" server-restart TERM 0 >/dev/null 2>&1 || r1=$?
