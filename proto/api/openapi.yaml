@@ -531,6 +531,72 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/records/search:
+    get:
+      operationId: searchRecords
+      summary: Full-text search stored records via SQLite FTS5. Human or an agent (scoped to its subtree).
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search terms (non-empty, up to 512 bytes).
+          schema: { type: string, minLength: 1 }
+        - name: agent
+          in: query
+          required: false
+          description: Restrict search to this agent (or its subtree with subtree=true).
+          schema: { type: string, minLength: 1 }
+        - name: subtree
+          in: query
+          required: false
+          schema: { type: string, enum: ["true", "false"] }
+        - name: types
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[^,]+(,[^,]+)*$' }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[1-9][0-9]*$' }
+      responses:
+        "200":
+          description: Ranked matching records with highlights.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecordSearchPage" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/agents/{id}/handoff:
+    get:
+      operationId: agentHandoff
+      summary: Summarize an agent's session for context handoff. Human or an ancestor/self agent.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: session
+          in: query
+          required: false
+          schema: { type: string, minLength: 1 }
+        - name: max_bytes
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[1-9][0-9]*$' }
+      responses:
+        "200":
+          description: Compact session handoff projection.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionHandoff" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /api/v1/watches:
     post:
       operationId: createWatch
@@ -1083,6 +1149,45 @@ components:
           items: { $ref: "#/components/schemas/Record" }
         next: { type: integer, minimum: 0, description: 'The after of the next page (with before, the before of the next, older page, never below 1). It may move on while records is empty.' }
         end: { type: boolean, description: 'Every record that existed when this read began has been looked at (with before, no id below next is left: next is 1).' }
+    RecordSearchHit:
+      type: object
+      required: [record, snippet]
+      properties:
+        record: { $ref: "#/components/schemas/Record" }
+        snippet: { type: string }
+    RecordSearchPage:
+      type: object
+      required: [hits]
+      properties:
+        hits:
+          type: array
+          items: { $ref: "#/components/schemas/RecordSearchHit" }
+    HandoffTurn:
+      type: object
+      required: [turn_id]
+      properties:
+        turn_id: { type: string }
+        input: { type: string }
+        outcome: { type: string }
+        final_text: { type: string }
+        error: { type: string }
+        tools:
+          type: array
+          items: { type: string }
+    SessionHandoff:
+      type: object
+      required: [agent, turns, completed, failed, aborted, items, summary]
+      properties:
+        agent: { type: string }
+        session: { type: string }
+        turns: { type: integer, minimum: 0 }
+        completed: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+        aborted: { type: integer, minimum: 0 }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/HandoffTurn" }
+        summary: { type: string }
     ErrorResponse:
       type: object
       required: [error]

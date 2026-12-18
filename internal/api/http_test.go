@@ -291,9 +291,9 @@ func TestRoutesAreInOpenAPI(t *testing.T) {
 	for route, methods := range map[string][]string{
 		"/api/v1/pairings": {"post"}, "/api/v1/pair": {"post"}, "/api/v1/devices": {"get"}, "/api/v1/devices/{id}": {"delete"},
 		"/api/v1/agents": {"post", "get"}, "/api/v1/agents/{id}": {"get", "patch"},
-		"/api/v1/agents/{id}/turns": {"post"}, "/api/v1/report": {"post"}, "/api/v1/turns/{id}": {"get"},
+		"/api/v1/agents/{id}/turns": {"post"}, "/api/v1/agents/{id}/handoff": {"get"}, "/api/v1/report": {"post"}, "/api/v1/turns/{id}": {"get"},
 		"/api/v1/turns/{id}/stream": {"get"}, "/api/v1/turns/{id}/abort": {"post"}, "/api/v1/follow": {"get"},
-		"/api/v1/records": {"get"},
+		"/api/v1/records": {"get"}, "/api/v1/records/search": {"get"},
 		"/api/v1/watches": {"post", "get"}, "/api/v1/watches/{id}": {"get"},
 		"/api/v1/watches/{id}/reset": {"post"}, "/api/v1/watches/{id}/pause": {"post"},
 		"/api/v1/logins": {"post", "get"}, "/api/v1/logins/{id}": {"get", "delete"},

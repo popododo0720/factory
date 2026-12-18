@@ -386,7 +386,9 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 			}
 			return []string{id}
 		},
-		"audit": func() []string { return nil },
+		"audit":   func() []string { return nil },
+		"search":  func() []string { return []string{"hi"} },
+		"handoff": func() []string { return []string{"rc"} },
 		"watch create": func() []string {
 			return []string{"rc", "--interval", "30s", "--prompt", "check tests", "--eval-command", "go test ./...", "--paused"}
 		},

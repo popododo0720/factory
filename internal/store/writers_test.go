@@ -52,6 +52,11 @@ func kept(action sqlite.AuthorizerActionCode, table, column string) string {
 	switch action {
 	case sqlite.AuthSelect, sqlite.AuthRead, sqlite.AuthFunction, sqlite.AuthRecursive, sqlite.AuthTransaction:
 		return ""
+	case sqlite.AuthPragma:
+		// SQLite FTS5 virtual table operations check read-only PRAGMA data_version internally.
+		if table == "data_version" && column == "" {
+			return ""
+		}
 	case sqlite.AuthInsert, sqlite.AuthUpdate, sqlite.AuthDelete:
 		switch {
 		case strings.HasPrefix(table, "sqlite_"):

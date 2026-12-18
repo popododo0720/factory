@@ -135,6 +135,8 @@ func init() {
 		{name: "log", args: "<turn id>", short: "a turn's records, a line each; follows a turn that is not done", needsConn: true, run: logTurn},
 		{name: "abort", args: "<turn id>", short: "ask a turn to stop", needsConn: true, run: abort},
 		{name: "audit", args: "[<agent>] [--subtree] [--types a,b] [--after N]", short: "the records, from the first to the end, of the agent (and below it) or all", needsConn: true, run: audit},
+		{name: "search", args: "<query> [--agent A] [--subtree] [--types a,b] [--limit N]", short: "full-text search stored records (SQLite FTS5)", needsConn: true, run: searchRecordsCLI},
+		{name: "handoff", args: "<agent> [--session S] [--max-bytes N]", short: "render a compact session handoff summary for an agent", needsConn: true, run: handoffCLI},
 		{name: "watch create", args: "<agent> --interval D --prompt T --eval-command C [--eval-harness H] [--eval-model M] [--max-errors N] [--paused]",
 			short: "attach a bounded watch loop with an isolated eval gate to an agent", needsConn: true, run: watchCreate},
 		{name: "watch ls", short: "list watches visible to the caller", needsConn: true, run: watchList},
