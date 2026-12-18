@@ -26,26 +26,7 @@ jobs:
       # missed, each refused before a test runs; the entry's lines have no
       # kill, jobs or exec of a program (review #153 r1).
       - run: scripts/go-test-test.sh
-      - name: Run scripts/go-test.sh
-        shell: bash
-        run: |
-          set +e
-          scripts/go-test.sh >"$RUNNER_TEMP/gotest.log" 2>&1
-          rc=$?
-          cat "$RUNNER_TEMP/gotest.log"
-          if [ "$rc" -ne 0 ]; then
-            awk '
-              /^FAIL\t/ { pkgs = pkgs (pkgs ? " ; " : "") $0 }
-              /^--- FAIL:/ || /^panic:/ { cap=6 }
-              cap > 0 { lines[++n] = $0; cap-- }
-              END {
-                if (pkgs != "") print "::error::PKGS: " pkgs
-                for (i = 1; i <= n && i <= 8; i++) print "::error::" lines[i]
-              }
-            ' "$RUNNER_TEMP/gotest.log"
-            tail -n 5 "$RUNNER_TEMP/gotest.log" | sed 's/^/::warning::/'
-          fi
-          exit "$rc"
+      - run: scripts/go-test.sh
       # The order streams of stage3-streams.tsv, and the guards of stage3
       # with a fake kubectl (selftest stage3): no run, so a go that fails
       # first on PATH must never be called (review #146 r1: a loop
