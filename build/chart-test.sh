@@ -157,8 +157,16 @@ for v in "$agents get pods" "$agents watch pods" "$agents patch pods" "$agents c
 	[ "$got" = no ] || fail "may the server ${v#* } in ${v%% *}: $got, want no"
 done
 got=$(answer "" list nodes)
-[ "$got" = no ] || fail "may the server list nodes: $got, want no"
-ok "the server's account: pods and secrets create/list/delete, claims create, in $agents; nothing else asked"
+[ "$got" = yes ] || fail "may the server list nodes: $got, want yes"
+for v in "get nodes" "watch nodes" "patch nodes" "delete nodes" "list pods" "list secrets"; do
+	# shellcheck disable=SC2086 # verb and resource, two words
+	got=$(answer "" $v)
+	[ "$got" = no ] || fail "may the server cluster-wide $v: $got, want no"
+done
+always_val=$(kubectl get priorityclass "$ns-always-on" -o jsonpath='{.value}')
+ondemand_val=$(kubectl get priorityclass "$ns-on-demand" -o jsonpath='{.value}')
+[ "$always_val" -gt "$ondemand_val" ] || fail "PriorityClass $ns-always-on ($always_val) is not above $ns-on-demand ($ondemand_val)"
+ok "the server's account: pods and secrets create/list/delete, claims create in $agents; list nodes cluster-wide; PriorityClasses ready"
 
 # probe NAMESPACE: what a pod there reaches, one word each: the runner
 # port, the API port, the Kubernetes API, the internet (an address, no

@@ -34,6 +34,8 @@ var serverRights = []string{ // sorted, as rights returns them
 	"/secrets create", "/secrets delete", "/secrets list",
 }
 
+var clusterNodeRights = []string{"/nodes list"}
+
 // rights expands a Role's rules into "group/resource verb", sorted. A key
 // other than apiGroups, resources and verbs is a problem: this check does
 // not read it, so it cannot say what it grants.
@@ -63,11 +65,13 @@ func rights(role map[string]any) ([]string, []string) {
 // nothing anywhere else; the server pod runs as that account.
 func serverRole(render []map[string]any, release, agents string) []string {
 	var out []string
-	var roles, bindings []map[string]any
+	var roles, bindings, croles, cbindings []map[string]any
 	for _, o := range render {
 		switch str(o, "kind") {
-		case "ClusterRole", "ClusterRoleBinding":
-			out = append(out, name(o)+": the server gets no cluster-wide rights")
+		case "ClusterRole":
+			croles = append(croles, o)
+		case "ClusterRoleBinding":
+			cbindings = append(cbindings, o)
 		case "Role":
 			roles = append(roles, o)
 		case "RoleBinding":
@@ -80,6 +84,28 @@ func serverRole(render []map[string]any, release, agents string) []string {
 			n = append(n, name(o))
 		}
 		return n
+	}
+	wantClusterRole := release + "-factory-nodes"
+	if len(croles) != 1 || str(croles[0], "metadata", "name") != wantClusterRole {
+		out = append(out, fmt.Sprintf("ClusterRoles %v, want one named %s", names(croles), wantClusterRole))
+	} else {
+		got, problems := rights(croles[0])
+		out = append(out, problems...)
+		if !slices.Equal(got, clusterNodeRights) {
+			out = append(out, fmt.Sprintf("%s grants %v, want exactly %v", name(croles[0]), got, clusterNodeRights))
+		}
+	}
+	if len(cbindings) != 1 || str(cbindings[0], "metadata", "name") != wantClusterRole {
+		out = append(out, fmt.Sprintf("ClusterRoleBindings %v, want one named %s", names(cbindings), wantClusterRole))
+	} else {
+		cb := cbindings[0]
+		if ref := at(cb, "roleRef"); str(ref, "kind") != "ClusterRole" || str(ref, "name") != wantClusterRole {
+			out = append(out, fmt.Sprintf("%s: roleRef %v, want ClusterRole %s", name(cb), ref, wantClusterRole))
+		}
+		want := []any{map[string]any{"kind": "ServiceAccount", "name": serverAccount, "namespace": release}}
+		if !reflect.DeepEqual(list(cb, "subjects"), want) {
+			out = append(out, fmt.Sprintf("%s: subjects %v, want the ServiceAccount %s/%s alone", name(cb), list(cb, "subjects"), release, serverAccount))
+		}
 	}
 	if len(roles) != 1 || namespace(roles[0]) != agents {
 		return append(out, fmt.Sprintf("Roles %v, want one, in %s", names(roles), agents))
@@ -118,6 +144,55 @@ func serverRole(render []map[string]any, release, agents string) []string {
 	for n, p := range pods {
 		if sa := str(p, "spec", "serviceAccountName"); sa != serverAccount {
 			out = append(out, fmt.Sprintf("%s: serviceAccountName %q, want %s", n, sa, serverAccount))
+		}
+	}
+	return out
+}
+
+func priorityClasses(render []map[string]any, release string) []string {
+	var pcs []map[string]any
+	for _, o := range render {
+		if str(o, "kind") == "PriorityClass" {
+			pcs = append(pcs, o)
+		}
+	}
+	wantAlways := release + "-always-on"
+	wantOnDemand := release + "-on-demand"
+	if len(pcs) != 2 {
+		return []string{fmt.Sprintf("%d PriorityClasses, want 2 (%s and %s)", len(pcs), wantAlways, wantOnDemand)}
+	}
+	byName := map[string]map[string]any{}
+	for _, pc := range pcs {
+		byName[str(pc, "metadata", "name")] = pc
+	}
+	var out []string
+	checkOne := func(pcName, wantPreempt string) (int, bool) {
+		pc, ok := byName[pcName]
+		if !ok {
+			out = append(out, fmt.Sprintf("missing PriorityClass %s", pcName))
+			return 0, false
+		}
+		if gd, ok := at(pc, "globalDefault").(bool); !ok || gd {
+			out = append(out, fmt.Sprintf("PriorityClass %s: globalDefault %v, want false", pcName, at(pc, "globalDefault")))
+		}
+		if pp := str(pc, "preemptionPolicy"); pp != wantPreempt {
+			out = append(out, fmt.Sprintf("PriorityClass %s: preemptionPolicy %q, want %q", pcName, pp, wantPreempt))
+		}
+		val, ok := at(pc, "value").(int)
+		if !ok {
+			out = append(out, fmt.Sprintf("PriorityClass %s: value %v is not an integer", pcName, at(pc, "value")))
+			return 0, false
+		}
+		return val, true
+	}
+	av, okA := checkOne(wantAlways, "PreemptLowerPriority")
+	ov, okO := checkOne(wantOnDemand, "Never")
+	if okA && okO {
+		if ov < 0 {
+			out = append(out, fmt.Sprintf("PriorityClass %s: value %d must be >= 0", wantOnDemand, ov))
+		}
+		if av <= ov {
+			out = append(out, fmt.Sprintf("PriorityClass %s value %d must be greater than %s value %d", wantAlways, av, wantOnDemand, ov))
 		}
 	}
 	return out
@@ -263,11 +338,24 @@ func clusterConfig(render []map[string]any, release string) (string, []string) {
 	}
 	var out []string
 	cl, _ := c["cluster"].(map[string]any)
-	if !keysAre(c, "harnesses", "limits", "cluster") || !keysAre(cl, "namespace", "runtimeClass", "runnerImage", "runnerURL", "workspace") {
+	if !keysAre(c, "harnesses", "limits", "cluster") || !keysAre(cl, "namespace", "runtimeClass", "runnerImage", "runnerURL", "workspace", "resources", "priorityClasses") {
 		out = append(out, fmt.Sprintf("config.json keys %v, cluster %v: want what cmd/factoryd/config.go reads", slices.Sorted(maps.Keys(c)), slices.Sorted(maps.Keys(cl))))
 	}
 	if ws, _ := cl["workspace"].(map[string]any); !keysAre(ws, "size", "storageClass") {
 		out = append(out, fmt.Sprintf("config.json cluster.workspace %v, want size and storageClass", ws))
+	}
+	if res, _ := cl["resources"].(map[string]any); !keysAre(res, "requests", "limits", "runtimeOverhead", "nodeReserve", "alwaysOnHeadroom") {
+		out = append(out, fmt.Sprintf("config.json cluster.resources %v, want requests, limits, runtimeOverhead, nodeReserve, alwaysOnHeadroom", res))
+	} else {
+		for _, k := range []string{"requests", "limits", "runtimeOverhead", "nodeReserve", "alwaysOnHeadroom"} {
+			if pair, _ := res[k].(map[string]any); !keysAre(pair, "cpu", "memory") {
+				out = append(out, fmt.Sprintf("config.json cluster.resources.%s %v, want cpu and memory", k, pair))
+			}
+		}
+	}
+	if pc, _ := cl["priorityClasses"].(map[string]any); !keysAre(pc, "alwaysOn", "onDemand") ||
+		str(pc, "alwaysOn") != release+"-always-on" || str(pc, "onDemand") != release+"-on-demand" {
+		out = append(out, fmt.Sprintf("config.json cluster.priorityClasses %v, want alwaysOn=%s-always-on onDemand=%s-on-demand", pc, release, release))
 	}
 	hs, _ := c["harnesses"].(map[string]any)
 	for n, h := range hs {
@@ -342,10 +430,32 @@ metadata: {name: factory-server, namespace: factory-agents}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: factory-server}
 subjects: [{kind: ServiceAccount, name: factory-server, namespace: factory}]
 ---
+kind: ClusterRole
+metadata: {name: factory-factory-nodes}
+rules:
+  - {apiGroups: [""], resources: [nodes], verbs: [list]}
+---
+kind: ClusterRoleBinding
+metadata: {name: factory-factory-nodes}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: factory-factory-nodes}
+subjects: [{kind: ServiceAccount, name: factory-server, namespace: factory}]
+---
+kind: PriorityClass
+metadata: {name: factory-always-on}
+value: 100000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+---
+kind: PriorityClass
+metadata: {name: factory-on-demand}
+value: 10000
+globalDefault: false
+preemptionPolicy: Never
+---
 kind: ConfigMap
 metadata: {name: factory-config}
 data:
-  config.json: '{"harnesses":{"h":{"image":"i","adapter":["a"]}},"limits":{},"cluster":{"namespace":"factory-agents","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://factory-runner.factory.svc:8081","workspace":{"size":"1Gi","storageClass":""}}}'
+  config.json: '{"harnesses":{"h":{"image":"i","adapter":["a"]}},"limits":{},"cluster":{"namespace":"factory-agents","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://factory-runner.factory.svc:8081","workspace":{"size":"1Gi","storageClass":""},"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"1000m","memory":"1Gi"},"runtimeOverhead":{"cpu":"100m","memory":"128Mi"},"nodeReserve":{"cpu":"250m","memory":"512Mi"},"alwaysOnHeadroom":{"cpu":"350m","memory":"384Mi"}},"priorityClasses":{"alwaysOn":"factory-always-on","onDemand":"factory-on-demand"}}}'
 ---
 apiVersion: v1
 kind: Service
@@ -376,6 +486,7 @@ func agentsChecks(t *testing.T, doc string) string {
 	r := rendered(t, doc)
 	agents, out := clusterConfig(r, "factory")
 	out = append(out, serverRole(r, "factory", agents)...)
+	out = append(out, priorityClasses(r, "factory")...)
 	out = append(out, agentEgress(r, "factory", agents)...)
 	return strings.Join(out, "; ")
 }
@@ -400,8 +511,15 @@ func TestAgentsRules(t *testing.T) {
 		{rep(`apiGroups: [""], resources: [pods]`, `apiGroups: ["", apps], resources: [pods]`), "apps/pods create"},
 		{rep("resources: [persistentvolumeclaims], verbs: [create]}", "resources: [persistentvolumeclaims], verbs: [create], nonResourceURLs: ['*']}"), "has nonResourceURLs"},
 		{rep("verbs: [create]}", "verbs: []}"), "want exactly"},
-		{agentsRender + "---\nkind: ClusterRole\nmetadata: {name: x}\n", "ClusterRole factory/x: the server gets no cluster-wide rights"},
-		{agentsRender + "---\nkind: ClusterRoleBinding\nmetadata: {name: x}\n", "ClusterRoleBinding factory/x"},
+		{rep("verbs: [list]}", "verbs: [list, get]}"), "/nodes get /nodes list"},
+		{rep("resources: [nodes], verbs: [list]}", "resources: [nodes, pods], verbs: [list]}"), "/pods list"},
+		{rep("kind: ClusterRoleBinding\nmetadata: {name: factory-factory-nodes}\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: factory-factory-nodes}\nsubjects: [{kind: ServiceAccount, name: factory-server, namespace: factory}]",
+			"kind: ClusterRoleBinding\nmetadata: {name: factory-factory-nodes}\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: factory-factory-nodes}\nsubjects: [{kind: ServiceAccount, name: default, namespace: factory}]"), "want the ServiceAccount factory/factory-server alone"},
+		{agentsRender + "---\nkind: ClusterRole\nmetadata: {name: x}\n", "want one named factory-factory-nodes"},
+		{agentsRender + "---\nkind: ClusterRoleBinding\nmetadata: {name: x}\n", "want one named factory-factory-nodes"},
+		{rep("preemptionPolicy: Never", "preemptionPolicy: PreemptLowerPriority"), `preemptionPolicy "PreemptLowerPriority", want "Never"`},
+		{rep("value: 100000\nglobalDefault: false", "value: 100000\nglobalDefault: true"), "globalDefault true, want false"},
+		{rep("value: 100000", "value: 5000"), "must be greater than"},
 		{agentsRender + "---\nkind: Role\nmetadata: {name: x}\n", "want one, in factory-agents"},
 		{rep("kind: Role\nmetadata: {name: factory-server, namespace: factory-agents}", "kind: Role\nmetadata: {name: factory-server}"), "want one, in factory-agents"},
 		{rep("name: factory-server, namespace: factory}]", "name: default, namespace: factory}]"), "want the ServiceAccount factory/factory-server alone"},
@@ -500,6 +618,7 @@ func TestChartAgents(t *testing.T) {
 		r = place(r, ns)
 		agents, problems := clusterConfig(r, ns)
 		problems = append(problems, serverRole(r, ns, agents)...)
+		problems = append(problems, priorityClasses(r, ns)...)
 		problems = append(problems, agentEgress(r, ns, agents)...)
 		if len(problems) != 0 {
 			t.Errorf("the render %v:\n%s", args, strings.Join(problems, "\n"))
@@ -545,6 +664,14 @@ func TestChartAgents(t *testing.T) {
 		{[]string{"--set-string", "agents.workspace.size=1e"}, "agents.workspace.size must be a Kubernetes quantity above zero"},
 		{[]string{"--set", "agents.workspace.storageClas=x"}, "agents.workspace.storageClas: not a value of this chart"},
 		{[]string{"--set", "agents.runtimeclass=x"}, "agents.runtimeclass: not a value of this chart"},
+		{[]string{"--set", "agents.resources.extra=1"}, "agents.resources.extra: not a value of this chart"},
+		{[]string{"--set-string", "agents.resources.requests.cpu=0"}, "agents.resources.requests.cpu must be above zero"},
+		{[]string{"--set", "agents.resources.limits.memory=-1Gi"}, "agents.resources.limits.memory must be a valid non-negative Kubernetes quantity"},
+		{[]string{"--set-json", "agents.resources.nodeReserve.cpu=250"}, "agents.resources.nodeReserve.cpu must be a string"},
+		{[]string{"--set", "agents.priorityClasses.extra=1"}, "agents.priorityClasses.extra: not a value of this chart"},
+		{[]string{"--set-json", "agents.priorityClasses.alwaysOnValue=1.5"}, "agents.priorityClasses.alwaysOnValue must be a whole integer"},
+		{[]string{"--set", "agents.priorityClasses.alwaysOnValue=100"}, "agents.priorityClasses.alwaysOnValue must be greater than onDemandValue"},
+		{[]string{"--set", "agents.priorityClasses.onDemandValue=-1"}, "agents.priorityClasses.onDemandValue must be non-negative"},
 	} {
 		_, stderr, err := helm(t, bin, chart, ns, append(slices.Clone(example), c.set...)...)
 		if err == nil || !strings.Contains(stderr, c.want) {

@@ -207,7 +207,7 @@ func TestCheckCatchesEachRule(t *testing.T) {
 			"internal/compute/c.go: takes Resource other than to call it with one resource"},
 		{"compute asks for a resource made of variables", map[string]string{
 			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R; Prefix(...string) R }\n\ntype kind string\n\nvar a, b kind = \"persistent\", \"volumeclaims\"\n\nfunc F(c R) error { return c.Delete().Namespace(\"ns\").Resource(string(a + b)).Name(\"x\").Do().Error() }\n"},
-			"internal/compute/c.go: asks for a resource that is not a constant of [pods secrets persistentvolumeclaims]"},
+			"internal/compute/c.go: asks for a resource that is not a constant of [pods secrets persistentvolumeclaims nodes]"},
 		{"compute asks for a resource the Role does not give", map[string]string{
 			"internal/compute/c.go": "package compute\n\ntype R interface{ Post() R; Get() R; Delete() R; Namespace(string) R; Resource(string) R; Name(string) R; Body(any) R; Do() R; Error() error; AbsPath(...string) R; Prefix(...string) R }\n\nfunc F(c R) error { return c.Delete().Namespace(\"ns\").Resource(\"configmaps\").Name(\"x\").Do().Error() }\n"},
 			"internal/compute/c.go: asks for a resource that is not a constant of"},

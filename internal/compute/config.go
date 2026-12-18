@@ -28,13 +28,39 @@ import (
 // no Config: pods are started by hand (`factoryd pod-run`), as in stage 2.
 // No field has a default in the code: the chart fills them in, the
 // environment's values give the ones that differ per cluster.
+type ResourcePair struct {
+	CPU    string
+	Memory string
+}
+
+func (r ResourcePair) zero() bool { return r.CPU == "" && r.Memory == "" }
+
+type PodResources struct {
+	Requests         ResourcePair
+	Limits           ResourcePair
+	RuntimeOverhead  ResourcePair
+	NodeReserve      ResourcePair
+	AlwaysOnHeadroom ResourcePair
+}
+
+func (p PodResources) Zero() bool {
+	return p.Requests.zero() && p.Limits.zero() && p.RuntimeOverhead.zero() && p.NodeReserve.zero() && p.AlwaysOnHeadroom.zero()
+}
+
+type PriorityClasses struct {
+	AlwaysOn string
+	OnDemand string
+}
+
 type Config struct {
-	Namespace    string // of the agent pods; the chart makes it
-	RuntimeClass string // on every pod the server makes
-	RunnerImage  string // carries /factory-runner and a cp
-	RunnerURL    string // ws:// or wss://: the server's runner port as an agent pod reaches it
-	Workspace    Workspace
-	Harnesses    map[domain.HarnessName]Harness
+	Namespace       string // of the agent pods; the chart makes it
+	RuntimeClass    string // on every pod the server makes
+	RunnerImage     string // carries /factory-runner and a cp
+	RunnerURL       string // ws:// or wss://: the server's runner port as an agent pod reaches it
+	Workspace       Workspace
+	Resources       PodResources
+	PriorityClasses PriorityClasses
+	Harnesses       map[domain.HarnessName]Harness
 }
 
 // Workspace is the claim each agent gets once and keeps across pod runs.
@@ -74,6 +100,19 @@ func (c Config) Validate() error {
 	}
 	if len(c.Harnesses) == 0 {
 		return errors.New("harnesses: want at least one")
+	}
+	if _, _, err := c.Resources.podResourceSpecs(); err != nil {
+		return err
+	}
+	if c.PriorityClasses.AlwaysOn != "" {
+		if errs := validation.IsDNS1123Subdomain(c.PriorityClasses.AlwaysOn); len(errs) > 0 {
+			return errors.New("cluster.priorityClasses.alwaysOn: want a PriorityClass name")
+		}
+	}
+	if c.PriorityClasses.OnDemand != "" {
+		if errs := validation.IsDNS1123Subdomain(c.PriorityClasses.OnDemand); len(errs) > 0 {
+			return errors.New("cluster.priorityClasses.onDemand: want a PriorityClass name")
+		}
 	}
 	for name, h := range c.Harnesses {
 		if name == "" {
@@ -187,4 +226,97 @@ func image(s string) bool {
 		}
 	}
 	return true
+}
+
+func parseQty(key, s string, allowZero bool) (resource.Quantity, error) {
+	if len(s) > maxSizeLen {
+		return resource.Quantity{}, fmt.Errorf("%s: at most %d characters", key, maxSizeLen)
+	}
+	if !exponentInRange(s) {
+		return resource.Quantity{}, fmt.Errorf("%s: an exponent between -%d and %d", key, maxSizeExponent, maxSizeExponent)
+	}
+	q, err := resource.ParseQuantity(s)
+	if err != nil {
+		return resource.Quantity{}, fmt.Errorf("%s: want a Kubernetes quantity", key)
+	}
+	if allowZero {
+		if q.Sign() < 0 {
+			return resource.Quantity{}, fmt.Errorf("%s: must not be negative", key)
+		}
+	} else if q.Sign() <= 0 {
+		return resource.Quantity{}, fmt.Errorf("%s: must be above zero", key)
+	}
+	if q.Cmp(maxSize) > 0 {
+		return resource.Quantity{}, fmt.Errorf("%s: at most 4Ei (2^62)", key)
+	}
+	return q, nil
+}
+
+func parsePair(prefix string, p ResourcePair, allowZero bool) (cpu, mem resource.Quantity, err error) {
+	if allowZero && p.zero() {
+		return resource.Quantity{}, resource.Quantity{}, nil
+	}
+	if cpu, err = parseQty(prefix+".cpu", p.CPU, allowZero); err != nil {
+		return resource.Quantity{}, resource.Quantity{}, err
+	}
+	if mem, err = parseQty(prefix+".memory", p.Memory, allowZero); err != nil {
+		return resource.Quantity{}, resource.Quantity{}, err
+	}
+	return cpu, mem, nil
+}
+
+func (p PodResources) podResourceSpecs() (req, lim map[string]resource.Quantity, err error) {
+	if p.Zero() {
+		return nil, nil, nil
+	}
+	reqCPU, reqMem, err := parsePair("cluster.resources.requests", p.Requests, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	limCPU, limMem, err := parsePair("cluster.resources.limits", p.Limits, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if limCPU.Cmp(reqCPU) < 0 {
+		return nil, nil, errors.New("cluster.resources.limits.cpu: must be at least requests.cpu")
+	}
+	if limMem.Cmp(reqMem) < 0 {
+		return nil, nil, errors.New("cluster.resources.limits.memory: must be at least requests.memory")
+	}
+	if _, _, err := parsePair("cluster.resources.runtimeOverhead", p.RuntimeOverhead, true); err != nil {
+		return nil, nil, err
+	}
+	if _, _, err := parsePair("cluster.resources.nodeReserve", p.NodeReserve, true); err != nil {
+		return nil, nil, err
+	}
+	if _, _, err := parsePair("cluster.resources.alwaysOnHeadroom", p.AlwaysOnHeadroom, true); err != nil {
+		return nil, nil, err
+	}
+	return map[string]resource.Quantity{"cpu": reqCPU, "memory": reqMem},
+		map[string]resource.Quantity{"cpu": limCPU, "memory": limMem}, nil
+}
+
+func (p PodResources) podCost() (cost, reserve, headroom domain.Resources, err error) {
+	reqCPU, reqMem, err := parsePair("cluster.resources.requests", p.Requests, false)
+	if err != nil {
+		return domain.Resources{}, domain.Resources{}, domain.Resources{}, err
+	}
+	ohCPU, ohMem, err := parsePair("cluster.resources.runtimeOverhead", p.RuntimeOverhead, true)
+	if err != nil {
+		return domain.Resources{}, domain.Resources{}, domain.Resources{}, err
+	}
+	resCPU, resMem, err := parsePair("cluster.resources.nodeReserve", p.NodeReserve, true)
+	if err != nil {
+		return domain.Resources{}, domain.Resources{}, domain.Resources{}, err
+	}
+	hdCPU, hdMem, err := parsePair("cluster.resources.alwaysOnHeadroom", p.AlwaysOnHeadroom, true)
+	if err != nil {
+		return domain.Resources{}, domain.Resources{}, domain.Resources{}, err
+	}
+	req := domain.Resources{CPUMilli: reqCPU.MilliValue(), MemoryBytes: reqMem.Value()}
+	oh := domain.Resources{CPUMilli: ohCPU.MilliValue(), MemoryBytes: ohMem.Value()}
+	cost = req.Add(oh)
+	reserve = domain.Resources{CPUMilli: resCPU.MilliValue(), MemoryBytes: resMem.Value()}
+	headroom = domain.Resources{CPUMilli: hdCPU.MilliValue(), MemoryBytes: hdMem.Value()}
+	return cost, reserve, headroom, nil
 }

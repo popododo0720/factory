@@ -30,6 +30,9 @@ func checkFinal(t *testing.T, s Snapshot, p Plan, next Snapshot) {
 	if len(p.StartPods) > 0 && len(next.Pods) > s.Limits.MaxRunningPods {
 		t.Errorf("plan leaves %d pods, limit %d: %+v", len(next.Pods), s.Limits.MaxRunningPods, p)
 	}
+	if len(p.StartPods) > 0 && s.Capacity.Known && !s.Capacity.PodCost.Zero() && !s.Capacity.PodCost.Mul(int64(len(next.Pods))).FitsWithin(s.Capacity.Allocatable) {
+		t.Errorf("plan leaves %d pods costing %+v, over allocatable %+v: %+v", len(next.Pods), s.Capacity.PodCost.Mul(int64(len(next.Pods))), s.Capacity.Allocatable, p)
+	}
 	for _, orig := range s.Turns {
 		why, failed := p.FailTurns[orig.ID]
 		if !failed {

@@ -80,6 +80,7 @@ const ReasonStartFailed = "start_failed"
 type Cluster interface {
 	// Image: the image of a registered harness, for the pod_started record.
 	Image(h domain.HarnessName) (string, bool)
+	Capacity(ctx context.Context) (domain.ClusterCapacity, error)
 	// Start makes the pod of a run that was just minted.
 	Start(ctx context.Context, a domain.Agent, run domain.PodRunID, token string) error
 	// Sync deletes what belongs to no run of keep and returns the runs of
@@ -170,8 +171,10 @@ type Loop struct {
 	// or first seen live by this loop. lastSync: when the cluster was last
 	// read. Nothing here counts an agent's failed starts: the store does,
 	// when a run ends (domain.Unstarted), and the schedule reads it.
-	lastSeen map[domain.PodRunID]time.Time
-	lastSync time.Time
+	lastSeen  map[domain.PodRunID]time.Time
+	lastSync  time.Time
+	lastCap   domain.ClusterCapacity
+	lastCapAt time.Time
 }
 
 func New(st Store, rn Runners, pods Pods, cfg Config) *Loop {
@@ -268,6 +271,16 @@ func (l *Loop) Run(ctx context.Context) error {
 // of another run is left, and a settled world is not touched again.
 func (l *Loop) Tick(ctx context.Context) error {
 	now := l.cfg.Now()
+	var errs []error
+	if l.cfg.Cluster != nil && (l.lastCapAt.IsZero() || now.Sub(l.lastCapAt) >= l.cfg.SyncEvery) {
+		capVal, capErr := l.cfg.Cluster.Capacity(ctx)
+		l.lastCapAt = now
+		if capErr == nil {
+			l.lastCap = capVal
+		} else {
+			errs = append(errs, fmt.Errorf("control: cluster capacity: %w", capErr))
+		}
+	}
 	conn := l.rn.Connected()
 	live := map[domain.PodRunID]bool{}
 	agents := map[domain.AgentID]domain.Agent{}
@@ -285,13 +298,14 @@ func (l *Loop) Tick(ctx context.Context) error {
 			s.Pods[a] = p
 		}
 		s.Limits = l.cfg.Limits
+		s.Capacity = l.lastCap
 		s.Managed = l.cfg.Cluster != nil
 		return domain.Schedule(s)
 	})
 	if schedErr != nil {
 		schedErr = fmt.Errorf("control: schedule: %w", schedErr)
 	}
-	errs := []error{schedErr}
+	errs = append(errs, schedErr)
 	if l.cfg.Cluster != nil && read && schedErr == nil {
 		// A run minted in this pass is not in live: the next pass reads it
 		// and its LostAfter counts from then, which is not before its mint.

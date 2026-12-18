@@ -37,10 +37,14 @@ import (
 // the key, never a value from the file.
 
 var (
-	limitKeys     = []string{"maxRunningPods", "maxAlwaysOnPods", "maxDepth", "maxChildren", "sleepAfterIdle"}
-	clusterKeys   = []string{"namespace", "runtimeClass", "runnerImage", "runnerURL", "workspace"}
-	workspaceKeys = []string{"size", "storageClass"}
-	harnessKeys   = []string{"image", "adapter"}
+	limitKeys        = []string{"maxRunningPods", "maxAlwaysOnPods", "maxDepth", "maxChildren", "sleepAfterIdle"}
+	clusterKeys      = []string{"namespace", "runtimeClass", "runnerImage", "runnerURL", "workspace"}
+	clusterOptKeys   = []string{"namespace", "runtimeClass", "runnerImage", "runnerURL", "workspace", "resources", "priorityClasses"}
+	workspaceKeys    = []string{"size", "storageClass"}
+	resourcePairKeys = []string{"cpu", "memory"}
+	resourcesKeys    = []string{"requests", "limits", "runtimeOverhead", "nodeReserve", "alwaysOnHeadroom"}
+	priorityKeys     = []string{"alwaysOn", "onDemand"}
+	harnessKeys      = []string{"image", "adapter"}
 )
 
 // loadConfig reads the --config file into the creation rules and, when the
@@ -125,7 +129,7 @@ func loadCluster(top map[string]json.RawMessage) (*compute.Config, error) {
 	if err != nil {
 		return nil, errors.New("cluster: want an object")
 	}
-	if err := onlyKeys(cl, "cluster.", clusterKeys...); err != nil {
+	if err := onlyKeysOpt(cl, "cluster.", clusterKeys, clusterOptKeys); err != nil {
 		return nil, err
 	}
 	ws, err := jsonin.Object(cl["workspace"])
@@ -150,6 +154,28 @@ func loadCluster(top map[string]json.RawMessage) (*compute.Config, error) {
 	} {
 		if *f.to, err = text(f.raw); err != nil {
 			return nil, fmt.Errorf("%s: want a string", f.key)
+		}
+	}
+	if rawRes, ok := cl["resources"]; ok {
+		res, err := loadPodResources(rawRes)
+		if err != nil {
+			return nil, err
+		}
+		c.Resources = res
+	}
+	if rawPC, ok := cl["priorityClasses"]; ok {
+		pc, err := jsonin.Object(rawPC)
+		if err != nil {
+			return nil, errors.New("cluster.priorityClasses: want an object")
+		}
+		if err := onlyKeys(pc, "cluster.priorityClasses.", priorityKeys...); err != nil {
+			return nil, err
+		}
+		if c.PriorityClasses.AlwaysOn, err = text(pc["alwaysOn"]); err != nil {
+			return nil, errors.New("cluster.priorityClasses.alwaysOn: want a string")
+		}
+		if c.PriorityClasses.OnDemand, err = text(pc["onDemand"]); err != nil {
+			return nil, errors.New("cluster.priorityClasses.onDemand: want a string")
 		}
 	}
 	hs, _ := jsonin.Object(top["harnesses"]) // loadRules read it
@@ -193,16 +219,57 @@ func text(raw json.RawMessage) (string, error) {
 	return s, nil
 }
 
+func loadPodResources(raw json.RawMessage) (compute.PodResources, error) {
+	m, err := jsonin.Object(raw)
+	if err != nil {
+		return compute.PodResources{}, errors.New("cluster.resources: want an object")
+	}
+	if err := onlyKeys(m, "cluster.resources.", resourcesKeys...); err != nil {
+		return compute.PodResources{}, err
+	}
+	var out compute.PodResources
+	for _, f := range []struct {
+		key string
+		raw json.RawMessage
+		to  *compute.ResourcePair
+	}{
+		{"requests", m["requests"], &out.Requests},
+		{"limits", m["limits"], &out.Limits},
+		{"runtimeOverhead", m["runtimeOverhead"], &out.RuntimeOverhead},
+		{"nodeReserve", m["nodeReserve"], &out.NodeReserve},
+		{"alwaysOnHeadroom", m["alwaysOnHeadroom"], &out.AlwaysOnHeadroom},
+	} {
+		p, err := jsonin.Object(f.raw)
+		if err != nil {
+			return compute.PodResources{}, fmt.Errorf("cluster.resources.%s: want an object", f.key)
+		}
+		if err := onlyKeys(p, "cluster.resources."+f.key+".", resourcePairKeys...); err != nil {
+			return compute.PodResources{}, err
+		}
+		if f.to.CPU, err = text(p["cpu"]); err != nil {
+			return compute.PodResources{}, fmt.Errorf("cluster.resources.%s.cpu: want a string", f.key)
+		}
+		if f.to.Memory, err = text(p["memory"]); err != nil {
+			return compute.PodResources{}, fmt.Errorf("cluster.resources.%s.memory: want a string", f.key)
+		}
+	}
+	return out, nil
+}
+
 // onlyKeys: every key in want is there, and no other.
 func onlyKeys(f map[string]json.RawMessage, prefix string, want ...string) error { // prefix "" or "limits."
-	for _, k := range want {
+	return onlyKeysOpt(f, prefix, want, want)
+}
+
+func onlyKeysOpt(f map[string]json.RawMessage, prefix string, required, allowed []string) error {
+	for _, k := range required {
 		if _, ok := f[k]; !ok {
 			return fmt.Errorf("%s%s: required", prefix, k)
 		}
 	}
 	for k := range f {
-		if !slices.Contains(want, k) {
-			return fmt.Errorf("%sa key other than %v", prefix, want) // not k: it is from the file
+		if !slices.Contains(allowed, k) {
+			return fmt.Errorf("%sa key other than %v", prefix, allowed) // not k: it is from the file
 		}
 	}
 	return nil

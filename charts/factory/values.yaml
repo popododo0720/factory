@@ -44,6 +44,25 @@ agents:
     maxDepth: 3
     maxChildren: 8
     sleepAfterIdle: 10m
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    runtimeOverhead:
+      cpu: 100m
+      memory: 128Mi
+    nodeReserve:
+      cpu: 250m
+      memory: 512Mi
+    alwaysOnHeadroom:
+      cpu: 350m
+      memory: 384Mi
+  priorityClasses:
+    alwaysOnValue: 100000
+    onDemandValue: 10000
 
 # Required, at least one; the names are what agents are made with. Each:
 #   NAME:

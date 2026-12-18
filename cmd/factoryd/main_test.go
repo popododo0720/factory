@@ -143,6 +143,14 @@ func TestUsage(t *testing.T) {
 		{withCluster(`{"pi":{"image":"","adapter":["a"]}}`, goodCluster), "image: want an image"},
 		{withCluster(`{"pi":{"image":"i","adapter":["a"],"MAXCHILDREN":1}}`, goodCluster), "harnesses.<a harness>.a key other than"},
 		{withCluster(`{"pi":{"image":"i","adapter":["a"]},"pi31415":{"adapter":["a"]}}`, goodCluster), "harnesses.<a harness>.image: required"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"resources":[]}`), "cluster.resources: want an object"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"500m","memory":"512Mi"},"runtimeOverhead":{"cpu":"0","memory":"0"},"nodeReserve":{"cpu":"0","memory":"0"}}}`), "cluster.resources.alwaysOnHeadroom: required"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"500m","memory":"512Mi"},"runtimeOverhead":{"cpu":"0","memory":"0"},"nodeReserve":{"cpu":"0","memory":"0"},"alwaysOnHeadroom":{"cpu":"0","memory":"0"},"MAXCHILDREN":{"cpu":"0","memory":"0"}}}`), "cluster.resources.a key other than"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"resources":{"requests":{"cpu":31415,"memory":"256Mi"},"limits":{"cpu":"500m","memory":"512Mi"},"runtimeOverhead":{"cpu":"0","memory":"0"},"nodeReserve":{"cpu":"0","memory":"0"},"alwaysOnHeadroom":{"cpu":"0","memory":"0"}}}`), "cluster.resources.requests.cpu: want a string"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"resources":{"requests":{"cpu":"31415bad","memory":"256Mi"},"limits":{"cpu":"500m","memory":"512Mi"},"runtimeOverhead":{"cpu":"0","memory":"0"},"nodeReserve":{"cpu":"0","memory":"0"},"alwaysOnHeadroom":{"cpu":"0","memory":"0"}}}`), "cluster.resources.requests.cpu"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"priorityClasses":[]}`), "cluster.priorityClasses: want an object"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"priorityClasses":{"alwaysOn":"a"}}`), "cluster.priorityClasses.onDemand: required"},
+		{withCluster(goodHarnesses, `{"namespace":"a","runtimeClass":"r","runnerImage":"i","runnerURL":"ws://h:1","workspace":`+goodWorkspace+`,"priorityClasses":{"alwaysOn":"Bad 31415","onDemand":"d"}}`), "cluster.priorityClasses.alwaysOn"},
 	} {
 		path := filepath.Join(t.TempDir(), "c.json")
 		if c.file != "" {
@@ -171,6 +179,9 @@ const (
 	goodHarnesses = `{"pi":{"image":"registry.example/pi:1","adapter":["node","main.js"]}}`
 	goodWorkspace = `{"size":"20Gi","storageClass":""}`
 	goodCluster   = `{"namespace":"agents-x","runtimeClass":"rc-x","runnerImage":"registry.example/runner:1","runnerURL":"ws://factory-runner.factory.svc:8081","workspace":` + goodWorkspace + `}`
+	goodResources = `{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"1000m","memory":"1Gi"},"runtimeOverhead":{"cpu":"100m","memory":"128Mi"},"nodeReserve":{"cpu":"250m","memory":"512Mi"},"alwaysOnHeadroom":{"cpu":"350m","memory":"384Mi"}}`
+	goodPriority  = `{"alwaysOn":"factory-always-on","onDemand":"factory-on-demand"}`
+	fullCluster   = `{"namespace":"agents-x","runtimeClass":"rc-x","runnerImage":"registry.example/runner:1","runnerURL":"ws://factory-runner.factory.svc:8081","workspace":` + goodWorkspace + `,"resources":` + goodResources + `,"priorityClasses":` + goodPriority + `}`
 )
 
 func withCluster(harnesses, cluster string) string {
@@ -205,6 +216,18 @@ func TestLoadConfig(t *testing.T) {
 	}
 	if err != nil || !r.Harnesses["pi"] || r.Limits != limits || c == nil || !reflect.DeepEqual(*c, want) {
 		t.Errorf("%+v, %+v, %v", r, c, err)
+	}
+	r2, c2, err := loadConfig(config(t, withCluster(goodHarnesses, fullCluster)))
+	want.Resources = compute.PodResources{
+		Requests:         compute.ResourcePair{CPU: "250m", Memory: "256Mi"},
+		Limits:           compute.ResourcePair{CPU: "1000m", Memory: "1Gi"},
+		RuntimeOverhead:  compute.ResourcePair{CPU: "100m", Memory: "128Mi"},
+		NodeReserve:      compute.ResourcePair{CPU: "250m", Memory: "512Mi"},
+		AlwaysOnHeadroom: compute.ResourcePair{CPU: "350m", Memory: "384Mi"},
+	}
+	want.PriorityClasses = compute.PriorityClasses{AlwaysOn: "factory-always-on", OnDemand: "factory-on-demand"}
+	if err != nil || !r2.Harnesses["pi"] || r2.Limits != limits || c2 == nil || !reflect.DeepEqual(*c2, want) {
+		t.Errorf("fullCluster: %+v, %+v, %v", r2, c2, err)
 	}
 }
 
