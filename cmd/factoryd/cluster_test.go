@@ -434,13 +434,31 @@ func TestServeRespectsNodeCapacityAndSetsResourcesAndPriority(t *testing.T) {
 	sctx, stop := context.WithCancel(ctx)
 	done := make(chan int, 1)
 	cfg := config(t, withCluster(goodHarnesses, fullCluster))
+	blobDir := t.TempDir()
+	pr, pw := io.Pipe()
+	var errb bytes.Buffer
+	var errMu sync.Mutex
 	go func() {
-		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", cfg}, io.Discard, io.Discard)
+		s := bufio.NewScanner(pr)
+		for s.Scan() {
+			errMu.Lock()
+			errb.WriteString(s.Text() + "\n")
+			errMu.Unlock()
+		}
+	}()
+	go func() {
+		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
+		pw.Close()
 	}()
 	defer func() {
 		stop()
 		if code := <-done; code != 0 {
 			t.Errorf("serve: exit %d", code)
+		}
+		if t.Failed() {
+			errMu.Lock()
+			t.Logf("factoryd:\n%s", errb.String())
+			errMu.Unlock()
 		}
 	}()
 
