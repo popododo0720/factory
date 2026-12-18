@@ -60,6 +60,11 @@ func TestAgentCreatesOnlyUnderItself(t *testing.T) {
 	}
 	mustRefuse(t, DecideSpawn(AgentPrincipal("ghost"), standing("ghost", OnDemand), w), RefuseParentGone)
 	mustRefuse(t, DecideSpawn(SystemPrincipal(), standing("lead", OnDemand), w), RefuseNotPermitted)
+	mustRefuse(t, DecideSpawn(SystemPrincipal(), oneTask("lead"), w), RefuseNotPermitted)
+	sysEval := SpawnRequest{Name: "sealed-eval", Harness: "pi", Model: "sonnet", Lifetime: OneTask{Task: "eval"}}
+	if got := mustAllow(t, DecideSpawn(SystemPrincipal(), sysEval, w)); got.Parent != nil || !isOneTask(got.Lifetime) {
+		t.Fatalf("system root one_task: %+v", got)
+	}
 	mustRefuse(t, DecideSpawn(Principal{}, standing("lead", OnDemand), w), RefuseNotPermitted)
 }
 

@@ -931,3 +931,26 @@ func TestClusterCapacity(t *testing.T) {
 		t.Fatalf("zero resources config should stay unknown: %+v, %v", unknownCap, err)
 	}
 }
+
+func TestBuildPodOneTaskUsesEphemeralVolume(t *testing.T) {
+	cfg := goodConfig()
+	ephemeral := agent
+	ephemeral.ID = "ag_eval1"
+	ephemeral.Lifetime = domain.OneTask{Task: "eval"}
+	p, err := BuildPod(ephemeral, run, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, v := range p.Spec.Volumes {
+		if v.Name == volAgent {
+			found = true
+			if v.EmptyDir == nil || v.PersistentVolumeClaim != nil {
+				t.Fatalf("one-task agent volume = %+v, want EmptyDir only", v)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("volAgent not found")
+	}
+}

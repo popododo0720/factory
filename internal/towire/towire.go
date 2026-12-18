@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
 	wire "github.com/popododo0720/factory/proto/api"
@@ -74,6 +75,89 @@ func optTurn(id *domain.TurnID) *string {
 	}
 	s := string(*id)
 	return &s
+}
+
+func optAgent(id *domain.AgentID) *string {
+	if id == nil {
+		return nil
+	}
+	s := string(*id)
+	return &s
+}
+
+func Lifetime(l domain.Lifetime) wire.Lifetime {
+	switch l := l.(type) {
+	case domain.Standing:
+		return wire.Lifetime{Type: wire.LifetimeStanding, Pod: string(l.Pod)}
+	case *domain.Standing:
+		if l != nil {
+			return wire.Lifetime{Type: wire.LifetimeStanding, Pod: string(l.Pod)}
+		}
+	case domain.OneTask:
+		return wire.Lifetime{Type: wire.LifetimeOneTask, Task: l.Task}
+	case *domain.OneTask:
+		if l != nil {
+			return wire.Lifetime{Type: wire.LifetimeOneTask, Task: l.Task}
+		}
+	}
+	return wire.Lifetime{}
+}
+
+func Grants(g domain.Grants) wire.Grants {
+	return wire.Grants{SecretRefs: append([]string{}, g.SecretRefs...), LoginGroup: g.LoginGroup}
+}
+
+func SpawnPolicy(p domain.SpawnPolicy) wire.SpawnPolicy {
+	return wire.SpawnPolicy{Disposable: string(p.Disposable), Standing: string(p.Standing)}
+}
+
+func AgentConfig(a domain.Agent) wire.AgentConfig {
+	return wire.AgentConfig{
+		ID:           string(a.ID),
+		Parent:       optAgent(a.Parent),
+		Name:         a.Name,
+		Harness:      string(a.Harness),
+		Model:        a.Model,
+		Instructions: a.Instructions,
+		Lifetime:     Lifetime(a.Lifetime),
+		Grants:       Grants(a.Grants),
+		Spawn:        SpawnPolicy(a.Spawn),
+	}
+}
+
+func optTimeUTC(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
+func Watch(w domain.Watch) wire.Watch {
+	return wire.Watch{
+		ID:                string(w.ID),
+		Agent:             string(w.Agent),
+		CheckPrompt:       w.CheckPrompt,
+		EvalCommand:       w.EvalCommand,
+		EvalHarness:       string(w.EvalHarness),
+		EvalModel:         w.EvalModel,
+		IntervalS:         int64(w.Interval.Seconds()),
+		MaxRepeatErrors:   w.MaxRepeatErrors,
+		State:             string(w.State),
+		ActiveTurn:        optTurn(w.ActiveTurn),
+		EvalAgent:         optAgent(w.EvalAgent),
+		EvalTurn:          optTurn(w.EvalTurn),
+		LastErrorHash:     w.LastErrorHash,
+		LastErrorSummary:  w.LastErrorSummary,
+		ConsecutiveErrors: w.ConsecutiveErrors,
+		TripCount:         w.TripCount,
+		LastCheckAt:       optTimeUTC(w.LastCheckAt),
+		NextCheckAt:       w.NextCheckAt.UTC(),
+		TrippedAt:         optTimeUTC(w.TrippedAt),
+		EscalationTurn:    optTurn(w.EscalationTurn),
+		CreatedAt:         w.CreatedAt.UTC(),
+		UpdatedAt:         w.UpdatedAt.UTC(),
+	}
 }
 
 // ContextChange is the payload of a derived context_change record.

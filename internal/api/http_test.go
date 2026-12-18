@@ -294,6 +294,8 @@ func TestRoutesAreInOpenAPI(t *testing.T) {
 		"/api/v1/agents/{id}/turns": {"post"}, "/api/v1/report": {"post"}, "/api/v1/turns/{id}": {"get"},
 		"/api/v1/turns/{id}/stream": {"get"}, "/api/v1/turns/{id}/abort": {"post"}, "/api/v1/follow": {"get"},
 		"/api/v1/records": {"get"},
+		"/api/v1/watches": {"post", "get"}, "/api/v1/watches/{id}": {"get"},
+		"/api/v1/watches/{id}/reset": {"post"}, "/api/v1/watches/{id}/pause": {"post"},
 	} {
 		for _, m := range methods {
 			if _, ok := openapidoc.At(paths, route, m).(map[string]any); !ok {

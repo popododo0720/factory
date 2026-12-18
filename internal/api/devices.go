@@ -75,6 +75,16 @@ type Store interface {
 	EventsAfter(ctx context.Context, afterID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
 	EventsBefore(ctx context.Context, beforeID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
 	LastEventID(ctx context.Context) (int64, error)
+
+	CreateWatch(ctx context.Context, now time.Time, w domain.Watch,
+		prepare func(target domain.Agent, tree domain.Tree) (json.RawMessage, error)) (domain.Watch, error)
+	Watch(ctx context.Context, id domain.WatchID) (domain.Watch, error)
+	Watches(ctx context.Context, subtreeOf domain.AgentID) ([]domain.Watch, error)
+	UpdateWatch(ctx context.Context, now time.Time, id domain.WatchID,
+		mutate func(w domain.Watch, target domain.Agent, tree domain.Tree) (domain.Watch, string, json.RawMessage, error)) (domain.Watch, error)
+	ActiveWatchIDs(ctx context.Context) ([]domain.WatchID, error)
+	AdvanceWatch(ctx context.Context, now time.Time, id domain.WatchID, mint store.WatchMint, registered map[domain.HarnessName]bool,
+		prepare func(domain.WatchStepInput) (domain.WatchStepOutput, error)) (domain.Watch, domain.WatchAction, error)
 }
 
 var _ Store = (*store.Store)(nil)

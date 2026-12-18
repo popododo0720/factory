@@ -66,12 +66,19 @@ const (
 	ServerCredentialSent   = "credential_sent"
 	ServerLoginStateChange = "login_state"
 	// turn_state is written on EVERY change of a Turn's state.
-	ServerTurnState     = "turn_state"
-	ServerDevicePaired  = "device_paired"
-	ServerDeviceRevoked = "device_revoked"
-	ServerSpawnRefused  = "spawn_refused" // a request the rules turned down at once
-	ServerLoginAdded    = "login_added"
-	ServerLoginDeleted  = "login_deleted"
+	ServerTurnState        = "turn_state"
+	ServerDevicePaired     = "device_paired"
+	ServerDeviceRevoked    = "device_revoked"
+	ServerSpawnRefused     = "spawn_refused" // a request the rules turned down at once
+	ServerLoginAdded       = "login_added"
+	ServerLoginDeleted     = "login_deleted"
+	ServerWatchCreated     = "watch_created"
+	ServerWatchEvalStarted = "watch_eval_started"
+	ServerWatchPassed      = "watch_passed"
+	ServerWatchFailed      = "watch_failed"
+	ServerWatchTripped     = "watch_tripped"
+	ServerWatchReset       = "watch_reset"
+	ServerWatchPaused      = "watch_paused"
 )
 
 // The payload of every type above is fixed in proto/api (wire types).

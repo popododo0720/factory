@@ -387,6 +387,32 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 			return []string{id}
 		},
 		"audit": func() []string { return nil },
+		"watch create": func() []string {
+			return []string{"rc", "--interval", "30s", "--prompt", "check tests", "--eval-command", "go test ./...", "--paused"}
+		},
+		"watch ls": func() []string { return nil },
+		"watch pause": func() []string {
+			_, out, errs := cli(t, a, "watch", "create", "rc", "--interval", "30s", "--prompt", "p", "--eval-command", "true", "--json")
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			var w wire.Watch
+			if err := json.Unmarshal([]byte(out), &w); err != nil {
+				t.Fatal(err)
+			}
+			return []string{w.ID}
+		},
+		"watch reset": func() []string {
+			_, out, errs := cli(t, a, "watch", "create", "rc", "--interval", "30s", "--prompt", "p2", "--eval-command", "true", "--paused", "--json")
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			var w wire.Watch
+			if err := json.Unmarshal([]byte(out), &w); err != nil {
+				t.Fatal(err)
+			}
+			return []string{w.ID}
+		},
 		"adapter-test": func() []string {
 			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}
 		},

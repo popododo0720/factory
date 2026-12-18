@@ -23,6 +23,7 @@ import (
 	"github.com/popododo0720/factory/internal/compute"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/store"
+	wire "github.com/popododo0720/factory/proto/api"
 )
 
 // kubeAPI is the Kubernetes API as factoryd's pod reaches it: over TLS, on
@@ -487,4 +488,109 @@ func TestServeRespectsNodeCapacityAndSetsResourcesAndPriority(t *testing.T) {
 	k.nodes[0]["status"].(map[string]any)["allocatable"].(map[string]any)["cpu"] = "1000m"
 	k.mu.Unlock()
 	waitFor(t, "second pod once node expands", func() bool { return len(k.pods()) == 2 })
+}
+
+func TestServeSpawnsEphemeralEvalPodAndDeletesDone(t *testing.T) {
+	k := newKubeAPI(t, "agents-x", "sa-token")
+	k.account(t)
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "factory.db")
+
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 4, MaxAlwaysOnPods: 1, MaxDepth: 3, MaxChildren: 4}}, nil, nil)
+	l3, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "l3", Harness: "pi", Model: "m", Lifetime: domain.Standing{Pod: domain.AlwaysOn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l4, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Parent: &l3.ID, Name: "l4", Harness: "pi", Model: "m", Lifetime: domain.Standing{Pod: domain.OnDemand}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := svc.CreateWatch(ctx, domain.UserPrincipal("dv_1"), wire.CreateWatchRequest{
+		Agent:           string(l4.ID),
+		CheckPrompt:     "run check",
+		EvalCommand:     "go test ./...",
+		IntervalS:       1,
+		MaxRepeatErrors: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Dispatch l4 check turn and complete it so serve()'s watch ticker immediately launches Sealed Eval.
+	if err := svc.TickWatches(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wCur, err := svc.GetWatch(ctx, domain.UserPrincipal("dv_1"), w.ID)
+	if err != nil || wCur.ActiveTurn == nil {
+		t.Fatalf("watch check turn missing: %+v err=%v", wCur, err)
+	}
+	rL4, _, err := svc.NewPodRun(ctx, l4.ID, "pi:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Schedule(ctx, time.Now(), func(domain.Snapshot) domain.Plan {
+		return domain.Plan{Dispatch: []domain.TurnID{*wCur.ActiveTurn}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendAdapterEvents(ctx, l4.ID, rL4, []domain.Event{{
+		Agent: l4.ID, Turn: *wCur.ActiveTurn, Source: domain.SourceAdapter, PodRun: rL4, Seq: 1, At: time.Now(), Type: "turn_end",
+		Payload: json.RawMessage(`{"type":"turn_end","turn_id":"` + string(*wCur.ActiveTurn) + `","outcome":"completed","final_text":"done"}`),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EndPodRun(ctx, rL4, "", "idle"); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	_, end := serveCluster(t, db)
+	defer end()
+
+	// serve() runs svc.TickWatches -> spawns root OneTask eval agent + Control Loop starts its pod WITHOUT a PVC!
+	l3Pod := ""
+	waitFor(t, "l3 and eval pods created", func() bool { return len(k.pods()) >= 2 })
+	for _, m := range k.made() {
+		if strings.HasPrefix(m, "persistentvolumeclaims agent-") {
+			if strings.Contains(m, compute.ClaimName(l4.ID)) {
+				t.Fatalf("unexpected l4 pvc in %v", k.made())
+			}
+		}
+	}
+	pvcCount := 0
+	for _, m := range k.made() {
+		if strings.HasPrefix(m, "persistentvolumeclaims ") {
+			pvcCount++
+		}
+	}
+	if pvcCount != 1 {
+		t.Fatalf("expected only 1 PVC (for standing l3, none for OneTask eval), got %d in %v", pvcCount, k.made())
+	}
+	for _, p := range k.pods() {
+		k.mu.Lock()
+		po := k.objs["pods"][p]
+		k.mu.Unlock()
+		ann, _ := po["metadata"].(map[string]any)["annotations"].(map[string]any)
+		if ann["factory/agent-id"] == string(l3.ID) {
+			l3Pod = p
+		}
+	}
+	if l3Pod == "" {
+		t.Fatalf("l3 pod not found among %v", k.pods())
+	}
+	end()
+
+	st2, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	svc2 := api.New(st2, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 4, MaxAlwaysOnPods: 1}}, nil, nil)
+	gotW, err := svc2.GetWatch(ctx, domain.UserPrincipal("dv_1"), w.ID)
+	if err != nil || gotW.State != domain.WatchEvaluating || gotW.EvalAgent == nil {
+		t.Fatalf("expected WatchEvaluating after serve ticker, got %+v err=%v", gotW, err)
+	}
 }
