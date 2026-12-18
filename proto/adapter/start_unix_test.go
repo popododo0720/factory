@@ -19,6 +19,9 @@ import (
 const (
 	holdSlowArg = "adapter-test-hold-slow:"           // + a duration: join and exec each take it
 	holdStopArg = "adapter-test-hold-stops-after-go:" // + a path: the holder makes it, then stops itself, once it gave go
+	// + a directory: once it said the adapter's exit, the holder ends the
+	// group only when the file wrote is there (10s at most)
+	holdExitedArg = "adapter-test-hold-exited-waits:"
 )
 
 func init() {
@@ -34,6 +37,15 @@ func init() {
 		adapter.SetHoldStep(func(step string) {
 			if step == adapter.StepJoin || step == adapter.StepExec {
 				time.Sleep(d)
+			}
+		})
+	case strings.HasPrefix(arg, holdExitedArg):
+		wrote := filepath.Join(strings.TrimPrefix(arg, holdExitedArg), "wrote")
+		adapter.SetHoldStep(func(step string) {
+			for until := time.Now().Add(10 * time.Second); step == adapter.StepExited && time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+				if _, err := os.Stat(wrote); err == nil {
+					return
+				}
 			}
 		})
 	case strings.HasPrefix(arg, holdStopArg):

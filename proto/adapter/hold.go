@@ -4,6 +4,7 @@ package adapter
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // The holder's two descriptors, after stdin, stdout and stderr (which are
@@ -44,15 +46,17 @@ const (
 )
 
 // holdStep runs at each step of a start, in the holder's process (stepJoin,
-// stepGone) and in the one that becomes the adapter (stepExec). It does
-// nothing but in this package's tests (SetHoldStep), which make a step
-// slow, or stop the holder at one.
+// stepGone, and stepExited at the adapter's end) and in the one that
+// becomes the adapter (stepExec). It does nothing but in this package's
+// tests (SetHoldStep), which make a step slow, or stop the holder at one.
 var holdStep = func(step string) {}
 
 const (
 	stepJoin = "join" // the holder is in the group, before it says joined
 	stepGone = "go"   // the holder gave go
 	stepExec = "exec" // the process that becomes the adapter has its go, before its exec
+	// the holder said the adapter's exit, before the group ends
+	stepExited = "exited"
 )
 
 // becomeWord, as the first word of Hold's arguments, makes the process the
@@ -206,6 +210,7 @@ func Hold(argv []string) int {
 		default:
 			say("%s not %s", saidExited, st)
 		}
+		holdStep(stepExited)
 	case <-ended:
 	}
 	return 1 // the group ends: the deferred endGroup
@@ -281,4 +286,37 @@ func endGroup(adapter *os.Process) {
 	adapter.Kill()
 	syscall.Kill(0, syscall.SIGKILL)
 	os.Exit(1) // not reached: the signal has ended this process
+}
+
+// readNow reads what is on f's pipe without waiting for more: io.EOF once
+// it is empty. f's read deadline has passed (stdoutUntilGone): it is
+// cleared, as a raw read checks it too, and f.Read is not called again.
+// The checker's stdoutPipe calls it; it is here, where the package's
+// syscalls are (TestOnlyHoldSignals).
+func readNow(f *os.File, b []byte) (int, error) {
+	if err := f.SetReadDeadline(time.Time{}); err != nil {
+		return 0, err
+	}
+	sc, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	if rerr := sc.Read(func(fd uintptr) bool {
+		for {
+			n, err = syscall.Read(int(fd), b)
+			if err != syscall.EINTR {
+				return true // the pipe is non-blocking: EAGAIN when empty
+			}
+		}
+	}); rerr != nil {
+		return 0, rerr
+	}
+	if n <= 0 { // empty (EAGAIN) or ended
+		if err == nil || err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+			return 0, io.EOF
+		}
+		return 0, err
+	}
+	return n, nil
 }

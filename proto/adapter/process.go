@@ -41,6 +41,7 @@ type proc struct {
 	quit     chan struct{} // closed by cleanup: readers stop delivering
 	broken   bool          // a fatal stream violation was already recorded
 	exitedAt time.Time     // when the exit was first seen by next
+	cut      bool          // stdout's pipe takes a deadline: its reading ends with the group (stdoutUntilGone)
 	done     bool          // cleanup ran
 
 	// launch's (launch_unix.go, launch_other.go): how this adapter process
@@ -99,8 +100,10 @@ func (c *checker) start(argv []string) (*proc, bool) {
 		p.cleanup()
 		return nil, false
 	}
+	p.cut = p.outR.SetReadDeadline(time.Time{}) == nil
 	go p.readStdout()
 	go p.readStderr()
+	go p.stdoutUntilGone()
 
 	// Handshake: the first line is ready.
 	ev, raw, st := p.next(c.opt.ReadyTimeout)
@@ -126,7 +129,7 @@ func (c *checker) start(argv []string) (*proc, bool) {
 
 func (p *proc) readStdout() {
 	defer close(p.lines)
-	r := bufio.NewReaderSize(p.outR, 64<<10)
+	r := bufio.NewReaderSize(&stdoutPipe{f: p.outR}, 64<<10)
 	for {
 		var line []byte
 		var err error
@@ -152,6 +155,57 @@ func (p *proc) readStdout() {
 		if err != nil {
 			return
 		}
+	}
+}
+
+// cutDeadline is strictly non-zero and in the past so SetReadDeadline
+// expires immediately once the group ends regardless of clock skew.
+var cutDeadline = time.Unix(1, 0)
+
+// stdoutPipe reads stdout's pipe. Once stdoutUntilGone has put a past
+// deadline on it, it reads what is on the pipe without waiting (readNow)
+// until it first finds it empty, and from then on it has ended: what a
+// process out of the group writes after that is not read (SPEC 1; review
+// #187 r2).
+type stdoutPipe struct {
+	f     *os.File
+	cut   bool
+	ended bool
+}
+
+func (s *stdoutPipe) Read(b []byte) (int, error) {
+	if s.ended {
+		return 0, io.EOF
+	}
+	if !s.cut {
+		n, err := s.f.Read(b)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return n, err
+		}
+		s.cut = true
+	}
+	n, err := readNow(s.f, b)
+	s.ended = err != nil
+	return n, err
+}
+
+// stdoutUntilGone ends the reading of stdout once the adapter's process
+// group has ended (gone): the pipe is read until it is first found empty
+// (stdoutPipe), so every line on it when the group ended is judged (SPEC
+// 1). A line that a process of the group wrote after the adapter exited and
+// before the group ended is judged, however long after the exit (review
+// #187 r1: one 800ms after it was not, as a grace of 500ms after the exit
+// ended the reading), if the group ends within the exit timeout (stop,
+// drainUntil). Without a deadline on the pipe (p.cut false), next ends the
+// reading exitGrace after the exit.
+func (p *proc) stdoutUntilGone() {
+	if !p.cut {
+		return
+	}
+	select {
+	case <-p.gone:
+		p.outR.SetReadDeadline(cutDeadline)
+	case <-p.quit:
 	}
 }
 
@@ -252,13 +306,19 @@ const (
 	gotStop        // stdout ended or broke; no more lines
 )
 
-// exitGrace is how long lines may still arrive after the adapter exited.
-// A child of the adapter may keep stdout open; do not wait for it.
+// exitSeen runs when next has seen the adapter's exit. It does nothing but
+// in this package's tests (SetExitSeen).
+var exitSeen = func() {}
+
+// exitGrace is how long lines may still arrive after the adapter exited,
+// where stdout's pipe takes no deadline (p.cut false). A child of the
+// adapter may keep stdout open; do not wait for it.
 const exitGrace = 500 * time.Millisecond
 
 // next reads one line and applies the single-line rules. It returns
-// gotStop when stdout ends, or when the adapter has exited and no line came
-// within exitGrace.
+// gotStop when stdout ends: at its end, or once the group has ended and what
+// was on the pipe is read (stdoutUntilGone); or, without that, when the
+// adapter has exited and no line came within exitGrace.
 func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
 	if timeout <= 0 {
 		return Event{}, nil, gotTimeout
@@ -275,6 +335,7 @@ func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
 			return p.take(it)
 		case <-exited:
 			p.exitedAt = time.Now()
+			exitSeen()
 		case <-grace:
 			return Event{}, nil, gotStop
 		case <-t.C:
@@ -284,10 +345,14 @@ func (p *proc) next(timeout time.Duration) (Event, []byte, got) {
 }
 
 // exitWatch returns the channel that reports the exit (until it has been
-// seen) and, after it, the end of the grace period.
+// seen) and, after it, the end of the grace period where stdout's pipe
+// takes no deadline (else stdout ends with the group: none).
 func (p *proc) exitWatch() (<-chan struct{}, <-chan time.Time) {
-	if p.exitedAt.IsZero() {
+	switch {
+	case p.exitedAt.IsZero():
 		return p.exited, nil
+	case p.cut: // stdout ends with the group
+		return nil, nil
 	}
 	return nil, time.After(time.Until(p.exitedAt.Add(exitGrace)))
 }
@@ -316,30 +381,52 @@ func (p *proc) take(it item) (Event, []byte, got) {
 const settle = 100 * time.Millisecond
 
 // stop expects the adapter to still run, closes stdin and expects it to
-// exit 0 within the exit timeout. Lines printed meanwhile are checked as
-// late output.
+// exit 0, and its group and stdout to end, within the exit timeout. Lines
+// printed meanwhile are checked as late output.
 func (c *checker) stop(p *proc) {
 	defer p.cleanup()
-	if c.drainUntil(p, time.Now().Add(settle)) {
+	switch c.drainUntil(p, time.Now().Add(settle)) {
+	case running:
+	case stdoutClosed:
+		if !p.broken {
+			c.add(RuleProcessExit, "adapter closed stdout before stdin closed (%s)", p.exitText())
+		}
+		return
+	default:
 		if !p.broken {
 			c.add(RuleProcessExit, "adapter exited (%s) before stdin closed", p.exitText())
 		}
 		return
 	}
 	p.stdin.Close()
-	if !c.drainUntil(p, time.Now().Add(c.opt.ExitTimeout)) { // the exit timeout starts here
+	switch c.drainUntil(p, time.Now().Add(c.opt.ExitTimeout)) { // the exit timeout starts here
+	case running, stdoutClosed:
 		c.add(RuleProcessExit, "adapter did not exit within %s after stdin closed", c.opt.ExitTimeout)
-		return
-	}
-	if !p.broken && !p.exitOK {
-		c.add(RuleProcessExit, "adapter exited with %s after stdin closed, want exit status 0", p.exitMsg)
+	case exitedGroupOpen:
+		c.add(RuleProcessExit, "adapter exited (%s), and its process group had not ended %s after stdin closed: what its processes wrote from then on was not judged", p.exitMsg, c.opt.ExitTimeout)
+	case exitedStdoutOpen:
+		c.add(RuleProcessExit, "adapter exited (%s), and its stdout had not ended %s after stdin closed: what came from then on was not judged", p.exitMsg, c.opt.ExitTimeout)
+	default:
+		if !p.broken && !p.exitOK {
+			c.add(RuleProcessExit, "adapter exited with %s after stdin closed, want exit status 0", p.exitMsg)
+		}
 	}
 }
 
-// drainUntil checks late lines until the adapter has exited and its stdout
-// is drained (or exitGrace passed), or until deadline. It reports whether
-// the adapter exited.
-func (c *checker) drainUntil(p *proc, deadline time.Time) bool {
+// drained is how drainUntil found the adapter at its deadline.
+type drained int
+
+const (
+	running          drained = iota // it has not exited and stdout is still open
+	stdoutClosed                    // stdout ended, it has not exited
+	ended                           // it has exited, its group ended, and stdout finished (or broken)
+	exitedGroupOpen                 // it has exited, its process group had not ended by deadline
+	exitedStdoutOpen                // it has exited and its group ended, stdout had not finished by deadline
+)
+
+// drainUntil checks late lines until the adapter has exited, its group
+// has ended (p.gone), and its stdout has finished, or until deadline.
+func (c *checker) drainUntil(p *proc, deadline time.Time) drained {
 	for {
 		ev, raw, st := p.next(time.Until(deadline))
 		switch st {
@@ -347,19 +434,42 @@ func (c *checker) drainUntil(p *proc, deadline time.Time) bool {
 			c.unexpected(ev, raw, "")
 		case gotTimeout:
 			select {
-			case <-p.exited:
-				return true
+			case <-p.gone:
+				return exitedStdoutOpen
 			default:
-				return false
+			}
+			select {
+			case <-p.exited:
+				return exitedGroupOpen
+			default:
+				return running
 			}
 		case gotStop:
+			if p.broken {
+				return ended
+			}
+			select {
+			case <-p.gone:
+				return ended
+			default:
+			}
 			t := time.NewTimer(max(time.Until(deadline), 0))
 			defer t.Stop()
 			select {
-			case <-p.exited:
-				return true
+			case <-p.gone:
+				return ended
 			case <-t.C:
-				return false
+				select {
+				case <-p.gone:
+					return ended
+				default:
+				}
+				select {
+				case <-p.exited:
+					return exitedGroupOpen
+				default:
+					return stdoutClosed
+				}
 			}
 		}
 	}

@@ -65,11 +65,18 @@ adapter starts are killed with it.
 - on unix starts the adapter as the leader of its own process group, as the
   runner does; the adapter's parent is a holder process of `adapter-test`'s,
   not `adapter-test` itself. The holder is in that group and kills it when
-  the adapter exits or `adapter-test` ends, however it ends. So what other
-  processes of the group would write after the adapter exits is not
-  written, and not judged; lines on stdout before that are (the runner ends
-  the group when the adapter exits too). `adapter-test`'s descriptors 3 and
-  4 do not reach the adapter (the holder uses them); from 5 on they do.
+  the adapter exits or `adapter-test` ends, however it ends (the runner ends
+  the group when the adapter exits too). Every line that is on stdout's
+  pipe when the group ends is judged, also one another process of the group
+  wrote after the adapter exited and before the group ended; what a process
+  of the group would write after the group ended is never written. The
+  group ends within the exit timeout after stdin closes: an adapter whose
+  group still runs then breaks `process.exit`, and what comes after is not
+  judged. Once the group has ended, stdout's pipe is read until it is first
+  found empty, and no further: a process that left the group and holds
+  stdout open is not waited for, and what it writes after that is not read.
+  `adapter-test`'s descriptors 3 and 4 do not reach the adapter (the holder
+  uses them); from 5 on they do.
 
 ## 2. Lines
 
