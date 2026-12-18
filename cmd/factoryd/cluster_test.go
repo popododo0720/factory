@@ -619,6 +619,7 @@ func TestServeStartsKeeperPodAndDeletesWhenLoginRemoved(t *testing.T) {
 	done := make(chan int, 1)
 	keeperHarnesses := `{"h":{"image":"registry.example/h:1","adapter":["/a"],"keeper":["/k"]}}`
 	cfg := config(t, withCluster(keeperHarnesses, clusterConfig))
+	blobDir := t.TempDir()
 	pr, pw := io.Pipe()
 	var errb bytes.Buffer
 	var errMu sync.Mutex
@@ -631,7 +632,7 @@ func TestServeStartsKeeperPodAndDeletesWhenLoginRemoved(t *testing.T) {
 		}
 	}()
 	go func() {
-		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", t.TempDir(), "--config", cfg}, io.Discard, pw)
+		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
 		pw.Close()
 	}()
 	defer func() {

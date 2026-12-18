@@ -62,16 +62,27 @@ func TestDeliverBeforeTurnAndDeduplicate(t *testing.T) {
 	cred2 := cred1
 	cred2.Credential = json.RawMessage(`{"tok":"c2"}`)
 	f.gw.Deliver(pod.Run, cred1)
-	gotDupCheck := make(chan runnerwire.ToRunner, 1)
-	go func() { gotDupCheck <- nextMsg(r) }()
+	type readRes struct {
+		m   runnerwire.ToRunner
+		err error
+	}
+	gotDupCheck := make(chan readRes, 1)
+	go func() {
+		m, err := r.next()
+		gotDupCheck <- readRes{m: m, err: err}
+	}()
 	time.Sleep(50 * time.Millisecond)
 	select {
-	case m := <-gotDupCheck:
-		t.Fatalf("duplicate Deliver wrote a message: %+v", m)
+	case res := <-gotDupCheck:
+		t.Fatalf("duplicate Deliver wrote a message: %+v (err=%v)", res.m, res.err)
 	default:
 	}
 	f.gw.Deliver(pod.Run, cred2)
-	got2 := <-gotDupCheck
+	res2 := <-gotDupCheck
+	if res2.err != nil {
+		t.Fatal(res2.err)
+	}
+	got2 := res2.m
 	if got2.Type != runnerwire.TypeCredential || string(got2.Credential) != `{"tok":"c2"}` {
 		t.Fatalf("updated credential = %+v", got2)
 	}
@@ -146,9 +157,9 @@ func TestKeeperGatewayLifecycle(t *testing.T) {
 	}
 	defer c.CloseNow()
 
-	if got := kgw.Connected(); !reflect.DeepEqual(got, map[domain.LoginID]bool{"lg_1": true}) {
-		t.Fatalf("Connected = %+v, want lg_1=true", got)
-	}
+	eventually(t, "keeper connected", func() bool {
+		return reflect.DeepEqual(kgw.Connected(), map[domain.LoginID]bool{"lg_1": true})
+	})
 
 	msgCred := `{"type":"credential","credential":{"tok":"x"},"valid_until":"2099-02-01T00:00:00Z"}`
 	if err := c.Write(ctx, websocket.MessageText, []byte(msgCred)); err != nil {
@@ -159,16 +170,12 @@ func TestKeeperGatewayLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, "cred and needs recorded and wakes fired", func() bool {
 		st.mu.Lock()
 		cc, nc := st.credCalls, st.needsCalls
 		st.mu.Unlock()
-		if cc == 1 && nc == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return cc == 1 && nc == 1 && wakes.Load() >= 3
+	})
 	st.mu.Lock()
 	if st.credCalls != 1 || string(st.lastCred) != `{"tok":"x"}` || st.needsCalls != 1 || st.lastWhy != "reauth" {
 		t.Fatalf("store state = %+v", st)
@@ -180,12 +187,7 @@ func TestKeeperGatewayLifecycle(t *testing.T) {
 	_ = adapter.KeeperCredential
 
 	_ = c.Close(websocket.StatusNormalClosure, "bye")
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(kgw.Connected()) == 0 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("Connected after close = %+v, want empty", kgw.Connected())
+	eventually(t, "Connected empty after close", func() bool {
+		return len(kgw.Connected()) == 0
+	})
 }
