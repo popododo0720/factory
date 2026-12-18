@@ -276,7 +276,7 @@ else
 	echo "FAIL entry-signals-nothing-clean: rc=$rc bad='$bad'" >&2
 	fails=$((fails + 1))
 fi
-cat >"$tmp/signals.sh" <<'X'
+sed 's/^COMMAND /command /' >"$tmp/signals.sh" <<'X'
 kill -TERM "$pid"
 x=$(jobs -p)
 exec "$tmp/fvrun" -- go test
@@ -285,7 +285,7 @@ exec 8>&- 7<&-
 /bin/kill 0
 exec \
 	bash
-command exec go
+COMMAND exec go
 echo killed skill execs
 { exec 8<>"$f" ; kill 0; }
 bash -c 'kill $$'
