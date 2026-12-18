@@ -14,6 +14,7 @@ import {
 	ModelRuntime,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { ensureOpenAICompatModels } from "./openai_compat.ts";
 import { classifyError, messageText, splitModel, toUsage, toWire, writeBlob } from "./translate.ts";
 
 // stdout belongs to the protocol. Keep the real writer and send everything else
@@ -102,6 +103,8 @@ const credentialStore = {
 	},
 	async delete() {},
 };
+
+ensureOpenAICompatModels(agentDir, env);
 
 let currentProvider = "";
 const modelRuntime = await ModelRuntime.create(

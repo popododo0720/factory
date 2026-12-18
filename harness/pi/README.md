@@ -29,6 +29,19 @@ factory adapter-test -- harness/pi/adapter
 `model` is `provider/id` as pi names it (`anthropic/claude-sonnet-5-5`); an id
 may contain more slashes (`openrouter/anthropic/...`).
 
+## OpenAI-compatible local workers (`p150a` / `tt-inference-server`)
+
+To point `pi` at a local OpenAI-compatible server without baking `models.json` into the image, set via pod grants/env:
+
+- `PI_OPENAI_BASE_URL`: required `http://` or `https://` endpoint (for example `http://localhost:8000/v1`)
+- `PI_OPENAI_PROVIDER`: provider prefix (default `openai-compat`, for example `p150a`)
+- `PI_OPENAI_MODELS` (comma-separated model ids) or `PI_OPENAI_MODEL` (single id)
+- `PI_OPENAI_API_KEY`: optional bearer key (default `local-openai-compat`)
+- `PI_OPENAI_CONTEXT_WINDOW`: optional positive integer (default `131072`)
+- `PI_OPENAI_MAX_TOKENS`: optional positive integer (default `8192`)
+
+At startup, the adapter merges `providers.<provider>` into `$PI_CODING_AGENT_DIR/models.json` atomically before initializing `ModelRuntime`.
+
 ## Credentials
 
 - With `FACTORY_CREDENTIAL_FILE`: the file holds the keeper's credential,
