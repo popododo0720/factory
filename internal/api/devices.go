@@ -75,6 +75,8 @@ type Store interface {
 	EventsAfter(ctx context.Context, afterID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
 	EventsBefore(ctx context.Context, beforeID int64, f store.EventFilter, limit int) ([]domain.Event, int64, error)
 	LastEventID(ctx context.Context) (int64, error)
+	SearchEvents(ctx context.Context, q store.SearchQuery) ([]store.SearchHit, error)
+	SessionEvents(ctx context.Context, agent domain.AgentID, session domain.SessionID) (domain.SessionID, []domain.Event, error)
 
 	CreateWatch(ctx context.Context, now time.Time, w domain.Watch,
 		prepare func(target domain.Agent, tree domain.Tree) (json.RawMessage, error)) (domain.Watch, error)

@@ -100,6 +100,8 @@ type Config struct {
 	// refers to (SPEC.md section 5). The adapter is given this value.
 	BlobDir        string
 	CredentialFile string
+	Workspace      string
+	ContextScope   string
 	Adapter        []string  // the adapter command
 	Log            io.Writer // the runner's own lines and the adapter's stderr; nil = os.Stderr
 
@@ -267,7 +269,8 @@ func (a *agent) fromServer(ctx context.Context, m runnerwire.ToRunner) error {
 			return a.end(t, false, err.Error())
 		}
 		a.run = &running{id: t}
-		a.ch.send(adapter.Command{Type: adapter.CmdTurn, TurnID: t, SessionID: m.SessionID, Input: m.Input, Model: m.Model, Instructions: m.Instructions})
+		instr := buildContextInstructions(a.cfg.Workspace, a.cfg.ContextScope, m.Instructions)
+		a.ch.send(adapter.Command{Type: adapter.CmdTurn, TurnID: t, SessionID: m.SessionID, Input: m.Input, Model: m.Model, Instructions: instr})
 	case runnerwire.TypeStop: // R2
 		switch {
 		case known && mark.End != 0:

@@ -46,6 +46,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/agents", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.listAgents, http.MethodPost: h.spawn}))
 	mux.HandleFunc("/api/v1/agents/{id}", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.getAgent, http.MethodPatch: h.updateAgent}))
 	mux.HandleFunc("/api/v1/agents/{id}/turns", h.method(http.MethodPost, h.send))
+	mux.HandleFunc("/api/v1/agents/{id}/handoff", h.method(http.MethodGet, h.agentHandoff))
 	mux.HandleFunc("/api/v1/report", h.method(http.MethodPost, h.report))
 	mux.HandleFunc("/api/v1/turns/{id}", h.method(http.MethodGet, h.getTurn))
 	mux.HandleFunc("/api/v1/turns/{id}/stream", h.method(http.MethodGet, h.streamTurn))
@@ -59,6 +60,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/logins/{id}/credential", h.method(http.MethodPost, h.setLoginCredential))
 	mux.HandleFunc("/api/v1/follow", h.method(http.MethodGet, h.follow))
 	mux.HandleFunc("/api/v1/records", h.method(http.MethodGet, h.records))
+	mux.HandleFunc("/api/v1/records/search", h.method(http.MethodGet, h.searchRecords))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, refuse(wire.ErrNotFound, "no such call"))
 	})

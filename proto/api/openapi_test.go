@@ -18,6 +18,7 @@ func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 	for _, v := range []any{Pairing{}, PairRequest{}, Paired{}, DeviceList{}, Device{}, ErrorResponse{}, Error{},
 		SpawnRequest{}, AgentPatch{}, AgentList{}, Agent{}, Lifetime{}, Grants{}, SpawnPolicy{},
 		SendRequest{}, ReportRequest{}, SessionRef{}, Turn{}, TurnState{}, Principal{}, Record{}, RecordPage{},
+		RecordSearchHit{}, RecordSearchPage{}, HandoffTurn{}, SessionHandoff{},
 		CreateWatchRequest{}, Watch{}, WatchList{},
 		CreateLoginRequest{}, SetCredentialRequest{}, LoginState{}, Login{}, LoginList{}} {
 		typ := reflect.TypeOf(v)

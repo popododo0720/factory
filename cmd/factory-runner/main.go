@@ -59,6 +59,8 @@ func main() {
 		SpoolDir:       os.Getenv(envSpoolDir),
 		BlobDir:        os.Getenv(adapter.EnvBlobDir),
 		CredentialFile: os.Getenv(adapter.EnvCredentialFile),
+		Workspace:      os.Getenv(adapter.EnvWorkspace),
+		ContextScope:   os.Getenv(runner.EnvContextPath),
 		Adapter:        args[1:],
 	}
 	for _, v := range []struct{ name, value string }{

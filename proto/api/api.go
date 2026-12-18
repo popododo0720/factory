@@ -452,6 +452,35 @@ type RecordPage struct {
 	End bool `json:"end"`
 }
 
+type RecordSearchHit struct {
+	Record  Record `json:"record"`
+	Snippet string `json:"snippet"`
+}
+
+type RecordSearchPage struct {
+	Hits []RecordSearchHit `json:"hits"`
+}
+
+type HandoffTurn struct {
+	TurnID    string   `json:"turn_id"`
+	Input     string   `json:"input,omitempty"`
+	Outcome   string   `json:"outcome,omitempty"`
+	FinalText string   `json:"final_text,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	Tools     []string `json:"tools,omitempty"`
+}
+
+type SessionHandoff struct {
+	Agent     string        `json:"agent"`
+	Session   string        `json:"session,omitempty"`
+	Turns     int           `json:"turns"`
+	Completed int           `json:"completed"`
+	Failed    int           `json:"failed"`
+	Aborted   int           `json:"aborted"`
+	Items     []HandoffTurn `json:"items"`
+	Summary   string        `json:"summary"`
+}
+
 // ---- Record payloads ---------------------------------------------------------------
 
 // Server record types this part writes. Their payloads follow.

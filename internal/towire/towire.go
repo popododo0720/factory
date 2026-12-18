@@ -209,6 +209,30 @@ func ContextChange(c domain.ContextChange) wire.ContextChangePayload {
 		ToolsAddedOmitted: c.ToolsAddedOmitted, ToolsRemovedOmitted: c.ToolsRemovedOmitted, ModelOmitted: c.ModelOmitted}
 }
 
+func Handoff(h domain.SessionHandoff) wire.SessionHandoff {
+	items := make([]wire.HandoffTurn, 0, len(h.Items))
+	for _, it := range h.Items {
+		items = append(items, wire.HandoffTurn{
+			TurnID:    string(it.TurnID),
+			Input:     it.Input,
+			Outcome:   it.Outcome,
+			FinalText: it.FinalText,
+			Error:     it.Error,
+			Tools:     append([]string(nil), it.Tools...),
+		})
+	}
+	return wire.SessionHandoff{
+		Agent:     string(h.Agent),
+		Session:   string(h.Session),
+		Turns:     h.Turns,
+		Completed: h.Completed,
+		Failed:    h.Failed,
+		Aborted:   h.Aborted,
+		Items:     items,
+		Summary:   h.Summary,
+	}
+}
+
 // Record is a stored record as Stream, Follow and GET /records send it.
 func Record(e domain.Event) wire.Record {
 	p := e.Payload

@@ -224,6 +224,8 @@ var migrations = []string{
 	watchesSchema,
 	// 12: personal subscription logins, keeper tokens, and pod-run credential bindings.
 	loginsSchema,
+	// 13: SQLite FTS5 full-text search index over append-only events.
+	eventsFTSSchema,
 }
 
 // migrationHints[v] is added to the error when the migration to version v

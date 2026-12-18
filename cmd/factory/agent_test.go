@@ -370,6 +370,8 @@ func TestEveryWriteChecksItsAnswer(t *testing.T) {
 			"POST /api/v1/logins/lg_1/credential": {200, `{"id":"lg_2","harness":"pi","group":"claude","state":{"type":"ready","valid_until":"2099-01-01T00:00:00Z"},"created_at":"2026-11-30T00:00:00Z"}`}},
 			args: []string{"lg_1", "--valid-until", "2099-01-01T00:00:00Z", "--file", credFile}},
 		"adapter-test": {why: "no server"},
+		"search":       {why: "a read"},
+		"handoff":      {why: "a read"},
 	}
 	for _, c := range commands {
 		m, ok := cases[c.name]
