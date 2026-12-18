@@ -208,8 +208,8 @@ whole part equals it.
 {{- fail (printf "harnesses.%s must be {image, adapter}" $name) }}
 {{- end }}
 {{- range $k, $_ := $h }}
-{{- if not (has $k (list "image" "adapter")) }}
-{{- fail (printf "harnesses.%s: only image and adapter, not %s" $name $k) }}
+{{- if not (has $k (list "image" "adapter" "keeper")) }}
+{{- fail (printf "harnesses.%s: only image, adapter and keeper, not %s" $name $k) }}
 {{- end }}
 {{- end }}
 {{- if not (and (kindIs "string" $h.image) (trim $h.image)) }}
@@ -225,5 +225,18 @@ whole part equals it.
 {{- end }}
 {{- if not (first $h.adapter) }}
 {{- fail (printf "harnesses.%s.adapter: the first word, the program, is empty" $name) }}
+{{- end }}
+{{- if hasKey $h "keeper" }}
+{{- if not (and (kindIs "slice" $h.keeper) $h.keeper) }}
+{{- fail (printf "harnesses.%s.keeper must be a non-empty list of strings" $name) }}
+{{- end }}
+{{- range $h.keeper }}
+{{- if not (kindIs "string" .) }}
+{{- fail (printf "harnesses.%s.keeper must be a list of strings: quote each" $name) }}
+{{- end }}
+{{- end }}
+{{- if not (first $h.keeper) }}
+{{- fail (printf "harnesses.%s.keeper: the first word, the program, is empty" $name) }}
+{{- end }}
 {{- end }}
 {{- end }}

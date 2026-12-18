@@ -45,6 +45,7 @@ var (
 	resourcesKeys    = []string{"requests", "limits", "runtimeOverhead", "nodeReserve", "alwaysOnHeadroom"}
 	priorityKeys     = []string{"alwaysOn", "onDemand"}
 	harnessKeys      = []string{"image", "adapter"}
+	harnessOptKeys   = []string{"image", "adapter", "keeper"}
 )
 
 // loadConfig reads the --config file into the creation rules and, when the
@@ -184,23 +185,23 @@ func loadCluster(top map[string]json.RawMessage) (*compute.Config, error) {
 		if err != nil {
 			return nil, errors.New("harnesses: a harness: want an object, as cluster is set")
 		}
-		if err := onlyKeys(h, "harnesses.<a harness>.", harnessKeys...); err != nil {
+		if err := onlyKeysOpt(h, "harnesses.<a harness>.", harnessKeys, harnessOptKeys); err != nil {
 			return nil, err
 		}
 		var v compute.Harness
 		if v.Image, err = text(h["image"]); err != nil {
 			return nil, errors.New("harnesses.<a harness>.image: want a string")
 		}
-		var args []json.RawMessage
-		if h["adapter"][0] != '[' || json.Unmarshal(h["adapter"], &args) != nil {
-			return nil, errors.New("harnesses.<a harness>.adapter: want a list of strings")
+		if v.Adapter, err = textList(h["adapter"], "harnesses.<a harness>.adapter: want a list of strings"); err != nil {
+			return nil, err
 		}
-		for _, a := range args {
-			s, err := text(a)
-			if err != nil {
-				return nil, errors.New("harnesses.<a harness>.adapter: want a list of strings")
+		if rawKeeper, ok := h["keeper"]; ok {
+			if v.Keeper, err = textList(rawKeeper, "harnesses.<a harness>.keeper: want a list of strings"); err != nil {
+				return nil, err
 			}
-			v.Adapter = append(v.Adapter, s)
+			if len(v.Keeper) == 0 {
+				return nil, errors.New("harnesses.<a harness>.keeper: want a non-empty list of strings")
+			}
 		}
 		c.Harnesses[domain.HarnessName(name)] = v
 	}
@@ -208,6 +209,22 @@ func loadCluster(top map[string]json.RawMessage) (*compute.Config, error) {
 		return nil, err
 	}
 	return &c, nil
+}
+
+func textList(raw json.RawMessage, errMsg string) ([]string, error) {
+	var items []json.RawMessage
+	if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &items) != nil {
+		return nil, errors.New(errMsg)
+	}
+	out := make([]string, 0, len(items))
+	for _, a := range items {
+		s, err := text(a)
+		if err != nil {
+			return nil, errors.New(errMsg)
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 // text reads a JSON string, and nothing else (not null, not a number).

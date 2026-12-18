@@ -94,12 +94,14 @@ type Gateway struct {
 
 // conn is one runner connection as Tell sees it.
 type conn struct {
-	agent  domain.AgentID
-	ws     *websocket.Conn
-	bearer string              // its pod token, checked again before each write of a Tell
-	want   runnerwire.ToRunner // what Tell asked for last; zero = nothing
-	sent   runnerwire.ToRunner // what was written last
-	kick   chan struct{}       // room for one: want changed
+	agent    domain.AgentID
+	ws       *websocket.Conn
+	bearer   string              // its pod token, checked again before each write of a Tell
+	want     runnerwire.ToRunner // what Tell asked for last; zero = nothing
+	sent     runnerwire.ToRunner // what was written last
+	credWant runnerwire.ToRunner
+	credSent runnerwire.ToRunner
+	kick     chan struct{} // room for one: want or credWant changed
 
 	// cancel ends everything this connection does; done is closed when its
 	// ServeHTTP has returned, with every goroutine it started. A newer
@@ -179,6 +181,36 @@ func (g *Gateway) Tell(run domain.PodRunID, want runnerwire.ToRunner) {
 	}
 }
 
+func (g *Gateway) Deliver(run domain.PodRunID, cred runnerwire.ToRunner) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c := g.listedConn(run)
+	if c == nil {
+		return
+	}
+	cred.Credential = bytes.Clone(cred.Credential)
+	c.credWant = cred
+	select {
+	case c.kick <- struct{}{}:
+	default:
+	}
+}
+
+func sameTell(a, b runnerwire.ToRunner) bool {
+	return a.Type == b.Type && a.TurnID == b.TurnID && a.SessionID == b.SessionID &&
+		a.Input == b.Input && a.Model == b.Model && a.Instructions == b.Instructions
+}
+
+func sameCred(a, b runnerwire.ToRunner) bool {
+	if a.Type != b.Type || a.LoginID != b.LoginID || !bytes.Equal(a.Credential, b.Credential) {
+		return false
+	}
+	if a.ValidUntil == nil || b.ValidUntil == nil {
+		return a.ValidUntil == b.ValidUntil
+	}
+	return a.ValidUntil.Equal(*b.ValidUntil)
+}
+
 // add makes c the connection of run, ending the one it replaces: a runner
 // that reconnects before the server noticed its old connection die must not
 // be refused. Outside the map's lock, it cancels the old one and waits until
@@ -255,26 +287,41 @@ func (g *Gateway) tells(ctx context.Context, c *conn) {
 			return
 		case <-c.kick:
 		}
-		g.mu.Lock()
-		want, sent := c.want, c.sent
-		g.mu.Unlock()
-		if want == sent {
-			continue
+		for {
+			g.mu.Lock()
+			credWant, credSent := c.credWant, c.credSent
+			want, sent := c.want, c.sent
+			g.mu.Unlock()
+			needCred := credWant.Type != "" && !sameCred(credWant, credSent)
+			needTell := want.Type != "" && !sameTell(want, sent)
+			if !needCred && !needTell {
+				break
+			}
+			next := want
+			isCred := false
+			if needCred {
+				next = credWant
+				isCred = true
+			}
+			if g.beforeTell != nil {
+				g.beforeTell()
+			}
+			if _, err := g.auth(ctx, c.bearer); err != nil {
+				c.ws.Close(websocket.StatusPolicyViolation, "the pod run has ended")
+				return
+			}
+			if !g.write(ctx, c.ws, next) {
+				c.ws.CloseNow()
+				return
+			}
+			g.mu.Lock()
+			if isCred {
+				c.credSent = next
+			} else {
+				c.sent = next
+			}
+			g.mu.Unlock()
 		}
-		if g.beforeTell != nil {
-			g.beforeTell()
-		}
-		if _, err := g.auth(ctx, c.bearer); err != nil {
-			c.ws.Close(websocket.StatusPolicyViolation, "the pod run has ended")
-			return
-		}
-		if !g.write(ctx, c.ws, want) {
-			c.ws.CloseNow()
-			return
-		}
-		g.mu.Lock()
-		c.sent = want
-		g.mu.Unlock()
 	}
 }
 

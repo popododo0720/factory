@@ -122,6 +122,88 @@ func (k *Kube) Image(h domain.HarnessName) (string, bool) {
 	return hs.Image, ok
 }
 
+func (k *Kube) HasKeeper(h domain.HarnessName) bool {
+	return len(k.cfg.Harnesses[h].Keeper) > 0
+}
+
+func (k *Kube) StartKeeper(ctx context.Context, l domain.Login, token string) error {
+	claim, err := BuildLoginClaim(l.ID, k.cfg)
+	if err != nil {
+		return err
+	}
+	pod, err := BuildKeeperPod(l, k.cfg)
+	if err != nil {
+		return err
+	}
+	if err := k.createClaim(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("compute: the login claim: %w", err)
+	}
+	if err := k.secrets(k.core.Post).Body(BuildKeeperToken(l.ID, token, k.cfg)).Do(ctx).Error(); err != nil {
+		return fmt.Errorf("compute: the keeper token secret: %w", err)
+	}
+	if err := k.pods(k.core.Post).Body(pod).Do(ctx).Error(); err != nil {
+		return fmt.Errorf("compute: the keeper pod: %w", err)
+	}
+	return nil
+}
+
+func (k *Kube) SyncKeepers(ctx context.Context, keep map[domain.LoginID]bool) (map[domain.LoginID]bool, error) {
+	var ps corev1.PodList
+	if err := k.listLabel(ctx, k.pods(k.core.Get), KeeperManagedBy, &ps); err != nil {
+		return nil, fmt.Errorf("compute: listing keeper pods: %w", err)
+	}
+	var ss corev1.SecretList
+	if err := k.listLabel(ctx, k.secrets(k.core.Get), KeeperManagedBy, &ss); err != nil {
+		return nil, fmt.Errorf("compute: listing keeper secrets: %w", err)
+	}
+	wantNames := make(map[string]domain.LoginID, len(keep))
+	for id, ok := range keep {
+		if ok {
+			wantNames[KeeperName(id)] = id
+		}
+	}
+	running := map[domain.LoginID]bool{}
+	var delPods []string
+	podUID := make(map[string]types.UID, len(ps.Items))
+	for _, p := range ps.Items {
+		podUID[p.Name] = p.UID
+		id, wanted := wantNames[p.Name]
+		terminal := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+		if !wanted || terminal {
+			if p.DeletionTimestamp == nil {
+				delPods = append(delPods, p.Name)
+			}
+			continue
+		}
+		if p.DeletionTimestamp == nil {
+			running[id] = true
+		}
+	}
+	var delSecrets []string
+	secretUID := make(map[string]types.UID, len(ss.Items))
+	for _, s := range ss.Items {
+		secretUID[s.Name] = s.UID
+		id, wanted := wantNames[s.Name]
+		if (!wanted || !running[id]) && s.DeletionTimestamp == nil {
+			delSecrets = append(delSecrets, s.Name)
+		}
+	}
+	var errs []error
+	for _, d := range []struct {
+		what  string
+		on    func(func() *rest.Request) *rest.Request
+		names []string
+		uid   map[string]types.UID
+	}{{"pods", k.pods, delPods, podUID}, {"secrets", k.secrets, delSecrets, secretUID}} {
+		for _, name := range d.names {
+			if err := k.delete(ctx, d.on(k.core.Delete), name, d.uid[name]); err != nil && !apierrors.IsNotFound(err) {
+				errs = append(errs, fmt.Errorf("compute: deleting keeper %s %s: %w", d.what, name, err))
+			}
+		}
+	}
+	return running, errors.Join(errs...)
+}
+
 // Start makes what a new run needs, in this order: the agent's claim (one
 // that is already there is success: it outlives pod runs), the run's token
 // secret, the pod. All three are built before the first call, so a run whose
@@ -228,7 +310,11 @@ func (k *Kube) secrets(verb func() *rest.Request) *rest.Request {
 }
 
 func (k *Kube) list(ctx context.Context, r *rest.Request, into runtime.Object) error {
-	opts := metav1.ListOptions{LabelSelector: LabelManagedBy + "=" + ManagedBy}
+	return k.listLabel(ctx, r, ManagedBy, into)
+}
+
+func (k *Kube) listLabel(ctx context.Context, r *rest.Request, managedBy string, into runtime.Object) error {
+	opts := metav1.ListOptions{LabelSelector: LabelManagedBy + "=" + managedBy}
 	return r.VersionedParams(&opts, scheme.ParameterCodec).Do(ctx).Into(into)
 }
 

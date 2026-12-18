@@ -954,3 +954,50 @@ func TestBuildPodOneTaskUsesEphemeralVolume(t *testing.T) {
 		t.Fatal("volAgent not found")
 	}
 }
+
+func TestBuildPodCredentialAndKeeperObjects(t *testing.T) {
+	cfg := goodConfig()
+	h1 := cfg.Harnesses["h1"]
+	h1.Keeper = []string{"node", "/app/keeper.js"}
+	cfg.Harnesses["h1"] = h1
+	cfg.PriorityClasses.AlwaysOn = "factory-always-on"
+
+	ag := agent
+	ag.Grants.LoginGroup = "claude"
+	p, err := BuildPod(ag, run, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotCredEnv string
+	for _, e := range p.Spec.Containers[0].Env {
+		if e.Name == "FACTORY_CREDENTIAL_FILE" {
+			gotCredEnv = e.Value
+		}
+	}
+	if gotCredEnv != credentialFile {
+		t.Fatalf("FACTORY_CREDENTIAL_FILE = %q, want %q", gotCredEnv, credentialFile)
+	}
+
+	l := domain.Login{ID: "lg_1", Harness: "h1", Group: "claude"}
+	claim, err := BuildLoginClaim(l.ID, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claim.Name != LoginClaimName(l.ID) || claim.Labels[LabelManagedBy] != KeeperManagedBy {
+		t.Fatalf("login claim = %+v", claim)
+	}
+	sec := BuildKeeperToken(l.ID, "kt_secret", cfg)
+	if sec.Name != KeeperName(l.ID) || sec.Labels[LabelManagedBy] != KeeperManagedBy || string(sec.Data[TokenKey]) != "kt_secret" {
+		t.Fatalf("keeper secret = %+v", sec)
+	}
+	kpod, err := BuildKeeperPod(l, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kpod.Name != KeeperName(l.ID) || kpod.Labels[LabelManagedBy] != KeeperManagedBy || kpod.Spec.PriorityClassName != "factory-always-on" {
+		t.Fatalf("keeper pod meta = %+v %q", kpod.ObjectMeta, kpod.Spec.PriorityClassName)
+	}
+	if !slices.Equal(kpod.Spec.Containers[0].Command, []string{runnerBin, "keeper", "--", "node", "/app/keeper.js"}) {
+		t.Fatalf("keeper command = %v", kpod.Spec.Containers[0].Command)
+	}
+}

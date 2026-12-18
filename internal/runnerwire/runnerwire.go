@@ -35,13 +35,25 @@ type ToRunner struct {
 	Input        string `json:"input,omitempty"`
 	Model        string `json:"model,omitempty"`
 	Instructions string `json:"instructions,omitempty"`
+
+	LoginID    string          `json:"login_id,omitempty"`
+	Credential json.RawMessage `json:"credential,omitempty"`
+	ValidUntil *time.Time      `json:"valid_until,omitempty"`
 }
 
 const (
-	TypeAck  = "ack"
-	TypeTurn = "turn"
-	TypeStop = "stop"
+	TypeAck        = "ack"
+	TypeTurn       = "turn"
+	TypeStop       = "stop"
+	TypeCredential = "credential"
 )
+
+type KeeperReport struct {
+	Type       string          `json:"type"`
+	Credential json.RawMessage `json:"credential,omitempty"`
+	ValidUntil string          `json:"valid_until,omitempty"`
+	Why        string          `json:"why,omitempty"`
+}
 
 // FromRunner is one adapter line from an agent pod.
 type FromRunner struct {

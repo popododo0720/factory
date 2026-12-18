@@ -140,6 +140,10 @@ func init() {
 		{name: "watch ls", short: "list watches visible to the caller", needsConn: true, run: watchList},
 		{name: "watch reset", args: "<watch id>", short: "reset a tripped or paused watch to idle", needsConn: true, run: watchReset},
 		{name: "watch pause", args: "<watch id>", short: "pause a watch", needsConn: true, run: watchPause},
+		{name: "login add", args: "<group> --harness H", short: "add a subscription login", needsConn: true, run: loginAdd},
+		{name: "login ls", short: "list subscription logins", needsConn: true, run: loginList},
+		{name: "login rm", args: "<login id>", short: "remove a subscription login", needsConn: true, run: loginRemove},
+		{name: "login push", args: "<login id> --valid-until RFC3339 [--file PATH]", short: "push a short-lived credential for a login", needsConn: true, run: loginPush},
 		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)",
 			keepSignals: true, run: adapterTest},
 	}

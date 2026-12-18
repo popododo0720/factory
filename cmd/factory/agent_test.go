@@ -319,6 +319,10 @@ func agentJSON(id, name, model, instructions string) string {
 // with, or why it has none. A new command fails this until it gets one.
 func TestEveryWriteChecksItsAnswer(t *testing.T) {
 	const revoked = `{"device":{"id":"dv_9","name":"x","created_at":"2026-11-30T00:00:00Z","last_seen":"2026-11-30T00:00:00Z","revoked_at":"2026-11-30T00:00:01Z"},"token":"t0k"}`
+	credFile := filepath.Join(t.TempDir(), "cred.json")
+	if err := os.WriteFile(credFile, []byte(`{"tok":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	type mismatch struct {
 		routes map[string]answer
 		args   []string
@@ -357,6 +361,14 @@ func TestEveryWriteChecksItsAnswer(t *testing.T) {
 		"watch reset": {routes: map[string]answer{
 			"POST /api/v1/watches/wa_1/reset": {200, `{"id":"wa_1","agent":"ag_1","check_prompt":"p","eval_command":"true","eval_harness":"pi","eval_model":"m","interval_s":30,"max_repeat_errors":3,"state":"tripped","consecutive_errors":3,"trip_count":1,"next_check_at":"2026-11-30T00:00:00Z","created_at":"2026-11-30T00:00:00Z","updated_at":"2026-11-30T00:00:00Z"}`}},
 			args: []string{"wa_1"}},
+		"login add": {routes: map[string]answer{
+			"POST /api/v1/logins": {201, `{"id":"lg_1","harness":"pi","group":"other-grp","state":{"type":"needs_human","why":"needs login"},"created_at":"2026-11-30T00:00:00Z"}`}},
+			args: []string{"claude", "--harness", "pi"}},
+		"login ls": {why: "a read"},
+		"login rm": {why: "204, no body"},
+		"login push": {routes: map[string]answer{
+			"POST /api/v1/logins/lg_1/credential": {200, `{"id":"lg_2","harness":"pi","group":"claude","state":{"type":"ready","valid_until":"2099-01-01T00:00:00Z"},"created_at":"2026-11-30T00:00:00Z"}`}},
+			args: []string{"lg_1", "--valid-until", "2099-01-01T00:00:00Z", "--file", credFile}},
 		"adapter-test": {why: "no server"},
 	}
 	for _, c := range commands {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -75,6 +76,10 @@ func (s *Store) Schedule(ctx context.Context, now time.Time, decide func(domain.
 	for a := range snap.Pods {
 		liveRun[a] = true
 	}
+	liveLogins := map[domain.LoginID]domain.Login{}
+	for _, l := range snap.Logins {
+		liveLogins[l.ID] = l
+	}
 	p := decide(snap)
 	if err := unsupported(p); err != nil {
 		return domain.Plan{}, err
@@ -122,6 +127,80 @@ func (s *Store) Schedule(ctx context.Context, now time.Time, decide func(domain.
 			return domain.Plan{}, err
 		}
 		if err := setTurnState(ctx, tx, t, domain.Done{Outcome: domain.Failed, Error: p.FailTurns[id], EndedAt: now}, now); err != nil {
+			return domain.Plan{}, err
+		}
+		wrote = true
+	}
+	for _, id := range p.StartKeepers {
+		if _, ok := liveLogins[id]; !ok {
+			return domain.Plan{}, fmt.Errorf("store: the plan starts keeper for unknown login %s", id)
+		}
+	}
+	endedCooling := map[domain.LoginID]bool{}
+	for _, id := range p.EndCooling {
+		if endedCooling[id] {
+			return domain.Plan{}, fmt.Errorf("store: the plan names cooling login %s twice", id)
+		}
+		endedCooling[id] = true
+		var (
+			state      string
+			validUntil sql.NullInt64
+			deleted    sql.NullInt64
+		)
+		if err := tx.QueryRowContext(ctx, `SELECT state, valid_until, deleted_at FROM logins WHERE id = ?`, string(id)).Scan(&state, &validUntil, &deleted); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.Plan{}, fmt.Errorf("store: the plan ends cooling on unknown login %s", id)
+			}
+			return domain.Plan{}, err
+		}
+		if deleted.Valid || state != wire.LoginCooling {
+			return domain.Plan{}, fmt.Errorf("store: the plan ends cooling on login %s which is not cooling", id)
+		}
+		var vu *time.Time
+		if validUntil.Valid {
+			t := time.Unix(0, validUntil.Int64).UTC()
+			vu = &t
+		}
+		if err := applyLoginChangeTx(ctx, tx, now, id, domain.EndCoolingState(vu, now), nil, nil); err != nil {
+			return domain.Plan{}, err
+		}
+		wrote = true
+	}
+	for _, agID := range slices.Sorted(maps.Keys(p.Deliver)) {
+		loginID := p.Deliver[agID]
+		podInfo, ok := snap.Pods[agID]
+		if !ok || !liveRun[agID] {
+			return domain.Plan{}, fmt.Errorf("store: the plan delivers login %s to agent %s with no live pod run", loginID, agID)
+		}
+		var (
+			state      string
+			validUntil sql.NullInt64
+			credLen    int
+			deleted    sql.NullInt64
+		)
+		if err := tx.QueryRowContext(ctx, `SELECT state, valid_until, COALESCE(length(credential), 0), deleted_at FROM logins WHERE id = ?`, string(loginID)).Scan(&state, &validUntil, &credLen, &deleted); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.Plan{}, fmt.Errorf("store: the plan delivers unknown login %s", loginID)
+			}
+			return domain.Plan{}, err
+		}
+		if deleted.Valid || state != wire.LoginReady || !validUntil.Valid || credLen == 0 {
+			return domain.Plan{}, fmt.Errorf("store: the plan delivers login %s which has no ready credential", loginID)
+		}
+		vu := time.Unix(0, validUntil.Int64).UTC()
+		if !vu.After(now) {
+			return domain.Plan{}, fmt.Errorf("store: the plan delivers expired login %s", loginID)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pod_run_logins (pod_run, login, delivered_at) VALUES (?, ?, ?)
+			ON CONFLICT (pod_run) DO UPDATE SET login = excluded.login, delivered_at = excluded.delivered_at`,
+			string(podInfo.Run), string(loginID), nanos(now)); err != nil {
+			return domain.Plan{}, err
+		}
+		csPayload, err := towire.JSON(wire.CredentialSentPayload{Login: string(loginID), PodRun: string(podInfo.Run), ValidUntil: vu})
+		if err != nil {
+			return domain.Plan{}, err
+		}
+		if err := insertServerRecord(ctx, tx, agID, domain.ServerCredentialSent, now, csPayload); err != nil {
 			return domain.Plan{}, err
 		}
 		wrote = true
@@ -186,8 +265,7 @@ func sortedKeys[V any](m map[domain.TurnID]V) []domain.TurnID {
 // unsupported: the parts of a plan for what does not exist yet.
 func unsupported(p domain.Plan) error {
 	var parts []string
-	for name, n := range map[string]int{"StartKeepers": len(p.StartKeepers), "EndCooling": len(p.EndCooling),
-		"Deliver": len(p.Deliver), "CancelApprovals": len(p.CancelApprovals)} {
+	for name, n := range map[string]int{"CancelApprovals": len(p.CancelApprovals)} {
 		if n > 0 {
 			parts = append(parts, name)
 		}
@@ -281,6 +359,40 @@ func snapshot(ctx context.Context, tx *sql.Tx, now time.Time) (domain.Snapshot, 
 	if err := rows.Err(); err != nil {
 		return domain.Snapshot{}, err
 	}
+	lRows, err := tx.QueryContext(ctx, qLiveLogins)
+	if err != nil {
+		return domain.Snapshot{}, err
+	}
+	defer lRows.Close()
+	for lRows.Next() {
+		rec, err := scanLogin(lRows)
+		if err != nil {
+			return domain.Snapshot{}, err
+		}
+		snap.Logins = append(snap.Logins, rec.Login)
+	}
+	if err := lRows.Err(); err != nil {
+		return domain.Snapshot{}, err
+	}
+	prRows, err := tx.QueryContext(ctx, `SELECT pr.agent, prl.login FROM pod_run_logins prl JOIN pod_runs pr ON pr.id = prl.pod_run WHERE pr.ended_at IS NULL`)
+	if err != nil {
+		return domain.Snapshot{}, err
+	}
+	defer prRows.Close()
+	for prRows.Next() {
+		var agID, loginID string
+		if err := prRows.Scan(&agID, &loginID); err != nil {
+			return domain.Snapshot{}, err
+		}
+		if info, ok := snap.Pods[domain.AgentID(agID)]; ok {
+			lid := domain.LoginID(loginID)
+			info.Login = &lid
+			snap.Pods[domain.AgentID(agID)] = info
+		}
+	}
+	if err := prRows.Err(); err != nil {
+		return domain.Snapshot{}, err
+	}
 	return snap, nil
 }
 
@@ -348,7 +460,23 @@ func endTurn(ctx context.Context, tx *sql.Tx, t domain.Turn, e domain.Event, now
 	if at.Before(r.StartedAt) {
 		at = r.StartedAt
 	}
-	to, _ := domain.OnTurnEnd(t, outcome, detail, nil, at)
+	var held *domain.LoginID
+	if e.PodRun != "" {
+		var lid string
+		err := tx.QueryRowContext(ctx, `SELECT login FROM pod_run_logins WHERE pod_run = ?`, string(e.PodRun)).Scan(&lid)
+		if err == nil {
+			id := domain.LoginID(lid)
+			held = &id
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	to, ch := domain.OnTurnEnd(t, outcome, detail, held, at)
+	if ch != nil {
+		if err := applyLoginChangeTx(ctx, tx, now, ch.Login, ch.To, &t.Agent, &t.ID); err != nil {
+			return false, err
+		}
+	}
 	return true, setTurnState(ctx, tx, t, to, now)
 }
 

@@ -181,12 +181,17 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 			t.Errorf("delete %s %s with %q: want the listed UID as a precondition", res, name, body)
 		}
 	}
+	wantLabel := ManagedBy
 	if verb == "list" {
 		// The label and the request's bound (client-go sends its Timeout as
 		// the server's ?timeout=), and no resourceVersion: the most recent
 		// state, a consistent read (as Sync's comment says).
-		want := map[string][]string{"labelSelector": {LabelManagedBy + "=" + ManagedBy}, "timeout": {callWithin.String()}}
-		if q := r.URL.Query(); !reflect.DeepEqual(map[string][]string(q), want) {
+		q := r.URL.Query()
+		if sel := q.Get("labelSelector"); sel == LabelManagedBy+"="+KeeperManagedBy {
+			wantLabel = KeeperManagedBy
+		}
+		want := map[string][]string{"labelSelector": {LabelManagedBy + "=" + wantLabel}, "timeout": {callWithin.String()}}
+		if !reflect.DeepEqual(map[string][]string(q), want) {
 			t.Errorf("list %s with %v: want only %v", res, q, want)
 		}
 	}
@@ -217,7 +222,7 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 		for _, n := range slices.Sorted(maps.Keys(a.objs[res])) {
 			var o metav1.PartialObjectMetadata
 			_ = json.Unmarshal(a.objs[res][n], &o)
-			if o.Labels[LabelManagedBy] == ManagedBy {
+			if o.Labels[LabelManagedBy] == wantLabel {
 				items = append(items, a.objs[res][n])
 			}
 		}
@@ -630,6 +635,74 @@ func TestCapacityListsNodesAndComputesHeadroom(t *testing.T) {
 	a.fail("list", "nodes", errDown)
 	if _, err := a.kube(cfg).Capacity(context.Background()); !apierrors.IsServiceUnavailable(err) {
 		t.Fatalf("list nodes failure: %v, want ServiceUnavailable", err)
+	}
+}
+
+func TestStartAndSyncKeepers(t *testing.T) {
+	cfg := goodConfig()
+	h1 := cfg.Harnesses["h1"]
+	h1.Keeper = []string{"node", "/app/keeper.js"}
+	cfg.Harnesses["h1"] = h1
+	a := newAPI(t, cfg.Namespace)
+	k := a.kube(cfg)
+	if !k.HasKeeper("h1") || k.HasKeeper("missing") {
+		t.Fatalf("HasKeeper unexpected: h1=%v missing=%v", k.HasKeeper("h1"), k.HasKeeper("missing"))
+	}
+
+	l1 := domain.Login{ID: "lg_1", Harness: "h1", Group: "claude"}
+	if err := k.StartKeeper(context.Background(), l1, "kt_1"); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls := []string{
+		"create persistentvolumeclaims " + LoginClaimName(l1.ID),
+		"create secrets " + KeeperName(l1.ID),
+		"create pods " + KeeperName(l1.ID),
+	}
+	if got := a.calls(); !reflect.DeepEqual(got, wantCalls) {
+		t.Fatalf("calls = %v, want %v", got, wantCalls)
+	}
+
+	var (
+		p corev1.Pod
+		s corev1.Secret
+	)
+	_ = json.Unmarshal(a.objs["pods"][KeeperName("lg_1")], &p)
+	p.UID = "uid-keeper-pod"
+	a.put("pods", p.Name, []byte(mustJSON(t, &p)))
+	_ = json.Unmarshal(a.objs["secrets"][KeeperName("lg_1")], &s)
+	s.UID = "uid-keeper-secret"
+	a.put("secrets", s.Name, []byte(mustJSON(t, &s)))
+
+	agentPod, _ := BuildPod(agent, run, cfg)
+	a.put("pods", agentPod.Name, []byte(mustJSON(t, agentPod)))
+
+	running, err := k.SyncKeepers(context.Background(), map[domain.LoginID]bool{"lg_1": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !running["lg_1"] {
+		t.Fatalf("lg_1 not marked running: %+v", running)
+	}
+	if _, ok := a.objs["pods"][agentPod.Name]; !ok {
+		t.Fatal("SyncKeepers touched agent pod")
+	}
+
+	_ = json.Unmarshal(a.objs["pods"][KeeperName("lg_1")], &p)
+	p.Status.Phase = corev1.PodFailed
+	a.put("pods", p.Name, []byte(mustJSON(t, &p)))
+
+	running, err = k.SyncKeepers(context.Background(), map[domain.LoginID]bool{"lg_1": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if running["lg_1"] {
+		t.Fatalf("failed keeper pod marked running: %+v", running)
+	}
+	if _, ok := a.objs["pods"][KeeperName("lg_1")]; ok {
+		t.Fatal("failed keeper pod not deleted")
+	}
+	if _, ok := a.objs["secrets"][KeeperName("lg_1")]; ok {
+		t.Fatal("stale keeper secret not deleted")
 	}
 }
 

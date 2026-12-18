@@ -54,6 +54,9 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/watches/{id}", h.method(http.MethodGet, h.getWatch))
 	mux.HandleFunc("/api/v1/watches/{id}/reset", h.method(http.MethodPost, h.resetWatch))
 	mux.HandleFunc("/api/v1/watches/{id}/pause", h.method(http.MethodPost, h.pauseWatch))
+	mux.HandleFunc("/api/v1/logins", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.listLogins, http.MethodPost: h.createLogin}))
+	mux.HandleFunc("/api/v1/logins/{id}", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.getLogin, http.MethodDelete: h.deleteLogin}))
+	mux.HandleFunc("/api/v1/logins/{id}/credential", h.method(http.MethodPost, h.setLoginCredential))
 	mux.HandleFunc("/api/v1/follow", h.method(http.MethodGet, h.follow))
 	mux.HandleFunc("/api/v1/records", h.method(http.MethodGet, h.records))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

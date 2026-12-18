@@ -160,6 +160,48 @@ func Watch(w domain.Watch) wire.Watch {
 	}
 }
 
+func LoginState(s domain.LoginState) (wire.LoginState, error) {
+	switch st := s.(type) {
+	case domain.LoginReady:
+		t := st.ValidUntil.UTC()
+		return wire.LoginState{Type: wire.LoginReady, ValidUntil: &t}, nil
+	case *domain.LoginReady:
+		if st != nil {
+			t := st.ValidUntil.UTC()
+			return wire.LoginState{Type: wire.LoginReady, ValidUntil: &t}, nil
+		}
+	case domain.LoginCooling:
+		t := st.Until.UTC()
+		return wire.LoginState{Type: wire.LoginCooling, Until: &t}, nil
+	case *domain.LoginCooling:
+		if st != nil {
+			t := st.Until.UTC()
+			return wire.LoginState{Type: wire.LoginCooling, Until: &t}, nil
+		}
+	case domain.LoginNeedsHuman:
+		return wire.LoginState{Type: wire.LoginNeedsHuman, Why: st.Why}, nil
+	case *domain.LoginNeedsHuman:
+		if st != nil {
+			return wire.LoginState{Type: wire.LoginNeedsHuman, Why: st.Why}, nil
+		}
+	}
+	return wire.LoginState{}, fmt.Errorf("towire: %T is not a login state", s)
+}
+
+func Login(l domain.Login, createdAt time.Time) (wire.Login, error) {
+	st, err := LoginState(l.State)
+	if err != nil {
+		return wire.Login{}, err
+	}
+	return wire.Login{
+		ID:        string(l.ID),
+		Harness:   string(l.Harness),
+		Group:     l.Group,
+		State:     st,
+		CreatedAt: createdAt.UTC(),
+	}, nil
+}
+
 // ContextChange is the payload of a derived context_change record.
 func ContextChange(c domain.ContextChange) wire.ContextChangePayload {
 	return wire.ContextChangePayload{SystemPromptChanged: c.SystemPromptChanged, ToolsAdded: c.ToolsAdded, ToolsRemoved: c.ToolsRemoved,

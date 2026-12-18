@@ -359,8 +359,8 @@ func clusterConfig(render []map[string]any, release string) (string, []string) {
 	}
 	hs, _ := c["harnesses"].(map[string]any)
 	for n, h := range hs {
-		if h, _ := h.(map[string]any); !keysAre(h, "image", "adapter") {
-			out = append(out, fmt.Sprintf("config.json harness %s: %v, want image and adapter", n, h))
+		if h, _ := h.(map[string]any); !keysAre(h, "image", "adapter") && !keysAre(h, "image", "adapter", "keeper") {
+			out = append(out, fmt.Sprintf("config.json harness %s: %v, want image, adapter and optional keeper", n, h))
 		}
 	}
 	agents, _ := cl["namespace"].(string)
@@ -603,6 +603,7 @@ func TestChartAgents(t *testing.T) {
 	for _, size := range []string{"2e10", "+20Gi", "0.5Gi", "500M", "1E+3"} {
 		renders = append(renders, append(slices.Clone(example), "--set-string", "agents.workspace.size="+size))
 	}
+	renders = append(renders, append(slices.Clone(example), "--set-json", `harnesses.fake.keeper=["/k"]`))
 	if v := os.Getenv("FACTORY_VALUES"); v != "" {
 		renders = append(renders, []string{"-f", v})
 	}
@@ -647,7 +648,10 @@ func TestChartAgents(t *testing.T) {
 		{[]string{"--set-json", `harnesses.fake.adapter="/a"`}, "harnesses.fake.adapter is required"},
 		{[]string{"--set-json", "harnesses.fake.adapter=[1]"}, "harnesses.fake.adapter must be a list of strings"},
 		{[]string{"--set-json", `harnesses.fake.adapter=[""]`}, "harnesses.fake.adapter: the first word"},
-		{[]string{"--set", "harnesses.fake.extra=1"}, "harnesses.fake: only image and adapter, not extra"},
+		{[]string{"--set-json", `harnesses.fake.keeper=[]`}, "harnesses.fake.keeper must be a non-empty list of strings"},
+		{[]string{"--set-json", `harnesses.fake.keeper=[1]`}, "harnesses.fake.keeper must be a list of strings"},
+		{[]string{"--set-json", `harnesses.fake.keeper=[""]`}, "harnesses.fake.keeper: the first word"},
+		{[]string{"--set", "harnesses.fake.extra=1"}, "harnesses.fake: only image, adapter and keeper, not extra"},
 		// review #101 r1: one namespace for both, no namespace, a size the
 		// server refuses, a misspelt key.
 		{[]string{"--set", "agents.namespace=" + ns}, "agents.namespace must not be the release's namespace"},

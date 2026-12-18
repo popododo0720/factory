@@ -22,10 +22,12 @@ func TestRunnerPortRoutes(t *testing.T) {
 	h := func(who string) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = who + " " + r.URL.Path })
 	}
-	srv := httptest.NewServer(runnerPort(h("gw"), h("blobs")))
+	srv := httptest.NewServer(runnerPort(h("gw"), h("blobs"), h("keeper")))
 	defer srv.Close()
 	for path, want := range map[string]string{
 		"/":                "gw /",
+		"/keeper":          "keeper /keeper",
+		"/keeper/":         "gw /keeper/",
 		"/blobs":           "blobs /blobs",
 		"/blobs/":          "blobs /blobs/",
 		"/blobs/ab":        "blobs /blobs/ab",
