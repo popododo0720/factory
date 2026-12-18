@@ -252,6 +252,23 @@ func TestAgentCreateListSet(t *testing.T) {
 	}
 }
 
+func TestAgentCreateChildIndependentGrantsAndSpawn(t *testing.T) {
+	s := newServer(t)
+	p := paired(t, s)
+
+	do(t, p, exitOK, "agent", "create", "lead", "--harness", "pi", "--model", "m1")
+	lead := agents(t, p)["lead"]
+
+	do(t, p, exitOK, "agent", "create", "child", "--parent", "lead", "--harness", "pi", "--model", "m2",
+		"--login-group", "chatgpt", "--secret", "s1", "--spawn-disposable", "yes", "--spawn-standing", "no")
+	child := agents(t, p)["child"]
+	if child.Parent == nil || *child.Parent != lead.ID || child.Model != "m2" ||
+		child.Grants.LoginGroup != "chatgpt" || !reflect.DeepEqual(child.Grants.SecretRefs, []string{"s1"}) ||
+		child.Spawn != (wire.SpawnPolicy{Disposable: "yes", Standing: "no"}) {
+		t.Errorf("child %+v", child)
+	}
+}
+
 func mustConn(t *testing.T, p *testProc) conn {
 	t.Helper()
 	c, err := loadConn(p.env)

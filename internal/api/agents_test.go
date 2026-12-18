@@ -132,8 +132,7 @@ func TestSpawnRefusals(t *testing.T) {
 		{`{"name":"x","harness":"pi","model":"m","lifetime":{"type":"standing","pod":"always"}}`, domain.RefuseAlwaysOnLimit, ""},
 		{`{"parent":"ag_nope","name":"x","lifetime":{"type":"standing","pod":"on_demand"}}`, domain.RefuseParentGone, ""},
 		{child("sub", ""), domain.RefuseNameTaken, lead.ID},
-		{child("x", `,"grants":{"secret_refs":["aws"]}`), domain.RefuseGrantsExceed, lead.ID},
-		{child("x", `,"spawn":{"disposable":"yes","standing":"no"}`), domain.RefuseSpawnExceeds, lead.ID},
+		{child("x", `,"spawn":{"disposable":"no","standing":"yes"}`), domain.RefuseSpawnExceeds, lead.ID},
 		{`{"parent":"` + string(sub.ID) + `","name":"x","lifetime":{"type":"standing","pod":"on_demand"}}`, domain.RefuseDepthLimit, sub.ID},
 	} {
 		before := len(f.records(t))
@@ -161,6 +160,65 @@ func TestSpawnRefusals(t *testing.T) {
 	}
 	if list, _, _ := f.svc.ListAgents(ctx, by, store.AgentPage{Limit: 500}); len(list) != 3 {
 		t.Errorf("%d agents", len(list))
+	}
+}
+
+func TestSpawnMultiTierIndependentGrantsAndHarnesses(t *testing.T) {
+	f := newFixture(t)
+	rules := Rules{
+		Harnesses: map[domain.HarnessName]bool{"pi": true, "codex": true, "claude": true},
+		Limits:    domain.Limits{MaxDepth: 3, MaxChildren: 4, MaxRunningPods: 5, MaxAlwaysOnPods: 2},
+	}
+	f.svc = New(f.st, rules, f.clk.now, nil)
+	_, _, by := f.first(t, "laptop")
+
+	l1, err := f.svc.Spawn(ctx, by, spawnReq(t, `{
+		"name":"l1","harness":"claude","model":"opus",
+		"lifetime":{"type":"standing","pod":"on_demand"},
+		"grants":{"secret_refs":["gh"],"login_group":"claude-max"},
+		"spawn":{"disposable":"no","standing":"no"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2, err := f.svc.Spawn(ctx, by, spawnReq(t, `{
+		"parent":"`+string(l1.ID)+`","name":"l2","harness":"claude","model":"sonnet",
+		"lifetime":{"type":"standing","pod":"on_demand"},
+		"grants":{"secret_refs":["gh","mod-a"],"login_group":"claude-pro"},
+		"spawn":{"disposable":"no","standing":"no"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l3, err := f.svc.Spawn(ctx, by, spawnReq(t, `{
+		"parent":"`+string(l2.ID)+`","name":"l3","harness":"codex","model":"astra",
+		"lifetime":{"type":"standing","pod":"on_demand"},
+		"grants":{"secret_refs":["ci"],"login_group":"chatgpt-plus"},
+		"spawn":{"disposable":"yes","standing":"no"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l4, err := f.svc.Spawn(ctx, by, spawnReq(t, `{
+		"parent":"`+string(l3.ID)+`","name":"l4","harness":"pi","model":"qwen4-35b",
+		"lifetime":{"type":"standing","pod":"always"},
+		"grants":{"secret_refs":["p150a"]},
+		"spawn":{"disposable":"no","standing":"no"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if *l2.Parent != l1.ID || l2.Model != "sonnet" || l2.Grants.LoginGroup != "claude-pro" || !slices.Equal(l2.Grants.SecretRefs, []string{"gh", "mod-a"}) {
+		t.Errorf("l2 mismatch: %+v", l2)
+	}
+	if *l3.Parent != l2.ID || l3.Harness != "codex" || l3.Model != "astra" || l3.Grants.LoginGroup != "chatgpt-plus" ||
+		!slices.Equal(l3.Grants.SecretRefs, []string{"ci"}) || l3.Spawn != (domain.SpawnPolicy{Disposable: domain.Freely, Standing: domain.Never}) {
+		t.Errorf("l3 mismatch: %+v", l3)
+	}
+	if *l4.Parent != l3.ID || l4.Harness != "pi" || l4.Model != "qwen4-35b" || l4.Grants.LoginGroup != "" ||
+		!slices.Equal(l4.Grants.SecretRefs, []string{"p150a"}) || l4.Lifetime != (domain.Standing{Pod: domain.AlwaysOn}) {
+		t.Errorf("l4 mismatch: %+v", l4)
 	}
 }
 

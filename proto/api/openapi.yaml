@@ -608,10 +608,10 @@ components:
         instructions: { type: string, description: Absent is empty. }
         lifetime: { $ref: "#/components/schemas/SpawnLifetime" }
         grants:
-          description: Absent = none for a root, the parent's for a child. Never more than the parent's.
+          description: Absent = none for a root, the parent's for a child. Agent-created children may not exceed the parent's; human admins may assign independent grants.
           allOf: [{ $ref: "#/components/schemas/Grants" }]
         spawn:
-          description: Absent = no/no for a root, the parent's for a child. Never more than the parent's; standing never above disposable.
+          description: Absent = no/no for a root, the parent's for a child. Agent-created children may not exceed the parent's; standing never above disposable.
           allOf: [{ $ref: "#/components/schemas/SpawnPolicy" }]
       dependentRequired:
         harness: [model]
