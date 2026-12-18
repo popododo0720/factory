@@ -31,15 +31,13 @@ type Rules struct {
 	Limits    domain.Limits               // valid (Limits.Validate) before it gets here
 }
 
-// Spawn creates an agent. An agent principal is ErrForbidden, before
-// anything is read or recorded. req has passed spawnRequestFrom (or is built
-// in code; a OneTask lifetime is then a store error, as one-task agents do
-// not exist yet). A refusal by the rules is ErrRefused with the RefuseReason, and
-// is recorded (spawn_refused). Reading the world, deciding and writing are
-// one store transaction, so two Spawns at once cannot both pass a limit.
 func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.SpawnRequest) (domain.Agent, error) {
-	if err := humanOnly(by); err != nil {
+	_, caller, err := callerPrincipal(by)
+	if err != nil {
 		return domain.Agent{}, err
+	}
+	if caller != "" && (req.Parent == nil || *req.Parent != caller) {
+		return domain.Agent{}, &Error{Code: wire.ErrRefused, Reason: string(domain.RefuseNotYourSubtree), Message: "an agent may only create agents under itself"}
 	}
 	rnd, err := s.randomText(10)
 	if err != nil {
@@ -60,8 +58,10 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 		case domain.SpawnRefused:
 			p, err := towire.JSON(wire.SpawnRefusedPayload{By: towire.Principal(by), Request: wireSpawnRequest(req), Why: string(d.Why), Detail: d.Detail})
 			return d, p, err
+		case domain.SpawnNeedsApproval:
+			return domain.SpawnRefused{Why: "approval_required", Detail: "approval is required to create this agent"}, nil, nil
 		default:
-			return d, nil, nil // the store refuses it: approvals do not exist yet
+			return d, nil, nil
 		}
 	})
 	if err != nil {
@@ -71,17 +71,27 @@ func (s *Service) Spawn(ctx context.Context, by domain.Principal, req domain.Spa
 	case domain.SpawnAllowed:
 		return d.Resolved, nil
 	case domain.SpawnRefused:
-		// Not d.Detail: it may repeat the request (a name, a harness).
 		return domain.Agent{}, &Error{Code: wire.ErrRefused, Reason: string(d.Why), Message: "the creation rules refused it: " + string(d.Why)}
 	}
 	return domain.Agent{}, fmt.Errorf("api: unexpected spawn decision %T", d)
 }
 
-// ListAgents returns a page of the live agents, oldest first, and end
-// (store Agents). Human only. An After that is no agent's id is invalid.
 func (s *Service) ListAgents(ctx context.Context, by domain.Principal, p store.AgentPage) ([]domain.Agent, bool, error) {
-	if err := humanOnly(by); err != nil {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
 		return nil, false, err
+	}
+	if !isUser {
+		if p.After != "" {
+			tree, err := s.st.AgentAncestry(ctx, p.After, caller)
+			if err != nil {
+				return nil, false, err
+			}
+			if p.After != caller && !tree.IsDescendant(p.After, caller) {
+				return nil, false, refuse(wire.ErrForbidden, "this caller may not list from that agent")
+			}
+		}
+		p.SubtreeOf = caller
 	}
 	as, end, err := s.st.Agents(ctx, p)
 	if errors.Is(err, store.ErrNotFound) {
@@ -90,10 +100,19 @@ func (s *Service) ListAgents(ctx context.Context, by domain.Principal, p store.A
 	return as, end, err
 }
 
-// GetAgent answers for a deleted agent too (DeletedAt set). Human only.
 func (s *Service) GetAgent(ctx context.Context, by domain.Principal, id domain.AgentID) (domain.Agent, error) {
-	if err := humanOnly(by); err != nil {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
 		return domain.Agent{}, err
+	}
+	if !isUser {
+		tree, err := s.st.AgentAncestry(ctx, id, caller)
+		if err != nil {
+			return domain.Agent{}, err
+		}
+		if id != caller && !tree.IsDescendant(id, caller) {
+			return domain.Agent{}, refuse(wire.ErrForbidden, "this caller may not read the agent")
+		}
 	}
 	a, err := s.st.Agent(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -107,28 +126,28 @@ type AgentPatch struct {
 	Model, Instructions *string
 }
 
-// UpdateAgent changes an agent's model and instructions. Human only, for
-// now: an agent principal is ErrForbidden before anything is read. Inside
-// the store's transaction, with the agent it sees:
-//
-//	a deleted agent                              ErrRefused, agent_deleted
-//	domain.CanAct(by, agent, ActManage) is no    ErrForbidden
-//	every named value equals the stored one      nothing is written
-//
-// Else the payload is wire.AgentChangedPayload with By and only the fields
-// that differ. A turn that is Running is no reason to refuse and is not
-// looked at.
 func (s *Service) UpdateAgent(ctx context.Context, by domain.Principal, id domain.AgentID, p AgentPatch) (domain.Agent, error) {
-	if err := humanOnly(by); err != nil {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
 		return domain.Agent{}, err
 	}
+	var tree domain.Tree
+	if !isUser {
+		if tree, err = s.st.AgentAncestry(ctx, id, caller); err != nil {
+			return domain.Agent{}, err
+		}
+		if !tree.IsDescendant(id, caller) {
+			return domain.Agent{}, refuse(wire.ErrForbidden, "this caller may not change the agent")
+		}
+	}
 	a, err := s.st.UpdateAgent(ctx, s.now(), id, func(a domain.Agent) (string, string, json.RawMessage, error) {
+		if tree == nil {
+			tree = domain.NewTree(map[domain.AgentID]domain.Agent{a.ID: a})
+		}
 		switch {
 		case a.DeletedAt != nil:
 			return "", "", nil, &Error{Code: wire.ErrRefused, Reason: "agent_deleted", Message: "the agent is deleted"}
-		// The tree of the target alone: the human's right needs none, and an
-		// agent, which would, is refused above (humanOnly).
-		case !domain.CanAct(by, a, domain.ActManage, domain.NewTree(map[domain.AgentID]domain.Agent{a.ID: a})):
+		case !domain.CanAct(by, a, domain.ActManage, tree):
 			return "", "", nil, refuse(wire.ErrForbidden, "this caller may not change the agent")
 		}
 		c := wire.AgentChangedPayload{By: towire.Principal(by)}
@@ -151,9 +170,35 @@ func (s *Service) UpdateAgent(ctx context.Context, by domain.Principal, id domai
 	return a, err
 }
 
-func humanOnly(by domain.Principal) error {
-	if dev, ok := by.Device(); !by.IsUser() || !ok || dev == "" {
-		return refuse(wire.ErrForbidden, "agents are created and read by the human only, for now")
+func isHuman(by domain.Principal) bool {
+	dev, ok := by.Device()
+	return by.IsUser() && ok && dev != ""
+}
+
+func callerPrincipal(by domain.Principal) (isUser bool, agent domain.AgentID, err error) {
+	if isHuman(by) {
+		return true, "", nil
+	}
+	if ag, ok := by.Agent(); ok && ag != "" {
+		return false, ag, nil
+	}
+	return false, "", refuse(wire.ErrForbidden, "caller principal is not permitted")
+}
+
+func (s *Service) checkDescendant(ctx context.Context, by domain.Principal, target domain.AgentID) error {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
+		return err
+	}
+	if isUser {
+		return nil
+	}
+	tree, err := s.st.AgentAncestry(ctx, target, caller)
+	if err != nil {
+		return err
+	}
+	if !tree.IsDescendant(target, caller) {
+		return refuse(wire.ErrForbidden, "caller may only act on a descendant agent")
 	}
 	return nil
 }

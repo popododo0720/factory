@@ -336,9 +336,10 @@ func (s *Store) Agent(ctx context.Context, id domain.AgentID) (domain.Agent, err
 // AgentPage asks for one page of the live agents, oldest first (created_at,
 // then id).
 type AgentPage struct {
-	After domain.AgentID // "" = from the first; else after that agent, a deleted one too
-	Name  string         // "" = any; else exactly that name
-	Limit int            // the most agents in the page, 1 and up
+	After     domain.AgentID // "" = from the first; else after that agent, a deleted one too
+	Name      string         // "" = any; else exactly that name
+	SubtreeOf domain.AgentID // "" = any; else only that agent and its live descendants
+	Limit     int            // the most agents in the page, 1 and up
 	// Fits is asked of each agent before it is put in the page: false ends
 	// the page before it, unless the page is empty (an agent alone is a
 	// page). nil = every agent fits.
@@ -360,6 +361,18 @@ func agentPageQuery(byName, after bool) string {
 	return q + ` ORDER BY created_at, id LIMIT ?`
 }
 
+func agentSubtreePageQuery(byName, after bool) string {
+	q := `WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT a.id FROM agents a JOIN sub ON a.parent = sub.id WHERE a.deleted_at IS NULL) ` +
+		`SELECT ` + agentColumns + ` FROM agents WHERE deleted_at IS NULL AND id IN (SELECT id FROM sub)`
+	if byName {
+		q += ` AND name = ?`
+	}
+	if after {
+		q += ` AND (created_at, id) > (?, ?)`
+	}
+	return q + ` ORDER BY created_at, id LIMIT ?`
+}
+
 // Agents returns a page of the live agents, and end: no live agent after
 // the page passed p when it was read. A page goes on from After by
 // (created_at, id), which a row never changes, so a reader that pages until
@@ -367,6 +380,9 @@ func agentPageQuery(byName, after bool) string {
 // deleted in between. ErrNotFound for an After that is no agent's id.
 func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, end bool, err error) {
 	args := []any{}
+	if p.SubtreeOf != "" {
+		args = append(args, string(p.SubtreeOf))
+	}
 	if p.Name != "" {
 		args = append(args, p.Name)
 	}
@@ -382,6 +398,9 @@ func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, e
 		args = append(args, at, string(p.After))
 	}
 	q := agentPageQuery(p.Name != "", p.After != "")
+	if p.SubtreeOf != "" {
+		q = agentSubtreePageQuery(p.Name != "", p.After != "")
+	}
 	rows, err := s.db.QueryContext(ctx, q, append(args, p.Limit+1)...)
 	if err != nil {
 		return nil, false, err
@@ -398,6 +417,53 @@ func (s *Store) Agents(ctx context.Context, p AgentPage) (page []domain.Agent, e
 		page = append(page, a)
 	}
 	return page, true, rows.Err()
+}
+
+// AgentAncestry builds a domain.Tree covering the ancestor chains of ids via PK lookups.
+func (s *Store) AgentAncestry(ctx context.Context, ids ...domain.AgentID) (domain.Tree, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return ancestorTree(ctx, tx, ids...)
+}
+
+func ancestorTree(ctx context.Context, tx *sql.Tx, ids ...domain.AgentID) (domain.Tree, error) {
+	agents := map[domain.AgentID]domain.Agent{}
+	for _, root := range ids {
+		if root == "" {
+			continue
+		}
+		rows, err := tx.QueryContext(ctx, `WITH RECURSIVE up(id) AS (
+			SELECT ?
+			UNION SELECT a.parent FROM agents a JOIN up ON a.id = up.id WHERE a.parent IS NOT NULL
+		) SELECT a.id, a.parent FROM agents a JOIN up ON a.id = up.id`, string(root))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var (
+				a      domain.Agent
+				parent sql.NullString
+			)
+			if err := rows.Scan(&a.ID, &parent); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if parent.Valid {
+				p := domain.AgentID(parent.String)
+				a.Parent = &p
+			}
+			agents[a.ID] = a
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return domain.NewTree(agents), nil
 }
 
 // AgentSet is root and, when below, every live agent under it, with the

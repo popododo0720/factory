@@ -74,7 +74,9 @@ func TestStaleTellConverges(t *testing.T) {
 			}{{tu, tc.input}, {next, "next"}} {
 				if _, _, err := st.CreateTurn(context.Background(), time.Now(), store.NewTurn{ID: n.id, NewSession: domain.SessionID("se_" + n.id), Agent: pod.Agent,
 					From: domain.UserPrincipal("dv_1"), Session: domain.NewSession{}, Input: n.input},
-					func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+					func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+						return json.RawMessage(`{}`), nil
+					}); err != nil {
 					t.Fatal(err)
 				}
 			}

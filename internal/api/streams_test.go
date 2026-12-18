@@ -320,7 +320,7 @@ func TestRevokedWhileReading(t *testing.T) {
 			if err := f.svc.RevokeDevice(ctx, by, domain.DeviceID(phone.Device.ID)); err != nil {
 				t.Error(err)
 			}
-			if _, _, err := f.svc.Send(ctx, by, domain.AgentID(a.ID), domain.CurrentSession{}, "after", ""); err != nil {
+			if _, _, err := f.svc.Send(ctx, by, domain.AgentID(a.ID), domain.CurrentSession{}, "after", "", false); err != nil {
 				t.Error(err)
 			}
 		})
@@ -466,10 +466,28 @@ func TestStreamRefusals(t *testing.T) {
 	f, c, tok, _, a := streams(t)
 	var tu wire.Turn
 	read(t, c.do("POST", "/api/v1/agents/"+a.ID+"/turns", `{"input":"hi"}`, bearer(tok)...), http.StatusCreated, &tu)
+	var other wire.Agent
+	read(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "other", 1), bearer(tok)...), http.StatusCreated, &other)
+	var otherTu wire.Turn
+	read(t, c.do("POST", "/api/v1/agents/"+other.ID+"/turns", `{"input":"hi"}`, bearer(tok)...), http.StatusCreated, &otherTu)
 	_, pod, err := f.svc.NewPodRun(ctx, domain.AgentID(a.ID), "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	ownStream := c.open("/api/v1/turns/"+tu.ID+"/stream", pod)
+	if ownStream.resp.StatusCode != http.StatusOK {
+		t.Fatalf("own stream: %d", ownStream.resp.StatusCode)
+	}
+	ownStream.resp.Body.Close()
+	ownFollow := c.open("/api/v1/follow", pod, "Last-Event-ID", "0")
+	if ownFollow.resp.StatusCode != http.StatusOK {
+		t.Fatalf("own follow: %d", ownFollow.resp.StatusCode)
+	}
+	if r, ok := ownFollow.next(time.Second); !ok || r.Agent != a.ID {
+		t.Fatalf("own follow first record: %v %+v", ok, r)
+	}
+	ownFollow.resp.Body.Close()
+
 	stream := "/api/v1/turns/" + tu.ID + "/stream"
 	for _, c2 := range []struct {
 		path, token string
@@ -478,9 +496,8 @@ func TestStreamRefusals(t *testing.T) {
 		code        wire.ErrorCode
 	}{
 		{"/api/v1/turns/tu_nope/stream", tok, nil, 404, wire.ErrNotFound},
-		{stream, pod, nil, 403, wire.ErrForbidden},
-		{"/api/v1/follow", pod, nil, 403, wire.ErrForbidden},
-		{"/api/v1/follow", pod, []string{"Last-Event-ID", "0"}, 403, wire.ErrForbidden},
+		{"/api/v1/turns/tu_nope/stream", pod, nil, 403, wire.ErrForbidden},
+		{"/api/v1/turns/" + otherTu.ID + "/stream", pod, nil, 403, wire.ErrForbidden},
 		{stream, "nope", nil, 401, wire.ErrUnauthenticated},
 		{"/api/v1/follow", "", nil, 401, wire.ErrUnauthenticated},
 		{stream, tok, []string{"Last-Event-ID", "x"}, 400, wire.ErrInvalid},

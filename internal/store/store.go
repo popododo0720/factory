@@ -218,6 +218,8 @@ var migrations = []string{
 		n        INTEGER NOT NULL CHECK (n > 0),
 		last_end INTEGER NOT NULL
 	) STRICT;`,
+	// 10: async flag on turns (agent turns with async=1 wait in queue).
+	`ALTER TABLE turns ADD COLUMN async INTEGER NOT NULL DEFAULT 0 CHECK (async IN (0, 1));`,
 }
 
 // migrationHints[v] is added to the error when the migration to version v

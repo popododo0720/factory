@@ -336,6 +336,8 @@ func TestEveryWriteChecksItsAnswer(t *testing.T) {
 			"GET /api/v1/agents/ag_1":        {200, agentJSON("ag_1", "lead", "m", "")},
 			"POST /api/v1/agents/ag_1/turns": {201, strings.Replace(turnJSON("tu_1", `{"type":"queued","reason":""}`), `"agent":"ag_1"`, `"agent":"ag_2"`, 1)}},
 			args: []string{"ag_1", "hi", "--no-wait"}},
+		"report": {routes: map[string]answer{"POST /api/v1/report": {201, turnJSON("tu_1", `{"type":"queued","reason":""}`)}},
+			args: []string{"done"}},
 		"log": {why: "a read"},
 		"abort": {routes: map[string]answer{"POST /api/v1/turns/tu_1/abort": {200, turnJSON("tu_2", stRunning)}},
 			args: []string{"tu_1"}},

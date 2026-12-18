@@ -7,18 +7,19 @@ const (
 	ActRead   Action = iota // see config, turns, records
 	ActSend                 // send a turn
 	ActManage               // update, restart, abort, delete
+	ActReport               // upward async report to direct parent
 )
 
 // CanAct is the single authorization rule for every agent-scoped call.
 //   - nobody may ActSend to a OneTask agent: its one turn is created with it;
 //   - a deleted agent can still be read, and nothing else;
-//   - human and system: everything else;
+//   - human and system: everything else except ActReport;
 //   - agent: ActRead on itself and its descendants; ActSend and ActManage on
-//     strict descendants only.
+//     strict descendants only; ActReport on its direct non-OneTask parent only.
 func CanAct(by Principal, target Agent, act Action, tree Tree) bool {
 	switch act {
 	case ActRead:
-	case ActSend:
+	case ActSend, ActReport:
 		if isOneTask(target.Lifetime) {
 			return false
 		}
@@ -29,6 +30,13 @@ func CanAct(by Principal, target Agent, act Action, tree Tree) bool {
 		}
 	default:
 		return false
+	}
+	if act == ActReport {
+		if by.kind != principalAgent {
+			return false
+		}
+		p, ok := tree.Parent(by.agent)
+		return ok && p == target.ID
 	}
 	switch by.kind {
 	case principalUser, principalSystem:

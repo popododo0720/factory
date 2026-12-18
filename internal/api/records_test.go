@@ -175,6 +175,16 @@ func TestRecordsRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var other wire.Agent
+	read(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "other", 1), bearer(tok)...), http.StatusCreated, &other)
+	var podPage wire.RecordPage
+	read(t, c.do("GET", "/api/v1/records", "", bearer(pod)...), http.StatusOK, &podPage)
+	for _, r := range podPage.Records {
+		if r.Agent != a.ID {
+			t.Errorf("pod records leaked %s: %+v", r.Agent, r)
+		}
+	}
+	read(t, c.do("GET", "/api/v1/records?agent="+a.ID, "", bearer(pod)...), http.StatusOK, nil)
 	for _, c2 := range []struct {
 		query, token string
 		status       int
@@ -182,10 +192,9 @@ func TestRecordsRefusals(t *testing.T) {
 	}{
 		{"", "", 401, wire.ErrUnauthenticated},
 		{"", "nope", 401, wire.ErrUnauthenticated},
-		{"", pod, 403, wire.ErrForbidden},
-		{"agent=" + a.ID, pod, 403, wire.ErrForbidden},
+		{"agent=" + other.ID, pod, 403, wire.ErrForbidden},
 		{"agent=ag_nope", pod, 403, wire.ErrForbidden},
-		{"limit=0", pod, 403, wire.ErrForbidden},
+		{"limit=0", pod, 400, wire.ErrInvalid},
 		{"agent=ag_nope", tok, 404, wire.ErrNotFound},
 		{"agent=ag_nope&subtree=true", tok, 404, wire.ErrNotFound},
 		{"agent=", tok, 400, wire.ErrInvalid},
@@ -379,8 +388,14 @@ func TestAgentSet(t *testing.T) {
 	if _, err := f.svc.AgentSet(ctx, by, "ag_nope", true); code(t, err) != wire.ErrNotFound {
 		t.Errorf("no such agent: %v", err)
 	}
-	if _, err := f.svc.AgentSet(ctx, domain.AgentPrincipal(lead), lead, true); code(t, err) != wire.ErrForbidden {
-		t.Errorf("an agent: %v", err)
+	if got, err := f.svc.AgentSet(ctx, domain.AgentPrincipal(lead), lead, true); err != nil || !slices.Equal(got.IDs(), want) {
+		t.Errorf("agent own subtree: %v, %v", got, err)
+	}
+	if _, err := f.svc.AgentSet(ctx, domain.AgentPrincipal(lead), other, true); code(t, err) != wire.ErrForbidden {
+		t.Errorf("agent other subtree: %v", err)
+	}
+	if _, err := f.svc.AgentSet(ctx, domain.AgentPrincipal(lead), "ag_nope", true); code(t, err) != wire.ErrForbidden {
+		t.Errorf("agent unknown target: %v", err)
 	}
 }
 

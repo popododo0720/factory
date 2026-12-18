@@ -46,7 +46,30 @@ func TestCanAct(t *testing.T) {
 		{human, "lead", Action(99), false},
 		{SystemPrincipal(), "lead", ActSend, true},
 		{SystemPrincipal(), "tmp", ActSend, false},
+		// ActReport: direct non-OneTask non-deleted parent only
+		{AgentPrincipal("bot"), "lead", ActReport, true},
+		{AgentPrincipal("lead"), "bot", ActReport, false},
+		{AgentPrincipal("lead"), "lead", ActReport, false},
+		{AgentPrincipal("bot"), "other", ActReport, false},
+		{AgentPrincipal("oc"), "lead", ActReport, false},
+		{AgentPrincipal("tmp"), "bot", ActReport, true},
+		{AgentPrincipal("bot"), "tmp", ActReport, false},
+		{AgentPrincipal("gone"), "bot", ActReport, true},
+		{human, "lead", ActReport, false},
+		{SystemPrincipal(), "lead", ActReport, false},
+		{Principal{}, "lead", ActReport, false},
 	}
+	sub := Agent{ID: "sub", Parent: idp("tmp"), Name: "sub", Lifetime: OneTask{"t2"}}
+	grand := Agent{ID: "grand", Parent: idp("bot"), Name: "grand", Lifetime: Standing{OnDemand}}
+	goneParent := Agent{ID: "goneParent", Parent: idp("lead"), Name: "gp", Lifetime: Standing{OnDemand}, DeletedAt: &t0}
+	childOfGone := Agent{ID: "cog", Parent: idp("goneParent"), Name: "cog", Lifetime: Standing{OnDemand}}
+	w = with(w, sub, grand, goneParent, childOfGone)
+	cases = append(cases,
+		c{AgentPrincipal("sub"), "tmp", ActReport, false},
+		c{AgentPrincipal("grand"), "lead", ActReport, false},
+		c{AgentPrincipal("grand"), "bot", ActReport, true},
+		c{AgentPrincipal("cog"), "goneParent", ActReport, false},
+	)
 	for _, c := range cases {
 		if got := CanAct(c.by, a(c.target), c.act, w.Tree); got != c.want {
 			t.Errorf("CanAct(%#v, %s, %d) = %v, want %v", c.by, c.target, c.act, got, c.want)

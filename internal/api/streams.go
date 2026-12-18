@@ -99,8 +99,22 @@ type RecordQuery struct {
 // see every record, so the World it is checked against is empty; an agent's
 // read brings the tree.
 func (s *Service) Records(ctx context.Context, by domain.Principal, q RecordQuery, limit int) ([]domain.Event, int64, error) {
-	if err := humanOnly(by); err != nil {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
 		return nil, 0, err
+	}
+	if !isUser {
+		if q.Turn != "" {
+			if _, err := s.Turn(ctx, by, q.Turn); err != nil {
+				return nil, 0, err
+			}
+		} else if q.Agents == nil {
+			set, err := s.AgentSet(ctx, by, caller, true)
+			if err != nil {
+				return nil, 0, err
+			}
+			q.Agents = set
+		}
 	}
 	read, from := s.st.EventsAfter, q.After
 	if q.Back {
@@ -111,8 +125,25 @@ func (s *Service) Records(ctx context.Context, by domain.Principal, q RecordQuer
 		return nil, 0, err
 	}
 	out := evs[:0]
+	var world domain.World
+	if !isUser {
+		ids := make([]domain.AgentID, 0, len(evs)+1)
+		ids = append(ids, caller)
+		agents := map[domain.AgentID]domain.Agent{}
+		for _, e := range evs {
+			if e.Agent != "" {
+				ids = append(ids, e.Agent)
+				agents[e.Agent] = domain.Agent{ID: e.Agent}
+			}
+		}
+		tree, err := s.st.AgentAncestry(ctx, ids...)
+		if err != nil {
+			return nil, 0, err
+		}
+		world = domain.World{Tree: tree, Agents: agents}
+	}
 	for _, e := range evs {
-		if domain.CanSeeRecord(by, e, domain.World{}) {
+		if domain.CanSeeRecord(by, e, world) {
 			out = append(out, e)
 		}
 	}
@@ -120,9 +151,9 @@ func (s *Service) Records(ctx context.Context, by domain.Principal, q RecordQuer
 }
 
 // LastRecord is the newest record id: where a Follow without Last-Event-ID
-// starts. Human only.
+// starts.
 func (s *Service) LastRecord(ctx context.Context, by domain.Principal) (int64, error) {
-	if err := humanOnly(by); err != nil {
+	if _, _, err := callerPrincipal(by); err != nil {
 		return 0, err
 	}
 	return s.st.LastEventID(ctx)
@@ -158,7 +189,8 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 	if !ok {
 		return
 	}
-	if err := humanOnly(by); err != nil {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -241,8 +273,16 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request, turn domain.Tur
 			}
 			_, done = t.State.(domain.Done)
 		}
-		evs, next, err := h.svc.Records(ctx, by, RecordQuery{After: cur, Turn: q.Turn, Types: q.Types}, recordPage) // 3.
-		if err != nil || !authorized() {                                                                            // 4. after reading
+		reqQ := RecordQuery{After: cur, Turn: q.Turn, Types: q.Types}
+		if !isUser && turn == "" {
+			set, err := h.svc.AgentSet(ctx, by, caller, true)
+			if err != nil {
+				return
+			}
+			reqQ.Agents = set
+		}
+		evs, next, err := h.svc.Records(ctx, by, reqQ, recordPage) // 3.
+		if err != nil || !authorized() {                           // 4. after reading
 			return
 		}
 		for _, e := range evs {

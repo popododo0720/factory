@@ -44,6 +44,7 @@ type Turn struct {
 	Agent      AgentID
 	From       Principal
 	ParentTurn *TurnID // set when From is an agent: the caller's running turn
+	Async      bool    // agent turns with Async=true wait in queue like human turns
 	Input      string
 	State      TurnState
 	CreatedAt  time.Time
@@ -88,5 +89,5 @@ const (
 	WaitCapacity WaitReason = "capacity"
 )
 
-// waits reports whether a turn from this sender may wait for capacity or a login.
-func waits(from Principal) bool { return from.kind != principalAgent }
+// waits reports whether a turn may wait for capacity or a login.
+func waits(t Turn) bool { return t.From.kind != principalAgent || t.Async }

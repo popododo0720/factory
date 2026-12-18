@@ -224,11 +224,10 @@ func TestSpawnMultiTierIndependentGrantsAndHarnesses(t *testing.T) {
 
 func mustErr(_ domain.Agent, err error) error { return err }
 
-// An agent may not create or read agents yet; nothing is read or recorded.
 func TestOnlyTheHumanSpawns(t *testing.T) {
 	f := newFixture(t)
 	before := len(f.records(t))
-	for _, by := range []domain.Principal{domain.AgentPrincipal("ag_1"), domain.SystemPrincipal(), {}} {
+	for _, by := range []domain.Principal{domain.SystemPrincipal(), {}} {
 		if _, err := f.svc.Spawn(ctx, by, spawnReq(t, rootBody)); code(t, err) != wire.ErrForbidden {
 			t.Errorf("%+v spawn: %v", by, err)
 		}
@@ -238,6 +237,13 @@ func TestOnlyTheHumanSpawns(t *testing.T) {
 		if _, err := f.svc.GetAgent(ctx, by, "ag_1"); code(t, err) != wire.ErrForbidden {
 			t.Errorf("%+v get: %v", by, err)
 		}
+	}
+	ag := domain.AgentPrincipal("ag_1")
+	if _, err := f.svc.Spawn(ctx, ag, spawnReq(t, rootBody)); reason(t, err) != string(domain.RefuseNotYourSubtree) {
+		t.Errorf("agent root spawn: %v", err)
+	}
+	if _, err := f.svc.GetAgent(ctx, ag, "ag_2"); code(t, err) != wire.ErrForbidden {
+		t.Errorf("agent get non-descendant: %v", err)
 	}
 	if len(f.records(t)) != before {
 		t.Error("a refused principal left a record")
@@ -381,17 +387,41 @@ func TestAgentsOverHTTP(t *testing.T) {
 	}
 	failure(t, resp, http.StatusMethodNotAllowed, wire.ErrInvalid)
 
+	var other wire.Agent
+	read(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "other", 1), bearer(tok)...), http.StatusCreated, &other)
+
 	_, pod, err := f.svc.NewPodRun(ctx, domain.AgentID(a.ID), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	failure(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "other", 1), bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
-	failure(t, c.do("GET", "/api/v1/agents", "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
-	failure(t, c.do("GET", "/api/v1/agents/"+a.ID, "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
-	// Who may comes before what: any body from a pod token is forbidden.
-	for _, body := range []string{``, `{}`, `nope`, strings.Repeat("x", maxBody+1)} {
-		failure(t, c.do("POST", "/api/v1/agents", body, bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	eRoot := failure(t, c.do("POST", "/api/v1/agents", strings.Replace(rootBody, "lead", "third", 1), bearer(pod)...), http.StatusConflict, wire.ErrRefused)
+	if eRoot.Reason != string(domain.RefuseNotYourSubtree) {
+		t.Errorf("agent root spawn: %+v", eRoot)
 	}
+	var podList wire.AgentList
+	read(t, c.do("GET", "/api/v1/agents", "", bearer(pod)...), http.StatusOK, &podList)
+	if len(podList.Agents) != 1 || podList.Agents[0].ID != a.ID {
+		t.Errorf("pod list %+v, want only %s", podList.Agents, a.ID)
+	}
+	read(t, c.do("GET", "/api/v1/agents/"+a.ID, "", bearer(pod)...), http.StatusOK, nil)
+	failure(t, c.do("GET", "/api/v1/agents/"+other.ID, "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	failure(t, c.do("GET", "/api/v1/agents/ag_nope", "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
+	for _, body := range []string{``, `{}`, `nope`, strings.Repeat("x", maxBody+1)} {
+		failure(t, c.do("POST", "/api/v1/agents", body, bearer(pod)...), http.StatusBadRequest, wire.ErrInvalid)
+	}
+
+	var spawner, spawnedChild wire.Agent
+	spawnerBody := `{"name":"spawner","harness":"pi","model":"m1","lifetime":{"type":"standing","pod":"on_demand"},"spawn":{"disposable":"yes","standing":"yes"}}`
+	read(t, c.do("POST", "/api/v1/agents", spawnerBody, bearer(tok)...), http.StatusCreated, &spawner)
+	_, spawnerPod, err := f.svc.NewPodRun(ctx, domain.AgentID(spawner.ID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read(t, c.do("POST", "/api/v1/agents", `{"parent":"`+spawner.ID+`","name":"kid","lifetime":{"type":"standing","pod":"on_demand"}}`, bearer(spawnerPod)...), http.StatusCreated, &spawnedChild)
+	read(t, c.do("GET", "/api/v1/agents/"+spawnedChild.ID, "", bearer(spawnerPod)...), http.StatusOK, nil)
+	read(t, c.do("PATCH", "/api/v1/agents/"+spawnedChild.ID, `{"model":"m4"}`, bearer(spawnerPod)...), http.StatusOK, nil)
+	failure(t, c.do("PATCH", "/api/v1/agents/"+spawner.ID, `{"model":"m4"}`, bearer(spawnerPod)...), http.StatusForbidden, wire.ErrForbidden)
+	failure(t, c.do("POST", "/api/v1/agents", `{"parent":"`+a.ID+`","name":"hijack","lifetime":{"type":"standing","pod":"on_demand"}}`, bearer(spawnerPod)...), http.StatusConflict, wire.ErrRefused)
 }
 
 // The name pattern in openapi.yaml (ECMAScript) and checkAgentName agree.
@@ -760,7 +790,18 @@ func agentListPages(t *testing.T, rnd io.Reader, twinNext bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{"", "?limit=0", "?after=ag_nope"} {
+	var podPage wire.AgentList
+	read(t, c.do("GET", "/api/v1/agents", "", bearer(pod)...), http.StatusOK, &podPage)
+	for _, got := range podPage.Agents {
+		if got.ID != want[0] && got.Parent == nil {
+			t.Errorf("pod list leaked root agent %s", got.ID)
+		}
+	}
+	failure(t, c.do("GET", "/api/v1/agents?limit=0", "", bearer(pod)...), http.StatusBadRequest, wire.ErrInvalid)
+	for _, q := range []string{"?after=ag_nope", "?after=" + now[0]} {
+		if now[0] == want[0] {
+			continue
+		}
 		failure(t, c.do("GET", "/api/v1/agents"+q, "", bearer(pod)...), http.StatusForbidden, wire.ErrForbidden)
 	}
 }

@@ -42,6 +42,7 @@ type NewTurn struct {
 	Agent      domain.AgentID
 	From       domain.Principal
 	ParentTurn *domain.TurnID
+	Async      bool
 	Session    domain.SessionRef
 	Input      string
 	Key        string // "" = none
@@ -70,7 +71,7 @@ type NewTurn struct {
 // prepare runs inside the transaction, which holds the store's only
 // connection: it only decides and encodes, and never calls the store.
 func (s *Store) CreateTurn(ctx context.Context, now time.Time, n NewTurn,
-	prepare func(target domain.Agent, t domain.Turn) (turnInput json.RawMessage, err error)) (t domain.Turn, created bool, err error) {
+	prepare func(target domain.Agent, t domain.Turn, tree domain.Tree) (turnInput json.RawMessage, err error)) (t domain.Turn, created bool, err error) {
 	if !storable(now) {
 		return domain.Turn{}, false, errTime
 	}
@@ -99,11 +100,29 @@ func (s *Store) CreateTurn(ctx context.Context, now time.Time, n NewTurn,
 	if err != nil {
 		return domain.Turn{}, false, err
 	}
-	t = domain.Turn{ID: n.ID, Agent: n.Agent, From: n.From, ParentTurn: n.ParentTurn, Input: n.Input, State: domain.Queued{}, CreatedAt: now}
+	t = domain.Turn{ID: n.ID, Agent: n.Agent, From: n.From, ParentTurn: n.ParentTurn, Async: n.Async, Input: n.Input, State: domain.Queued{}, CreatedAt: now}
+	var tree domain.Tree
+	if caller, isAgent := n.From.Agent(); isAgent {
+		if t.ParentTurn == nil {
+			rt, _, err := runningTurn(ctx, tx, caller)
+			if err != nil {
+				return domain.Turn{}, false, err
+			}
+			if rt != nil {
+				pid := rt.ID
+				t.ParentTurn = &pid
+			}
+		}
+		if tree, err = ancestorTree(ctx, tx, target.ID, caller); err != nil {
+			return domain.Turn{}, false, err
+		}
+	} else {
+		tree = domain.NewTree(map[domain.AgentID]domain.Agent{target.ID: target})
+	}
 	if t.Session, err = session(ctx, tx, now, n); err != nil {
 		return domain.Turn{}, false, err
 	}
-	in, err := prepare(target, t)
+	in, err := prepare(target, t, tree)
 	if err != nil {
 		return domain.Turn{}, false, err
 	}
@@ -111,9 +130,13 @@ func (s *Store) CreateTurn(ctx context.Context, now time.Time, n NewTurn,
 	if t.ParentTurn != nil {
 		parent = string(*t.ParentTurn)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO turns (id, session, agent, from_kind, from_id, parent_turn, send_key, input, state, wait_reason, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', ?)`,
-		string(t.ID), string(t.Session), string(t.Agent), kind, from, parent, n.Key, t.Input, nanos(now)); err != nil {
+	async := 0
+	if t.Async {
+		async = 1
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO turns (id, session, agent, from_kind, from_id, parent_turn, async, send_key, input, state, wait_reason, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', ?)`,
+		string(t.ID), string(t.Session), string(t.Agent), kind, from, parent, async, n.Key, t.Input, nanos(now)); err != nil {
 		return domain.Turn{}, false, err
 	}
 	if err := insertRecord(ctx, tx, t.Agent, t.ID, domain.ServerTurnInput, now, in); err != nil {
@@ -216,19 +239,21 @@ func fromColumns(p domain.Principal) (kind, id string, err error) {
 	return "", "", errors.New("store: a turn needs a sender: a device, an agent or the system")
 }
 
-const turnColumns = `id, session, agent, from_kind, from_id, parent_turn, input, state, wait_reason, started_at, outcome, final_text, error, ended_at, created_at`
+const turnColumns = `id, session, agent, from_kind, from_id, parent_turn, async, input, state, wait_reason, started_at, outcome, final_text, error, ended_at, created_at`
 
 func scanTurn(r scanner) (domain.Turn, error) {
 	var (
 		t                                  domain.Turn
 		kind, from, state                  string
 		parent, reason, outcome, text, msg sql.NullString
+		async                              int
 		started, ended                     sql.NullInt64
 		created                            int64
 	)
-	if err := r.Scan(&t.ID, &t.Session, &t.Agent, &kind, &from, &parent, &t.Input, &state, &reason, &started, &outcome, &text, &msg, &ended, &created); err != nil {
+	if err := r.Scan(&t.ID, &t.Session, &t.Agent, &kind, &from, &parent, &async, &t.Input, &state, &reason, &started, &outcome, &text, &msg, &ended, &created); err != nil {
 		return domain.Turn{}, err
 	}
+	t.Async = async != 0
 	switch kind {
 	case "user":
 		t.From = domain.UserPrincipal(domain.DeviceID(from))

@@ -380,22 +380,36 @@ func TestE7Revoke(t *testing.T) {
 	}
 }
 
-// E8: a pod token does no human work; a device token gets no runner
-// connection.
+// E8: a pod token is scoped to its own subtree and cannot manage devices
+// or touch other roots; a device token gets no runner connection.
 func TestE8PodToken(t *testing.T) {
 	w := start(t)
 	a := w.pair("laptop")
 	ag := a.spawn("lead")
+	other := a.spawn("other")
 	r := w.podRun(ag)
 	pod := &client{w: w, token: r.getEnv("FACTORY_TOKEN")}
 	for _, c := range []struct{ method, path, body string }{
-		{"POST", "/api/v1/pairings", `{}`}, {"GET", "/api/v1/devices", ""},
-		{"POST", "/api/v1/agents/" + ag + "/turns", `{"input":"hi"}`}, {"GET", "/api/v1/follow", ""},
+		{"POST", "/api/v1/pairings", `{}`},
+		{"GET", "/api/v1/devices", ""},
+		{"POST", "/api/v1/agents/" + ag + "/turns", `{"input":"hi"}`},
+		{"POST", "/api/v1/agents/" + other + "/turns", `{"input":"hi"}`},
+		{"GET", "/api/v1/agents/" + other, ""},
+		{"GET", "/api/v1/records?agent=" + other, ""},
 	} {
 		if st, _ := pod.raw(c.method, c.path, c.body); st != http.StatusForbidden {
 			t.Errorf("%s %s: %d", c.method, c.path, st)
 		}
 	}
+	var list wire.AgentList
+	if st := pod.call("GET", "/api/v1/agents", nil, &list); st != http.StatusOK || len(list.Agents) != 1 || list.Agents[0].ID != ag {
+		t.Errorf("pod GET /agents: %d %+v", st, list.Agents)
+	}
+	f := pod.open("/api/v1/follow", "0")
+	if ev := f.next(); ev.Agent != ag {
+		t.Errorf("pod /follow first event: %+v, want agent %s", ev, ag)
+	}
+	f.close()
 	req, _ := http.NewRequest("GET", "http://"+w.runnerPort+"/", nil)
 	req.Header.Set("Authorization", "Bearer "+a.token)
 	resp, err := calls.Do(req)
@@ -405,6 +419,48 @@ func TestE8PodToken(t *testing.T) {
 	defer resp.Body.Close()
 	if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("device token on the runner port: %d, %v", resp.StatusCode, err)
+	}
+}
+
+// E8b: a parent agent sends an async turn to its child and the child reports
+// back upward asynchronously via POST /api/v1/report; both complete end-to-end.
+func TestE8bAgentAsyncEscalation(t *testing.T) {
+	w := start(t)
+	a := w.pair("laptop")
+	lead := a.spawn("lead")
+	var child wire.Agent
+	if st := a.call("POST", "/api/v1/agents", map[string]any{
+		"parent":   lead,
+		"name":     "worker",
+		"lifetime": map[string]any{"type": "standing", "pod": "on_demand"},
+	}, &child); st != http.StatusCreated {
+		t.Fatalf("spawn child: %d", st)
+	}
+	leadRun := w.runner(lead)
+	childRun := w.runner(child.ID)
+	leadPod := &client{w: w, token: leadRun.getEnv("FACTORY_TOKEN")}
+	childPod := &client{w: w, token: childRun.getEnv("FACTORY_TOKEN")}
+
+	var down wire.Turn
+	if st := leadPod.call("POST", "/api/v1/agents/"+child.ID+"/turns", map[string]any{"input": "do work", "async": true}, &down); st != http.StatusCreated {
+		t.Fatalf("parent async send: %d", st)
+	}
+	if !down.Async || down.From.Type != wire.PrincipalAgent || down.From.Agent != lead {
+		t.Fatalf("down turn: %+v", down)
+	}
+	if done := a.waitDone(down.ID); done.State.Outcome != wire.OutcomeCompleted {
+		t.Fatalf("down done: %+v", done.State)
+	}
+
+	var rep wire.Turn
+	if st := childPod.call("POST", "/api/v1/report", map[string]any{"input": "done work", "key": "r1"}, &rep); st != http.StatusCreated {
+		t.Fatalf("child report: %d", st)
+	}
+	if !rep.Async || rep.Agent != lead || rep.From.Type != wire.PrincipalAgent || rep.From.Agent != child.ID {
+		t.Fatalf("report turn: %+v", rep)
+	}
+	if done := a.waitDone(rep.ID); done.State.Outcome != wire.OutcomeCompleted {
+		t.Fatalf("report done: %+v", done.State)
 	}
 }
 

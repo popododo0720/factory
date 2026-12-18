@@ -35,7 +35,9 @@ func seedRun(t *testing.T, st *store.Store, name string, p gateway.Pod, turns ..
 	for _, id := range turns {
 		if _, _, err := st.CreateTurn(ctx, time.Now(), store.NewTurn{ID: id, NewSession: domain.SessionID("se_" + id), Agent: p.Agent,
 			From: domain.UserPrincipal("dv_1"), Session: domain.NewSession{}, Input: "x"},
-			func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+			func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+				return json.RawMessage(`{}`), nil
+			}); err != nil {
 			t.Fatal(err)
 		}
 	}

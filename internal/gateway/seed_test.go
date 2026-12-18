@@ -27,7 +27,9 @@ func seed(t *testing.T, st *store.Store) {
 	}
 	if _, _, err := st.CreateTurn(ctx, t0, store.NewTurn{ID: "tu_1", NewSession: "se_1", Agent: pod.Agent,
 		From: domain.UserPrincipal("dv_1"), Session: domain.NewSession{}, Input: "x"},
-		func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+		func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+			return json.RawMessage(`{}`), nil
+		}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Schedule(ctx, t0, func(domain.Snapshot) domain.Plan { return domain.Plan{Dispatch: []domain.TurnID{"tu_1"}} }); err != nil {

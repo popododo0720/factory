@@ -57,6 +57,7 @@ type Store interface {
 		decide func(domain.World) (domain.SpawnDecision, json.RawMessage, error)) (domain.SpawnDecision, error)
 	Agents(ctx context.Context, p store.AgentPage) ([]domain.Agent, bool, error)
 	Agent(ctx context.Context, id domain.AgentID) (domain.Agent, error)
+	AgentAncestry(ctx context.Context, ids ...domain.AgentID) (domain.Tree, error)
 	AgentSet(ctx context.Context, root domain.AgentID, below bool) (store.AgentSet, error)
 	UpdateAgent(ctx context.Context, now time.Time, id domain.AgentID,
 		change func(a domain.Agent) (model, instructions string, agentChanged json.RawMessage, err error)) (domain.Agent, error)
@@ -67,7 +68,7 @@ type Store interface {
 	EndAbortedPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, now time.Time, payload json.RawMessage) error
 
 	CreateTurn(ctx context.Context, now time.Time, n store.NewTurn,
-		prepare func(target domain.Agent, t domain.Turn) (json.RawMessage, error)) (domain.Turn, bool, error)
+		prepare func(target domain.Agent, t domain.Turn, tree domain.Tree) (json.RawMessage, error)) (domain.Turn, bool, error)
 	Turn(ctx context.Context, id domain.TurnID) (domain.Turn, error)
 	AbortTurn(ctx context.Context, turn domain.TurnID, now time.Time, payload json.RawMessage) (domain.Turn, error)
 

@@ -194,7 +194,9 @@ func (f *podFixture) turn(id domain.TurnID, a domain.AgentID) {
 	f.t.Helper()
 	if _, _, err := f.st.CreateTurn(ctx, f.now, store.NewTurn{ID: id, NewSession: domain.SessionID("se_" + string(id)), Agent: a,
 		From: domain.UserPrincipal("dv_1"), Session: domain.NewSession{}, Input: "input"},
-		func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+		func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+			return json.RawMessage(`{}`), nil
+		}); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -907,7 +909,9 @@ func TestNoClusterHoldsNothing(t *testing.T) {
 	f.tick() // tu_y runs: ag_y is busy in the only room
 	if _, _, err := f.st.CreateTurn(ctx, f.now, store.NewTurn{ID: "tu_1", NewSession: "se_1", Agent: "ag_x",
 		From: domain.AgentPrincipal("ag_y"), Session: domain.NewSession{}, Input: "input"},
-		func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+		func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+			return json.RawMessage(`{}`), nil
+		}); err != nil {
 		t.Fatal(err)
 	}
 	f.tick()

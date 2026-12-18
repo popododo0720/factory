@@ -462,7 +462,9 @@ func TestRunnerPortReadsPodTokens(t *testing.T) {
 	}
 	// The store takes records of the agent's Running turn only.
 	if _, _, err := st.CreateTurn(ctx, time.Now(), store.NewTurn{ID: "tu_1", NewSession: "se_1", Agent: lead.ID, From: domain.UserPrincipal("dv_1"),
-		Session: domain.NewSession{}, Input: "x"}, func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+		Session: domain.NewSession{}, Input: "x"}, func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+		return json.RawMessage(`{}`), nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Schedule(ctx, time.Now(), func(domain.Snapshot) domain.Plan { return domain.Plan{Dispatch: []domain.TurnID{"tu_1"}} }); err != nil {

@@ -17,7 +17,7 @@ func TestOpenAPISchemasMatchTheTypes(t *testing.T) {
 	doc := openapidoc.Load(t)
 	for _, v := range []any{Pairing{}, PairRequest{}, Paired{}, DeviceList{}, Device{}, ErrorResponse{}, Error{},
 		SpawnRequest{}, AgentPatch{}, AgentList{}, Agent{}, Lifetime{}, Grants{}, SpawnPolicy{},
-		SendRequest{}, SessionRef{}, Turn{}, TurnState{}, Principal{}, Record{}, RecordPage{}} {
+		SendRequest{}, ReportRequest{}, SessionRef{}, Turn{}, TurnState{}, Principal{}, Record{}, RecordPage{}} {
 		typ := reflect.TypeOf(v)
 		var want []string
 		for f := range typ.Fields() {

@@ -22,7 +22,7 @@ func turnOf(id domain.TurnID, to domain.AgentID, input string) domain.Turn {
 }
 
 // input is the prepare internal/api passes when it allows the turn.
-func input(_ domain.Agent, t domain.Turn) (json.RawMessage, error) {
+func input(_ domain.Agent, t domain.Turn, _ domain.Tree) (json.RawMessage, error) {
 	return json.Marshal(towire.TurnInput(t))
 }
 
@@ -204,7 +204,7 @@ func TestCreateTurnRefusals(t *testing.T) {
 	}
 	no := errors.New("no")
 	var seen []domain.Agent
-	refuse := func(a domain.Agent, tu domain.Turn) (json.RawMessage, error) {
+	refuse := func(a domain.Agent, tu domain.Turn, _ domain.Tree) (json.RawMessage, error) {
 		seen = append(seen, a)
 		if tu.Session != "se_2" || tu.ID != "tu_2" || !tu.CreatedAt.Equal(t0) {
 			t.Errorf("prepare sees %+v", tu)
@@ -219,7 +219,9 @@ func TestCreateTurnRefusals(t *testing.T) {
 	if len(seen) != 2 || seen[1].DeletedAt == nil || !reflect.DeepEqual(seen[0], agent("ag_1")) {
 		t.Errorf("prepare saw %+v", seen)
 	}
-	bad := func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`[]`), nil }
+	bad := func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+		return json.RawMessage(`[]`), nil
+	}
 	if _, _, err := s.CreateTurn(ctx, t0, NewTurn{ID: "tu_2", NewSession: "se_2", Agent: "ag_1", From: me, Session: domain.NewSession{}, Input: "x"}, bad); err == nil {
 		t.Error("a payload that is no object")
 	}
@@ -372,5 +374,37 @@ func TestLockedReadsUseAnIndex(t *testing.T) {
 		if len(plan) == 0 || strings.Contains(p, "SCAN ") || strings.Contains(p, "TEMP B-TREE") {
 			t.Errorf("%s: %s", name, p)
 		}
+	}
+}
+
+func TestAsyncAndAgentParentTurnCreateTurn(t *testing.T) {
+	s := newStore(t)
+	root := agent("ag_root")
+	createAgent(s, root, created)
+	child := agent("ag_child")
+	child.Parent, child.Name = &root.ID, "child"
+	createAgent(s, child, created)
+
+	rootTurn := send(t, s, t0, turnOf("tu_root", "ag_root", "go"), domain.NewSession{}, "se_r", "")
+	if err := step(s, rootTurn, domain.Running{StartedAt: t0}, t0); err != nil {
+		t.Fatal(err)
+	}
+	var gotTree domain.Tree
+	down, made, err := s.CreateTurn(ctx, t0.Add(time.Second), NewTurn{
+		ID: "tu_down", NewSession: "se_c", Agent: "ag_child", From: domain.AgentPrincipal("ag_root"),
+		Session: domain.NewSession{}, Input: "work", Async: true,
+	}, func(_ domain.Agent, tu domain.Turn, tree domain.Tree) (json.RawMessage, error) {
+		gotTree = tree
+		return input(child, tu, tree)
+	})
+	if err != nil || !made || !down.Async || down.ParentTurn == nil || *down.ParentTurn != "tu_root" {
+		t.Fatalf("down: %+v made=%v err=%v", down, made, err)
+	}
+	if !gotTree.IsDescendant("ag_child", "ag_root") {
+		t.Fatalf("tree missing child->root link")
+	}
+	back, err := s.Turn(ctx, "tu_down")
+	if err != nil || !reflect.DeepEqual(back, down) {
+		t.Fatalf("roundtrip: %+v err=%v", back, err)
 	}
 }

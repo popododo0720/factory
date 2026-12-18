@@ -296,7 +296,15 @@ type SendRequest struct {
 	// answers with the turn it made, in its own session and its state now;
 	// Session is then checked for shape only, not looked up. Like an id:
 	// ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
-	Key string `json:"key,omitempty"`
+	Key   string `json:"key,omitempty"`
+	Async bool   `json:"async,omitempty"`
+}
+
+// ReportRequest is the body of POST /api/v1/report (upward async escalation).
+type ReportRequest struct {
+	Session *SessionRef `json:"session,omitempty"`
+	Input   string      `json:"input"`
+	Key     string      `json:"key,omitempty"`
 }
 
 // TurnState is closed:
@@ -338,6 +346,7 @@ type Turn struct {
 	Agent      string    `json:"agent"`
 	From       Principal `json:"from"`
 	ParentTurn *string   `json:"parent_turn,omitempty"` // when from is an agent: its running turn
+	Async      bool      `json:"async,omitempty"`
 	Input      string    `json:"input"`
 	State      TurnState `json:"state"`
 	CreatedAt  time.Time `json:"created_at"`
@@ -469,6 +478,8 @@ const RecordContextChange = "context_change"
 type TurnInputPayload struct {
 	From       Principal `json:"from"`
 	ParentTurn *string   `json:"parent_turn,omitempty"`
+	Async      bool      `json:"async,omitempty"`
+	Report     bool      `json:"report,omitempty"`
 	Session    string    `json:"session"`
 	Input      string    `json:"input"`
 }

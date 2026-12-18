@@ -90,6 +90,11 @@ func TestScheduleCapacity(t *testing.T) {
 	if got.FailTurns["tu_1"] != string(WaitCapacity) || len(got.Requeue) != 0 {
 		t.Fatalf("agent turn fails: %+v", got)
 	}
+	s.Turns[0].Async = true
+	got = schedule(t, s)
+	if got.Requeue["tu_1"] != WaitCapacity || len(got.FailTurns) != 0 {
+		t.Fatalf("async agent turn waits: %+v", got)
+	}
 }
 
 // Rule 5, before rule 3: an expired idle pod frees its room without an eviction.
@@ -135,6 +140,11 @@ func TestScheduleLogins(t *testing.T) {
 	got = schedule(t, s)
 	if got.FailTurns["tu_1"] != string(WaitLogin) {
 		t.Fatalf("agent turn fails: %+v", got)
+	}
+	s.Turns[0].Async = true
+	got = schedule(t, s)
+	if got.Requeue["tu_1"] != WaitLogin || len(got.FailTurns) != 0 {
+		t.Fatalf("async agent turn waits: %+v", got)
 	}
 
 	// An expired credential is not ready; another harness's login never fits.
