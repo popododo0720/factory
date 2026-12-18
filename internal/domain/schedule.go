@@ -323,9 +323,9 @@ func Schedule(s Snapshot) Plan {
 	}
 
 	// wait applies the wait-or-fail rule. Every turn may wait for its pod to
-	// start; only capacity and logins fail a turn sent by an agent.
+	// start; only capacity and logins fail a synchronous turn sent by an agent.
 	wait := func(t Turn, r WaitReason) {
-		if r != WaitPod && !waits(t.From) {
+		if r != WaitPod && !waits(t) {
 			p.FailTurns[t.ID] = string(r)
 			return
 		}

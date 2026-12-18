@@ -28,8 +28,18 @@ const (
 // RecordQuery.Agents, with the newest record id when it was read (store
 // AgentSet). Human only, for now. ErrNotFound for no such agent.
 func (s *Service) AgentSet(ctx context.Context, by domain.Principal, root domain.AgentID, below bool) (*store.AgentSet, error) {
-	if err := humanOnly(by); err != nil {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
 		return nil, err
+	}
+	if !isUser {
+		tree, err := s.st.AgentAncestry(ctx, root, caller)
+		if err != nil {
+			return nil, err
+		}
+		if root != caller && !tree.IsDescendant(root, caller) {
+			return nil, refuse(wire.ErrForbidden, "this caller may not read that agent's records")
+		}
 	}
 	set, err := s.st.AgentSet(ctx, root, below)
 	if errors.Is(err, store.ErrNotFound) {
@@ -46,8 +56,8 @@ func (h *handler) records(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Who may comes before what: a pod token is refused whatever it asks.
-	if err := humanOnly(by); err != nil {
+	isUser, caller, err := callerPrincipal(by)
+	if err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -64,6 +74,11 @@ func (h *handler) records(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case req.agent != "":
 		q.Agents, err = h.svc.AgentSet(ctx, by, req.agent, req.subtree)
+		if q.Agents != nil {
+			last = q.Agents.AsOf()
+		}
+	case !isUser:
+		q.Agents, err = h.svc.AgentSet(ctx, by, caller, true)
 		if q.Agents != nil {
 			last = q.Agents.AsOf()
 		}

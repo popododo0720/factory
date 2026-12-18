@@ -414,3 +414,35 @@ func TestUpdateAgentIsOneTransaction(t *testing.T) {
 		t.Errorf("after failed updates: %+v, %d records", a, len(all(t, s)))
 	}
 }
+
+func TestAgentsSubtreeOfAndAncestry(t *testing.T) {
+	s := newStore(t)
+	r1 := agent("ag_r1")
+	r2 := agent("ag_r2")
+	r2.Name = "r2"
+	c1 := agent("ag_c1")
+	c1.Parent, c1.Name = &r1.ID, "c1"
+	g1 := agent("ag_g1")
+	g1.Parent, g1.Name = &c1.ID, "g1"
+	for i, a := range []domain.Agent{r1, r2, c1, g1} {
+		a.CreatedAt = t0.Add(time.Duration(i) * time.Second)
+		if err := createAgent(s, a, created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, end, err := s.Agents(ctx, AgentPage{SubtreeOf: "ag_r1", Limit: 2})
+	if err != nil || end || len(page) != 2 || page[0].ID != "ag_r1" || page[1].ID != "ag_c1" {
+		t.Fatalf("page1: %+v end=%v err=%v", page, end, err)
+	}
+	page2, end2, err := s.Agents(ctx, AgentPage{SubtreeOf: "ag_r1", After: page[1].ID, Limit: 2})
+	if err != nil || !end2 || len(page2) != 1 || page2[0].ID != "ag_g1" {
+		t.Fatalf("page2: %+v end=%v err=%v", page2, end2, err)
+	}
+	tree, err := s.AgentAncestry(ctx, "ag_g1", "ag_r2")
+	if err != nil || !tree.IsDescendant("ag_g1", "ag_r1") || tree.IsDescendant("ag_r2", "ag_r1") {
+		t.Fatalf("ancestry err=%v", err)
+	}
+	if p, ok := tree.Parent("ag_g1"); !ok || p != "ag_c1" {
+		t.Fatalf("parent=%q ok=%v", p, ok)
+	}
+}

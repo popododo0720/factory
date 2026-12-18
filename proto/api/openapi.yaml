@@ -135,15 +135,14 @@ paths:
   /api/v1/agents:
     post:
       operationId: spawn
-      summary: Create an agent. The human only, for now.
+      summary: Create an agent. Human anywhere; an agent only directly under itself within its grants and spawn policy.
       description: |
         Without parent the agent is a root, which names its harness and its
         model. A refusal by the creation rules is 409 refused, its reason
         one of: not_your_subtree, parent_gone, parent_is_one_task,
         unknown_harness, grants_exceed, spawn_exceeds, not_permitted,
-        always_on_limit, depth_limit, children_limit, name_taken (reasons
-        are only ever added). Agent tokens are refused (403), whatever the
-        body.
+        always_on_limit, depth_limit, children_limit, name_taken,
+        approval_required (reasons are only ever added).
 
         No idempotency key: one parent never has two live agents of one
         name, so a request sent again never makes a second agent. It is
@@ -168,7 +167,7 @@ paths:
         "503": { $ref: "#/components/responses/Error" }
     get:
       operationId: listAgents
-      summary: The live agents, oldest first (created, then id), a page at a time, with an end. Human only.
+      summary: The live agents visible to the caller, oldest first (created, then id), a page at a time, with an end. For an agent, scoped to itself and its subtree.
       description: |
         Read pages with after = the last page's next until end is true; an
         agent live all through that read is in it once. No parameter is the
@@ -210,7 +209,7 @@ paths:
   /api/v1/agents/{id}:
     get:
       operationId: getAgent
-      summary: One agent, a deleted one too (deleted_at set). Human only.
+      summary: One agent, a deleted one too (deleted_at set). Human or an ancestor (or self).
       parameters:
         - name: id
           in: path
@@ -228,7 +227,7 @@ paths:
         "503": { $ref: "#/components/responses/Error" }
     patch:
       operationId: updateAgent
-      summary: Change an agent's model and instructions. The human only, for now.
+      summary: Change an agent's model and instructions. Human or a strict ancestor.
       description: |
         One commit: the agent and its agent_changed record, with the
         fields that changed, before and after in full, and who changed
@@ -254,8 +253,7 @@ paths:
         string, an empty model, or a field this server cannot change (400:
         unlike other bodies, unknown fields are not ignored here; a field
         of Agent such as name is named in the message, any other key is
-        refused without repeating it); an agent token (403, whatever the
-        body); no such
+        refused without repeating it); a token without ActManage (403); no such
         agent (404); a deleted agent (409 refused, reason agent_deleted).
       parameters:
         - name: id
@@ -282,12 +280,12 @@ paths:
   /api/v1/agents/{id}/turns:
     post:
       operationId: send
-      summary: Send a message to an agent. The human only, for now.
+      summary: Send a message to an agent. Human or a strict ancestor.
       description: |
         Returns at once: the turn waits queued until the agent's pod runs it.
-        With key, sending again is safe: the same key from the same device
+        With key, sending again is safe: the same key from the same caller
         answers 200 with the turn it made, whatever happened since (the agent
-        deleted, for one). The same key with another agent or another input
+        deleted, for one). The same key with another agent, input, or async flag
         is 409 refused, key_reused. Without key every call makes a turn.
         A valid repeat of a key does not look up the session it names: it
         answers with the first turn, in that turn's own session and in its
@@ -297,8 +295,7 @@ paths:
 
         Other refusals: no such agent, or a session that is not the agent's,
         404; a deleted agent, 409 refused agent_deleted; a one-task agent,
-        409 refused one_task_target. Agent tokens are refused (403), whatever
-        the body.
+        409 refused one_task_target; caller without ActSend on target, 403.
       parameters:
         - name: id
           in: path
@@ -326,10 +323,41 @@ paths:
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/report:
+    post:
+      operationId: report
+      summary: Send an upward async report from the calling agent to its direct parent.
+      description: |
+        Creates an async queued turn on the caller's direct parent. Always async,
+        so capacity or login cooling never drops the report. Refused with 403 for
+        non-agent callers and 409 refused (no_parent, agent_deleted,
+        one_task_target, key_reused).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReportRequest" }
+      responses:
+        "201":
+          description: The new async report turn, queued on the parent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Turn" }
+        "200":
+          description: A repeat of the key; the turn it made, in its own session and state now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Turn" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /api/v1/turns/{id}:
     get:
       operationId: getTurn
-      summary: One turn, in its state now. Human only.
+      summary: One turn, in its state now. Human or an ancestor (or self).
       parameters:
         - name: id
           in: path
@@ -348,7 +376,7 @@ paths:
   /api/v1/turns/{id}/abort:
     post:
       operationId: abortTurn
-      summary: Ask a turn to end. Human only.
+      summary: Ask a turn to end. Human or a strict ancestor.
       description: |
         A queued turn ends aborted at once. A running turn is only marked:
         its turn_abort record comes at once, and it stays running until it
@@ -374,7 +402,7 @@ paths:
   /api/v1/turns/{id}/stream:
     get:
       operationId: streamTurn
-      summary: The records of one turn as they come (SSE). Human only.
+      summary: The records of one turn as they come (SSE). Human or an ancestor (or self).
       description: |
         text/event-stream. Each record is "event: record", "id: <record id>"
         and "data: <Record>" on one line; a line starting ":" is a
@@ -412,7 +440,7 @@ paths:
   /api/v1/follow:
     get:
       operationId: follow
-      summary: Every record the caller may see, as it comes (SSE). Human only.
+      summary: Every record the caller may see, as it comes (SSE). Human or an agent (scoped to its subtree).
       description: |
         The same events as a turn's stream. Without Last-Event-ID it starts
         at the newest record when it opens (that record not included): open
@@ -441,7 +469,7 @@ paths:
   /api/v1/records:
     get:
       operationId: records
-      summary: Records read back, oldest first (newest first with before), a page at a time, with an end. Human only.
+      summary: Records read back, oldest first (newest first with before), a page at a time, with an end. Human or an agent (scoped to its subtree).
       description: |
         Read pages with after = the last page's next until end is true; then
         every record that existed when that read began has been looked at.
@@ -699,6 +727,19 @@ components:
           type: string
           pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
           description: Chosen by the client, one per message. Absent = no check.
+        async: { type: boolean, description: 'If true, agent turns wait in queue on capacity or login_not_ready instead of failing fast.' }
+    ReportRequest:
+      type: object
+      required: [input]
+      properties:
+        session:
+          description: Absent = current.
+          allOf: [{ $ref: "#/components/schemas/SessionRef" }]
+        input: { type: string, minLength: 1, description: 'The upward report message, taken as it is (not trimmed).' }
+        key:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          description: Chosen by the client, one per report. Absent = no check.
     SessionRef:
       type: object
       required: [type]
@@ -718,6 +759,7 @@ components:
         agent: { type: string }
         from: { $ref: "#/components/schemas/Principal" }
         parent_turn: { type: string, description: 'When from is an agent, its turn that sent this one.' }
+        async: { type: boolean, description: 'True when the turn waits in queue on capacity or login_not_ready.' }
         input: { type: string }
         state: { $ref: "#/components/schemas/TurnState" }
         created_at: { type: string, format: date-time }

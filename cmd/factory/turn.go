@@ -163,6 +163,7 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	newSession := fs.Bool("new", false, "")
 	key := fs.String("key", "", "")
 	noWait := fs.Bool("no-wait", false, "")
+	asyncFlag := fs.Bool("async", false, "")
 	server := fs.String("server", "", "")
 	tokHash := fs.String("token-hash", "", "")
 	pos, err := parse(fs, args)
@@ -172,72 +173,27 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	if err != nil {
 		return err
 	}
-	ref, input := pos[0], pos[1]
-	if isSet(fs)["key"] && !adapter.ValidID(*key) {
-		return fmt.Errorf("%w: --key: want letters, digits, . _ - (up to 128, a letter or digit first)", errUsage)
-	}
-	if input == "-" {
-		b, err := io.ReadAll(e.stdin)
-		if err != nil {
-			return fmt.Errorf("%w: reading the message from stdin: %v", errUsage, err)
-		}
-		input = string(b)
-	}
-	switch {
-	case ref == "":
+	ref := pos[0]
+	if ref == "" {
 		return fmt.Errorf("%w: an empty agent", errUsage)
-	case input == "":
-		return fmt.Errorf("%w: an empty message", errUsage)
 	}
-	if err := texts("the message", input); err != nil {
+	input, finalKey, err := prepareSend(e, cl, isSet(fs), pos[1], *key, *server, *tokHash)
+	if err != nil {
 		return err
-	}
-	if *key == "" {
-		b := make([]byte, 16)
-		if _, err := rand.Read(b); err != nil {
-			return err
-		}
-		*key = hex.EncodeToString(b)
-	}
-	if set := isSet(fs); set["token-hash"] && !isTokenHash(*tokHash) {
-		return fmt.Errorf("%w: --token-hash: want the 16 hex digits factory printed", errUsage) // not the value: it may be a token
-	}
-	if err := cl.loaded(); err != nil {
-		return err
-	}
-	if set := isSet(fs); (set["server"] && *server != cl.c.Server) || (set["token-hash"] && *tokHash != tokenHash(cl.c.Token)) {
-		// The given values are not repeated: one may be a secret (review #75 r3).
-		return fmt.Errorf("%w: this connection (%s, token %s) is not the one the turn was sent with. "+
-			"Run this with that connection: the same FACTORY_CONFIG file, or FACTORY_SERVER_URL and FACTORY_TOKEN. "+
-			"factory connect makes a new token, which is not that one", errNotConnected, cl.c.Server, tokenHash(cl.c.Token))
 	}
 	target, err := resolveAgent(ctx, cl, ref)
 	if err != nil {
 		return err
 	}
-	req := api.SendRequest{Input: input, Key: *key}
+	req := api.SendRequest{Input: input, Key: finalKey, Async: *asyncFlag}
 	if *newSession {
 		req.Session = &api.SessionRef{Type: api.SessionNew}
 	}
-	var raw json.RawMessage
-	var t api.Turn
-	var maybe bool // a try may have made the turn
-	for try := 1; ; try++ {
-		err = cl.callFor(ctx, api.MaxTurnBytes, "POST", "/api/v1/agents/"+url.PathEscape(target.ID)+"/turns", req,
-			[]int{http.StatusCreated, http.StatusOK}, &raw, func() bool { return readTurn(raw, &t) && sent(t, target.ID, input, cl.c.Device) })
-		maybe = maybe || mayHaveHappened(err)
-		if err == nil || exitCode(err) != exitNoAnswer || ctx.Err() != nil || try == sendTries {
-			break
-		}
-		fmt.Fprintf(e.stderr, "factory: no answer (%v); sending again with the same key\n", err)
-	}
+	t, maybe, err := sendTurnLoop(ctx, e, cl, "/api/v1/agents/"+url.PathEscape(target.ID)+"/turns", req,
+		func(t api.Turn) bool { return sent(t, target.ID, input, cl.c.Device, *asyncFlag) })
 	if err != nil && maybe {
-		cmd := again(e.getenv("FACTORY_CONFIG"), cl.c, *key, target.ID, pos[1], *newSession, *noWait, *asJSON)
-		stdin := ""
-		if pos[1] == "-" {
-			stdin = " Give it the same message on stdin."
-		}
-		return fmt.Errorf("%w\nfactory: the turn may have been made. Run this with the connection that sent it (the same server address and token): it sends it again with the same key, which makes no second turn there.%s\nfactory:   %s", err, stdin, cmd)
+		cmd := again(e.getenv("FACTORY_CONFIG"), cl.c, finalKey, target.ID, pos[1], *newSession, *noWait, *asyncFlag, *asJSON)
+		return retryError(err, pos[1] == "-", cmd)
 	}
 	if err != nil {
 		return err
@@ -258,6 +214,7 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 		return err
 	}
 	if *asJSON {
+		var raw json.RawMessage
 		var done api.Turn
 		if err := cl.callUpTo(ctx, api.MaxTurnBytes, "GET", "/api/v1/turns/"+url.PathEscape(t.ID), nil, http.StatusOK, &raw,
 			func() bool { return readTurn(raw, &done) && sameTurn(done, t) && sameState(done.State, st) }); err != nil {
@@ -277,6 +234,106 @@ func ask(ctx context.Context, e env, cl *client, args []string) error {
 	return nil
 }
 
+func report(ctx context.Context, e env, cl *client, args []string) error {
+	fs, asJSON := flags("report")
+	newSession := fs.Bool("new", false, "")
+	key := fs.String("key", "", "")
+	server := fs.String("server", "", "")
+	tokHash := fs.String("token-hash", "", "")
+	pos, err := parse(fs, args)
+	if err == nil {
+		err = want(pos, 1)
+	}
+	if err != nil {
+		return err
+	}
+	input, finalKey, err := prepareSend(e, cl, isSet(fs), pos[0], *key, *server, *tokHash)
+	if err != nil {
+		return err
+	}
+	req := api.ReportRequest{Input: input, Key: finalKey}
+	if *newSession {
+		req.Session = &api.SessionRef{Type: api.SessionNew}
+	}
+	t, maybe, err := sendTurnLoop(ctx, e, cl, "/api/v1/report", req, func(t api.Turn) bool { return reported(t, input) })
+	if err != nil && maybe {
+		cmd := againReport(e.getenv("FACTORY_CONFIG"), cl.c, finalKey, pos[0], *newSession, *asJSON)
+		return retryError(err, pos[0] == "-", cmd)
+	}
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(e.stdout, t)
+	}
+	_, err = fmt.Fprintln(e.stdout, t.ID)
+	return err
+}
+
+func prepareSend(e env, cl *client, set map[string]bool, rawInput, key, server, tokHash string) (string, string, error) {
+	if set["key"] && !adapter.ValidID(key) {
+		return "", "", fmt.Errorf("%w: --key: want letters, digits, . _ - (up to 128, a letter or digit first)", errUsage)
+	}
+	input := rawInput
+	if input == "-" {
+		b, err := io.ReadAll(e.stdin)
+		if err != nil {
+			return "", "", fmt.Errorf("%w: reading the message from stdin: %v", errUsage, err)
+		}
+		input = string(b)
+	}
+	if input == "" {
+		return "", "", fmt.Errorf("%w: an empty message", errUsage)
+	}
+	if err := texts("the message", input); err != nil {
+		return "", "", err
+	}
+	if key == "" {
+		b := make([]byte, 16)
+		if _, err := rand.Read(b); err != nil {
+			return "", "", err
+		}
+		key = hex.EncodeToString(b)
+	}
+	if set["token-hash"] && !isTokenHash(tokHash) {
+		return "", "", fmt.Errorf("%w: --token-hash: want the 16 hex digits factory printed", errUsage)
+	}
+	if err := cl.loaded(); err != nil {
+		return "", "", err
+	}
+	if (set["server"] && server != cl.c.Server) || (set["token-hash"] && tokHash != tokenHash(cl.c.Token)) {
+		return "", "", fmt.Errorf("%w: this connection (%s, token %s) is not the one the turn was sent with. "+
+			"Run this with that connection: the same FACTORY_CONFIG file, or FACTORY_SERVER_URL and FACTORY_TOKEN. "+
+			"factory connect makes a new token, which is not that one", errNotConnected, cl.c.Server, tokenHash(cl.c.Token))
+	}
+	return input, key, nil
+}
+
+func sendTurnLoop(ctx context.Context, e env, cl *client, path string, req any, check func(api.Turn) bool) (api.Turn, bool, error) {
+	var raw json.RawMessage
+	var t api.Turn
+	var maybe bool
+	var err error
+	for try := 1; ; try++ {
+		err = cl.callFor(ctx, api.MaxTurnBytes, "POST", path, req,
+			[]int{http.StatusCreated, http.StatusOK}, &raw, func() bool { return readTurn(raw, &t) && check(t) })
+		maybe = maybe || mayHaveHappened(err)
+		if err == nil || exitCode(err) != exitNoAnswer || ctx.Err() != nil || try == sendTries {
+			break
+		}
+		fmt.Fprintf(e.stderr, "factory: no answer (%v); sending again with the same key\n", err)
+	}
+	return t, maybe, err
+}
+
+func retryError(err error, fromStdin bool, cmd string) error {
+	stdin := ""
+	if fromStdin {
+		stdin = " Give it the same message on stdin."
+	}
+	return fmt.Errorf("%w\nfactory: the turn may have been made. Run this with the connection that sent it (the same server address and token): it sends it again with the same key, which makes no second turn there.%s\nfactory:   %s", err, stdin, cmd)
+}
+
 // turnNotOK is errTurnNotOK for a turn that ended in st.
 func turnNotOK(id string, st api.TurnState) error {
 	if *st.Error != "" {
@@ -287,9 +344,13 @@ func turnNotOK(id string, st api.TurnState) error {
 
 // sent: t is a turn made from the message: to agent, with input, from this
 // device (a pod's token has no device to compare).
-func sent(t api.Turn, agent, input, device string) bool {
-	return validTurn(t) && t.Agent == agent && t.Input == input &&
+func sent(t api.Turn, agent, input, device string, async bool) bool {
+	return validTurn(t) && t.Agent == agent && t.Input == input && t.Async == async &&
 		(device == "" || (t.From.Type == api.PrincipalUser && t.From.Device == device))
+}
+
+func reported(t api.Turn, input string) bool {
+	return validTurn(t) && t.Input == input && t.Async && t.From.Type == api.PrincipalAgent && t.Agent != t.From.Agent
 }
 
 // again is the command that sends the turn of ask again: the same key and
@@ -297,15 +358,24 @@ func sent(t api.Turn, agent, input, device string) bool {
 // be another agent's by then), on this connection only (--server,
 // --token-hash), the agent and the message after "--" (a message may
 // start with "-"; review #75 r1).
-func again(config string, c conn, key, agent, message string, newSession, noWait, asJSON bool) string {
-	w := []string{"factory", "ask", "--key", key}
-	for f, on := range map[string]bool{"--new": newSession, "--no-wait": noWait, "--json": asJSON} {
+func again(config string, c conn, key, agent, message string, newSession, noWait, async, asJSON bool) string {
+	return againCmd(config, c, "ask", key, map[string]bool{"--new": newSession, "--no-wait": noWait, "--async": async, "--json": asJSON}, agent, message)
+}
+
+func againReport(config string, c conn, key, message string, newSession, asJSON bool) string {
+	return againCmd(config, c, "report", key, map[string]bool{"--new": newSession, "--json": asJSON}, message)
+}
+
+func againCmd(config string, c conn, subcmd, key string, flagsMap map[string]bool, tail ...string) string {
+	w := []string{"factory", subcmd, "--key", key}
+	for f, on := range flagsMap {
 		if on {
 			w = append(w, f)
 		}
 	}
 	slices.Sort(w[4:])
-	w = append(w, "--server", c.Server, "--token-hash", tokenHash(c.Token), "--", agent, message)
+	w = append(w, "--server", c.Server, "--token-hash", tokenHash(c.Token), "--")
+	w = append(w, tail...)
 	for i := range w {
 		w[i] = shellQuote(w[i])
 	}
@@ -331,7 +401,7 @@ func isTokenHash(s string) bool {
 // sameTurn: a and b are one turn as it was sent: the GET of the done turn
 // against the POST's answer (review #75 r1).
 func sameTurn(a, b api.Turn) bool {
-	return a.ID == b.ID && a.Session == b.Session && a.Agent == b.Agent && a.From == b.From && a.Input == b.Input &&
+	return a.ID == b.ID && a.Session == b.Session && a.Agent == b.Agent && a.From == b.From && a.Input == b.Input && a.Async == b.Async &&
 		a.CreatedAt.Equal(b.CreatedAt) && (a.ParentTurn == nil) == (b.ParentTurn == nil) && (a.ParentTurn == nil || *a.ParentTurn == *b.ParentTurn)
 }
 

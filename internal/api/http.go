@@ -46,6 +46,7 @@ func NewHandler(svc *Service, publicURL string) http.Handler {
 	mux.HandleFunc("/api/v1/agents", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.listAgents, http.MethodPost: h.spawn}))
 	mux.HandleFunc("/api/v1/agents/{id}", h.methods(map[string]http.HandlerFunc{http.MethodGet: h.getAgent, http.MethodPatch: h.updateAgent}))
 	mux.HandleFunc("/api/v1/agents/{id}/turns", h.method(http.MethodPost, h.send))
+	mux.HandleFunc("/api/v1/report", h.method(http.MethodPost, h.report))
 	mux.HandleFunc("/api/v1/turns/{id}", h.method(http.MethodGet, h.getTurn))
 	mux.HandleFunc("/api/v1/turns/{id}/stream", h.method(http.MethodGet, h.streamTurn))
 	mux.HandleFunc("/api/v1/turns/{id}/abort", h.method(http.MethodPost, h.abortTurn))
@@ -184,8 +185,7 @@ func (h *handler) spawn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Who may, before what: a pod token is forbidden whatever its body.
-	if err := humanOnly(by); err != nil {
+	if _, _, err := callerPrincipal(by); err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -212,8 +212,7 @@ func (h *handler) listAgents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Who may comes before what: a pod token is refused whatever it asks.
-	if err := humanOnly(by); err != nil {
+	if _, _, err := callerPrincipal(by); err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -318,7 +317,8 @@ func (h *handler) updateAgent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := humanOnly(by); err != nil { // a pod token is forbidden whatever its body
+	target := domain.AgentID(r.PathValue("id"))
+	if err := h.svc.checkDescendant(r.Context(), by, target); err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -332,7 +332,7 @@ func (h *handler) updateAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	a, err := h.svc.UpdateAgent(r.Context(), by, domain.AgentID(r.PathValue("id")), p)
+	a, err := h.svc.UpdateAgent(r.Context(), by, target, p)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -345,7 +345,8 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := humanOnly(by); err != nil { // a pod token is forbidden whatever its body
+	target := domain.AgentID(r.PathValue("id"))
+	if err := h.svc.checkDescendant(r.Context(), by, target); err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -354,17 +355,48 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
 		return
 	}
-	ref, input, key, err := sendRequestFrom(body)
+	ref, input, key, async, err := sendRequestFrom(body)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	t, created, err := h.svc.Send(r.Context(), by, domain.AgentID(r.PathValue("id")), ref, input, key)
+	t, created, err := h.svc.Send(r.Context(), by, target, ref, input, key, async)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
 	status := http.StatusOK // a repeat of the key: the first turn
+	if created {
+		status = http.StatusCreated
+	}
+	writeTurn(w, r, status, t)
+}
+
+func (h *handler) report(w http.ResponseWriter, r *http.Request) {
+	by, ok := h.principal(w, r)
+	if !ok {
+		return
+	}
+	if _, isAgent := by.Agent(); !isAgent {
+		writeError(w, r, refuse(wire.ErrForbidden, "only an agent may report to its parent"))
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeError(w, r, refuse(wire.ErrInvalid, "body: more than 64 KiB, or unreadable"))
+		return
+	}
+	ref, input, key, err := reportRequestFrom(body)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	t, created, err := h.svc.Report(r.Context(), by, ref, input, key)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
 	}

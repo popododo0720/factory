@@ -248,8 +248,8 @@ func TestStartHistoryMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, path); v != 9 || len(migrations) != 9 {
-		t.Fatalf("version %d of %d migrations, want 9", v, len(migrations))
+	if v := userVersion(t, path); v < 9 || v != len(migrations) {
+		t.Fatalf("version %d of %d migrations, want >= 9 and latest", v, len(migrations))
 	}
 	var (
 		agent          string

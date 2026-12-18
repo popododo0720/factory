@@ -145,7 +145,9 @@ func newFixture(t *testing.T) *fixture {
 		}
 		if _, _, err := st.CreateTurn(ctx, t0.Add(time.Duration(i)*time.Second), store.NewTurn{ID: id, NewSession: "se_1", Agent: "ag_1",
 			From: domain.UserPrincipal("dv_1"), Session: session, Input: "input " + string(id)},
-			func(domain.Agent, domain.Turn) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }); err != nil {
+			func(domain.Agent, domain.Turn, domain.Tree) (json.RawMessage, error) {
+				return json.RawMessage(`{}`), nil
+			}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/popododo0720/factory/internal/domain"
 	wire "github.com/popododo0720/factory/proto/api"
 )
 
@@ -139,5 +141,55 @@ func TestAbortEscapesTheID(t *testing.T) {
 	}
 	if want := "POST /api/v1/turns/..%2Fagents%2Fag_1/abort"; got.Load() != want {
 		t.Errorf("sent %v, want %s", got.Load(), want)
+	}
+}
+
+func TestAskAsyncAndReport(t *testing.T) {
+	s := newServer(t)
+	p := paired(t, s)
+	do(t, p, exitOK, "agent", "create", "lead", "--harness", "pi", "--model", "m")
+	do(t, p, exitOK, "agent", "create", "worker", "--parent", "lead")
+	as := agents(t, p)
+	leadID, workerID := as["lead"].ID, as["worker"].ID
+
+	_, leadTok, err := s.svc.NewPodRun(context.Background(), domain.AgentID(leadID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, workerTok, err := s.svc.NewPodRun(context.Background(), domain.AgentID(workerID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadProc := testEnv(t)
+	leadProc.vars["FACTORY_SERVER_URL"] = s.url
+	leadProc.vars["FACTORY_TOKEN"] = leadTok
+	workerProc := testEnv(t)
+	workerProc.vars["FACTORY_SERVER_URL"] = s.url
+	workerProc.vars["FACTORY_TOKEN"] = workerTok
+
+	out, _ := do(t, leadProc, exitOK, "ask", "worker", "do work", "--async", "--no-wait", "--json")
+	var down wire.Turn
+	strict(t, out, &down)
+	if !down.Async || down.Agent != workerID || down.From.Type != wire.PrincipalAgent || down.From.Agent != leadID {
+		t.Fatalf("async ask turn: %+v", down)
+	}
+
+	repOut, _ := do(t, workerProc, exitOK, "report", "done work", "--key", "r1", "--json")
+	var rep wire.Turn
+	strict(t, repOut, &rep)
+	if !rep.Async || rep.Agent != leadID || rep.From.Type != wire.PrincipalAgent || rep.From.Agent != workerID {
+		t.Fatalf("report turn: %+v", rep)
+	}
+	if againOut, _ := do(t, workerProc, exitOK, "report", "done work", "--key", "r1"); againOut != rep.ID+"\n" {
+		t.Errorf("repeat report: %q, want %q", againOut, rep.ID+"\n")
+	}
+	if _, errs := do(t, workerProc, exitNo, "report", "other", "--key", "r1"); !strings.Contains(errs, "refused") {
+		t.Errorf("key_reused: %q", errs)
+	}
+	if _, errs := do(t, leadProc, exitNo, "report", "hi"); !strings.Contains(errs, "no_parent") {
+		t.Errorf("root report: %q", errs)
+	}
+	if _, errs := do(t, p, exitNo, "report", "hi"); !strings.Contains(errs, "forbidden") {
+		t.Errorf("human report: %q", errs)
 	}
 }

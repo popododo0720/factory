@@ -354,6 +354,19 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 	var c conn
 	raw, _ := os.ReadFile(a.configFile())
 	json.Unmarshal(raw, &c)
+	if code, _, errs := cli(t, a, "agent", "create", "rp", "--harness", "pi", "--model", "m"); code != exitOK {
+		t.Fatal(errs)
+	}
+	if code, _, errs := cli(t, a, "agent", "create", "rc", "--parent", "rp"); code != exitOK {
+		t.Fatal(errs)
+	}
+	_, childPodTok, err := s.svc.NewPodRun(context.Background(), domain.AgentID(agents(t, a)["rc"].ID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	podProc := testEnv(t)
+	podProc.vars["FACTORY_SERVER_URL"] = s.url
+	podProc.vars["FACTORY_TOKEN"] = childPodTok
 	n := 0
 	args := map[string]func() []string{
 		"connect":       func() []string { return []string{s.url, "--code", s.code(t)} },
@@ -365,6 +378,7 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 		"agent set":     func() []string { n++; return []string{"a1", "--model", fmt.Sprint("m", n)} },
 		"abort":         func() []string { return []string{sendTurn(t, a, "a1")} },
 		"ask":           func() []string { return []string{"a1", "hi", "--no-wait"} },
+		"report":        func() []string { return []string{"done"} },
 		"log": func() []string { // a turn that is done: its stream ends
 			id := sendTurn(t, a, "a1")
 			if code, _, errs := cli(t, a, "abort", id); code != exitOK {
@@ -391,8 +405,11 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 				continue // no --json; revoke --json prints nothing
 			}
 			p := a
-			if cmd.name == "connect" {
+			switch cmd.name {
+			case "connect":
 				p = testEnv(t)
+			case "report":
+				p = podProc
 			}
 			argv := append(strings.Fields(cmd.name), mk()...)
 			if asJSON {

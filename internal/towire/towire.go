@@ -59,13 +59,13 @@ func Turn(t domain.Turn) (wire.Turn, error) {
 	}
 	return wire.Turn{
 		ID: string(t.ID), Session: string(t.Session), Agent: string(t.Agent), From: Principal(t.From),
-		ParentTurn: optTurn(t.ParentTurn), Input: t.Input, State: st, CreatedAt: t.CreatedAt.UTC(),
+		ParentTurn: optTurn(t.ParentTurn), Async: t.Async, Input: t.Input, State: st, CreatedAt: t.CreatedAt.UTC(),
 	}, nil
 }
 
 // TurnInput is the payload of the turn_input record of t.
 func TurnInput(t domain.Turn) wire.TurnInputPayload {
-	return wire.TurnInputPayload{From: Principal(t.From), ParentTurn: optTurn(t.ParentTurn), Session: string(t.Session), Input: t.Input}
+	return wire.TurnInputPayload{From: Principal(t.From), ParentTurn: optTurn(t.ParentTurn), Async: t.Async, Session: string(t.Session), Input: t.Input}
 }
 
 func optTurn(id *domain.TurnID) *string {

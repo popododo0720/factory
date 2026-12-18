@@ -36,7 +36,7 @@ func checkFinal(t *testing.T, s Snapshot, p Plan, next Snapshot) {
 			continue
 		}
 		again := next
-		again.Turns = append(append([]Turn(nil), next.Turns...), Turn{ID: orig.ID, Agent: orig.Agent, From: human, CreatedAt: orig.CreatedAt, State: Queued{Reason: WaitReason(why)}})
+		again.Turns = append(append([]Turn(nil), next.Turns...), Turn{ID: orig.ID, Agent: orig.Agent, From: human, Async: orig.Async, CreatedAt: orig.CreatedAt, State: Queued{Reason: WaitReason(why)}})
 		p2 := Schedule(again)
 		for _, d := range p2.Dispatch {
 			if d == orig.ID {
