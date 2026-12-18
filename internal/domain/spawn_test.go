@@ -63,29 +63,66 @@ func TestAgentCreatesOnlyUnderItself(t *testing.T) {
 	mustRefuse(t, DecideSpawn(Principal{}, standing("lead", OnDemand), w), RefuseNotPermitted)
 }
 
-// Review 4-5 #4: grants stay within the parent's, whoever creates the agent.
 func TestGrantsWithinParent(t *testing.T) {
 	w := world()
-	for _, by := range []Principal{human, AgentPrincipal("bot")} {
-		req := standing("bot", OnDemand)
-		req.Grants = &Grants{SecretRefs: []string{"npm"}} // the lead has it, bot does not
-		mustRefuse(t, DecideSpawn(by, req, w), RefuseGrantsExceed)
-		req.Grants = &Grants{LoginGroup: "other-group"}
-		mustRefuse(t, DecideSpawn(by, req, w), RefuseGrantsExceed)
+	by := AgentPrincipal("bot")
+	req := standing("bot", OnDemand)
+	req.Grants = &Grants{SecretRefs: []string{"npm"}} // the lead has it, bot does not
+	mustRefuse(t, DecideSpawn(by, req, w), RefuseGrantsExceed)
+	req.Grants = &Grants{LoginGroup: "other-group"}
+	mustRefuse(t, DecideSpawn(by, req, w), RefuseGrantsExceed)
+
+	hreq := standing("bot", OnDemand)
+	hreq.Harness, hreq.Model = "claude-code", "sonnet"
+	hreq.Grants = &Grants{SecretRefs: []string{"npm"}, LoginGroup: "other-group"}
+	a := mustAllow(t, DecideSpawn(human, hreq, w))
+	if a.Harness != "claude-code" || a.Model != "sonnet" || a.Grants.LoginGroup != "other-group" ||
+		!reflect.DeepEqual(a.Grants.SecretRefs, []string{"npm"}) {
+		t.Fatalf("human independent grants: %+v", a)
 	}
-	req := oneTask("bot")
-	req.Grants = &Grants{SecretRefs: []string{"gh"}}
-	mustAllow(t, DecideSpawn(human, req, w))
+
+	inh := standing("bot", OnDemand)
+	b := mustAllow(t, DecideSpawn(human, inh, w))
+	if b.Grants.LoginGroup != "team" || !reflect.DeepEqual(b.Grants.SecretRefs, []string{"gh"}) {
+		t.Fatalf("human inherited grants: %+v", b.Grants)
+	}
+
+	one := oneTask("bot")
+	one.Grants = &Grants{SecretRefs: []string{"gh"}}
+	mustAllow(t, DecideSpawn(human, one, w))
 }
 
-// §10 stage 5: asking for permissions the parent (and creator) lacks is refused.
 func TestSpawnPolicyWithinParent(t *testing.T) {
 	w := world()
-	for _, by := range []Principal{human, AgentPrincipal("bot")} {
-		req := oneTask("bot")
-		req.Spawn = &SpawnPolicy{Disposable: Freely, Standing: Never}
-		mustRefuse(t, DecideSpawn(by, req, w), RefuseSpawnExceeds)
+	req := oneTask("bot")
+	req.Spawn = &SpawnPolicy{Disposable: Freely, Standing: Never}
+	mustRefuse(t, DecideSpawn(AgentPrincipal("bot"), req, w), RefuseSpawnExceeds)
+
+	for _, parent := range []AgentID{"bot", "oc"} {
+		hreq := standing(parent, OnDemand)
+		hreq.Spawn = &SpawnPolicy{Disposable: Freely, Standing: Never}
+		a := mustAllow(t, DecideSpawn(human, hreq, w))
+		if a.Spawn != (SpawnPolicy{Disposable: Freely, Standing: Never}) {
+			t.Fatalf("human spawn under %s: %+v", parent, a.Spawn)
+		}
 	}
+}
+
+func TestApproveSpawnStillEnforcesMonotonicGrantsAndSpawn(t *testing.T) {
+	w := world()
+	req := oneTask("bot")
+	req.Grants = &Grants{SecretRefs: []string{"npm"}}
+	ap := Approval{ID: "ap_g", By: "bot", ByTurn: "tu_b", Approver: AgentPrincipal("lead"), Request: req, State: ApprovalPending}
+	mustRefuse(t, ApproveSpawn(human, ap, w), RefuseGrantsExceed)
+
+	req.Grants = &Grants{SecretRefs: []string{"gh"}, LoginGroup: "other-group"}
+	ap.Request = req
+	mustRefuse(t, ApproveSpawn(human, ap, w), RefuseGrantsExceed)
+
+	req = oneTask("bot")
+	req.Spawn = &SpawnPolicy{Disposable: Freely, Standing: Never}
+	ap.Request = req
+	mustRefuse(t, ApproveSpawn(human, ap, w), RefuseSpawnExceeds)
 }
 
 // Review 4-5 #3: Standing <= Disposable, or "create, ask, delete" skips approval.

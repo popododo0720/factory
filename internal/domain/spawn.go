@@ -68,8 +68,9 @@ func refuse(why RefuseReason, detail string) SpawnDecision {
 // DecideSpawn is the one place that holds the creation rules:
 //   - a human may create roots and children anywhere; an agent only under itself;
 //   - the harness must be registered;
-//   - Grants and SpawnPolicy obey the invariants, checked against the PARENT
-//     (an agent creates only under itself, so that is also the creator);
+//   - Grants and SpawnPolicy obey the structural invariants; for agent-created
+//     children they also stay within the parent's (human admins may assign
+//     independent per-tier grants and valid spawn policies);
 //   - a OneTask parent may only have OneTask children (anything else would die with it);
 //   - Lifetime OneTask -> the creator's Spawn.Disposable applies, Standing -> Spawn.Standing;
 //   - Standing{AlwaysOn} is refused when AlwaysOnPods >= Limits.MaxAlwaysOnPods;
@@ -132,7 +133,7 @@ func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 	switch {
 	case req.Grants != nil:
 		res.Grants = req.Grants.clone()
-		if parent != nil && !res.Grants.within(parent.Grants) {
+		if !by.IsUser() && parent != nil && !res.Grants.within(parent.Grants) {
 			return refuse(RefuseGrantsExceed, "grants exceed the parent's")
 		}
 	case parent != nil:
@@ -142,7 +143,7 @@ func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 	// Spawn policy.
 	if req.Spawn != nil {
 		res.Spawn = *req.Spawn
-		if parent != nil && (res.Spawn.Disposable.rank() > parent.Spawn.Disposable.rank() ||
+		if !by.IsUser() && parent != nil && (res.Spawn.Disposable.rank() > parent.Spawn.Disposable.rank() ||
 			res.Spawn.Standing.rank() > parent.Spawn.Standing.rank()) {
 			return refuse(RefuseSpawnExceeds, "spawn permissions exceed the parent's")
 		}

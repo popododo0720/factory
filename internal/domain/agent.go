@@ -62,7 +62,8 @@ func podMode(l Lifetime) (PodMode, bool) {
 }
 
 // Grants is everything an agent's pod is allowed to hold.
-// Invariant: Grants are a subset of the PARENT's, whoever creates the agent.
+// Invariant: for agent-created children, Grants are a subset of the PARENT's;
+// human admins may assign independent Grants per tier.
 type Grants struct {
 	SecretRefs []string // names of labelled Kubernetes Secrets, injected as env
 	LoginGroup string   // "" = no login; else it receives a credential from a Login of this group
@@ -89,7 +90,7 @@ func (g Grants) clone() Grants {
 
 // SpawnPolicy is what this agent may create on its own authority.
 // Invariants, all enforced by DecideSpawn:
-//   - a child's SpawnPolicy never exceeds its PARENT's (also when a human creates it);
+//   - an agent-created child's SpawnPolicy never exceeds its PARENT's;
 //   - Standing <= Disposable;
 //   - a OneTask agent has Standing: Never.
 type SpawnPolicy struct {
