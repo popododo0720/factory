@@ -115,3 +115,34 @@ func TestRunAgentInjectsWorkspaceContextPrefix(t *testing.T) {
 		t.Fatalf("adapter instructions = %q, want %q", cmd.Instructions, wantPrefix)
 	}
 }
+
+func TestRunAgentCreatesDirsAndSetsWorkspaceCwd(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "workspace")
+	sess := filepath.Join(base, "sessions")
+	pwdFile := filepath.Join(base, "pwd.txt")
+	srv := newFakeServer(t)
+	p := newPod(t, srv.url())
+	p.cfg.Workspace = ws
+	p.cfg.SessionDir = sess
+	p.adapter = append([]string{"sh", "-c", `pwd > "$1"; shift; exec "$@"`, "--", pwdFile}, p.config().Adapter...)
+	p.start()
+
+	srv.tell(turn("tu_dirs", "ok"))
+	if end := srv.waitEnd("tu_dirs"); end.Outcome != adapter.OutcomeCompleted {
+		t.Fatalf("turn failed: %+v", end)
+	}
+	if _, err := os.Stat(ws); err != nil {
+		t.Fatalf("workspace missing: %v", err)
+	}
+	if _, err := os.Stat(sess); err != nil {
+		t.Fatalf("sessions missing: %v", err)
+	}
+	gotPwd, err := os.ReadFile(pwdFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gotPwd)) != ws {
+		t.Fatalf("adapter cwd = %q, want %q", strings.TrimSpace(string(gotPwd)), ws)
+	}
+}

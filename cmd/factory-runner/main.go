@@ -60,6 +60,7 @@ func main() {
 		BlobDir:        os.Getenv(adapter.EnvBlobDir),
 		CredentialFile: os.Getenv(adapter.EnvCredentialFile),
 		Workspace:      os.Getenv(adapter.EnvWorkspace),
+		SessionDir:     os.Getenv(adapter.EnvSessionDir),
 		ContextScope:   os.Getenv(runner.EnvContextPath),
 		Adapter:        args[1:],
 	}

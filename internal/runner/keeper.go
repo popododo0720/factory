@@ -124,7 +124,7 @@ func RunKeeper(ctx context.Context, cfg KeeperConfig) error {
 
 	for {
 		if ch == nil {
-			c, err := startChild(cfg.Keeper, "", "", cfg.Log)
+			c, err := startChild(cfg.Keeper, "", "", "", cfg.Log)
 			if err != nil {
 				logger.Printf("keeper start: %v", err)
 				wait = backoffSleep(ctx, wait, wsFailed)
