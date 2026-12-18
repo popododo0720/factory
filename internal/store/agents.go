@@ -321,6 +321,32 @@ func insertAgent(ctx context.Context, tx *sql.Tx, a domain.Agent) error {
 	return err
 }
 
+func insertOneTaskAgent(ctx context.Context, tx *sql.Tx, a domain.Agent) error {
+	ot, ok := a.Lifetime.(domain.OneTask)
+	if p, isPtr := a.Lifetime.(*domain.OneTask); isPtr && p != nil {
+		ot, ok = *p, true
+	}
+	if !ok {
+		return errors.New("store: expected OneTask agent lifetime")
+	}
+	if !storable(a.CreatedAt) || a.DeletedAt != nil {
+		return errors.New("store: a new agent needs a creation time and no deletion")
+	}
+	refs, err := towire.JSON(append([]string{}, a.Grants.SecretRefs...))
+	if err != nil {
+		return err
+	}
+	var parent any
+	if a.Parent != nil {
+		parent = string(*a.Parent)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO agents (id, parent, name, harness, model, instructions, lifetime, task,
+		secret_refs, login_group, spawn_disposable, spawn_standing, created_at) VALUES (?, ?, ?, ?, ?, ?, 'one_task', ?, ?, ?, ?, ?, ?)`,
+		string(a.ID), parent, a.Name, string(a.Harness), a.Model, a.Instructions, ot.Task,
+		string(refs), a.Grants.LoginGroup, string(a.Spawn.Disposable), string(a.Spawn.Standing), nanos(a.CreatedAt))
+	return err
+}
+
 const agentColumns = `id, parent, name, harness, model, instructions, lifetime, pod_mode, task,
 	secret_refs, login_group, spawn_disposable, spawn_standing, created_at, deleted_at`
 

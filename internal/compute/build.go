@@ -150,6 +150,10 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 	case *domain.Standing:
 		isAlwaysOn = l != nil && l.Pod == domain.AlwaysOn
 	}
+	agentVol := corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ClaimName(a.ID)}}
+	if isOneTask(a.Lifetime) {
+		agentVol = corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	}
 	priorityClass := cfg.PriorityClasses.OnDemand
 	if isAlwaysOn && cfg.PriorityClasses.AlwaysOn != "" {
 		priorityClass = cfg.PriorityClasses.AlwaysOn
@@ -218,7 +222,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 			}},
 			Volumes: []corev1.Volume{
 				{Name: volRunner, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-				{Name: volAgent, VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ClaimName(a.ID)}}},
+				{Name: volAgent, VolumeSource: agentVol},
 				{Name: volBlobs, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 			},
 			SecurityContext: &corev1.PodSecurityContext{
@@ -276,4 +280,14 @@ func BuildClaim(a domain.AgentID, cfg Config) (*corev1.PersistentVolumeClaim, er
 		c.Spec.StorageClassName = &sc
 	}
 	return c, nil
+}
+
+func isOneTask(l domain.Lifetime) bool {
+	switch l := l.(type) {
+	case domain.OneTask:
+		return true
+	case *domain.OneTask:
+		return l != nil
+	}
+	return false
 }

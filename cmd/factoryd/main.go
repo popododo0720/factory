@@ -235,6 +235,22 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	lctx, lcancel := context.WithCancel(ctx)
 	loopDone := make(chan struct{})
 	go func() { loop.Run(lctx); close(loopDone) }()
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			if err := svc.TickWatches(lctx); err != nil && lctx.Err() == nil {
+				fmt.Fprintf(stderr, "factoryd: watches: %v\n", err)
+			}
+			select {
+			case <-lctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
 	rdone := make(chan error, 1)
 	go func() { rdone <- rsrv.Serve(rln) }()
 	// On the way out, before the caller closes the store: no new runner
@@ -247,6 +263,7 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 		gw.Wait() // what its handlers started
 		lcancel()
 		<-loopDone
+		<-watchDone
 	}()
 	srv := &http.Server{
 		Handler:           api.NewHandler(svc, publicURL),

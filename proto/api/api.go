@@ -620,6 +620,109 @@ type PodStoppedPayload struct {
 	Reason string `json:"reason"`
 }
 
+// ---- Watches and Sealed Eval -------------------------------------------------------
+
+const WatchIDPrefix = "wa_"
+
+const (
+	WatchIdle       = "idle"
+	WatchChecking   = "checking"
+	WatchEvaluating = "evaluating"
+	WatchTripped    = "tripped"
+	WatchPaused     = "paused"
+)
+
+type CreateWatchRequest struct {
+	Agent           string `json:"agent"`
+	CheckPrompt     string `json:"check_prompt"`
+	EvalCommand     string `json:"eval_command"`
+	EvalHarness     string `json:"eval_harness,omitempty"`
+	EvalModel       string `json:"eval_model,omitempty"`
+	IntervalS       int64  `json:"interval_s"`
+	MaxRepeatErrors int    `json:"max_repeat_errors,omitempty"`
+	Paused          bool   `json:"paused,omitempty"`
+}
+
+type Watch struct {
+	ID                string     `json:"id"`
+	Agent             string     `json:"agent"`
+	CheckPrompt       string     `json:"check_prompt"`
+	EvalCommand       string     `json:"eval_command"`
+	EvalHarness       string     `json:"eval_harness"`
+	EvalModel         string     `json:"eval_model"`
+	IntervalS         int64      `json:"interval_s"`
+	MaxRepeatErrors   int        `json:"max_repeat_errors"`
+	State             string     `json:"state"`
+	ActiveTurn        *string    `json:"active_turn,omitempty"`
+	EvalAgent         *string    `json:"eval_agent,omitempty"`
+	EvalTurn          *string    `json:"eval_turn,omitempty"`
+	LastErrorHash     string     `json:"last_error_hash,omitempty"`
+	LastErrorSummary  string     `json:"last_error_summary,omitempty"`
+	ConsecutiveErrors int        `json:"consecutive_errors"`
+	TripCount         int        `json:"trip_count"`
+	LastCheckAt       *time.Time `json:"last_check_at,omitempty"`
+	NextCheckAt       time.Time  `json:"next_check_at"`
+	TrippedAt         *time.Time `json:"tripped_at,omitempty"`
+	EscalationTurn    *string    `json:"escalation_turn,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type WatchList struct {
+	Watches []Watch `json:"watches"`
+}
+
+const (
+	RecordAgentDeleted     = "agent_deleted"
+	RecordWatchCreated     = "watch_created"
+	RecordWatchEvalStarted = "watch_eval_started"
+	RecordWatchPassed      = "watch_passed"
+	RecordWatchFailed      = "watch_failed"
+	RecordWatchTripped     = "watch_tripped"
+	RecordWatchReset       = "watch_reset"
+	RecordWatchPaused      = "watch_paused"
+)
+
+type AgentDeletedPayload struct {
+	By     Principal `json:"by"`
+	Reason string    `json:"reason"`
+	Root   *string   `json:"root,omitempty"`
+}
+
+type WatchCreatedPayload struct {
+	By    Principal `json:"by"`
+	Watch Watch     `json:"watch"`
+}
+
+type WatchEvalStartedPayload struct {
+	Watch      string `json:"watch"`
+	EvalAgent  string `json:"eval_agent"`
+	EvalTurn   string `json:"eval_turn"`
+	WorkerTurn string `json:"worker_turn"`
+}
+
+type WatchOutcomePayload struct {
+	Watch             string `json:"watch"`
+	EvalTurn          string `json:"eval_turn,omitempty"`
+	ConsecutiveErrors int    `json:"consecutive_errors"`
+	ErrorHash         string `json:"error_hash,omitempty"`
+	ErrorSummary      string `json:"error_summary,omitempty"`
+}
+
+type WatchTrippedPayload struct {
+	Watch             string `json:"watch"`
+	ErrorHash         string `json:"error_hash"`
+	ErrorSummary      string `json:"error_summary"`
+	ConsecutiveErrors int    `json:"consecutive_errors"`
+	EscalationTurn    string `json:"escalation_turn,omitempty"`
+}
+
+type WatchStatePayload struct {
+	By    Principal `json:"by"`
+	Watch string    `json:"watch"`
+	State string    `json:"state"`
+}
+
 // ---- Errors ------------------------------------------------------------------------
 
 // ErrorResponse is the body of every failed call:

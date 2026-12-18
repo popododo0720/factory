@@ -130,16 +130,22 @@ func (k *Kube) Image(h domain.HarnessName) (string, bool) {
 // without a pod) belongs to a run that is then not live, and the next Sync
 // deletes it.
 func (k *Kube) Start(ctx context.Context, a domain.Agent, run domain.PodRunID, token string) error {
-	claim, err := BuildClaim(a.ID, k.cfg)
-	if err != nil {
-		return err
+	var claim *corev1.PersistentVolumeClaim
+	if !isOneTask(a.Lifetime) {
+		var err error
+		claim, err = BuildClaim(a.ID, k.cfg)
+		if err != nil {
+			return err
+		}
 	}
 	pod, err := BuildPod(a, run, k.cfg)
 	if err != nil {
 		return err
 	}
-	if err := k.createClaim(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("compute: the workspace claim: %w", err)
+	if claim != nil {
+		if err := k.createClaim(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("compute: the workspace claim: %w", err)
+		}
 	}
 	if err := k.secrets(k.core.Post).Body(BuildToken(run, token, k.cfg)).Do(ctx).Error(); err != nil {
 		return fmt.Errorf("compute: the token secret: %w", err)

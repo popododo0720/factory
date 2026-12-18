@@ -632,3 +632,21 @@ func TestCapacityListsNodesAndComputesHeadroom(t *testing.T) {
 		t.Fatalf("list nodes failure: %v, want ServiceUnavailable", err)
 	}
 }
+
+func TestStartOneTaskSkipsClaimAndCreatesSecretAndPod(t *testing.T) {
+	cfg := goodConfig()
+	a := newAPI(t, cfg.Namespace)
+	ephemeral := agent
+	ephemeral.ID = "ag_eval1"
+	ephemeral.Lifetime = domain.OneTask{Task: "sealed eval"}
+	if err := a.kube(cfg).Start(context.Background(), ephemeral, run, token); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"create secrets " + Name(run),
+		"create pods " + Name(run),
+	}
+	if got := a.calls(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls %q, want %q", got, want)
+	}
+}

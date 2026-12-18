@@ -48,7 +48,8 @@ const (
 	// one happened: agent ls tells, and it says so; agent set and abort end
 	// the same; ask sends again with its key by itself, and when that is
 	// not enough says the key: run with --key K, it makes no second turn
-	// (a run without it has a new key). Each new command that writes says here what running it
+	// (a run without it has a new key); watch reset and watch pause end
+	// the same, while watch create may have made one (watch ls tells). Each new command that writes says here what running it
 	// again does.
 	exitNoAnswer = 4
 	// exitInterrupted: SIGINT or SIGTERM came while a command ran (run), or
@@ -134,6 +135,11 @@ func init() {
 		{name: "log", args: "<turn id>", short: "a turn's records, a line each; follows a turn that is not done", needsConn: true, run: logTurn},
 		{name: "abort", args: "<turn id>", short: "ask a turn to stop", needsConn: true, run: abort},
 		{name: "audit", args: "[<agent>] [--subtree] [--types a,b] [--after N]", short: "the records, from the first to the end, of the agent (and below it) or all", needsConn: true, run: audit},
+		{name: "watch create", args: "<agent> --interval D --prompt T --eval-command C [--eval-harness H] [--eval-model M] [--max-errors N] [--paused]",
+			short: "attach a bounded watch loop with an isolated eval gate to an agent", needsConn: true, run: watchCreate},
+		{name: "watch ls", short: "list watches visible to the caller", needsConn: true, run: watchList},
+		{name: "watch reset", args: "<watch id>", short: "reset a tripped or paused watch to idle", needsConn: true, run: watchReset},
+		{name: "watch pause", args: "<watch id>", short: "pause a watch", needsConn: true, run: watchPause},
 		{name: "adapter-test", args: "[flags] -- <adapter command> [args]", short: "check an adapter against the adapter protocol (proto/adapter/SPEC.md)",
 			keepSignals: true, run: adapterTest},
 	}

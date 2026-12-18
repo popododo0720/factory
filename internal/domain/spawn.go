@@ -99,6 +99,10 @@ func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 		if req.Parent == nil || *req.Parent != creator {
 			return refuse(RefuseNotYourSubtree, "an agent may only create agents under itself")
 		}
+	case by.kind == principalSystem:
+		if req.Parent != nil || !isOneTask(req.Lifetime) {
+			return refuse(RefuseNotPermitted, "system may only create isolated one-task agents")
+		}
 	default:
 		return refuse(RefuseNotPermitted, "only the human or an agent may create agents")
 	}
@@ -192,8 +196,8 @@ func DecideSpawn(by Principal, req SpawnRequest, w World) SpawnDecision {
 		return refuse(RefuseAlwaysOnLimit, "maxAlwaysOnPods always-on agents exist already")
 	}
 
-	// Permission. The human holds every permission.
-	if by.IsUser() {
+	// Permission. The human holds every permission; system already passed the root one-task check above.
+	if by.IsUser() || by.IsSystem() {
 		return SpawnAllowed{Resolved: res}
 	}
 	switch w.Agents[creator].Spawn.forKind(res.Lifetime) {

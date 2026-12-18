@@ -450,15 +450,7 @@ func wireAgent(a domain.Agent) wire.Agent {
 		Lifetime: c.Lifetime, Grants: c.Grants, Spawn: c.Spawn, CreatedAt: a.CreatedAt, DeletedAt: a.DeletedAt}
 }
 
-func wireAgentConfig(a domain.Agent) wire.AgentConfig {
-	c := wire.AgentConfig{ID: string(a.ID), Name: a.Name, Harness: string(a.Harness), Model: a.Model, Instructions: a.Instructions,
-		Lifetime: wireLifetime(a.Lifetime), Grants: wireGrants(a.Grants), Spawn: wireSpawnPolicy(a.Spawn)}
-	if a.Parent != nil {
-		p := string(*a.Parent)
-		c.Parent = &p
-	}
-	return c
-}
+func wireAgentConfig(a domain.Agent) wire.AgentConfig { return towire.AgentConfig(a) }
 
 func wireSpawnRequest(r domain.SpawnRequest) wire.SpawnRequest {
 	w := wire.SpawnRequest{Name: r.Name, Harness: string(r.Harness), Model: r.Model, Instructions: r.Instructions, Lifetime: wireLifetime(r.Lifetime)}
@@ -477,20 +469,6 @@ func wireSpawnRequest(r domain.SpawnRequest) wire.SpawnRequest {
 	return w
 }
 
-func wireLifetime(l domain.Lifetime) wire.Lifetime {
-	switch l := l.(type) {
-	case domain.Standing:
-		return wire.Lifetime{Type: wire.LifetimeStanding, Pod: string(l.Pod)}
-	case domain.OneTask:
-		return wire.Lifetime{Type: wire.LifetimeOneTask, Task: l.Task}
-	}
-	return wire.Lifetime{}
-}
-
-func wireGrants(g domain.Grants) wire.Grants {
-	return wire.Grants{SecretRefs: append([]string{}, g.SecretRefs...), LoginGroup: g.LoginGroup}
-}
-
-func wireSpawnPolicy(p domain.SpawnPolicy) wire.SpawnPolicy {
-	return wire.SpawnPolicy{Disposable: string(p.Disposable), Standing: string(p.Standing)}
-}
+func wireLifetime(l domain.Lifetime) wire.Lifetime          { return towire.Lifetime(l) }
+func wireGrants(g domain.Grants) wire.Grants                { return towire.Grants(g) }
+func wireSpawnPolicy(p domain.SpawnPolicy) wire.SpawnPolicy { return towire.SpawnPolicy(p) }

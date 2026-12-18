@@ -531,6 +531,97 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/watches:
+    post:
+      operationId: createWatch
+      summary: Create a bounded watch loop with a sealed eval command for a worker agent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateWatchRequest" }
+      responses:
+        "201":
+          description: The created watch.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Watch" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+    get:
+      operationId: listWatches
+      summary: List watches visible to the caller.
+      responses:
+        "200":
+          description: Watches ordered by creation time.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WatchList" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/watches/{id}:
+    get:
+      operationId: getWatch
+      summary: Read one watch.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The watch.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Watch" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/watches/{id}/reset:
+    post:
+      operationId: resetWatch
+      summary: Reset a tripped or paused watch back to idle.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The reset watch.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Watch" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/watches/{id}/pause:
+    post:
+      operationId: pauseWatch
+      summary: Pause a watch.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The paused watch.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Watch" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
   parameters:
     LastEventID:
@@ -740,6 +831,52 @@ components:
           type: string
           pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
           description: Chosen by the client, one per report. Absent = no check.
+    CreateWatchRequest:
+      type: object
+      required: [agent, check_prompt, eval_command, interval_s]
+      additionalProperties: false
+      properties:
+        agent: { type: string, minLength: 1 }
+        check_prompt: { type: string, minLength: 1 }
+        eval_command: { type: string, minLength: 1 }
+        eval_harness: { type: string, minLength: 1 }
+        eval_model: { type: string, minLength: 1 }
+        interval_s: { type: integer, minimum: 1, maximum: 86400 }
+        max_repeat_errors: { type: integer, minimum: 1, maximum: 10 }
+        paused: { type: boolean }
+    Watch:
+      type: object
+      required: [id, agent, check_prompt, eval_command, eval_harness, eval_model, interval_s, max_repeat_errors, state, consecutive_errors, trip_count, next_check_at, created_at, updated_at]
+      properties:
+        id: { type: string }
+        agent: { type: string }
+        check_prompt: { type: string }
+        eval_command: { type: string }
+        eval_harness: { type: string }
+        eval_model: { type: string }
+        interval_s: { type: integer, minimum: 1 }
+        max_repeat_errors: { type: integer, minimum: 1 }
+        state: { type: string, enum: [idle, checking, evaluating, tripped, paused] }
+        active_turn: { type: string }
+        eval_agent: { type: string }
+        eval_turn: { type: string }
+        last_error_hash: { type: string }
+        last_error_summary: { type: string }
+        consecutive_errors: { type: integer, minimum: 0 }
+        trip_count: { type: integer, minimum: 0 }
+        last_check_at: { type: string, format: date-time }
+        next_check_at: { type: string, format: date-time }
+        tripped_at: { type: string, format: date-time }
+        escalation_turn: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    WatchList:
+      type: object
+      required: [watches]
+      properties:
+        watches:
+          type: array
+          items: { $ref: "#/components/schemas/Watch" }
     SessionRef:
       type: object
       required: [type]

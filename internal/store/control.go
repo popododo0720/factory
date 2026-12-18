@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/popododo0720/factory/internal/domain"
+	"github.com/popododo0720/factory/internal/towire"
+	wire "github.com/popododo0720/factory/proto/api"
 )
 
 // The control loop's steps (Shared 2026-11-25-control-loop, L1): Schedule
@@ -124,6 +126,45 @@ func (s *Store) Schedule(ctx context.Context, now time.Time, decide func(domain.
 		}
 		wrote = true
 	}
+	deletedDone := map[domain.AgentID]bool{}
+	for _, id := range p.DeleteDone {
+		if deletedDone[id] {
+			return domain.Plan{}, fmt.Errorf("store: the plan names done agent %s twice", id)
+		}
+		deletedDone[id] = true
+		var lifetime string
+		var deleted sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT lifetime, deleted_at FROM agents WHERE id = ?`, string(id)).Scan(&lifetime, &deleted); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return domain.Plan{}, fmt.Errorf("store: the plan deletes unknown agent %s", id)
+			}
+			return domain.Plan{}, err
+		}
+		if deleted.Valid || lifetime != "one_task" {
+			return domain.Plan{}, fmt.Errorf("store: the plan deletes agent %s, which is not a live one-task agent", id)
+		}
+		var one int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM turns WHERE agent = ? AND state <> 'done' LIMIT 1`, string(id)).Scan(&one); err == nil {
+			return domain.Plan{}, fmt.Errorf("store: the plan deletes one-task agent %s with open turns", id)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return domain.Plan{}, err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE agents SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, nanos(now), string(id))
+		if err != nil {
+			return domain.Plan{}, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return domain.Plan{}, fmt.Errorf("store: delete done agent %s: %d rows, %v", id, n, err)
+		}
+		payload, err := towire.JSON(wire.AgentDeletedPayload{By: towire.Principal(domain.SystemPrincipal()), Reason: "task_done"})
+		if err != nil {
+			return domain.Plan{}, err
+		}
+		if err := insertServerRecord(ctx, tx, id, domain.ServerAgentDeleted, now, payload); err != nil {
+			return domain.Plan{}, err
+		}
+		wrote = true
+	}
 	if !wrote { // a quiet step: no commit, so no AfterCommit to wake anyone
 		return p, nil
 	}
@@ -146,7 +187,7 @@ func sortedKeys[V any](m map[domain.TurnID]V) []domain.TurnID {
 func unsupported(p domain.Plan) error {
 	var parts []string
 	for name, n := range map[string]int{"StartKeepers": len(p.StartKeepers), "EndCooling": len(p.EndCooling),
-		"Deliver": len(p.Deliver), "DeleteDone": len(p.DeleteDone), "CancelApprovals": len(p.CancelApprovals)} {
+		"Deliver": len(p.Deliver), "CancelApprovals": len(p.CancelApprovals)} {
 		if n > 0 {
 			parts = append(parts, name)
 		}

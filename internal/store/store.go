@@ -220,6 +220,8 @@ var migrations = []string{
 	) STRICT;`,
 	// 10: async flag on turns (agent turns with async=1 wait in queue).
 	`ALTER TABLE turns ADD COLUMN async INTEGER NOT NULL DEFAULT 0 CHECK (async IN (0, 1));`,
+	// 11: watch loops, sealed eval tracking, and 3x error-hash circuit breaker.
+	watchesSchema,
 }
 
 // migrationHints[v] is added to the error when the migration to version v

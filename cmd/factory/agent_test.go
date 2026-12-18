@@ -346,7 +346,18 @@ func TestEveryWriteChecksItsAnswer(t *testing.T) {
 		"device ls":     {why: "a read"},
 		"agent ls":      {why: "a read"},
 		"audit":         {why: "a read"},
-		"adapter-test":  {why: "no server"},
+		"watch ls":      {why: "a read"},
+		"watch create": {routes: map[string]answer{
+			"GET /api/v1/agents/ag_1": {200, agentJSON("ag_1", "lead", "m", "")},
+			"POST /api/v1/watches":    {201, `{"id":"wa_1","agent":"ag_other","check_prompt":"p","eval_command":"true","eval_harness":"pi","eval_model":"m","interval_s":30,"max_repeat_errors":3,"state":"idle","consecutive_errors":0,"trip_count":0,"next_check_at":"2026-11-30T00:00:00Z","created_at":"2026-11-30T00:00:00Z","updated_at":"2026-11-30T00:00:00Z"}`}},
+			args: []string{"ag_1", "--interval", "30s", "--prompt", "p", "--eval-command", "true"}},
+		"watch pause": {routes: map[string]answer{
+			"POST /api/v1/watches/wa_1/pause": {200, `{"id":"wa_1","agent":"ag_1","check_prompt":"p","eval_command":"true","eval_harness":"pi","eval_model":"m","interval_s":30,"max_repeat_errors":3,"state":"idle","consecutive_errors":0,"trip_count":0,"next_check_at":"2026-11-30T00:00:00Z","created_at":"2026-11-30T00:00:00Z","updated_at":"2026-11-30T00:00:00Z"}`}},
+			args: []string{"wa_1"}},
+		"watch reset": {routes: map[string]answer{
+			"POST /api/v1/watches/wa_1/reset": {200, `{"id":"wa_1","agent":"ag_1","check_prompt":"p","eval_command":"true","eval_harness":"pi","eval_model":"m","interval_s":30,"max_repeat_errors":3,"state":"tripped","consecutive_errors":3,"trip_count":1,"next_check_at":"2026-11-30T00:00:00Z","created_at":"2026-11-30T00:00:00Z","updated_at":"2026-11-30T00:00:00Z"}`}},
+			args: []string{"wa_1"}},
+		"adapter-test": {why: "no server"},
 	}
 	for _, c := range commands {
 		m, ok := cases[c.name]

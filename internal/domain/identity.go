@@ -14,6 +14,7 @@ type (
 	TurnID      string // "tu_…"
 	LoginID     string // "lg_…"
 	ApprovalID  string // "ap_…"
+	WatchID     string // "wa_…"
 	DeviceID    string // "dv_…"; one paired client: a CLI install, a desktop app, a phone
 	PodRunID    string // one start of one pod; new on every restart
 	HarnessName string // "pi", "claude-code", …
