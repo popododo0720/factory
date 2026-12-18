@@ -686,13 +686,13 @@ func TestTell(t *testing.T) {
 	r := f.connect(t)
 	eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
 	f.gw.Tell(pod.Run, turnMsg("tu_1"))
-	if m, err := r.next(); err != nil || m != turnMsg("tu_1") {
+	if m, err := r.next(); err != nil || !sameTell(m, turnMsg("tu_1")) {
 		t.Fatalf("%+v %v", m, err)
 	}
 	f.gw.Tell(pod.Run, turnMsg("tu_1"))
 	stop := runnerwire.ToRunner{Type: runnerwire.TypeStop, TurnID: "tu_1"}
 	f.gw.Tell(pod.Run, stop)
-	if m, err := r.next(); err != nil || m != stop {
+	if m, err := r.next(); err != nil || !sameTell(m, stop) {
 		t.Fatalf("after the same again: %+v %v", m, err)
 	}
 	// A new connection replaces the old one, which is closed, and has been
@@ -705,10 +705,10 @@ func TestTell(t *testing.T) {
 		c := f.gw.conns[pod.Run]
 		// listed too: the runner reads its hello before the gateway lists
 		// it, and a Tell before that is dropped (Tell, listedConn).
-		return c != nil && c.ready && c.want == (runnerwire.ToRunner{})
+		return c != nil && c.ready && sameTell(c.want, runnerwire.ToRunner{})
 	})
 	f.gw.Tell(pod.Run, stop)
-	if m, err := r2.next(); err != nil || m != stop {
+	if m, err := r2.next(); err != nil || !sameTell(m, stop) {
 		t.Fatalf("new connection: %+v %v", m, err)
 	}
 	if len(f.gw.Connected()) != 1 {
@@ -904,7 +904,7 @@ func TestNoTellAfterTheEnd(t *testing.T) {
 		r := f.connect(t)
 		eventually(t, "listed", func() bool { return len(f.gw.Connected()) == 1 })
 		f.gw.Tell(pod.Run, turnMsg("tu_1"))
-		if m, err := r.next(); err != nil || m != turnMsg("tu_1") || checks.Load() != 1 {
+		if m, err := r.next(); err != nil || !sameTell(m, turnMsg("tu_1")) || checks.Load() != 1 {
 			t.Fatalf("%+v %v, %d checks", m, err, checks.Load())
 		}
 	})
@@ -992,7 +992,7 @@ func TestTellBeforeHelloIsDropped(t *testing.T) {
 	next := b.first()
 	none(t, "the Tell from before the hello", next)
 	f.gw.Tell(pod.Run, turnMsg("tu_1")) // the loop, woken, tells again
-	if got := <-next; got.err != nil || got.m != turnMsg("tu_1") {
+	if got := <-next; got.err != nil || !sameTell(got.m, turnMsg("tu_1")) {
 		t.Fatalf("after listing: %+v %v", got.m, got.err)
 	}
 }

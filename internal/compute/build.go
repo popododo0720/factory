@@ -15,8 +15,9 @@ import (
 // ManagedBy is the value of LabelManagedBy on everything this package makes,
 // and the selector of its listings.
 const (
-	LabelManagedBy = "app.kubernetes.io/managed-by"
-	ManagedBy      = "factoryd"
+	LabelManagedBy  = "app.kubernetes.io/managed-by"
+	ManagedBy       = "factoryd"
+	KeeperManagedBy = "factoryd-keeper"
 )
 
 // Annotations for people reading the cluster; nothing reads them back. The
@@ -24,6 +25,7 @@ const (
 const (
 	annotationAgent  = "factory/agent-id"
 	annotationPodRun = "factory/pod-run"
+	annotationLogin  = "factory/login-id"
 )
 
 // TokenKey is the key of the pod token in the secret Name(run).
@@ -45,6 +47,12 @@ const (
 	volBlobs  = "blobs"
 )
 
+const (
+	credentialFile = runnerDir + "/credential.json"
+	loginDir       = "/factory/login"
+	volLogin       = "login"
+)
+
 // folderGroup is every agent pod's fsGroup: the group the kubelet gives the
 // pod's volumes and the pod's processes, so the pod's user can write its
 // two folders on a storage whose root is root's (Shared stage3-pods
@@ -62,6 +70,10 @@ func Name(run domain.PodRunID) string { return "run-" + hash32(string(run)) }
 // ClaimName is the workspace claim of an agent: "agent-" and 32 hex digits
 // of SHA-256(agent id). It lives as long as the agent, across pod runs.
 func ClaimName(a domain.AgentID) string { return "agent-" + hash32(string(a)) }
+
+func KeeperName(id domain.LoginID) string { return "keeper-" + hash32(string(id)) }
+
+func LoginClaimName(id domain.LoginID) string { return "login-" + hash32(string(id)) }
 
 // literal escapes s for a container's env value, command or args, which
 // Kubernetes expands: "$(NAME)" becomes another variable's value and "$$"
@@ -126,22 +138,9 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 	if !ok {
 		return nil, errors.New("the agent's harness is not in the config")
 	}
-	reqMap, limMap, err := cfg.Resources.podResourceSpecs()
+	resReq, err := podResourceRequirements(cfg)
 	if err != nil {
 		return nil, err
-	}
-	var resReq corev1.ResourceRequirements
-	if len(reqMap) > 0 {
-		resReq = corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    reqMap["cpu"],
-				corev1.ResourceMemory: reqMap["memory"],
-			},
-			Limits: corev1.ResourceList{
-				corev1.ResourceCPU:    limMap["cpu"],
-				corev1.ResourceMemory: limMap["memory"],
-			},
-		}
 	}
 	var isAlwaysOn bool
 	switch l := a.Lifetime.(type) {
@@ -159,14 +158,8 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 		priorityClass = cfg.PriorityClasses.AlwaysOn
 	}
 	no := false
-	sc := &corev1.SecurityContext{
-		Privileged:               &no,
-		AllowPrivilegeEscalation: &no,
-		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-	}
+	sc := containerSecurityContext()
 	runtimeClass := cfg.RuntimeClass
-	group, onRootMismatch := folderGroup, corev1.FSGroupChangeOnRootMismatch
 	name := Name(run)
 	env := []corev1.EnvVar{
 		{Name: "FACTORY_RUNNER_URL", Value: literal(cfg.RunnerURL)},
@@ -177,12 +170,15 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 		{Name: "FACTORY_AGENT_NAME", Value: literal(a.Name)},
 		{Name: "FACTORY_WORKSPACE", Value: workspaceDir},
 		{Name: "FACTORY_SESSION_DIR", Value: sessionDir},
-		{Name: "FACTORY_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: name},
-			Key:                  TokenKey,
-			Optional:             &no,
-		}}},
 	}
+	if a.Grants.LoginGroup != "" {
+		env = append(env, corev1.EnvVar{Name: "FACTORY_CREDENTIAL_FILE", Value: credentialFile})
+	}
+	env = append(env, corev1.EnvVar{Name: "FACTORY_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: name},
+		Key:                  TokenKey,
+		Optional:             &no,
+	}}})
 	return &corev1.Pod{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -197,14 +193,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 			RestartPolicy:                corev1.RestartPolicyNever,
 			AutomountServiceAccountToken: &no,
 			EnableServiceLinks:           &no,
-			InitContainers: []corev1.Container{{
-				Name:            "runner",
-				Image:           cfg.RunnerImage,
-				Command:         []string{"cp", "/factory-runner", runnerBin},
-				VolumeMounts:    []corev1.VolumeMount{{Name: volRunner, MountPath: runnerDir}},
-				Resources:       resReq,
-				SecurityContext: sc,
-			}},
+			InitContainers:               []corev1.Container{runnerInitContainer(cfg.RunnerImage, resReq, sc)},
 			Containers: []corev1.Container{{
 				Name:       "agent",
 				Image:      h.Image,
@@ -225,11 +214,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 				{Name: volAgent, VolumeSource: agentVol},
 				{Name: volBlobs, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 			},
-			SecurityContext: &corev1.PodSecurityContext{
-				FSGroup:             &group,
-				FSGroupChangePolicy: &onRootMismatch,
-				SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-			},
+			SecurityContext: podSecurityContext(),
 		},
 	}, nil
 }
@@ -239,14 +224,22 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 // and does not encrypt pod specs, and an always-on pod's token lives as long
 // as the pod. Immutable: nothing changes a run's token.
 func BuildToken(run domain.PodRunID, token string, cfg Config) *corev1.Secret {
+	return buildTokenSecret(Name(run), ManagedBy, map[string]string{annotationPodRun: string(run)}, token, cfg)
+}
+
+func BuildKeeperToken(id domain.LoginID, token string, cfg Config) *corev1.Secret {
+	return buildTokenSecret(KeeperName(id), KeeperManagedBy, map[string]string{annotationLogin: string(id)}, token, cfg)
+}
+
+func buildTokenSecret(name, managedBy string, annotations map[string]string, token string, cfg Config) *corev1.Secret {
 	yes := true
 	return &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        Name(run),
+			Name:        name,
 			Namespace:   cfg.Namespace,
-			Labels:      map[string]string{LabelManagedBy: ManagedBy},
-			Annotations: map[string]string{annotationPodRun: string(run)},
+			Labels:      map[string]string{LabelManagedBy: managedBy},
+			Annotations: annotations,
 		},
 		Type:      corev1.SecretTypeOpaque,
 		Immutable: &yes,
@@ -259,6 +252,14 @@ func BuildToken(run domain.PodRunID, token string, cfg Config) *corev1.Secret {
 // and the new one waits), cfg.Workspace's size and class. An error only for
 // a size Validate refuses (the same check: size).
 func BuildClaim(a domain.AgentID, cfg Config) (*corev1.PersistentVolumeClaim, error) {
+	return buildClaim(ClaimName(a), ManagedBy, map[string]string{annotationAgent: string(a)}, cfg)
+}
+
+func BuildLoginClaim(id domain.LoginID, cfg Config) (*corev1.PersistentVolumeClaim, error) {
+	return buildClaim(LoginClaimName(id), KeeperManagedBy, map[string]string{annotationLogin: string(id)}, cfg)
+}
+
+func buildClaim(name, managedBy string, annotations map[string]string, cfg Config) (*corev1.PersistentVolumeClaim, error) {
 	q, err := size(cfg.Workspace.Size)
 	if err != nil {
 		return nil, err
@@ -266,10 +267,10 @@ func BuildClaim(a domain.AgentID, cfg Config) (*corev1.PersistentVolumeClaim, er
 	c := &corev1.PersistentVolumeClaim{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        ClaimName(a),
+			Name:        name,
 			Namespace:   cfg.Namespace,
-			Labels:      map[string]string{LabelManagedBy: ManagedBy},
-			Annotations: map[string]string{annotationAgent: string(a)},
+			Labels:      map[string]string{LabelManagedBy: managedBy},
+			Annotations: annotations,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOncePod},
@@ -280,6 +281,119 @@ func BuildClaim(a domain.AgentID, cfg Config) (*corev1.PersistentVolumeClaim, er
 		c.Spec.StorageClassName = &sc
 	}
 	return c, nil
+}
+
+func BuildKeeperPod(l domain.Login, cfg Config) (*corev1.Pod, error) {
+	h, ok := cfg.Harnesses[l.Harness]
+	if !ok {
+		return nil, errors.New("the login's harness is not in the config")
+	}
+	if len(h.Keeper) == 0 || h.Keeper[0] == "" {
+		return nil, errors.New("the login's harness has no keeper command")
+	}
+	resReq, err := podResourceRequirements(cfg)
+	if err != nil {
+		return nil, err
+	}
+	no := false
+	sc := containerSecurityContext()
+	runtimeClass := cfg.RuntimeClass
+	name := KeeperName(l.ID)
+	env := []corev1.EnvVar{
+		{Name: "FACTORY_RUNNER_URL", Value: literal(cfg.RunnerURL)},
+		{Name: "FACTORY_LOGIN_ID", Value: literal(string(l.ID))},
+		{Name: "FACTORY_LOGIN_DIR", Value: loginDir},
+		{Name: "FACTORY_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: name},
+			Key:                  TokenKey,
+			Optional:             &no,
+		}}},
+	}
+	return &corev1.Pod{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   cfg.Namespace,
+			Labels:      map[string]string{LabelManagedBy: KeeperManagedBy},
+			Annotations: map[string]string{annotationLogin: string(l.ID)},
+		},
+		Spec: corev1.PodSpec{
+			RuntimeClassName:             &runtimeClass,
+			PriorityClassName:            cfg.PriorityClasses.AlwaysOn,
+			RestartPolicy:                corev1.RestartPolicyNever,
+			AutomountServiceAccountToken: &no,
+			EnableServiceLinks:           &no,
+			InitContainers:               []corev1.Container{runnerInitContainer(cfg.RunnerImage, resReq, sc)},
+			Containers: []corev1.Container{{
+				Name:       "keeper",
+				Image:      h.Image,
+				Command:    append([]string{runnerBin, "keeper", "--"}, literals(h.Keeper)...),
+				WorkingDir: loginDir,
+				Env:        env,
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: volRunner, MountPath: runnerDir},
+					{Name: volLogin, MountPath: loginDir},
+				},
+				Resources:       resReq,
+				SecurityContext: sc,
+			}},
+			Volumes: []corev1.Volume{
+				{Name: volRunner, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+				{Name: volLogin, VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: LoginClaimName(l.ID)}}},
+			},
+			SecurityContext: podSecurityContext(),
+		},
+	}, nil
+}
+
+func podResourceRequirements(cfg Config) (corev1.ResourceRequirements, error) {
+	reqMap, limMap, err := cfg.Resources.podResourceSpecs()
+	if err != nil {
+		return corev1.ResourceRequirements{}, err
+	}
+	if len(reqMap) == 0 {
+		return corev1.ResourceRequirements{}, nil
+	}
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    reqMap["cpu"],
+			corev1.ResourceMemory: reqMap["memory"],
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    limMap["cpu"],
+			corev1.ResourceMemory: limMap["memory"],
+		},
+	}, nil
+}
+
+func containerSecurityContext() *corev1.SecurityContext {
+	no := false
+	return &corev1.SecurityContext{
+		Privileged:               &no,
+		AllowPrivilegeEscalation: &no,
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}
+
+func podSecurityContext() *corev1.PodSecurityContext {
+	group, onRootMismatch := folderGroup, corev1.FSGroupChangeOnRootMismatch
+	return &corev1.PodSecurityContext{
+		FSGroup:             &group,
+		FSGroupChangePolicy: &onRootMismatch,
+		SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+}
+
+func runnerInitContainer(runnerImage string, resReq corev1.ResourceRequirements, sc *corev1.SecurityContext) corev1.Container {
+	return corev1.Container{
+		Name:            "runner",
+		Image:           runnerImage,
+		Command:         []string{"cp", "/factory-runner", runnerBin},
+		VolumeMounts:    []corev1.VolumeMount{{Name: volRunner, MountPath: runnerDir}},
+		Resources:       resReq,
+		SecurityContext: sc,
+	}
 }
 
 func isOneTask(l domain.Lifetime) bool {

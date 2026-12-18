@@ -92,3 +92,37 @@ func TestStatusAlwaysOnWithoutPod(t *testing.T) {
 		t.Fatalf("one-task without pod: %s", st)
 	}
 }
+
+func TestLoginStateTransitionsAndAuthz(t *testing.T) {
+	if !CanManageLogins(human) {
+		t.Fatal("human must be allowed to manage logins")
+	}
+	if CanManageLogins(AgentPrincipal("lead")) || CanManageLogins(SystemPrincipal()) || CanManageLogins(Principal{}) {
+		t.Fatal("non-human managed logins")
+	}
+
+	now := t0
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Second)
+	if _, ok := ApplyKeeperCredential(LoginNeedsHuman{}, past, now); ok {
+		t.Fatal("expired credential accepted")
+	}
+	st, ok := ApplyKeeperCredential(LoginNeedsHuman{Why: "none"}, future, now)
+	if !ok || st != (LoginReady{ValidUntil: future.UTC()}) {
+		t.Fatalf("ready transition = %#v %v", st, ok)
+	}
+	cooling := LoginCooling{Until: now.Add(5 * time.Minute)}
+	st, ok = ApplyKeeperCredential(cooling, future, now)
+	if !ok || st != cooling {
+		t.Fatalf("cooling must be preserved on refresh: %#v %v", st, ok)
+	}
+	if got := EndCoolingState(&future, now); got != (LoginReady{ValidUntil: future.UTC()}) {
+		t.Fatalf("EndCoolingState ready = %#v", got)
+	}
+	if got := EndCoolingState(&past, now); got != (LoginNeedsHuman{Why: "credential expired while cooling"}) {
+		t.Fatalf("EndCoolingState expired = %#v", got)
+	}
+	if got := ApplyKeeperNeedsLogin(""); got != (LoginNeedsHuman{Why: "needs login"}) {
+		t.Fatalf("ApplyKeeperNeedsLogin = %#v", got)
+	}
+}

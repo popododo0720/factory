@@ -98,9 +98,10 @@ type Config struct {
 	SpoolDir string
 	// BlobDir is FACTORY_BLOB_DIR, where the adapter writes the files it
 	// refers to (SPEC.md section 5). The adapter is given this value.
-	BlobDir string
-	Adapter []string  // the adapter command
-	Log     io.Writer // the runner's own lines and the adapter's stderr; nil = os.Stderr
+	BlobDir        string
+	CredentialFile string
+	Adapter        []string  // the adapter command
+	Log            io.Writer // the runner's own lines and the adapter's stderr; nil = os.Stderr
 
 	// Zero means the default. Tests shorten them.
 	StopGrace    time.Duration // 30s: from abort on stdin to killing the adapter. Well under the server's AbortGrace (2m)
@@ -232,6 +233,13 @@ func (a *agent) fromServer(ctx context.Context, m runnerwire.ToRunner) error {
 			}
 		}
 		return nil
+	}
+	if m.Type == runnerwire.TypeCredential {
+		if a.cfg.CredentialFile == "" || len(m.Credential) == 0 {
+			a.log.Printf("ignoring credential message (credential_file=%q len=%d)", a.cfg.CredentialFile, len(m.Credential))
+			return nil
+		}
+		return writeCredentialFile(a.cfg.CredentialFile, m.Credential)
 	}
 	if !adapter.ValidID(m.TurnID) {
 		a.log.Printf("ignoring a %q without a valid turn id", m.Type)
@@ -385,7 +393,7 @@ func (a *agent) ensureAdapter(ctx context.Context) error {
 	if a.ch != nil {
 		return nil
 	}
-	ch, err := startChild(a.cfg.Adapter, a.cfg.BlobDir, a.cfg.Log)
+	ch, err := startChild(a.cfg.Adapter, a.cfg.BlobDir, a.cfg.CredentialFile, a.cfg.Log)
 	if err != nil {
 		return fmt.Errorf("the adapter did not start: %w", err)
 	}

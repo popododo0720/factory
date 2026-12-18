@@ -4,7 +4,11 @@
 # types it.
 {{- $harnesses := dict }}
 {{- range $name, $h := .Values.harnesses }}
-{{- $_ := set $harnesses $name (dict "image" $h.image "adapter" $h.adapter) }}
+{{- $hd := dict "image" $h.image "adapter" $h.adapter }}
+{{- if $h.keeper }}
+{{- $_ := set $hd "keeper" $h.keeper }}
+{{- end }}
+{{- $_ := set $harnesses $name $hd }}
 {{- end }}
 {{- $cluster := dict
   "namespace" .Values.agents.namespace

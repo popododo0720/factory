@@ -222,6 +222,8 @@ var migrations = []string{
 	`ALTER TABLE turns ADD COLUMN async INTEGER NOT NULL DEFAULT 0 CHECK (async IN (0, 1));`,
 	// 11: watch loops, sealed eval tracking, and 3x error-hash circuit breaker.
 	watchesSchema,
+	// 12: personal subscription logins, keeper tokens, and pod-run credential bindings.
+	loginsSchema,
 }
 
 // migrationHints[v] is added to the error when the migration to version v
@@ -427,7 +429,7 @@ func (s *Store) AppendAdapterEvents(ctx context.Context, agent domain.AgentID, r
 			testHookAfterInsert(e.Seq)
 		}
 		ackedSeq = e.Seq
-		e.Agent, e.Source = agent, domain.SourceAdapter
+		e.Agent, e.Source, e.PodRun = agent, domain.SourceAdapter, run
 		if domain.IsContext(e) {
 			id, err := res.LastInsertId()
 			if err != nil {

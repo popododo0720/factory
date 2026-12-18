@@ -622,6 +622,96 @@ paths:
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+  /api/v1/logins:
+    post:
+      operationId: createLogin
+      summary: Add a personal subscription login. Human only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateLoginRequest" }
+      responses:
+        "201":
+          description: The new login in needs_human state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Login" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+    get:
+      operationId: listLogins
+      summary: List live subscription logins. Human only.
+      responses:
+        "200":
+          description: Logins ordered by creation time.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginList" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/logins/{id}:
+    get:
+      operationId: getLogin
+      summary: Read one login. Human only.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: The login.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Login" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteLogin
+      summary: Remove a subscription login. Human only.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Login deleted. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/logins/{id}/credential:
+    post:
+      operationId: setLoginCredential
+      summary: Push a short-lived credential for a login. Human only.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetCredentialRequest" }
+      responses:
+        "200":
+          description: The updated login state without the raw credential.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Login" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
   parameters:
     LastEventID:
@@ -877,6 +967,44 @@ components:
         watches:
           type: array
           items: { $ref: "#/components/schemas/Watch" }
+    CreateLoginRequest:
+      type: object
+      required: [harness, group]
+      additionalProperties: false
+      properties:
+        harness: { type: string, minLength: 1 }
+        group: { type: string, minLength: 1 }
+    SetCredentialRequest:
+      type: object
+      required: [credential, valid_until]
+      additionalProperties: false
+      properties:
+        credential: {}
+        valid_until: { type: string, format: date-time }
+    LoginState:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [ready, needs_human, cooling] }
+        valid_until: { type: string, format: date-time }
+        until: { type: string, format: date-time }
+        why: { type: string }
+    Login:
+      type: object
+      required: [id, harness, group, state, created_at]
+      properties:
+        id: { type: string }
+        harness: { type: string }
+        group: { type: string }
+        state: { $ref: "#/components/schemas/LoginState" }
+        created_at: { type: string, format: date-time }
+    LoginList:
+      type: object
+      required: [logins]
+      properties:
+        logins:
+          type: array
+          items: { $ref: "#/components/schemas/Login" }
     SessionRef:
       type: object
       required: [type]

@@ -134,6 +134,10 @@ func (k *kubeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(o)
 	case r.Method == http.MethodGet && len(parts) == 1 && (res == "pods" || res == "secrets"):
+		wantLabel := compute.ManagedBy
+		if r.URL.Query().Get("labelSelector") == compute.LabelManagedBy+"="+compute.KeeperManagedBy {
+			wantLabel = compute.KeeperManagedBy
+		}
 		items := []any{}
 		for _, name := range slices.Sorted(func(yield func(string) bool) {
 			for n := range k.objs[res] {
@@ -144,7 +148,7 @@ func (k *kubeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		}) {
 			o := k.objs[res][name]
 			labels, _ := o["metadata"].(map[string]any)["labels"].(map[string]any)
-			if labels[compute.LabelManagedBy] == compute.ManagedBy {
+			if labels[compute.LabelManagedBy] == wantLabel {
 				items = append(items, o)
 			}
 		}
@@ -593,4 +597,59 @@ func TestServeSpawnsEphemeralEvalPodAndDeletesDone(t *testing.T) {
 	if err != nil || gotW.State != domain.WatchEvaluating || gotW.EvalAgent == nil {
 		t.Fatalf("expected WatchEvaluating after serve ticker, got %+v err=%v", gotW, err)
 	}
+}
+
+func TestServeStartsKeeperPodAndDeletesWhenLoginRemoved(t *testing.T) {
+	k := newKubeAPI(t, "agents-x", "sa-token")
+	k.account(t)
+	db := filepath.Join(t.TempDir(), "factory.db")
+	ctx := context.Background()
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"h": true}, Limits: domain.Limits{MaxRunningPods: 4, MaxAlwaysOnPods: 1}}, nil, nil)
+	login, err := svc.CreateLogin(ctx, domain.UserPrincipal("dv_1"), wire.CreateLoginRequest{Harness: "h", Group: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	sctx, stop := context.WithCancel(ctx)
+	done := make(chan int, 1)
+	keeperHarnesses := `{"h":{"image":"registry.example/h:1","adapter":["/a"],"keeper":["/k"]}}`
+	cfg := config(t, withCluster(keeperHarnesses, clusterConfig))
+	blobDir := t.TempDir()
+	pr, pw := io.Pipe()
+	var errb bytes.Buffer
+	var errMu sync.Mutex
+	go func() {
+		s := bufio.NewScanner(pr)
+		for s.Scan() {
+			errMu.Lock()
+			errb.WriteString(s.Text() + "\n")
+			errMu.Unlock()
+		}
+	}()
+	go func() {
+		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
+		pw.Close()
+	}()
+	defer func() {
+		stop()
+		if code := <-done; code != 0 {
+			t.Errorf("serve: exit %d", code)
+		}
+		if t.Failed() {
+			errMu.Lock()
+			t.Logf("factoryd:\n%s", errb.String())
+			errMu.Unlock()
+		}
+	}()
+
+	kname := compute.KeeperName(domain.LoginID(login.ID))
+	lname := compute.LoginClaimName(domain.LoginID(login.ID))
+	waitFor(t, "keeper pod, secret, and login claim created", func() bool {
+		return k.has("pods", kname) && k.has("secrets", kname) && k.has("persistentvolumeclaims", lname)
+	})
 }

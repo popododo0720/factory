@@ -11,10 +11,14 @@ import (
 // or redirected: each handler gets the request, and net/http's own
 // ResponseWriter, as they came, so the read deadlines Blobs sets reach the
 // connection and the WebSocket upgrade can hijack it.
-func runnerPort(gw, blobs http.Handler) http.Handler {
+func runnerPort(gw, blobs, keeper http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/blobs" || strings.HasPrefix(r.URL.Path, "/blobs/") {
 			blobs.ServeHTTP(w, r)
+			return
+		}
+		if keeper != nil && r.URL.Path == "/keeper" {
+			keeper.ServeHTTP(w, r)
 			return
 		}
 		gw.ServeHTTP(w, r)

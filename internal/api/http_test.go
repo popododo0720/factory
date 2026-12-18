@@ -296,6 +296,8 @@ func TestRoutesAreInOpenAPI(t *testing.T) {
 		"/api/v1/records": {"get"},
 		"/api/v1/watches": {"post", "get"}, "/api/v1/watches/{id}": {"get"},
 		"/api/v1/watches/{id}/reset": {"post"}, "/api/v1/watches/{id}/pause": {"post"},
+		"/api/v1/logins": {"post", "get"}, "/api/v1/logins/{id}": {"get", "delete"},
+		"/api/v1/logins/{id}/credential": {"post"},
 	} {
 		for _, m := range methods {
 			if _, ok := openapidoc.At(paths, route, m).(map[string]any); !ok {

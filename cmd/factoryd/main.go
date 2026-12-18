@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/popododo0720/factory/internal/control"
 	"github.com/popododo0720/factory/internal/domain"
 	"github.com/popododo0720/factory/internal/gateway"
+	"github.com/popododo0720/factory/internal/runnerwire"
 	"github.com/popododo0720/factory/internal/store"
 )
 
@@ -223,13 +225,28 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 	}
 	var loop *control.Loop
 	gw := gateway.New(st, podAuth(svc), func() { loop.Wake() })
-	loop = control.New(st, gw, svc, control.Config{Limits: limits, Cluster: cluster, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
+	kgw := gateway.NewKeeperGateway(keeperStoreAdapter{st}, keeperAuth(svc), func() { loop.Wake() })
+	var kube *compute.Kube
+	if k, ok := cluster.(*compute.Kube); ok && k != nil {
+		kube = k
+	}
+	km := &keeperManager{
+		st:        st,
+		svc:       svc,
+		gw:        gw,
+		kgw:       kgw,
+		kube:      kube,
+		syncEvery: control.DefaultSyncEvery,
+		now:       time.Now,
+		podAlive:  map[domain.LoginID]bool{},
+	}
+	loop = control.New(st, gw, svc, control.Config{Limits: limits, Cluster: cluster, Keepers: km, Log: func(err error) { fmt.Fprintf(stderr, "factoryd: %v\n", err) }})
 	st.AfterCommit(func() { svc.Wake(); loop.Wake() })
 	// The runner port: the runners' WebSocket and their blob uploads. Its
 	// WebSocket connections are hijacked, and Close waits for no handler:
 	// the requests' context is rctx, and rgate.close waits for the handlers,
 	// which use the store.
-	rgate := &gate{h: runnerPort(gw, gateway.NewBlobs(st, podAuth(svc), blobDir))}
+	rgate := &gate{h: runnerPort(gw, gateway.NewBlobs(st, podAuth(svc), blobDir), kgw)}
 	rctx, rcancel := context.WithCancel(context.Background())
 	rsrv := &http.Server{Handler: rgate, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return rctx }}
 	lctx, lcancel := context.WithCancel(ctx)
@@ -261,6 +278,7 @@ func serve(ctx context.Context, st *store.Store, svc *api.Service, limits domain
 		rcancel()
 		rgate.close()
 		gw.Wait() // what its handlers started
+		kgw.Wait()
 		lcancel()
 		<-loopDone
 		<-watchDone
@@ -305,6 +323,132 @@ func podAuth(svc *api.Service) gateway.PodAuth {
 		agent, run, err := svc.PodOf(ctx, bearer)
 		return gateway.Pod{Agent: agent, Run: run}, err
 	}
+}
+
+func keeperAuth(svc *api.Service) gateway.KeeperAuth {
+	return func(ctx context.Context, bearer string) (domain.Login, error) {
+		return svc.LoginOfKeeper(ctx, bearer)
+	}
+}
+
+type keeperStoreAdapter struct {
+	st *store.Store
+}
+
+func (a keeperStoreAdapter) SetLoginCredential(ctx context.Context, now time.Time, id domain.LoginID, cred []byte, validUntil time.Time) error {
+	_, err := a.st.SetLoginCredential(ctx, now, id, cred, validUntil)
+	return err
+}
+
+func (a keeperStoreAdapter) SetLoginNeedsHuman(ctx context.Context, now time.Time, id domain.LoginID, why string) error {
+	_, err := a.st.SetLoginNeedsHuman(ctx, now, id, why)
+	return err
+}
+
+type keeperManager struct {
+	st        *store.Store
+	svc       *api.Service
+	gw        *gateway.Gateway
+	kgw       *gateway.KeeperGateway
+	kube      *compute.Kube
+	syncEvery time.Duration
+	now       func() time.Time
+
+	mu         sync.Mutex
+	podAlive   map[domain.LoginID]bool
+	lastSync   time.Time
+	forceSync  bool
+	hadKeepers bool
+}
+
+func (m *keeperManager) Running(_ context.Context) map[domain.LoginID]bool {
+	out := m.kgw.Connected()
+	m.mu.Lock()
+	for id, up := range m.podAlive {
+		if up {
+			out[id] = true
+		}
+	}
+	m.mu.Unlock()
+	return out
+}
+
+func (m *keeperManager) StartKeeper(ctx context.Context, lg domain.Login) error {
+	if m.kube == nil || !m.kube.HasKeeper(lg.Harness) {
+		return nil
+	}
+	m.mu.Lock()
+	already := m.podAlive[lg.ID]
+	m.mu.Unlock()
+	if already {
+		return nil
+	}
+	tok, err := m.svc.NewKeeperToken(ctx, lg.ID)
+	if err != nil {
+		return err
+	}
+	if err := m.kube.StartKeeper(ctx, lg, tok); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.podAlive[lg.ID] = true
+	m.hadKeepers = true
+	m.forceSync = true
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *keeperManager) SyncKeepers(ctx context.Context, live map[domain.LoginID]domain.Login) error {
+	if m.kube == nil {
+		return nil
+	}
+	keep := make(map[domain.LoginID]bool, len(live))
+	for id, lg := range live {
+		if m.kube.HasKeeper(lg.Harness) {
+			keep[id] = true
+		}
+	}
+	now := m.now()
+	m.mu.Lock()
+	if len(keep) == 0 && !m.hadKeepers {
+		m.mu.Unlock()
+		return nil
+	}
+	if !m.forceSync && !m.lastSync.IsZero() && now.Sub(m.lastSync) < m.syncEvery && len(keep) == len(m.podAlive) {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+
+	running, err := m.kube.SyncKeepers(ctx, keep)
+	if running != nil {
+		m.mu.Lock()
+		m.podAlive = running
+		m.hadKeepers = len(running) > 0 || len(keep) > 0
+		if err == nil {
+			m.lastSync = now
+			m.forceSync = false
+		}
+		m.mu.Unlock()
+	}
+	return err
+}
+
+func (m *keeperManager) Deliver(ctx context.Context, run domain.PodRunID, loginID domain.LoginID) error {
+	cred, vu, err := m.st.LoginCredential(ctx, loginID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	m.gw.Deliver(run, runnerwire.ToRunner{
+		Type:       runnerwire.TypeCredential,
+		LoginID:    string(loginID),
+		Credential: cred,
+		ValidUntil: &vu,
+	})
+	return nil
 }
 
 // listen listens on addr, a TCP address, or takes over the listening socket

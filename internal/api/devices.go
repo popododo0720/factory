@@ -85,6 +85,16 @@ type Store interface {
 	ActiveWatchIDs(ctx context.Context) ([]domain.WatchID, error)
 	AdvanceWatch(ctx context.Context, now time.Time, id domain.WatchID, mint store.WatchMint, registered map[domain.HarnessName]bool,
 		prepare func(domain.WatchStepInput) (domain.WatchStepOutput, error)) (domain.Watch, domain.WatchAction, error)
+
+	CreateLogin(ctx context.Context, now time.Time, l domain.Login, payload json.RawMessage) (store.LoginRecord, error)
+	Login(ctx context.Context, id domain.LoginID) (store.LoginRecord, error)
+	Logins(ctx context.Context) ([]store.LoginRecord, error)
+	DeleteLogin(ctx context.Context, now time.Time, id domain.LoginID, payload json.RawMessage) error
+	SetLoginCredential(ctx context.Context, now time.Time, id domain.LoginID, cred []byte, validUntil time.Time) (store.LoginRecord, error)
+	SetLoginNeedsHuman(ctx context.Context, now time.Time, id domain.LoginID, why string) (store.LoginRecord, error)
+	LoginCredential(ctx context.Context, id domain.LoginID) ([]byte, time.Time, error)
+	SetKeeperToken(ctx context.Context, id domain.LoginID, tokenHash []byte) error
+	LoginByKeeperTokenHash(ctx context.Context, tokenHash []byte) (domain.Login, error)
 }
 
 var _ Store = (*store.Store)(nil)

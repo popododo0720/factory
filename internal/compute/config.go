@@ -73,6 +73,7 @@ type Workspace struct {
 type Harness struct {
 	Image   string
 	Adapter []string // the command that speaks the adapter protocol
+	Keeper  []string
 }
 
 // Validate says what is wrong with the first bad field, by its config key;
@@ -123,6 +124,9 @@ func (c Config) Validate() error {
 		}
 		if len(h.Adapter) == 0 || h.Adapter[0] == "" || strings.ContainsRune(strings.Join(h.Adapter, ""), 0) {
 			return errors.New("harnesses: a harness's adapter: want a command, a list of strings without NUL, the first not empty")
+		}
+		if len(h.Keeper) > 0 && (h.Keeper[0] == "" || strings.ContainsRune(strings.Join(h.Keeper, ""), 0)) {
+			return errors.New("harnesses: a harness's keeper: want a command, a list of strings without NUL, the first not empty")
 		}
 	}
 	return nil

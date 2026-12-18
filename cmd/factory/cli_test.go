@@ -416,6 +416,36 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 		"adapter-test": func() []string {
 			return []string{"-ready-timeout=2s", "-turn-timeout=10s", "-abort-timeout=5s", "-exit-timeout=2s", "--", bin}
 		},
+		"login add": func() []string {
+			return []string{"claude-max", "--harness", "pi"}
+		},
+		"login ls": func() []string { return nil },
+		"login rm": func() []string {
+			_, out, errs := cli(t, a, "login", "add", "rm-grp", "--harness", "pi", "--json")
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			var l wire.Login
+			if err := json.Unmarshal([]byte(out), &l); err != nil {
+				t.Fatal(err)
+			}
+			return []string{l.ID}
+		},
+		"login push": func() []string {
+			_, out, errs := cli(t, a, "login", "add", "push-grp", "--harness", "pi", "--json")
+			if errs != "" {
+				t.Fatal(errs)
+			}
+			var l wire.Login
+			if err := json.Unmarshal([]byte(out), &l); err != nil {
+				t.Fatal(err)
+			}
+			cf := filepath.Join(t.TempDir(), "cred.json")
+			if err := os.WriteFile(cf, []byte(`{"tok":"k"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return []string{l.ID, "--valid-until", time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "--file", cf}
+		},
 	}
 	// device revoke goes last: it ends a's connection.
 	order := slices.Clone(commands)
@@ -427,8 +457,8 @@ func TestEveryCommandFailsWhenStdoutFails(t *testing.T) {
 			continue
 		}
 		for _, asJSON := range []bool{false, true} {
-			if asJSON && (cmd.name == "adapter-test" || cmd.name == "device revoke") {
-				continue // no --json; revoke --json prints nothing
+			if asJSON && (cmd.name == "adapter-test" || cmd.name == "device revoke" || cmd.name == "login rm") {
+				continue
 			}
 			p := a
 			switch cmd.name {

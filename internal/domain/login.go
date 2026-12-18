@@ -98,3 +98,29 @@ func OnTurnEnd(t Turn, adapterOutcome string, detail TurnEndDetail, held *LoginI
 	}
 	return done(Failed, "unknown adapter outcome "+adapterOutcome), nil
 }
+
+func CanManageLogins(by Principal) bool { return by.IsUser() }
+
+func EndCoolingState(validUntil *time.Time, now time.Time) LoginState {
+	if validUntil != nil && validUntil.After(now) {
+		return LoginReady{ValidUntil: validUntil.UTC()}
+	}
+	return LoginNeedsHuman{Why: "credential expired while cooling"}
+}
+
+func ApplyKeeperCredential(cur LoginState, validUntil time.Time, now time.Time) (LoginState, bool) {
+	if !validUntil.After(now) {
+		return cur, false
+	}
+	if c, ok := loginStateValue(cur).(LoginCooling); ok && c.Until.After(now) {
+		return LoginCooling{Until: c.Until}, true
+	}
+	return LoginReady{ValidUntil: validUntil.UTC()}, true
+}
+
+func ApplyKeeperNeedsLogin(why string) LoginState {
+	if why == "" {
+		why = "needs login"
+	}
+	return LoginNeedsHuman{Why: why}
+}

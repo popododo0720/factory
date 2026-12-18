@@ -232,7 +232,7 @@ func (l *link) session(ctx context.Context, c *websocket.Conn, cursor int64) err
 				case poke <- struct{}{}:
 				default:
 				}
-			case runnerwire.TypeTurn, runnerwire.TypeStop:
+			case runnerwire.TypeTurn, runnerwire.TypeStop, runnerwire.TypeCredential:
 				select {
 				case l.in <- m:
 				case <-ctx.Done():

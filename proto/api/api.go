@@ -723,6 +723,79 @@ type WatchStatePayload struct {
 	State string    `json:"state"`
 }
 
+// ---- Logins and Keeper Credentials -------------------------------------------------
+
+const LoginIDPrefix = "lg_"
+
+const (
+	LoginReady      = "ready"
+	LoginNeedsHuman = "needs_human"
+	LoginCooling    = "cooling"
+)
+
+type CreateLoginRequest struct {
+	Harness string `json:"harness"`
+	Group   string `json:"group"`
+}
+
+type SetCredentialRequest struct {
+	Credential json.RawMessage `json:"credential"`
+	ValidUntil time.Time       `json:"valid_until"`
+}
+
+type LoginState struct {
+	Type       string     `json:"type"`
+	ValidUntil *time.Time `json:"valid_until,omitempty"`
+	Until      *time.Time `json:"until,omitempty"`
+	Why        string     `json:"why,omitempty"`
+}
+
+type Login struct {
+	ID        string     `json:"id"`
+	Harness   string     `json:"harness"`
+	Group     string     `json:"group"`
+	State     LoginState `json:"state"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+type LoginList struct {
+	Logins []Login `json:"logins"`
+}
+
+const (
+	RecordLoginAdded     = "login_added"
+	RecordLoginDeleted   = "login_deleted"
+	RecordLoginState     = "login_state"
+	RecordCredentialSent = "credential_sent"
+)
+
+type LoginAddedPayload struct {
+	Login   string    `json:"login"`
+	Harness string    `json:"harness"`
+	Group   string    `json:"group"`
+	By      Principal `json:"by"`
+}
+
+type LoginDeletedPayload struct {
+	Login string    `json:"login"`
+	By    Principal `json:"by"`
+}
+
+type LoginStatePayload struct {
+	Login      string     `json:"login"`
+	Harness    string     `json:"harness"`
+	Group      string     `json:"group"`
+	State      LoginState `json:"state"`
+	CauseAgent *string    `json:"cause_agent,omitempty"`
+	CauseTurn  *string    `json:"cause_turn,omitempty"`
+}
+
+type CredentialSentPayload struct {
+	Login      string    `json:"login"`
+	PodRun     string    `json:"pod_run"`
+	ValidUntil time.Time `json:"valid_until"`
+}
+
 // ---- Errors ------------------------------------------------------------------------
 
 // ErrorResponse is the body of every failed call:

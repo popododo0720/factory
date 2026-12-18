@@ -150,6 +150,13 @@ type Pods interface {
 	EndPodRun(ctx context.Context, run domain.PodRunID, turn domain.TurnID, reason string) error
 }
 
+type KeeperManager interface {
+	Running(ctx context.Context) map[domain.LoginID]bool
+	StartKeeper(ctx context.Context, login domain.Login) error
+	SyncKeepers(ctx context.Context, live map[domain.LoginID]domain.Login) error
+	Deliver(ctx context.Context, run domain.PodRunID, login domain.LoginID) error
+}
+
 type Config struct {
 	Limits     domain.Limits
 	LostAfter  time.Duration    // 0 = DefaultLostAfter
@@ -158,6 +165,7 @@ type Config struct {
 	Log        func(error)      // a failed pass, from Run; nil = dropped
 	Cluster    Cluster          // nil = no cluster: pods start by `factoryd pod-run`
 	SyncEvery  time.Duration    // 0 = DefaultSyncEvery
+	Keepers    KeeperManager
 }
 
 type Loop struct {
@@ -285,9 +293,14 @@ func (l *Loop) Tick(ctx context.Context) error {
 	live := map[domain.PodRunID]bool{}
 	agents := map[domain.AgentID]domain.Agent{}
 	runOf := map[domain.AgentID]domain.PodRunID{}
+	logins := map[domain.LoginID]domain.Login{}
+	heldLogin := map[domain.AgentID]domain.LoginID{}
 	read := false
 	plan, schedErr := l.st.Schedule(ctx, now, func(s domain.Snapshot) domain.Plan {
 		read = true
+		if l.cfg.Keepers != nil {
+			s.Keepers = l.cfg.Keepers.Running(ctx)
+		}
 		for _, a := range s.Agents {
 			agents[a.ID] = a
 		}
@@ -296,6 +309,12 @@ func (l *Loop) Tick(ctx context.Context) error {
 			runOf[a] = p.Run
 			p.Connected = conn[p.Run] == a
 			s.Pods[a] = p
+			if p.Login != nil {
+				heldLogin[a] = *p.Login
+			}
+		}
+		for _, lg := range s.Logins {
+			logins[lg.ID] = lg
 		}
 		s.Limits = l.cfg.Limits
 		s.Capacity = l.lastCap
@@ -306,6 +325,23 @@ func (l *Loop) Tick(ctx context.Context) error {
 		schedErr = fmt.Errorf("control: schedule: %w", schedErr)
 	}
 	errs = append(errs, schedErr)
+	if read && schedErr == nil {
+		for a, lid := range plan.Deliver {
+			heldLogin[a] = lid
+		}
+		if l.cfg.Keepers != nil {
+			for _, lid := range plan.StartKeepers {
+				if lg, ok := logins[lid]; ok {
+					if err := l.cfg.Keepers.StartKeeper(ctx, lg); err != nil {
+						errs = append(errs, fmt.Errorf("control: start keeper %s: %w", lid, err))
+					}
+				}
+			}
+			if err := l.cfg.Keepers.SyncKeepers(ctx, logins); err != nil {
+				errs = append(errs, fmt.Errorf("control: sync keepers: %w", err))
+			}
+		}
+	}
 	if l.cfg.Cluster != nil && read && schedErr == nil {
 		// A run minted in this pass is not in live: the next pass reads it
 		// and its LostAfter counts from then, which is not before its mint.
@@ -354,6 +390,17 @@ func (l *Loop) Tick(ctx context.Context) error {
 			continue
 		}
 		delete(running, run)
+	}
+	if l.cfg.Keepers != nil {
+		for _, agID := range slices.Sorted(maps.Keys(heldLogin)) {
+			if run, ok := runOf[agID]; ok {
+				if _, isConn := conn[run]; isConn {
+					if err := l.cfg.Keepers.Deliver(ctx, run, heldLogin[agID]); err != nil {
+						errs = append(errs, fmt.Errorf("control: deliver login %s to %s: %w", heldLogin[agID], run, err))
+					}
+				}
+			}
+		}
 	}
 	for run, rt := range running {
 		if _, ok := conn[run]; ok {
