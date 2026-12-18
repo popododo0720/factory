@@ -35,19 +35,22 @@ const TokenKey = "token"
 // (cmd/factory-runner) and the adapter protocol's (proto/adapter/SPEC.md);
 // compute_test.go holds them to proto/adapter's constants.
 const (
-	runnerDir      = "/factory/runner" // emptyDir: the runner binary and its spool (the runner makes it)
-	runnerBin      = runnerDir + "/factory-runner"
-	spoolDir       = runnerDir + "/spool"
-	credentialFile = runnerDir + "/credential.json"
-	blobDir        = "/factory/blobs"     // emptyDir of its own: the directory is there when the adapter starts (review #97 r1)
-	workspaceDir   = "/factory/workspace" // the agent's claim, subPath workspace
-	sessionDir     = "/factory/sessions"  // the agent's claim, subPath sessions
-	loginDir       = "/factory/login"
+	runnerDir    = "/factory/runner" // emptyDir: the runner binary and its spool (the runner makes it)
+	runnerBin    = runnerDir + "/factory-runner"
+	spoolDir     = runnerDir + "/spool"
+	blobDir      = "/factory/blobs"     // emptyDir of its own: the directory is there when the adapter starts (review #97 r1)
+	workspaceDir = "/factory/workspace" // the agent's claim, subPath workspace
+	sessionDir   = "/factory/sessions"  // the agent's claim, subPath sessions
 
 	volRunner = "runner"
 	volAgent  = "agent"
 	volBlobs  = "blobs"
-	volLogin  = "login"
+)
+
+const (
+	credentialFile = runnerDir + "/credential.json"
+	loginDir       = "/factory/login"
+	volLogin       = "login"
 )
 
 // folderGroup is every agent pod's fsGroup: the group the kubelet gives the
