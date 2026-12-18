@@ -176,7 +176,7 @@ func TestBuildPodRunsTheAdapter(t *testing.T) {
 	if want := []string{runnerBin, "--", "node", "/app/adapter.js"}; !slices.Equal(c.Command, want) || len(c.Args) > 0 {
 		t.Errorf("command %q, want %q", c.Command, want)
 	}
-	if !slices.Contains(init.Command, runnerBin) || c.WorkingDir != workspaceDir {
+	if !slices.Contains(init.Command, runnerBin) || c.WorkingDir != agentDir {
 		t.Errorf("init %q, workingDir %q", init.Command, c.WorkingDir)
 	}
 	env := map[string]string{}
@@ -199,21 +199,24 @@ func TestBuildPodRunsTheAdapter(t *testing.T) {
 	}
 	mounts := map[string]corev1.VolumeMount{}
 	for _, m := range c.VolumeMounts {
+		if m.SubPath != "" {
+			t.Errorf("mount %q uses subPath %q", m.MountPath, m.SubPath)
+		}
 		mounts[m.MountPath] = m
 	}
-	if mounts[workspaceDir].Name != volAgent || mounts[workspaceDir].SubPath != "workspace" ||
-		mounts[sessionDir].Name != volAgent || mounts[sessionDir].SubPath != "sessions" || mounts[runnerDir].Name != volRunner {
+	if mounts[agentDir].Name != volAgent || mounts[agentDir].SubPath != "" || mounts[runnerDir].Name != volRunner {
 		t.Errorf("mounts %v", mounts)
 	}
-	// The directories the adapter is handed are there when it starts: each
-	// is a mount, and nobody in the pod makes them (review #97 r1: the blob
-	// directory was a path inside the runner's emptyDir, and the first blob
-	// turn failed). The adapter writes in each. The blob directory is an
-	// emptyDir of its own, not the runner's (review #97 r2).
-	for _, k := range []string{"FACTORY_WORKSPACE", "FACTORY_SESSION_DIR", "FACTORY_BLOB_DIR"} {
-		if m, ok := mounts[env[k]]; !ok || m.ReadOnly {
-			t.Errorf("%s %q is not a writable mount of the container", k, env[k])
+	for _, k := range []string{"FACTORY_WORKSPACE", "FACTORY_SESSION_DIR"} {
+		if !strings.HasPrefix(env[k], agentDir+"/") {
+			t.Errorf("%s %q is not under %s", k, env[k], agentDir)
 		}
+	}
+	if m, ok := mounts[agentDir]; !ok || m.ReadOnly {
+		t.Errorf("agent mount %q is not writable", agentDir)
+	}
+	if m, ok := mounts[env["FACTORY_BLOB_DIR"]]; !ok || m.ReadOnly {
+		t.Errorf("FACTORY_BLOB_DIR %q is not a writable mount of the container", env["FACTORY_BLOB_DIR"])
 	}
 	if i := slices.IndexFunc(p.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == mounts[blobDir].Name }); i < 0 || p.Spec.Volumes[i].EmptyDir == nil || mounts[blobDir].SubPath != "" || mounts[blobDir].Name == mounts[runnerDir].Name {
 		t.Errorf("the blob directory is not an emptyDir of its own: %v", mounts[blobDir])

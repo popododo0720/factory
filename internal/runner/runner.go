@@ -101,6 +101,7 @@ type Config struct {
 	BlobDir        string
 	CredentialFile string
 	Workspace      string
+	SessionDir     string
 	ContextScope   string
 	Adapter        []string  // the adapter command
 	Log            io.Writer // the runner's own lines and the adapter's stderr; nil = os.Stderr
@@ -396,7 +397,14 @@ func (a *agent) ensureAdapter(ctx context.Context) error {
 	if a.ch != nil {
 		return nil
 	}
-	ch, err := startChild(a.cfg.Adapter, a.cfg.BlobDir, a.cfg.CredentialFile, a.cfg.Log)
+	for _, dir := range []string{a.cfg.Workspace, a.cfg.SessionDir} {
+		if dir != "" {
+			if err := os.MkdirAll(dir, 0o775); err != nil {
+				return fmt.Errorf("the adapter did not start: %w", err)
+			}
+		}
+	}
+	ch, err := startChild(a.cfg.Adapter, a.cfg.Workspace, a.cfg.BlobDir, a.cfg.CredentialFile, a.cfg.Log)
 	if err != nil {
 		return fmt.Errorf("the adapter did not start: %w", err)
 	}

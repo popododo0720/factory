@@ -38,9 +38,10 @@ const (
 	runnerDir    = "/factory/runner" // emptyDir: the runner binary and its spool (the runner makes it)
 	runnerBin    = runnerDir + "/factory-runner"
 	spoolDir     = runnerDir + "/spool"
-	blobDir      = "/factory/blobs"     // emptyDir of its own: the directory is there when the adapter starts (review #97 r1)
-	workspaceDir = "/factory/workspace" // the agent's claim, subPath workspace
-	sessionDir   = "/factory/sessions"  // the agent's claim, subPath sessions
+	blobDir      = "/factory/blobs" // emptyDir of its own: the directory is there when the adapter starts (review #97 r1)
+	agentDir     = "/factory/agent" // virtiofs drops hostPath subPath mounts; mount whole volume
+	workspaceDir = agentDir + "/workspace"
+	sessionDir   = agentDir + "/sessions"
 
 	volRunner = "runner"
 	volAgent  = "agent"
@@ -198,12 +199,11 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 				Name:       "agent",
 				Image:      h.Image,
 				Command:    append([]string{runnerBin, "--"}, literals(h.Adapter)...),
-				WorkingDir: workspaceDir,
+				WorkingDir: agentDir,
 				Env:        env,
 				VolumeMounts: []corev1.VolumeMount{
 					{Name: volRunner, MountPath: runnerDir},
-					{Name: volAgent, MountPath: workspaceDir, SubPath: "workspace"},
-					{Name: volAgent, MountPath: sessionDir, SubPath: "sessions"},
+					{Name: volAgent, MountPath: agentDir},
 					{Name: volBlobs, MountPath: blobDir},
 				},
 				Resources:       resReq,
