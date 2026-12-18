@@ -41,7 +41,8 @@ type kubeAPI struct {
 	mu      sync.Mutex
 	calls   int                                  // every request, answered or not
 	objs    map[string]map[string]map[string]any // resource, name: the object
-	creates []string                             // "resource name", in order
+	nodes   []map[string]any
+	creates []string // "resource name", in order
 	uids    int
 	hold    func(r *http.Request) bool // a request it never answers (till the test ends)
 	held    chan struct{}              // closed at the end: lets the held go
@@ -92,6 +93,15 @@ func (k *kubeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer "+k.token {
 		k.t.Errorf("%s %s without the account's token", r.Method, r.URL.Path)
 		status(http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	if r.URL.Path == "/api/v1/nodes" && r.Method == http.MethodGet {
+		items := k.nodes
+		if items == nil {
+			items = []map[string]any{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"kind": "NodeList", "apiVersion": "v1", "metadata": map[string]any{}, "items": items})
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/"+k.ns+"/"), "/")
@@ -393,4 +403,88 @@ func TestAHungClusterCallEnds(t *testing.T) {
 	if !strings.Contains(logs(), "compute: listing the pods: ") {
 		t.Errorf("the failed pass is not in the log:\n%s", logs())
 	}
+}
+
+func TestServeRespectsNodeCapacityAndSetsResourcesAndPriority(t *testing.T) {
+	k := newKubeAPI(t, "agents-x", "sa-token")
+	k.nodes = []map[string]any{{
+		"metadata": map[string]any{"name": "n1"},
+		"status": map[string]any{
+			"allocatable": map[string]any{"cpu": "600m", "memory": "4Gi"},
+			"conditions":  []map[string]any{{"type": "Ready", "status": "True"}},
+		},
+	}}
+	k.account(t)
+	db := filepath.Join(t.TempDir(), "factory.db")
+	ctx := context.Background()
+	st, err := store.Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := api.New(st, api.Rules{Harnesses: map[domain.HarnessName]bool{"pi": true}, Limits: domain.Limits{MaxRunningPods: 6, MaxAlwaysOnPods: 2}}, nil, nil)
+	if _, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead", Harness: "pi", Model: "m", Lifetime: domain.Standing{Pod: domain.AlwaysOn}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Spawn(ctx, domain.UserPrincipal("dv_1"), domain.SpawnRequest{Name: "lead-2", Harness: "pi", Model: "m", Lifetime: domain.Standing{Pod: domain.AlwaysOn}}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Allocatable = 600m - 250m reserve = 350m => fits 1 pod costing 350m, NOT 2!
+	sctx, stop := context.WithCancel(ctx)
+	done := make(chan int, 1)
+	cfg := config(t, withCluster(goodHarnesses, fullCluster))
+	blobDir := t.TempDir()
+	pr, pw := io.Pipe()
+	var errb bytes.Buffer
+	var errMu sync.Mutex
+	go func() {
+		s := bufio.NewScanner(pr)
+		for s.Scan() {
+			errMu.Lock()
+			errb.WriteString(s.Text() + "\n")
+			errMu.Unlock()
+		}
+	}()
+	go func() {
+		done <- run(sctx, []string{"serve", "--db", db, "--api-addr", "127.0.0.1:0", "--runner-addr", "127.0.0.1:0", "--blob-dir", blobDir, "--config", cfg}, io.Discard, pw)
+		pw.Close()
+	}()
+	defer func() {
+		stop()
+		if code := <-done; code != 0 {
+			t.Errorf("serve: exit %d", code)
+		}
+		if t.Failed() {
+			errMu.Lock()
+			t.Logf("factoryd:\n%s", errb.String())
+			errMu.Unlock()
+		}
+	}()
+
+	waitFor(t, "one pod fitting node capacity", func() bool { return len(k.pods()) == 1 })
+	time.Sleep(150 * time.Millisecond)
+	if got := len(k.pods()); got != 1 {
+		t.Fatalf("expected 1 pod under 350m capacity, got %d", got)
+	}
+	pods := k.pods()
+	k.mu.Lock()
+	podObj := k.objs["pods"][pods[0]]
+	k.mu.Unlock()
+	spec, _ := podObj["spec"].(map[string]any)
+	if pc, _ := spec["priorityClassName"].(string); pc != "factory-always-on" {
+		t.Errorf("priorityClassName = %q, want factory-always-on", pc)
+	}
+	cs, _ := spec["containers"].([]any)
+	c0, _ := cs[0].(map[string]any)
+	res, _ := c0["resources"].(map[string]any)
+	req, _ := res["requests"].(map[string]any)
+	if req["cpu"] != "250m" || req["memory"] != "256Mi" {
+		t.Errorf("container requests = %v", req)
+	}
+
+	k.mu.Lock()
+	k.nodes[0]["status"].(map[string]any)["allocatable"].(map[string]any)["cpu"] = "1000m"
+	k.mu.Unlock()
+	waitFor(t, "second pod once node expands", func() bool { return len(k.pods()) == 2 })
 }

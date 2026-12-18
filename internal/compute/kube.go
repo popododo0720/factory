@@ -231,3 +231,56 @@ func (k *Kube) delete(ctx context.Context, r *rest.Request, name string, uid typ
 	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
 	return r.Name(name).Body(&opts).Do(ctx).Error()
 }
+
+func (k *Kube) nodes(verb func() *rest.Request) *rest.Request {
+	return verb().Resource("nodes")
+}
+
+func nodeReady(n corev1.Node) bool {
+	if n.Spec.Unschedulable {
+		return false
+	}
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+func clusterCapacity(nodes []corev1.Node, res PodResources) (domain.ClusterCapacity, error) {
+	if res.Zero() {
+		return domain.ClusterCapacity{Known: false}, nil
+	}
+	cost, reserve, headroom, err := res.podCost()
+	if err != nil {
+		return domain.ClusterCapacity{}, err
+	}
+	var total domain.Resources
+	for _, n := range nodes {
+		if !nodeReady(n) {
+			continue
+		}
+		cpu := max(int64(0), n.Status.Allocatable.Cpu().MilliValue()-reserve.CPUMilli)
+		mem := max(int64(0), n.Status.Allocatable.Memory().Value()-reserve.MemoryBytes)
+		total = total.Add(domain.Resources{CPUMilli: cpu, MemoryBytes: mem})
+	}
+	return domain.ClusterCapacity{
+		Known:            true,
+		Allocatable:      total,
+		PodCost:          cost,
+		AlwaysOnHeadroom: headroom,
+	}, nil
+}
+
+func (k *Kube) Capacity(ctx context.Context) (domain.ClusterCapacity, error) {
+	if k.cfg.Resources.Zero() {
+		return domain.ClusterCapacity{Known: false}, nil
+	}
+	var nl corev1.NodeList
+	opts := metav1.ListOptions{}
+	if err := k.nodes(k.core.Get).VersionedParams(&opts, scheme.ParameterCodec).Do(ctx).Into(&nl); err != nil {
+		return domain.ClusterCapacity{}, fmt.Errorf("compute: listing nodes: %w", err)
+	}
+	return clusterCapacity(nl.Items, k.cfg.Resources)
+}

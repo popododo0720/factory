@@ -27,14 +27,27 @@ import (
 type cluster struct {
 	images    map[domain.HarnessName]string
 	pods      map[domain.PodRunID]string
+	cap       domain.ClusterCapacity
+	capCalls  int
 	started   []domain.PodRunID
 	tokens    []string
 	syncs     int
 	exit      bool                            // the pods it starts exit at once
+	failCap   func() error                    // when set: Capacity fails with what it returns
 	failStart func(run domain.PodRunID) error // when set: Start fails with what it returns, making nothing
 	failSync  func() error                    // when set: Sync fails with what it returns, deleting nothing
 	failDel   func() error                    // when set: each delete fails with what it returns; Sync still judges, as compute.Kube does
 	inSync    func()                          // when set: runs in each Sync, before it judges
+}
+
+func (c *cluster) Capacity(context.Context) (domain.ClusterCapacity, error) {
+	c.capCalls++
+	if c.failCap != nil {
+		if err := c.failCap(); err != nil {
+			return domain.ClusterCapacity{}, err
+		}
+	}
+	return c.cap, nil
 }
 
 func (c *cluster) Image(h domain.HarnessName) (string, bool) {
@@ -1017,7 +1030,7 @@ func TestAnEndedRunsConnectionIsRefused(t *testing.T) {
 // The loop keeps nothing that counts failed starts: its fields are these,
 // and none is keyed by an agent (stage 3 module-map rule 10).
 func TestTheLoopKeepsNoStartHistory(t *testing.T) {
-	want := []string{"st", "rn", "pods", "cfg", "wake", "lastSeen", "lastSync"}
+	want := []string{"st", "rn", "pods", "cfg", "wake", "lastSeen", "lastSync", "lastCap", "lastCapAt"}
 	typ := reflect.TypeOf(Loop{})
 	var got []string
 	for i := range typ.NumField() {
@@ -1071,5 +1084,57 @@ func TestAFailedDeleteStillEndsWhatIsGone(t *testing.T) {
 	f.loop.Tick(ctx) // the delete fails again; ag_a starts again
 	if f.cl.pods[f.live()["ag_a"]] != "running" || f.cl.pods["pr_orphan"] != "running" {
 		t.Errorf("live %v, cluster %v: want ag_a running again and the orphan still there", f.live(), f.cl.pods)
+	}
+}
+
+func TestLoopRefreshesCapacityAtSyncEveryAndGatesStarts(t *testing.T) {
+	lim := podLimits
+	lim.MaxRunningPods = 6
+	lim.MaxAlwaysOnPods = 2
+	f := newPodFixture(t, lim, agent("ag_a", domain.OnDemand), agent("ag_b", domain.OnDemand), agent("ag_al", domain.AlwaysOn))
+	f.cl.cap = domain.ClusterCapacity{
+		Known:            true,
+		Allocatable:      domain.Resources{CPUMilli: 700, MemoryBytes: 768},
+		PodCost:          domain.Resources{CPUMilli: 350, MemoryBytes: 384},
+		AlwaysOnHeadroom: domain.Resources{CPUMilli: 350, MemoryBytes: 384},
+	}
+	f.turn("tu_a", "ag_a")
+	f.turn("tu_b", "ag_b")
+	f.tick()
+	if f.cl.capCalls != 1 {
+		t.Fatalf("first tick capCalls = %d, want 1", f.cl.capCalls)
+	}
+	live := f.live()
+	if _, ok := live["ag_al"]; !ok {
+		t.Fatalf("expected ag_al started, live=%v", live)
+	}
+	if _, ok := live["ag_a"]; !ok {
+		t.Fatalf("expected ag_a started, live=%v", live)
+	}
+	if _, ok := live["ag_b"]; ok {
+		t.Fatalf("ag_b should wait for capacity under 700m, live=%v", live)
+	}
+
+	f.now = f.now.Add(DefaultSyncEvery / 2)
+	f.tick()
+	if f.cl.capCalls != 1 {
+		t.Fatalf("throttled tick capCalls = %d, want 1", f.cl.capCalls)
+	}
+
+	f.now = f.now.Add(DefaultSyncEvery)
+	f.cl.failCap = func() error { return errors.New("apiserver busy") }
+	if err := f.loop.Tick(ctx); err == nil || !strings.Contains(err.Error(), "apiserver busy") {
+		t.Fatalf("expected capacity error, got %v", err)
+	}
+	if len(f.live()) != 2 {
+		t.Fatalf("cached capacity should hold 2 pods across transient error, got %v", f.live())
+	}
+
+	f.now = f.now.Add(DefaultSyncEvery)
+	f.cl.failCap = nil
+	f.cl.cap.Allocatable = domain.Resources{CPUMilli: 1050, MemoryBytes: 1152}
+	f.tick()
+	if _, ok := f.live()["ag_b"]; !ok {
+		t.Fatalf("ag_b should start once node capacity expands, live=%v", f.live())
 	}
 }

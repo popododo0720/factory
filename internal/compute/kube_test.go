@@ -39,23 +39,20 @@ var granted = map[string][]string{
 	"pods":                   {"create", "list", "delete"},
 	"secrets":                {"create", "list", "delete"},
 	"persistentvolumeclaims": {"create"},
+	"nodes":                  {"list"},
 }
 
-// api is a fake Kubernetes API server for core/v1 in one namespace, over
-// HTTP: Kube's requests go through client-go's REST client and its codecs as
-// they would to a real one. It keeps objects by resource and name, answers
-// create (409 if the name is there), list (by label) and delete (404 if it
-// is not), and records every request.
 type api struct {
-	t    *testing.T
-	ns   string
-	srv  *httptest.Server
-	mu   sync.Mutex
-	objs map[string]map[string]json.RawMessage // resource, name: the object
-	sent []json.RawMessage                     // the body of each create
-	seen []string                              // "verb resource [name]"
-	errs map[string]*apierrors.StatusError     // "verb resource": the answer
-	then map[string]func()                     // "verb resource": run after answering it
+	t     *testing.T
+	ns    string
+	srv   *httptest.Server
+	mu    sync.Mutex
+	objs  map[string]map[string]json.RawMessage // resource, name: the object
+	nodes []corev1.Node
+	sent  []json.RawMessage                 // the body of each create
+	seen  []string                          // "verb resource [name]"
+	errs  map[string]*apierrors.StatusError // "verb resource": the answer
+	then  map[string]func()                 // "verb resource": run after answering it
 }
 
 func newAPI(t *testing.T, ns string, objs ...runtime.Object) *api {
@@ -115,6 +112,27 @@ func (a *api) serve(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	t := a.t
+	if r.URL.Path == "/api/v1/nodes" {
+		if r.Method != http.MethodGet {
+			t.Errorf("%s %s: nodes is list only", r.Method, r.URL.Path)
+			answer(w, http.StatusMethodNotAllowed, metav1.Status{Status: metav1.StatusFailure})
+			return
+		}
+		want := map[string][]string{"timeout": {callWithin.String()}}
+		if q := r.URL.Query(); !reflect.DeepEqual(map[string][]string(q), want) {
+			t.Errorf("list nodes with %v: want only %v", q, want)
+		}
+		a.seen = append(a.seen, "list nodes")
+		if err := a.errs["list nodes"]; err != nil {
+			answer(w, int(err.ErrStatus.Code), err.ErrStatus)
+			return
+		}
+		answer(w, http.StatusOK, corev1.NodeList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+			Items:    a.nodes,
+		})
+		return
+	}
 	// /api/v1/namespaces/NS/RESOURCE[/NAME]
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/"), "/")
 	if !strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/") || len(parts) < 2 || len(parts) > 3 {
@@ -582,4 +600,35 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestCapacityListsNodesAndComputesHeadroom(t *testing.T) {
+	cfg := goodConfig()
+	a := newAPI(t, cfg.Namespace)
+	a.nodes = []corev1.Node{makeNode("n1", "2000m", "2Gi", true, false)}
+
+	// Without configured Resources, Capacity does not query the API server.
+	capZero, err := a.kube(cfg).Capacity(context.Background())
+	if err != nil || capZero.Known || len(a.calls()) != 0 {
+		t.Fatalf("empty resources: cap=%+v err=%v calls=%v", capZero, err, a.calls())
+	}
+
+	cfg.Resources = fullResources()
+	capVal, err := a.kube(cfg).Capacity(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(a.calls(), []string{"list nodes"}) {
+		t.Errorf("calls = %v, want [list nodes]", a.calls())
+	}
+	wantCPU := int64(2000 - 250)
+	wantMem := qtyBytes("2Gi") - qtyBytes("512Mi")
+	if !capVal.Known || capVal.Allocatable.CPUMilli != wantCPU || capVal.Allocatable.MemoryBytes != wantMem || capVal.PodCost.CPUMilli != 350 {
+		t.Fatalf("cap = %+v", capVal)
+	}
+
+	a.fail("list", "nodes", errDown)
+	if _, err := a.kube(cfg).Capacity(context.Background()); !apierrors.IsServiceUnavailable(err) {
+		t.Fatalf("list nodes failure: %v, want ServiceUnavailable", err)
+	}
 }

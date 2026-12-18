@@ -1210,8 +1210,8 @@ func claimUses(files map[string][]byte) []string {
 }
 
 // kubeResources are the resources kubernetesOnlyIn's code may name: those the
-// chart's Role gives the server (charts/factory/templates/server-rbac.yaml).
-var kubeResources = []string{"pods", "secrets", "persistentvolumeclaims"}
+// chart's Role and ClusterRole give the server (charts/factory/templates/server-rbac.yaml).
+var kubeResources = []string{"pods", "secrets", "persistentvolumeclaims", "nodes"}
 
 // constString is v's string, or "" for a value that is not a constant string.
 func constString(v constant.Value) string {

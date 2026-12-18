@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -774,5 +775,159 @@ func TestWorkspaceSizesEndSoon(t *testing.T) {
 		if sizeSoon(t, v) == nil {
 			t.Errorf("size(%.20q…, %d bytes) took it", v, len(v))
 		}
+	}
+}
+
+func qtyBytes(s string) int64 {
+	q := resource.MustParse(s)
+	return q.Value()
+}
+
+func fullResources() PodResources {
+	return PodResources{
+		Requests:         ResourcePair{CPU: "250m", Memory: "256Mi"},
+		Limits:           ResourcePair{CPU: "1000m", Memory: "1Gi"},
+		RuntimeOverhead:  ResourcePair{CPU: "100m", Memory: "128Mi"},
+		NodeReserve:      ResourcePair{CPU: "250m", Memory: "512Mi"},
+		AlwaysOnHeadroom: ResourcePair{CPU: "350m", Memory: "384Mi"},
+	}
+}
+
+func TestValidateResourcesAndPriority(t *testing.T) {
+	cfg := goodConfig()
+	cfg.Resources = fullResources()
+	cfg.PriorityClasses = PriorityClasses{AlwaysOn: "factory-always-on", OnDemand: "factory-on-demand"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid resources config failed: %v", err)
+	}
+	for _, c := range []struct {
+		name, want string
+		bad        func(*Config)
+	}{
+		{"missing requests cpu", "cluster.resources.requests.cpu", func(c *Config) { c.Resources.Requests.CPU = "" }},
+		{"zero requests memory", "cluster.resources.requests.memory", func(c *Config) { c.Resources.Requests.Memory = "0" }},
+		{"negative requests cpu", "cluster.resources.requests.cpu", func(c *Config) { c.Resources.Requests.CPU = "-100m" }},
+		{"bad requests qty no leak", "cluster.resources.requests.cpu", func(c *Config) { c.Resources.Requests.CPU = "badX1" }},
+		{"missing limits memory", "cluster.resources.limits.memory", func(c *Config) { c.Resources.Limits.Memory = "" }},
+		{"limits cpu below requests", "cluster.resources.limits.cpu", func(c *Config) { c.Resources.Limits.CPU = "100m" }},
+		{"limits mem below requests", "cluster.resources.limits.memory", func(c *Config) { c.Resources.Limits.Memory = "128Mi" }},
+		{"negative overhead", "cluster.resources.runtimeOverhead.cpu", func(c *Config) { c.Resources.RuntimeOverhead.CPU = "-1m" }},
+		{"half-empty reserve", "cluster.resources.nodeReserve.memory", func(c *Config) { c.Resources.NodeReserve = ResourcePair{CPU: "100m"} }},
+		{"bad headroom", "cluster.resources.alwaysOnHeadroom.memory", func(c *Config) { c.Resources.AlwaysOnHeadroom.Memory = "badX1" }},
+		{"bad priority alwaysOn", "cluster.priorityClasses.alwaysOn", func(c *Config) { c.PriorityClasses.AlwaysOn = "Bad Name X1" }},
+		{"bad priority onDemand", "cluster.priorityClasses.onDemand", func(c *Config) { c.PriorityClasses.OnDemand = "Bad Name X1" }},
+	} {
+		cc := cfg
+		c.bad(&cc)
+		err := cc.Validate()
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "X1") {
+			t.Errorf("%s: got %v, want naming %q without leaking value", c.name, err, c.want)
+		}
+	}
+	cfg.Resources.RuntimeOverhead = ResourcePair{CPU: "0", Memory: "0"}
+	cfg.Resources.NodeReserve = ResourcePair{CPU: "0", Memory: "0"}
+	cfg.Resources.AlwaysOnHeadroom = ResourcePair{CPU: "0", Memory: "0"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("zero optional resource pairs should be valid: %v", err)
+	}
+}
+
+func TestBuildPodResourcesAndPriority(t *testing.T) {
+	cfg := goodConfig()
+	cfg.Resources = fullResources()
+	cfg.PriorityClasses = PriorityClasses{AlwaysOn: "factory-always-on", OnDemand: "factory-on-demand"}
+
+	alwaysAgent := agent
+	alwaysAgent.Lifetime = domain.Standing{Pod: domain.AlwaysOn}
+	onDemandAgent := agent
+	onDemandAgent.Lifetime = domain.Standing{Pod: domain.OnDemand}
+	oneTaskAgent := agent
+	oneTaskAgent.Lifetime = domain.OneTask{Task: "do work"}
+
+	for _, tc := range []struct {
+		name string
+		ag   domain.Agent
+		want string
+	}{
+		{"always_on", alwaysAgent, "factory-always-on"},
+		{"on_demand", onDemandAgent, "factory-on-demand"},
+		{"one_task", oneTaskAgent, "factory-on-demand"},
+	} {
+		p, err := BuildPod(tc.ag, run, cfg)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if p.Spec.PriorityClassName != tc.want {
+			t.Errorf("%s: PriorityClassName %q, want %q", tc.name, p.Spec.PriorityClassName, tc.want)
+		}
+		for _, c := range append(slices.Clone(p.Spec.InitContainers), p.Spec.Containers...) {
+			if got := c.Resources.Requests.Cpu().MilliValue(); got != 250 {
+				t.Errorf("%s container %s req cpu %dm, want 250m", tc.name, c.Name, got)
+			}
+			if got := c.Resources.Requests.Memory().Value(); got != qtyBytes("256Mi") {
+				t.Errorf("%s container %s req mem %d, want 256Mi", tc.name, c.Name, got)
+			}
+			if got := c.Resources.Limits.Cpu().MilliValue(); got != 1000 {
+				t.Errorf("%s container %s lim cpu %dm, want 1000m", tc.name, c.Name, got)
+			}
+			if got := c.Resources.Limits.Memory().Value(); got != qtyBytes("1Gi") {
+				t.Errorf("%s container %s lim mem %d, want 1Gi", tc.name, c.Name, got)
+			}
+		}
+	}
+}
+
+func makeNode(name string, cpu, mem string, ready, unschedulable bool) corev1.Node {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	return corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       corev1.NodeSpec{Unschedulable: unschedulable},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse(cpu),
+				corev1.ResourceMemory: resource.MustParse(mem),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status}},
+		},
+	}
+}
+
+func TestClusterCapacity(t *testing.T) {
+	res := fullResources()
+	nodes := []corev1.Node{
+		makeNode("ready-big", "4000m", "4Gi", true, false),
+		makeNode("ready-small", "100m", "256Mi", true, false), // below nodeReserve (250m, 512Mi) -> clamped to 0
+		makeNode("not-ready", "8000m", "8Gi", false, false),
+		makeNode("cordoned", "8000m", "8Gi", true, true),
+	}
+	cap, err := clusterCapacity(nodes, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCPU := int64(4000 - 250)
+	wantMem := qtyBytes("4Gi") - qtyBytes("512Mi")
+	if !cap.Known || cap.Allocatable.CPUMilli != wantCPU || cap.Allocatable.MemoryBytes != wantMem {
+		t.Fatalf("Allocatable = %+v, want cpu=%d mem=%d", cap, wantCPU, wantMem)
+	}
+	wantCostCPU := int64(250 + 100)
+	wantCostMem := qtyBytes("384Mi")
+	if cap.PodCost.CPUMilli != wantCostCPU || cap.PodCost.MemoryBytes != wantCostMem {
+		t.Fatalf("PodCost = %+v, want cpu=%d mem=%d", cap.PodCost, wantCostCPU, wantCostMem)
+	}
+	if cap.AlwaysOnHeadroom.CPUMilli != 350 || cap.AlwaysOnHeadroom.MemoryBytes != qtyBytes("384Mi") {
+		t.Fatalf("AlwaysOnHeadroom = %+v", cap.AlwaysOnHeadroom)
+	}
+
+	noneCap, err := clusterCapacity([]corev1.Node{makeNode("down", "4000m", "4Gi", false, false)}, res)
+	if err != nil || !noneCap.Known || !noneCap.Allocatable.Zero() {
+		t.Fatalf("no ready nodes: %+v, %v", noneCap, err)
+	}
+
+	unknownCap, err := clusterCapacity(nodes, PodResources{})
+	if err != nil || unknownCap.Known {
+		t.Fatalf("zero resources config should stay unknown: %+v, %v", unknownCap, err)
 	}
 }

@@ -20,6 +20,7 @@ type Snapshot struct {
 	Pods      map[AgentID]PodInfo
 	Keepers   map[LoginID]bool // keeper pod is up
 	Limits    Limits
+	Capacity  ClusterCapacity
 	// Unstarted: for each agent, its pod runs that ended, in a row, without
 	// their runner ever connecting, as the store counted them. Managed: the
 	// server starts the pods itself (it has a cluster). Only then does an
@@ -276,31 +277,73 @@ func Schedule(s Snapshot) Plan {
 	evictable := func(id AgentID) bool {
 		return idleOnDemand(id) || (onDemand(id) && !busy[id] && !loginReady(agents[id]) && !loginSettling(agents[id]))
 	}
+	isAlways := func(id AgentID) bool {
+		m, ok := podMode(agents[id].Lifetime)
+		return ok && m == AlwaysOn
+	}
+	fitsOneMore := func(alwaysOn bool, evict int) bool {
+		totalAfter := len(hasPod) - evict + 1
+		if s.Limits.MaxRunningPods > 0 && totalAfter > s.Limits.MaxRunningPods {
+			return false
+		}
+		if !s.Capacity.Known || s.Capacity.PodCost.Zero() {
+			return true
+		}
+		cost := s.Capacity.PodCost
+		if !cost.Mul(int64(totalAfter)).FitsWithin(s.Capacity.Allocatable) {
+			return false
+		}
+		if alwaysOn || s.Capacity.AlwaysOnHeadroom.Zero() {
+			return true
+		}
+		runningAlways := 0
+		for id := range hasPod {
+			if isAlways(id) {
+				runningAlways++
+			}
+		}
+		otherAfter := (len(hasPod) - runningAlways) - evict + 1
+		if otherAfter < 0 {
+			otherAfter = 0
+		}
+		alwaysUse := cost.Mul(int64(runningAlways)).Max(s.Capacity.AlwaysOnHeadroom)
+		return alwaysUse.Add(cost.Mul(int64(otherAfter))).FitsWithin(s.Capacity.Allocatable)
+	}
 	// heldBySettling: a pod that would be evictable, were it not waiting on
 	// a login that ends cooling in this plan. Its fate is known next tick.
 	heldBySettling := func() bool {
+		settlingPods := 0
+		evictablePods := 0
 		for _, id := range podIDs {
-			if onDemand(id) && !busy[id] && !loginReady(agents[id]) && loginSettling(agents[id]) {
-				return true
+			if evictable(id) {
+				evictablePods++
+			} else if onDemand(id) && !busy[id] && !loginReady(agents[id]) && loginSettling(agents[id]) {
+				settlingPods++
 			}
 		}
-		return false
+		return settlingPods > 0 && fitsOneMore(false, evictablePods+settlingPods)
 	}
-	// room makes room for one more pod, evicting the longest-idle evictable
-	// pods while the limit is reached (several, if a lowered limit is already
-	// exceeded). False when there is still no room.
-	room := func() bool {
-		for len(hasPod) >= s.Limits.MaxRunningPods {
+	room := func(alwaysOn bool) bool {
+		if fitsOneMore(alwaysOn, 0) {
+			return true
+		}
+		var victims []AgentID
+		picked := map[AgentID]bool{}
+		for !fitsOneMore(alwaysOn, len(victims)) {
 			victim, found := AgentID(""), false
 			for _, id := range podIDs {
-				if evictable(id) && (!found || s.Pods[id].LastBusy.Before(s.Pods[victim].LastBusy)) {
+				if evictable(id) && !picked[id] && (!found || s.Pods[id].LastBusy.Before(s.Pods[victim].LastBusy)) {
 					victim, found = id, true
 				}
 			}
 			if !found {
 				return false
 			}
-			stop(victim, StopEvicted)
+			picked[victim] = true
+			victims = append(victims, victim)
+		}
+		for _, v := range victims {
+			stop(v, StopEvicted)
 		}
 		return true
 	}
@@ -317,7 +360,7 @@ func Schedule(s Snapshot) Plan {
 
 	// 2. Always-on pods.
 	for _, id := range ids {
-		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] && !doomed[id] && !held(id) && room() {
+		if m, ok := podMode(agents[id].Lifetime); ok && m == AlwaysOn && !hasPod[id] && !doomed[id] && !held(id) && room(true) {
 			start(id)
 		}
 	}
@@ -363,7 +406,7 @@ func Schedule(s Snapshot) Plan {
 		if !hasPod[t.Agent] {
 			if held(t.Agent) {
 				wait(t, WaitPod)
-			} else if room() {
+			} else if room(isAlways(t.Agent)) {
 				start(t.Agent)
 				wait(t, WaitPod)
 			} else if heldBySettling() {

@@ -1,0 +1,15 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ printf "%s-always-on" .Release.Namespace | quote }}
+value: {{ .Values.agents.priorityClasses.alwaysOnValue }}
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ printf "%s-on-demand" .Release.Namespace | quote }}
+value: {{ .Values.agents.priorityClasses.onDemandValue }}
+globalDefault: false
+preemptionPolicy: Never

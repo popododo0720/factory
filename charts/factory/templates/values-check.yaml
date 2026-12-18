@@ -118,9 +118,79 @@ whole part equals it.
 {{- fail (printf "agents.workspace.size: %s is past 4Ei (2^62 bytes), the largest size the server writes as read" $size) }}
 {{- end }}
 {{- range $k, $_ := .Values.agents }}
-{{- if not (has $k (list "namespace" "runtimeClass" "runnerImage" "workspace" "limits")) }}
+{{- if not (has $k (list "namespace" "runtimeClass" "runnerImage" "workspace" "limits" "resources" "priorityClasses")) }}
 {{- fail (printf "agents.%s: not a value of this chart (a typo?)" $k) }}
 {{- end }}
+{{- end }}
+{{- if not (kindIs "map" .Values.agents.resources) }}
+{{- fail "agents.resources must be a map" }}
+{{- end }}
+{{- $resKeys := list "requests" "limits" "runtimeOverhead" "nodeReserve" "alwaysOnHeadroom" }}
+{{- range $k := $resKeys }}
+{{- if not (hasKey $.Values.agents.resources $k) }}
+{{- fail (printf "agents.resources.%s is required" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k, $pair := .Values.agents.resources }}
+{{- if not (has $k $resKeys) }}
+{{- fail (printf "agents.resources.%s: not a value of this chart" $k) }}
+{{- end }}
+{{- if not (kindIs "map" $pair) }}
+{{- fail (printf "agents.resources.%s must be {cpu, memory}" $k) }}
+{{- end }}
+{{- range $pk := list "cpu" "memory" }}
+{{- if not (hasKey $pair $pk) }}
+{{- fail (printf "agents.resources.%s.%s is required" $k $pk) }}
+{{- end }}
+{{- end }}
+{{- range $pk, $qv := $pair }}
+{{- if not (has $pk (list "cpu" "memory")) }}
+{{- fail (printf "agents.resources.%s.%s: not a value of this chart" $k $pk) }}
+{{- end }}
+{{- if not (kindIs "string" $qv) }}
+{{- fail (printf "agents.resources.%s.%s must be a string: quote it" $k $pk) }}
+{{- end }}
+{{- if or (eq (len $qv) 0) (gt (len $qv) 64) }}
+{{- fail (printf "agents.resources.%s.%s must be a Kubernetes quantity (1..64 chars)" $k $pk) }}
+{{- end }}
+{{- $qnum := regexFind "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)" $qv }}
+{{- if not (regexMatch "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$" $qv) }}
+{{- fail (printf "agents.resources.%s.%s must be a valid non-negative Kubernetes quantity" $k $pk) }}
+{{- end }}
+{{- if and (has $k (list "requests" "limits")) (not (regexMatch "[1-9]" $qnum)) }}
+{{- fail (printf "agents.resources.%s.%s must be above zero" $k $pk) }}
+{{- end }}
+{{- with regexFind "[eE][+-]?[0-9]+$" $qv }}
+{{- $qdigits := regexReplaceAll "^[eE][+-]?0*" . "" }}
+{{- if or (gt (len $qdigits) 4) (and (eq (len $qdigits) 4) (gt $qdigits "1000")) }}
+{{- fail (printf "agents.resources.%s.%s exponent is out of range (-1000..1000)" $k $pk) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not (kindIs "map" .Values.agents.priorityClasses) }}
+{{- fail "agents.priorityClasses must be a map" }}
+{{- end }}
+{{- range $k := list "alwaysOnValue" "onDemandValue" }}
+{{- if not (hasKey $.Values.agents.priorityClasses $k) }}
+{{- fail (printf "agents.priorityClasses.%s is required" $k) }}
+{{- end }}
+{{- end }}
+{{- range $k, $v := .Values.agents.priorityClasses }}
+{{- if not (has $k (list "alwaysOnValue" "onDemandValue")) }}
+{{- fail (printf "agents.priorityClasses.%s: not a value of this chart" $k) }}
+{{- end }}
+{{- if not (or (kindIs "int" $v) (kindIs "int64" $v) (and (kindIs "float64" $v) (eq (float64 (int64 $v)) $v))) }}
+{{- fail (printf "agents.priorityClasses.%s must be a whole integer" $k) }}
+{{- end }}
+{{- end }}
+{{- $alwaysVal := int64 .Values.agents.priorityClasses.alwaysOnValue }}
+{{- $onDemandVal := int64 .Values.agents.priorityClasses.onDemandValue }}
+{{- if lt $onDemandVal 0 }}
+{{- fail "agents.priorityClasses.onDemandValue must be non-negative" }}
+{{- end }}
+{{- if le $alwaysVal $onDemandVal }}
+{{- fail "agents.priorityClasses.alwaysOnValue must be greater than onDemandValue" }}
 {{- end }}
 {{- range $k, $_ := .Values.agents.workspace }}
 {{- if not (has $k (list "size" "storageClass")) }}

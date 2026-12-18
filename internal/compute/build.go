@@ -126,6 +126,34 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 	if !ok {
 		return nil, errors.New("the agent's harness is not in the config")
 	}
+	reqMap, limMap, err := cfg.Resources.podResourceSpecs()
+	if err != nil {
+		return nil, err
+	}
+	var resReq corev1.ResourceRequirements
+	if len(reqMap) > 0 {
+		resReq = corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    reqMap["cpu"],
+				corev1.ResourceMemory: reqMap["memory"],
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    limMap["cpu"],
+				corev1.ResourceMemory: limMap["memory"],
+			},
+		}
+	}
+	var isAlwaysOn bool
+	switch l := a.Lifetime.(type) {
+	case domain.Standing:
+		isAlwaysOn = l.Pod == domain.AlwaysOn
+	case *domain.Standing:
+		isAlwaysOn = l != nil && l.Pod == domain.AlwaysOn
+	}
+	priorityClass := cfg.PriorityClasses.OnDemand
+	if isAlwaysOn && cfg.PriorityClasses.AlwaysOn != "" {
+		priorityClass = cfg.PriorityClasses.AlwaysOn
+	}
 	no := false
 	sc := &corev1.SecurityContext{
 		Privileged:               &no,
@@ -161,6 +189,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 		},
 		Spec: corev1.PodSpec{
 			RuntimeClassName:             &runtimeClass,
+			PriorityClassName:            priorityClass,
 			RestartPolicy:                corev1.RestartPolicyNever,
 			AutomountServiceAccountToken: &no,
 			EnableServiceLinks:           &no,
@@ -169,6 +198,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 				Image:           cfg.RunnerImage,
 				Command:         []string{"cp", "/factory-runner", runnerBin},
 				VolumeMounts:    []corev1.VolumeMount{{Name: volRunner, MountPath: runnerDir}},
+				Resources:       resReq,
 				SecurityContext: sc,
 			}},
 			Containers: []corev1.Container{{
@@ -183,6 +213,7 @@ func BuildPod(a domain.Agent, run domain.PodRunID, cfg Config) (*corev1.Pod, err
 					{Name: volAgent, MountPath: sessionDir, SubPath: "sessions"},
 					{Name: volBlobs, MountPath: blobDir},
 				},
+				Resources:       resReq,
 				SecurityContext: sc,
 			}},
 			Volumes: []corev1.Volume{

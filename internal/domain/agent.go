@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"math"
 	"sort"
 	"time"
 )
@@ -202,6 +203,77 @@ type Limits struct {
 	MaxRunningPods  int
 	MaxAlwaysOnPods int           // must be < MaxRunningPods, so on-demand work always has room
 	SleepAfterIdle  time.Duration // OnDemand pods are removed after this much idle time
+}
+
+type Resources struct {
+	CPUMilli    int64
+	MemoryBytes int64
+}
+
+func (r Resources) Zero() bool {
+	return r.CPUMilli == 0 && r.MemoryBytes == 0
+}
+
+func addSat(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func mulSat(v, n int64) int64 {
+	if v == 0 || n == 0 {
+		return 0
+	}
+	if v == -1 && n == math.MinInt64 || n == -1 && v == math.MinInt64 {
+		return math.MaxInt64
+	}
+	p := v * n
+	if p/n != v {
+		if (v > 0) == (n > 0) {
+			return math.MaxInt64
+		}
+		return math.MinInt64
+	}
+	return p
+}
+
+func (r Resources) Add(o Resources) Resources {
+	return Resources{
+		CPUMilli:    addSat(r.CPUMilli, o.CPUMilli),
+		MemoryBytes: addSat(r.MemoryBytes, o.MemoryBytes),
+	}
+}
+
+func (r Resources) Mul(n int64) Resources {
+	if n <= 0 {
+		return Resources{}
+	}
+	return Resources{
+		CPUMilli:    mulSat(r.CPUMilli, n),
+		MemoryBytes: mulSat(r.MemoryBytes, n),
+	}
+}
+
+func (r Resources) Max(o Resources) Resources {
+	return Resources{
+		CPUMilli:    max(r.CPUMilli, o.CPUMilli),
+		MemoryBytes: max(r.MemoryBytes, o.MemoryBytes),
+	}
+}
+
+func (r Resources) FitsWithin(cap Resources) bool {
+	return r.CPUMilli <= cap.CPUMilli && r.MemoryBytes <= cap.MemoryBytes
+}
+
+type ClusterCapacity struct {
+	Known            bool
+	Allocatable      Resources
+	PodCost          Resources
+	AlwaysOnHeadroom Resources
 }
 
 // Validate checks the limits read from the chart values. Schedule relies on

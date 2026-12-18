@@ -40,3 +40,25 @@ subjects:
   - kind: ServiceAccount
     name: factory-server
     namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-factory-nodes" .Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-factory-nodes" .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-factory-nodes" .Release.Namespace | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: factory-server
+    namespace: {{ .Release.Namespace | quote }}

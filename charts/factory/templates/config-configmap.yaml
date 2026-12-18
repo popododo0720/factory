@@ -11,7 +11,9 @@
   "runtimeClass" .Values.agents.runtimeClass
   "runnerImage" .Values.agents.runnerImage
   "runnerURL" (printf "ws://factory-runner.%s.svc:8081" .Release.Namespace)
-  "workspace" (dict "size" .Values.agents.workspace.size "storageClass" .Values.agents.workspace.storageClass) }}
+  "workspace" (dict "size" .Values.agents.workspace.size "storageClass" .Values.agents.workspace.storageClass)
+  "resources" .Values.agents.resources
+  "priorityClasses" (dict "alwaysOn" (printf "%s-always-on" .Release.Namespace) "onDemand" (printf "%s-on-demand" .Release.Namespace)) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
