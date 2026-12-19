@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { buildAgyArgs } from "../src/adapter_agy.mjs";
 import { readOmoCredential } from "../src/keeper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -80,4 +81,36 @@ test("readOmoCredential excludes refresh tokens", () => {
 	const res = readOmoCredential({ FACTORY_LOGIN_DIR: dir });
 	assert.equal(res.kind, "credential");
 	assert.deepEqual(res.credential, { access_token: "oc_tok" });
+});
+
+test("buildAgyArgs places options before --print prompt (agy 1.6.1)", () => {
+	assert.deepEqual(buildAgyArgs({ model: "gemini-3-pro", input: "ping" }), [
+		"--output-format",
+		"stream-json",
+		"--dangerously-skip-permissions",
+		"--no-server",
+		"--model",
+		"gemini-3-pro",
+		"--print",
+		"ping",
+	]);
+	assert.deepEqual(buildAgyArgs({ model: "gemini-3-pro", instructions: "be brief", input: "ping" }, "conv_123"), [
+		"--output-format",
+		"stream-json",
+		"--dangerously-skip-permissions",
+		"--no-server",
+		"--model",
+		"gemini-3-pro",
+		"--conversation",
+		"conv_123",
+		"--print",
+		"be brief\n\nping",
+	]);
+	const bad = spawnSync(
+		join(here, "fake-agy.mjs"),
+		["--print", "--output-format", "stream-json", "--dangerously-skip-permissions", "--no-server", "--model", "gemini-3-pro", "ping"],
+		{ encoding: "utf8" },
+	);
+	assert.notEqual(bad.status, 0);
+	assert.match(bad.stderr, /--print took "--output-format"/);
 });

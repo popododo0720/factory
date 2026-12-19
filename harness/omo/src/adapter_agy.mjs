@@ -4,10 +4,10 @@ import { createCliTurnRunner } from "../../lib/plugin.mjs";
 import { classifyFailure, readCredentialFile, runAdapter } from "../../lib/protocol.mjs";
 
 export function buildAgyArgs(cmd, resumeId) {
-	const args = ["--print", "--output-format", "stream-json", "--dangerously-skip-permissions", "--no-server", "--model", cmd.model];
+	const args = ["--output-format", "stream-json", "--dangerously-skip-permissions", "--no-server", "--model", cmd.model];
 	if (resumeId) args.push("--conversation", resumeId);
 	const prompt = cmd.instructions ? `${cmd.instructions}\n\n${cmd.input ?? ""}` : cmd.input ?? "";
-	args.push(prompt);
+	args.push("--print", prompt);
 	return args;
 }
 
