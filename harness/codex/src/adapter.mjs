@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { classifyFailure, killGroup, readCredentialFile, runAdapter, SessionStore, spawnGroup } from "../../lib/protocol.mjs";
+import { createCliTurnRunner } from "../../lib/plugin.mjs";
+import { classifyFailure, readCredentialFile, runAdapter } from "../../lib/protocol.mjs";
 
 export function buildCodexArgs(cmd, workspace, resumeId) {
 	if (resumeId) {
@@ -147,25 +147,27 @@ export function handleCodexEvent(ev, emitter, state) {
 		if (msg) state.errLines.push(msg);
 		if (ev.type === "turn.failed") {
 			if (emitter.openStep !== 0) emitter.endStep({ text: state.stepText, reasoning: state.stepReasoning, model: state.model });
-			const info = classifyFailure(state.errLines.join("\n"), 1);
+			const info = classifyFailureForEvent(state.errLines.join("\n"));
 			emitter.endTurn(info.outcome, info);
 		}
 	}
 }
 
-export async function runCodexTurn(cmd, emitter, ctx) {
-	const bin = ctx.env.CODEX_BIN || "codex";
-	const sessions = new SessionStore(ctx.sessionRoot, "codex");
-	const resumeId = sessions.get(cmd.session_id);
-	const args = buildCodexArgs(cmd, ctx.workspace, resumeId);
-	const { env, cleanupAuth } = prepareCodexAuth(ctx.env, ctx.sessionRoot);
+function classifyFailureForEvent(text) {
+	return classifyFailure(text, 1);
+}
 
-	emitter.context({
-		model: cmd.model,
-		system_prompt: cmd.instructions || "",
-	});
-
-	const state = {
+export const runCodexTurn = createCliTurnRunner({
+	namespace: "codex",
+	binEnv: "CODEX_BIN",
+	defaultBin: "codex",
+	stdinMode: "prompt",
+	buildArgs: (cmd, ctx, resumeId) => buildCodexArgs(cmd, ctx.workspace, resumeId),
+	prepareEnv: (baseEnv, sessionRoot) => {
+		const { env, cleanupAuth } = prepareCodexAuth(baseEnv, sessionRoot);
+		return { env, cleanup: cleanupAuth };
+	},
+	createState: ({ cmd, sessions }) => ({
 		sessionId: cmd.session_id,
 		sessions,
 		model: cmd.model,
@@ -175,70 +177,11 @@ export async function runCodexTurn(cmd, emitter, ctx) {
 		seenLen: new Map(),
 		itemCalls: new Map(),
 		errLines: [],
-	};
+	}),
+	handleEvent: handleCodexEvent,
+});
 
-	try {
-		const child = spawnGroup(bin, args, { cwd: ctx.workspace, env, stdin: "pipe" });
-		const onAbort = () => {
-			void killGroup(child, 1500);
-		};
-		if (ctx.signal.aborted) {
-			await killGroup(child, 500);
-			emitter.endTurn("aborted");
-			return;
-		}
-		ctx.signal.addEventListener("abort", onAbort, { once: true });
-
-		child.stdin.write(cmd.input ?? "");
-		child.stdin.end();
-
-		const stderrLines = [];
-		const errRl = createInterface({ input: child.stderr });
-		errRl.on("line", (line) => {
-			if (line) stderrLines.push(line);
-		});
-
-		const outRl = createInterface({ input: child.stdout });
-		outRl.on("line", (line) => {
-			const t = line.trim();
-			if (!t) return;
-			try {
-				handleCodexEvent(JSON.parse(t), emitter, state);
-			} catch {
-				state.errLines.push(t);
-			}
-		});
-
-		const exitCode = await new Promise((resolve) => {
-			child.on("close", (code, sig) => resolve(code ?? (sig ? 130 : 1)));
-			child.on("error", (err) => {
-				state.errLines.push(err.message);
-				resolve(127);
-			});
-		});
-		ctx.signal.removeEventListener("abort", onAbort);
-		outRl.close();
-		errRl.close();
-
-		if (ctx.signal.aborted) {
-			emitter.endTurn("aborted");
-			return;
-		}
-		if (!emitter.ended) {
-			if (exitCode === 0) {
-				if (emitter.openStep === 0) emitter.startStep();
-				emitter.endStep({ text: state.stepText || state.lastText, reasoning: state.stepReasoning, model: cmd.model });
-				emitter.endTurn("completed", { final_text: state.lastText });
-			} else {
-				const detail = [...state.errLines, ...stderrLines].join("\n");
-				const info = classifyFailure(detail, exitCode);
-				emitter.endTurn(info.outcome, info);
-			}
-		}
-	} finally {
-		cleanupAuth();
-	}
-}
+export const runTurn = runCodexTurn;
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/codex/adapter")) {
 	void runAdapter(runCodexTurn);

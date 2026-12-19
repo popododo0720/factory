@@ -42,6 +42,8 @@ export function readClaudeCredential(env = process.env) {
 	};
 }
 
+export const readCredential = readClaudeCredential;
+
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/claude/keeper")) {
 	void runKeeper({ readCred: readClaudeCredential });
 }

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { classifyFailure, killGroup, readCredentialFile, runAdapter, SessionStore, spawnGroup } from "../../lib/protocol.mjs";
+import { createCliTurnRunner } from "../../lib/plugin.mjs";
+import { readCredentialFile, runAdapter } from "../../lib/protocol.mjs";
 
 export function buildOpenCodeArgs(cmd, resumeId) {
 	const args = ["run", "--format", "json", "--auto", "--thinking", "--model", cmd.model];
@@ -109,19 +109,14 @@ export function handleOpenCodeEvent(ev, emitter, state) {
 	}
 }
 
-export async function runOpenCodeTurn(cmd, emitter, ctx) {
-	const bin = ctx.env.OPENCODE_BIN || "opencode";
-	const sessions = new SessionStore(ctx.sessionRoot, "opencode");
-	const resumeId = sessions.get(cmd.session_id);
-	const args = buildOpenCodeArgs(cmd, resumeId);
-	const env = buildOpenCodeEnv(ctx.env, ctx.sessionRoot);
-
-	emitter.context({
-		model: cmd.model,
-		system_prompt: cmd.instructions || "",
-	});
-
-	const state = {
+export const runOpenCodeTurn = createCliTurnRunner({
+	namespace: "opencode",
+	binEnv: "OPENCODE_BIN",
+	defaultBin: "opencode",
+	stdinMode: "ignore",
+	buildArgs: (cmd, _ctx, resumeId) => buildOpenCodeArgs(cmd, resumeId),
+	prepareEnv: (baseEnv, sessionRoot) => ({ env: buildOpenCodeEnv(baseEnv, sessionRoot) }),
+	createState: ({ cmd, sessions, resumeId }) => ({
 		sessionId: cmd.session_id,
 		sessions,
 		backendSessionId: resumeId || "",
@@ -131,65 +126,12 @@ export async function runOpenCodeTurn(cmd, emitter, ctx) {
 		lastText: "",
 		toolMap: new Map(),
 		errLines: [],
-	};
+	}),
+	handleEvent: handleOpenCodeEvent,
+	failOnErrLines: true,
+});
 
-	const child = spawnGroup(bin, args, { cwd: ctx.workspace, env, stdin: "ignore" });
-	const onAbort = () => {
-		void killGroup(child, 1500);
-	};
-	if (ctx.signal.aborted) {
-		await killGroup(child, 500);
-		emitter.endTurn("aborted");
-		return;
-	}
-	ctx.signal.addEventListener("abort", onAbort, { once: true });
-
-	const stderrLines = [];
-	const errRl = createInterface({ input: child.stderr });
-	errRl.on("line", (line) => {
-		if (line) stderrLines.push(line);
-	});
-
-	const outRl = createInterface({ input: child.stdout });
-	outRl.on("line", (line) => {
-		const t = line.trim();
-		if (!t) return;
-		try {
-			handleOpenCodeEvent(JSON.parse(t), emitter, state);
-		} catch {
-			state.errLines.push(t);
-		}
-	});
-
-	const exitCode = await new Promise((resolve) => {
-		child.on("close", (code, sig) => resolve(code ?? (sig ? 130 : 1)));
-		child.on("error", (err) => {
-			state.errLines.push(err.message);
-			resolve(127);
-		});
-	});
-	ctx.signal.removeEventListener("abort", onAbort);
-	outRl.close();
-	errRl.close();
-
-	if (ctx.signal.aborted) {
-		emitter.endTurn("aborted");
-		return;
-	}
-	if (!emitter.ended) {
-		if (exitCode === 0 && state.errLines.length === 0) {
-			if (emitter.openStep === 0 && emitter.stepCount === 0) emitter.startStep();
-			if (emitter.openStep !== 0) {
-				emitter.endStep({ text: state.stepText || state.lastText, reasoning: state.stepReasoning, model: cmd.model });
-			}
-			emitter.endTurn("completed", { final_text: state.lastText });
-		} else {
-			const detail = [...state.errLines, ...stderrLines].join("\n");
-			const info = classifyFailure(detail, exitCode || 1);
-			emitter.endTurn(info.outcome, info);
-		}
-	}
-}
+export const runTurn = runOpenCodeTurn;
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/omo/adapter")) {
 	void runAdapter(runOpenCodeTurn);
