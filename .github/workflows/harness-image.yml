@@ -1,0 +1,151 @@
+name: harness-image
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  REGISTRY: ghcr.io/popododo0720
+  IMAGES: |
+    factory-harness-cli build/harness-cli.Dockerfile
+    factory-harness-pi build/harness-pi.Dockerfile
+    factory-harness-claude build/harness-claude.Dockerfile
+  SOURCE_DATE_EPOCH: "0"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      digests: ${{ steps.build.outputs.digests }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: builder (BuildKit pinned)
+        run: |
+          docker buildx create --name harness --driver docker-container --use \
+            --driver-opt image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          docker buildx inspect --bootstrap | grep -E 'Driver|BuildKit'
+      - name: build harness images
+        id: build
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          echo '{}' >"$RUNNER_TEMP/digests.json"
+          while read -r name file; do
+            [ -n "$name" ] || continue
+            docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+              -f "$file" --output "type=oci,dest=$RUNNER_TEMP/out/$name.oci.tar,rewrite-timestamp=true" .
+            d=$(tar -xOf "$RUNNER_TEMP/out/$name.oci.tar" index.json | jq -r '.manifests[0].digest')
+            echo "$name: $d"
+            jq --arg n "$name" --arg d "$d" '.[$n] = $d' "$RUNNER_TEMP/digests.json" >"$RUNNER_TEMP/d" && mv "$RUNNER_TEMP/d" "$RUNNER_TEMP/digests.json"
+            docker load -i "$RUNNER_TEMP/out/$name.oci.tar" | tee "$RUNNER_TEMP/load"
+            img=$(sed -n 's/^Loaded image ID: //p; s/^Loaded image: //p' "$RUNNER_TEMP/load" | head -1)
+            docker tag "$img" "$name:test"
+          done <<<"$IMAGES"
+          cp "$RUNNER_TEMP/digests.json" "$RUNNER_TEMP/out/digests.json"
+          echo "digests=$(jq -c . "$RUNNER_TEMP/digests.json")" >>"$GITHUB_OUTPUT"
+      - name: verify harness images and plugin contracts
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/factory" ./cmd/factory
+          for img in factory-harness-cli:test factory-harness-pi:test factory-harness-claude:test; do
+            user=$(docker image inspect -f '{{.Config.User}}' "$img")
+            [ "$user" = "65532:65532" ] || { echo "$img user is $user"; exit 1; }
+          done
+
+          cli_ids=$(docker run --rm --network none factory-harness-cli:test list --json | jq -c '[.[].id]')
+          [ "$cli_ids" = '["antigravity-cli-v1","codex-cli-v1","opencode-cli-v1"]' ] || { echo "unexpected cli plugins: $cli_ids"; exit 1; }
+          docker run --rm --network none --entrypoint sh factory-harness-cli:test -c 'codex --version && opencode --version && test -x /usr/local/bin/agy && test -x /usr/local/bin/antigravity'
+
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
+            -v "$PWD/harness/codex/test:/opt/codex-test:ro" \
+            -v "$PWD/harness/omo/test:/opt/omo-test:ro" \
+            --entrypoint /opt/factory factory-harness-cli:test \
+            adapter-test -model-a gpt-5.3-codex -model-b gpt-5.4 -env CODEX_BIN=/opt/codex-test/fake-codex.mjs -- /opt/factory-harness/plugin run codex-cli-v1
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
+            -v "$PWD/harness/omo/test:/opt/omo-test:ro" \
+            --entrypoint /opt/factory factory-harness-cli:test \
+            adapter-test -model-a openai/gpt-5 -model-b anthropic/claude-sonnet-4-5 -env OPENCODE_BIN=/opt/omo-test/fake-opencode.mjs -- /opt/factory-harness/plugin run opencode-cli-v1
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
+            -v "$PWD/harness/omo/test:/opt/omo-test:ro" \
+            --entrypoint /opt/factory factory-harness-cli:test \
+            adapter-test -model-a gemini-3-pro -model-b gemini-3-flash -env AGY_BIN=/opt/omo-test/fake-agy.mjs -- /opt/factory-harness/plugin run antigravity-cli-v1
+
+          pi_ids=$(docker run --rm --network none factory-harness-pi:test list --json | jq -c '[.[].id]')
+          [ "$pi_ids" = '["pi-sdk-v1"]' ] || { echo "unexpected pi plugins: $pi_ids"; exit 1; }
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
+            -v "$PWD/harness/pi/test:/opt/pi-test:ro" \
+            --entrypoint sh factory-harness-pi:test -c '
+              set -eu
+              tmp=$(mktemp -d)
+              trap "kill \$llm 2>/dev/null || true; rm -rf \$tmp" EXIT
+              node /opt/pi-test/fake-llm.mjs > "$tmp/port" &
+              llm=$!
+              while [ ! -s "$tmp/port" ]; do sleep 0.1; done
+              port=$(cat "$tmp/port")
+              /opt/factory adapter-test -model-a p150a/fake-a -model-b p150a/fake-b \
+                -env "PI_OPENAI_BASE_URL=http://127.0.0.1:$port/v1" \
+                -env "PI_OPENAI_PROVIDER=p150a" \
+                -env "PI_OPENAI_MODELS=fake-a,fake-b" \
+                -- /opt/factory-harness/plugin run pi-sdk-v1
+            '
+
+          claude_ids=$(docker run --rm --network none factory-harness-claude:test list --json | jq -c '[.[].id]')
+          [ "$claude_ids" = '["claude-cli-v1"]' ] || { echo "unexpected claude plugins: $claude_ids"; exit 1; }
+          docker run --rm --network none --entrypoint sh factory-harness-claude:test -c 'claude --version'
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
+            -v "$PWD/harness/claude/test:/opt/claude-test:ro" \
+            --entrypoint /opt/factory factory-harness-claude:test \
+            adapter-test -model-a claude-sonnet-4-5 -model-b claude-opus-4-6 -env CLAUDE_BIN=/opt/claude-test/fake-claude.mjs -- /opt/factory-harness/plugin run claude-cli-v1
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: harness-images-oci
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  push:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'popododo0720/factory'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: harness-images-oci
+          path: ${{ runner.temp }}/in
+      - name: verify archives
+        env:
+          DIGESTS: ${{ needs.build.outputs.digests }}
+        run: |
+          while read -r name file; do
+            [ -n "$name" ] || continue
+            got=$(tar -xOf "$RUNNER_TEMP/in/$name.oci.tar" index.json | jq -r '.manifests[0].digest')
+            want=$(jq -r --arg n "$name" '.[$n]' <<<"$DIGESTS")
+            echo "$name archive: $got"
+            [ "$got" = "$want" ] || { echo "$name: archive digest mismatch"; exit 1; }
+          done <<<"$IMAGES"
+      - name: push harness images to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGESTS: ${{ needs.build.outputs.digests }}
+        run: |
+          command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          printf '%s' "$TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          while read -r name file; do
+            [ -n "$name" ] || continue
+            skopeo copy --preserve-digests "oci-archive:$RUNNER_TEMP/in/$name.oci.tar" "docker://$REGISTRY/$name:$GITHUB_SHA"
+            got=$(skopeo inspect --raw "docker://$REGISTRY/$name:$GITHUB_SHA" | sha256sum | cut -d' ' -f1)
+            want=$(jq -r --arg n "$name" '.[$n]' <<<"$DIGESTS")
+            echo "pushed $REGISTRY/$name:$GITHUB_SHA sha256:$got"
+            [ "sha256:$got" = "$want" ] || { echo "$name: GHCR digest mismatch"; exit 1; }
+          done <<<"$IMAGES"

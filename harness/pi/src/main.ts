@@ -10,7 +10,6 @@ import {
 	type AgentSessionEvent,
 	createAgentSession,
 	DefaultResourceLoader,
-	getAgentDir,
 	ModelRuntime,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
@@ -30,11 +29,12 @@ const workspace = env.FACTORY_WORKSPACE || process.cwd();
 const sessionRoot = env.FACTORY_SESSION_DIR;
 const blobDir = env.FACTORY_BLOB_DIR || "";
 const credentialFile = env.FACTORY_CREDENTIAL_FILE;
-const agentDir = getAgentDir();
 if (!sessionRoot) {
 	console.error("FACTORY_SESSION_DIR is not set");
 	process.exit(2);
 }
+const agentDir = env.PI_CODING_AGENT_DIR?.trim() || join(sessionRoot, "pi-agent");
+env.PI_CODING_AGENT_DIR = agentDir;
 
 const fits = (line: string) => Buffer.byteLength(line, "utf8") + 1 <= MAX_LINE;
 
@@ -78,8 +78,11 @@ function wire(v: unknown): unknown {
 function readCredential(): string | undefined {
 	try {
 		const c = JSON.parse(readFileSync(credentialFile!, "utf8"));
-		const t = c?.access_token;
-		return typeof t === "string" && t !== "" ? t : undefined;
+		for (const k of ["access_token", "api_key", "token"] as const) {
+			const t = c?.[k];
+			if (typeof t === "string" && t !== "") return t;
+		}
+		return undefined;
 	} catch {
 		return undefined;
 	}
@@ -108,7 +111,9 @@ ensureOpenAICompatModels(agentDir, env);
 
 let currentProvider = "";
 const modelRuntime = await ModelRuntime.create(
-	credentialFile ? { credentials: credentialStore as any } : { authPath: join(agentDir, "auth.json") },
+	credentialFile
+		? { credentials: credentialStore as any, modelsPath: join(agentDir, "models.json") }
+		: { authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") },
 );
 
 // One pi session file per session_id, in its own directory under FACTORY_SESSION_DIR.

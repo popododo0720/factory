@@ -128,3 +128,41 @@ test("a token rotated during a request that pi does not retry is failed, not aut
 	assert.equal(end.outcome, "failed", JSON.stringify(end));
 	assert.match(end.error, /credential rotated/);
 });
+
+test("api_key credential file and default session agent dir work without PI_CODING_AGENT_DIR", async () => {
+	const dir = mkdtempSync(join(tmp, "apikey-"));
+	for (const d of ["session", "blob", "work"]) mkdirSync(join(dir, d));
+	const agentDir = join(dir, "session", "pi-agent");
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(
+		join(agentDir, "models.json"),
+		JSON.stringify({ providers: { fake: { baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", models: [{ id: "fake-a" }] } } }),
+	);
+	const apiCred = join(dir, "cred.json");
+	writeFileSync(apiCred, JSON.stringify({ api_key: "sk-fake-key" }));
+	const env: Record<string, string | undefined> = {
+		...process.env,
+		FACTORY_SESSION_DIR: join(dir, "session"),
+		FACTORY_BLOB_DIR: join(dir, "blob"),
+		FACTORY_WORKSPACE: join(dir, "work"),
+		FACTORY_CREDENTIAL_FILE: apiCred,
+	};
+	delete env.PI_CODING_AGENT_DIR;
+	const child = spawn(join(here, "..", "adapter"), [], { cwd: join(dir, "work"), env, stdio: ["pipe", "pipe", "ignore"] });
+	const lines: string[] = [];
+	const rl = createInterface({ input: child.stdout! });
+	const ended = new Promise<void>((ok, no) => {
+		rl.on("line", (l) => {
+			lines.push(l);
+			if (JSON.parse(l).type === "turn_end") ok();
+		});
+		rl.on("close", () => no(new Error("no turn_end before the adapter stopped")));
+	});
+	child.stdin!.write(`${JSON.stringify({ type: "turn", turn_id: "t1", session_id: "s1", input: "SCENARIO:plain", model: "fake/fake-a" })}\n`);
+	const late = setTimeout(() => child.kill(), 60_000);
+	await ended.finally(() => clearTimeout(late));
+	child.stdin!.end();
+	const code = await new Promise((ok) => child.on("exit", ok));
+	assert.equal(code, 0);
+	assert.equal(turnEnd(lines).outcome, "completed", JSON.stringify(turnEnd(lines)));
+});
