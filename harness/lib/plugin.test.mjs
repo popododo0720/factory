@@ -194,7 +194,8 @@ test("exportFactoryConfig projects strict image/adapter/keeper keys and respects
 		images: { ...baseImages, "factory-harness-claude": "registry.example/factory-harness-claude:t1" },
 	});
 	assert.deepEqual(Object.keys(all).sort(), ["agy", "claude", "codex", "omo", "pi"]);
-	assert.deepEqual(all.claude.adapter, ["/opt/factory-harness/plugin", "run", "claude-cli-v1"]);
+	assert.deepEqual(all.claude.adapter, ["/opt/factory-harness/plugin", "run", "claude-cli-v1", "--include-optional"]);
+	assert.deepEqual(all.claude.keeper, ["/opt/factory-harness/plugin", "keeper", "claude-cli-v1", "--include-optional"]);
 });
 
 test("readPiCredential accepts api_key or access_token and strips refresh tokens", () => {

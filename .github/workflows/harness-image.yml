@@ -118,7 +118,7 @@ jobs:
             -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
             -v "$PWD/harness/claude/test:/opt/claude-test:ro" \
             --entrypoint /opt/factory factory-harness-claude:test \
-            adapter-test -model-a claude-sonnet-4-5 -model-b claude-opus-4-6 -env CLAUDE_BIN=/opt/claude-test/fake-claude.mjs -- /opt/factory-harness/plugin run claude-cli-v1
+            adapter-test -model-a claude-sonnet-4-5 -model-b claude-opus-4-6 -env CLAUDE_BIN=/opt/claude-test/fake-claude.mjs -- /opt/factory-harness/plugin run claude-cli-v1 --include-optional
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:

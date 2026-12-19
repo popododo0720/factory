@@ -158,12 +158,13 @@ export class PluginRegistry {
 			if (!image) {
 				throw new Error(`missing image mapping for harness "${m.harness}" (plugin "${m.id}")`);
 			}
+			const optFlags = m.tier === "optional" || !m.enabled_by_default ? ["--include-optional"] : [];
 			const entry = {
 				image,
-				adapter: [pluginBin, "run", m.id],
+				adapter: [pluginBin, "run", m.id, ...optFlags],
 			};
 			if (m.keeperPath) {
-				entry.keeper = [pluginBin, "keeper", m.id];
+				entry.keeper = [pluginBin, "keeper", m.id, ...optFlags];
 			}
 			out[m.harness] = entry;
 		}
