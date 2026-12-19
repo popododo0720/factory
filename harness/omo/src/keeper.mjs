@@ -43,6 +43,8 @@ export function readOmoCredential(env = process.env) {
 	return { kind: "credential", credential: cred, valid_until: validUntil };
 }
 
+export const readCredential = readOmoCredential;
+
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/omo/keeper")) {
 	void runKeeper({ readCred: readOmoCredential });
 }

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { classifyFailure, killGroup, readCredentialFile, runAdapter, SessionStore, spawnGroup } from "../../lib/protocol.mjs";
+import { createCliTurnRunner } from "../../lib/plugin.mjs";
+import { classifyFailure, readCredentialFile, runAdapter } from "../../lib/protocol.mjs";
 
 export function buildClaudeArgs(cmd, resumeId) {
 	const args = [
@@ -145,19 +145,14 @@ export function handleClaudeEvent(ev, emitter, state) {
 	}
 }
 
-export async function runClaudeTurn(cmd, emitter, ctx) {
-	const bin = ctx.env.CLAUDE_BIN || "claude";
-	const sessions = new SessionStore(ctx.sessionRoot, "claude");
-	const resumeId = sessions.get(cmd.session_id);
-	const args = buildClaudeArgs(cmd, resumeId);
-	const env = buildClaudeEnv(ctx.env, ctx.sessionRoot);
-
-	emitter.context({
-		model: cmd.model,
-		system_prompt: cmd.instructions || "",
-	});
-
-	const state = {
+export const runClaudeTurn = createCliTurnRunner({
+	namespace: "claude",
+	binEnv: "CLAUDE_BIN",
+	defaultBin: "claude",
+	stdinMode: "ignore",
+	buildArgs: (cmd, _ctx, resumeId) => buildClaudeArgs(cmd, resumeId),
+	prepareEnv: (baseEnv, sessionRoot) => ({ env: buildClaudeEnv(baseEnv, sessionRoot) }),
+	createState: ({ cmd, sessions, resumeId }) => ({
 		sessionId: cmd.session_id,
 		sessions,
 		backendSessionId: resumeId || "",
@@ -170,64 +165,11 @@ export async function runClaudeTurn(cmd, emitter, ctx) {
 		sawToolResultInStep: false,
 		toolMap: new Map(),
 		errLines: [],
-	};
+	}),
+	handleEvent: handleClaudeEvent,
+});
 
-	const child = spawnGroup(bin, args, { cwd: ctx.workspace, env, stdin: "ignore" });
-	const onAbort = () => {
-		void killGroup(child, 1500);
-	};
-	if (ctx.signal.aborted) {
-		await killGroup(child, 500);
-		emitter.endTurn("aborted");
-		return;
-	}
-	ctx.signal.addEventListener("abort", onAbort, { once: true });
-
-	const stderrLines = [];
-	const errRl = createInterface({ input: child.stderr });
-	errRl.on("line", (line) => {
-		if (line) stderrLines.push(line);
-	});
-
-	const outRl = createInterface({ input: child.stdout });
-	outRl.on("line", (line) => {
-		const t = line.trim();
-		if (!t) return;
-		try {
-			const ev = JSON.parse(t);
-			handleClaudeEvent(ev, emitter, state);
-		} catch {
-			state.errLines.push(t);
-		}
-	});
-
-	const exitCode = await new Promise((resolve) => {
-		child.on("close", (code, sig) => resolve(code ?? (sig ? 130 : 1)));
-		child.on("error", (err) => {
-			state.errLines.push(err.message);
-			resolve(127);
-		});
-	});
-	ctx.signal.removeEventListener("abort", onAbort);
-	outRl.close();
-	errRl.close();
-
-	if (ctx.signal.aborted) {
-		emitter.endTurn("aborted");
-		return;
-	}
-	if (!emitter.ended) {
-		if (exitCode === 0) {
-			if (emitter.openStep === 0) emitter.startStep();
-			emitter.endStep({ text: state.stepText || state.lastText, reasoning: state.stepReasoning, usage: state.lastUsage, model: cmd.model });
-			emitter.endTurn("completed", { final_text: state.lastText });
-		} else {
-			const detail = [...state.errLines, ...stderrLines].join("\n");
-			const info = classifyFailure(detail, exitCode);
-			emitter.endTurn(info.outcome, info);
-		}
-	}
-}
+export const runTurn = runClaudeTurn;
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/claude/adapter")) {
 	void runAdapter(runClaudeTurn);

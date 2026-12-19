@@ -207,6 +207,20 @@ jobs:
       - run: go build -o "$RUNNER_TEMP/factory" ../../cmd/factory
       - run: test/offline.sh "$RUNNER_TEMP/factory"
       - run: test/offline-openai.sh "$RUNNER_TEMP/factory"
+      - name: plugin dispatcher conformance (pi-sdk-v1)
+        run: |
+          set -eu
+          tmp=$(mktemp -d)
+          trap 'kill $llm 2>/dev/null || true; rm -rf "$tmp"' EXIT
+          node test/fake-llm.mjs > "$tmp/port" &
+          llm=$!
+          while [ ! -s "$tmp/port" ]; do sleep 0.1; done
+          port=$(cat "$tmp/port")
+          "$RUNNER_TEMP/factory" adapter-test -model-a p150a/fake-a -model-b p150a/fake-b \
+            -env "PI_OPENAI_BASE_URL=http://127.0.0.1:$port/v1" \
+            -env "PI_OPENAI_PROVIDER=p150a" \
+            -env "PI_OPENAI_MODELS=fake-a,fake-b" \
+            -- node "$(cd .. && pwd)/lib/cli.mjs" run pi-sdk-v1
   harness-cli:
     runs-on: ubuntu-latest
     steps:
@@ -227,3 +241,17 @@ jobs:
       - run: harness/claude/test/offline.sh "$RUNNER_TEMP/factory"
       - run: harness/codex/test/offline.sh "$RUNNER_TEMP/factory"
       - run: harness/omo/test/offline.sh "$RUNNER_TEMP/factory"
+      - name: plugin dispatcher conformance (core and optional)
+        run: |
+          "$RUNNER_TEMP/factory" adapter-test -model-a gpt-5.3-codex -model-b gpt-5.4 \
+            -env "CODEX_BIN=$PWD/harness/codex/test/fake-codex.mjs" \
+            -- node "$PWD/harness/lib/cli.mjs" run codex-cli-v1
+          "$RUNNER_TEMP/factory" adapter-test -model-a openai/gpt-5 -model-b anthropic/claude-sonnet-4-5 \
+            -env "OPENCODE_BIN=$PWD/harness/omo/test/fake-opencode.mjs" \
+            -- node "$PWD/harness/lib/cli.mjs" run opencode-cli-v1
+          "$RUNNER_TEMP/factory" adapter-test -model-a gemini-3-pro -model-b gemini-3-flash \
+            -env "AGY_BIN=$PWD/harness/omo/test/fake-agy.mjs" \
+            -- node "$PWD/harness/lib/cli.mjs" run antigravity-cli-v1
+          "$RUNNER_TEMP/factory" adapter-test -model-a claude-sonnet-4-5 -model-b claude-opus-4-6 \
+            -env "CLAUDE_BIN=$PWD/harness/claude/test/fake-claude.mjs" \
+            -- node "$PWD/harness/lib/cli.mjs" run claude-cli-v1 --include-optional

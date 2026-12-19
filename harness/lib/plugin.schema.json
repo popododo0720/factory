@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Factory Harness Plugin Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "harness",
+    "tier",
+    "enabled_by_default",
+    "protocol",
+    "runtime",
+    "entry"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "harness": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "aliases": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+      }
+    },
+    "tier": {
+      "type": "string",
+      "enum": ["core", "optional"]
+    },
+    "enabled_by_default": { "type": "boolean" },
+    "protocol": { "const": 1 },
+    "runtime": {
+      "type": "string",
+      "enum": ["module", "exec"]
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["cli", "sdk", "custom"]
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1
+    },
+    "keeper": {
+      "type": "string",
+      "minLength": 1
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modes", "credential_file"],
+      "properties": {
+        "modes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["oauth_keeper", "api_key", "env", "none"]
+          }
+        },
+        "env_keys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "credential_file": { "type": "boolean" }
+      }
+    },
+    "model_format": {
+      "type": "string",
+      "enum": ["opaque", "provider/id"]
+    },
+    "default_image_ref": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    }
+  }
+}

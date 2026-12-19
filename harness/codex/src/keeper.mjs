@@ -57,6 +57,8 @@ export function readCodexCredential(env = process.env) {
 	};
 }
 
+export const readCredential = readCodexCredential;
+
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("/codex/keeper")) {
 	void runKeeper({ readCred: readCodexCredential });
 }

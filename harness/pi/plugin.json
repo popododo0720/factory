@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "pi-sdk-v1",
+  "harness": "pi",
+  "aliases": ["pi-coding-agent"],
+  "tier": "core",
+  "enabled_by_default": true,
+  "protocol": 1,
+  "runtime": "exec",
+  "kind": "sdk",
+  "entry": "./adapter",
+  "keeper": "./src/keeper.mjs",
+  "auth": {
+    "modes": ["oauth_keeper", "api_key", "env"],
+    "env_keys": ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "PI_OPENAI_API_KEY"],
+    "credential_file": true
+  },
+  "model_format": "provider/id",
+  "default_image_ref": "factory-harness-pi"
+}

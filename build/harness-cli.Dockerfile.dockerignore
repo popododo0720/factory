@@ -1,0 +1,8 @@
+*
+!harness/lib
+!harness/codex/plugin.json
+!harness/codex/src
+!harness/omo/plugin.json
+!harness/omo/plugin.agy.json
+!harness/omo/src
+harness/lib/*.test.mjs
