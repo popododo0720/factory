@@ -39,6 +39,44 @@ history.push({ input, model });
 writeFileSync(sessFile, JSON.stringify(history));
 
 const emit = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
+
+if (input.includes("SCENARIO:CHECK_CHATGPT_AUTH")) {
+	const hasFileStore = args.some((a, i) => a === "-c" && args[i + 1] === "cli_auth_credentials_store=file");
+	if (!hasFileStore) {
+		console.error("missing -c cli_auth_credentials_store=file");
+		process.exit(1);
+	}
+	let auth = null;
+	if (existsSync(authFile)) {
+		try {
+			auth = JSON.parse(readFileSync(authFile, "utf8"));
+		} catch {}
+	}
+	const ok =
+		auth &&
+		auth.auth_mode === "chatgpt" &&
+		auth.OPENAI_API_KEY === null &&
+		typeof auth.last_refresh === "string" &&
+		auth.last_refresh.length > 0 &&
+		auth.tokens &&
+		auth.tokens.refresh_token === "" &&
+		typeof auth.tokens.id_token === "string" &&
+		auth.tokens.id_token.length > 0 &&
+		typeof auth.tokens.access_token === "string" &&
+		auth.tokens.access_token.length > 0 &&
+		typeof auth.tokens.account_id === "string" &&
+		auth.tokens.account_id.length > 0;
+	if (!ok) {
+		console.error("invalid chatgpt auth payload");
+		process.exit(1);
+	}
+	emit({ type: "thread.started", thread_id: tid });
+	emit({ type: "turn.started" });
+	emit({ type: "item.completed", item: { id: "msg_auth", type: "agent_message", text: "AUTH_OK" } });
+	emit({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 2 } });
+	process.exit(0);
+}
+
 emit({ type: "thread.started", thread_id: tid });
 emit({ type: "turn.started" });
 

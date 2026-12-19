@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { evaluateKeeperRead } from "../../lib/keeper.mjs";
 import { readCodexCredential } from "../src/keeper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -85,4 +86,51 @@ test("readCodexCredential extracts JWT expiry and strips refresh_token", () => {
 	assert.equal(res.kind, "credential");
 	assert.deepEqual(res.credential, { access_token: jwt });
 	assert.equal(res.valid_until, new Date(exp * 1000).toISOString());
+});
+
+test("codex keeper forwards non-refresh ChatGPT OAuth fields and adapter writes ephemeral auth.json", async () => {
+	const dir = makeTmp();
+	const exp = Math.floor(Date.now() / 1000) + 3600;
+	const hdr = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+	const pay = Buffer.from(JSON.stringify({ exp })).toString("base64url");
+	const accessJwt = `${hdr}.${pay}.access`;
+	const idJwt = `${hdr}.${pay}.id`;
+	const oauthProv = { issuer: "https://auth.openai.com", client_id: "app_test" };
+	writeFileSync(
+		join(dir, "auth.json"),
+		JSON.stringify({
+			auth_mode: "chatgpt",
+			OPENAI_API_KEY: null,
+			tokens: {
+				id_token: idJwt,
+				access_token: accessJwt,
+				refresh_token: "rt_secret",
+				account_id: "acct_123",
+				login_owner_id: "owner_456",
+				oauth_provenance: oauthProv,
+			},
+			last_refresh: "2026-12-19T19:10:00Z",
+		}),
+	);
+	const rawRes = readCodexCredential({ FACTORY_LOGIN_DIR: dir });
+	const evaluated = evaluateKeeperRead(rawRes);
+	assert.equal(evaluated.type, "credential");
+	assert.equal(evaluated.valid_until, new Date(exp * 1000).toISOString());
+	assert.deepEqual(evaluated.credential, {
+		access_token: accessJwt,
+		id_token: idJwt,
+		account_id: "acct_123",
+		login_owner_id: "owner_456",
+		oauth_provenance: oauthProv,
+		auth_mode: "chatgpt",
+		last_refresh: "2026-12-19T19:10:00Z",
+	});
+	assert.equal("refresh_token" in evaluated.credential, false);
+	assert.equal(JSON.stringify(evaluated).includes("rt_secret"), false);
+
+	const run = await runOneTurn("SCENARIO:CHECK_CHATGPT_AUTH", { credential: evaluated.credential });
+	const end = run.lines.find((e) => e.type === "turn_end");
+	assert.equal(end.outcome, "completed");
+	assert.equal(end.final_text, "AUTH_OK");
+	assert.equal(existsSync(join(run.sessDir, "codex-home", "auth.json")), false);
 });

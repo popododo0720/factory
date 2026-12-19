@@ -13,6 +13,8 @@ export function buildCodexArgs(cmd, workspace, resumeId) {
 			"--dangerously-bypass-approvals-and-sandbox",
 			"--model",
 			cmd.model,
+			"-c",
+			"cli_auth_credentials_store=file",
 		];
 		if (cmd.instructions) args.push("-c", `developer_instructions=${JSON.stringify(cmd.instructions)}`);
 		args.push(resumeId, "-");
@@ -25,6 +27,8 @@ export function buildCodexArgs(cmd, workspace, resumeId) {
 		"--dangerously-bypass-approvals-and-sandbox",
 		"--model",
 		cmd.model,
+		"-c",
+		"cli_auth_credentials_store=file",
 		"-C",
 		workspace,
 	];
@@ -46,8 +50,19 @@ export function prepareCodexAuth(baseEnv, sessionDir) {
 		}
 		const access = cred.access_token || cred.token;
 		if (typeof access === "string" && access) {
+			const tokens = { access_token: access, refresh_token: "" };
+			if (typeof cred.id_token === "string" && cred.id_token) tokens.id_token = cred.id_token;
+			if (typeof cred.account_id === "string" && cred.account_id) tokens.account_id = cred.account_id;
+			if (typeof cred.login_owner_id === "string" && cred.login_owner_id) tokens.login_owner_id = cred.login_owner_id;
+			if (cred.oauth_provenance && typeof cred.oauth_provenance === "object" && !Array.isArray(cred.oauth_provenance)) {
+				tokens.oauth_provenance = cred.oauth_provenance;
+			}
+			const authObj = { tokens };
+			if (typeof cred.auth_mode === "string" && cred.auth_mode) authObj.auth_mode = cred.auth_mode;
+			if (typeof cred.last_refresh === "string" && cred.last_refresh) authObj.last_refresh = cred.last_refresh;
+			if (authObj.auth_mode === "chatgpt" && !env.OPENAI_API_KEY) authObj.OPENAI_API_KEY = null;
 			const authPath = join(codexHome, "auth.json");
-			writeFileSync(authPath, `${JSON.stringify({ tokens: { access_token: access } })}\n`, { mode: 0o600 });
+			writeFileSync(authPath, `${JSON.stringify(authObj)}\n`, { mode: 0o600 });
 			cleanupAuth = () => {
 				if (existsSync(authPath)) rmSync(authPath, { force: true });
 			};

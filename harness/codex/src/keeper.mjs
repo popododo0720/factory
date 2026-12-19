@@ -50,9 +50,22 @@ export function readCodexCredential(env = process.env) {
 	if (!validUntil) {
 		return { kind: "needs_login", why: "missing Codex token expiry" };
 	}
+	const credential = { access_token: access };
+	const idToken = raw?.tokens?.id_token || raw?.id_token;
+	if (typeof idToken === "string" && idToken) credential.id_token = idToken;
+	const accountId = raw?.tokens?.account_id || raw?.account_id;
+	if (typeof accountId === "string" && accountId) credential.account_id = accountId;
+	const loginOwnerId = raw?.tokens?.login_owner_id || raw?.login_owner_id;
+	if (typeof loginOwnerId === "string" && loginOwnerId) credential.login_owner_id = loginOwnerId;
+	const oauthProv = raw?.tokens?.oauth_provenance || raw?.oauth_provenance;
+	if (oauthProv && typeof oauthProv === "object" && !Array.isArray(oauthProv)) {
+		credential.oauth_provenance = oauthProv;
+	}
+	if (typeof raw?.auth_mode === "string" && raw.auth_mode) credential.auth_mode = raw.auth_mode;
+	if (typeof raw?.last_refresh === "string" && raw.last_refresh) credential.last_refresh = raw.last_refresh;
 	return {
 		kind: "credential",
-		credential: { access_token: access },
+		credential,
 		valid_until: validUntil,
 	};
 }
