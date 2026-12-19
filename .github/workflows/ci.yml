@@ -233,7 +233,7 @@ jobs:
           node-version: 22
       - name: node test (fails if it leaves temp dirs behind)
         run: |
-          export TMPDIR="$RUNNER_TEMP/cli-test" && mkdir -p "$RUNNER_TEMP"
+          export TMPDIR="$RUNNER_TEMP/cli-test" && mkdir -p "$TMPDIR"
           node --test harness/lib/*.test.mjs harness/claude/test/*.test.mjs harness/codex/test/*.test.mjs harness/omo/test/*.test.mjs
           left=$(ls "$TMPDIR" || true)
           if [ -n "$left" ]; then echo "cli test left temp dirs: $left"; exit 1; fi
