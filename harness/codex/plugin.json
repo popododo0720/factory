@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "codex-cli-v1",
+  "harness": "codex",
+  "aliases": ["gpt-codex"],
+  "tier": "core",
+  "enabled_by_default": true,
+  "protocol": 1,
+  "runtime": "module",
+  "kind": "cli",
+  "entry": "./src/adapter.mjs",
+  "keeper": "./src/keeper.mjs",
+  "auth": {
+    "modes": ["oauth_keeper", "api_key"],
+    "env_keys": ["OPENAI_API_KEY"],
+    "credential_file": true
+  },
+  "model_format": "opaque",
+  "default_image_ref": "factory-harness-cli"
+}

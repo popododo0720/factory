@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "claude-cli-v1",
+  "harness": "claude",
+  "aliases": ["claude-code"],
+  "tier": "optional",
+  "enabled_by_default": false,
+  "protocol": 1,
+  "runtime": "module",
+  "kind": "cli",
+  "entry": "./src/adapter.mjs",
+  "keeper": "./src/keeper.mjs",
+  "auth": {
+    "modes": ["oauth_keeper", "api_key"],
+    "env_keys": ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+    "credential_file": true
+  },
+  "model_format": "opaque",
+  "default_image_ref": "factory-harness-claude"
+}

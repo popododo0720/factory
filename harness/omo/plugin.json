@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "opencode-cli-v1",
+  "harness": "omo",
+  "aliases": ["opencode"],
+  "tier": "core",
+  "enabled_by_default": true,
+  "protocol": 1,
+  "runtime": "module",
+  "kind": "cli",
+  "entry": "./src/adapter.mjs",
+  "keeper": "./src/keeper.mjs",
+  "auth": {
+    "modes": ["oauth_keeper", "api_key", "none"],
+    "env_keys": ["OPENCODE_API_KEY", "OPENAI_API_KEY"],
+    "credential_file": true
+  },
+  "model_format": "provider/id",
+  "default_image_ref": "factory-harness-cli"
+}
