@@ -45,18 +45,28 @@ jobs:
           done <<<"$IMAGES"
           cp "$RUNNER_TEMP/digests.json" "$RUNNER_TEMP/out/digests.json"
           echo "digests=$(jq -c . "$RUNNER_TEMP/digests.json")" >>"$GITHUB_OUTPUT"
-      - name: verify harness images and plugin contracts
+      - name: build factory CLI
+        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/factory" ./cmd/factory
+      - name: verify users
         run: |
-          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/factory" ./cmd/factory
           for img in factory-harness-cli:test factory-harness-pi:test factory-harness-claude:test; do
             user=$(docker image inspect -f '{{.Config.User}}' "$img")
-            [ "$user" = "65532:65532" ] || { echo "$img user is $user"; exit 1; }
+            [ "$user" = "65532:65532" ] || { echo "::error::$img user is $user"; exit 1; }
           done
-
+      - name: verify cli image plugins and binaries
+        run: |
           cli_ids=$(docker run --rm --network none factory-harness-cli:test list --json | jq -c '[.[].id]')
-          [ "$cli_ids" = '["antigravity-cli-v1","codex-cli-v1","opencode-cli-v1"]' ] || { echo "unexpected cli plugins: $cli_ids"; exit 1; }
-          docker run --rm --network none --entrypoint sh factory-harness-cli:test -c 'codex --version && opencode --version && test -x /usr/local/bin/agy && test -x /usr/local/bin/antigravity'
-
+          [ "$cli_ids" = '["antigravity-cli-v1","codex-cli-v1","opencode-cli-v1"]' ] || { echo "::error::unexpected cli plugins: $cli_ids"; exit 1; }
+          for cmd in 'codex --version' 'opencode --version' 'test -x /usr/local/bin/agy && test -x /usr/local/bin/antigravity'; do
+            if ! out=$(docker run --rm --network none --entrypoint sh factory-harness-cli:test -c "$cmd" 2>&1); then
+              echo "$out"
+              echo "::error::cli check failed ($cmd): $(printf '%s' "$out" | tail -n 5 | tr '\n' ' ')"
+              exit 1
+            fi
+            echo "$cmd -> $out"
+          done
+      - name: verify cli image protocol conformance
+        run: |
           docker run --rm --network none \
             -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
             -v "$PWD/harness/codex/test:/opt/codex-test:ro" \
@@ -73,9 +83,10 @@ jobs:
             -v "$PWD/harness/omo/test:/opt/omo-test:ro" \
             --entrypoint /opt/factory factory-harness-cli:test \
             adapter-test -model-a gemini-3-pro -model-b gemini-3-flash -env AGY_BIN=/opt/omo-test/fake-agy.mjs -- /opt/factory-harness/plugin run antigravity-cli-v1
-
+      - name: verify pi image plugins and protocol conformance
+        run: |
           pi_ids=$(docker run --rm --network none factory-harness-pi:test list --json | jq -c '[.[].id]')
-          [ "$pi_ids" = '["pi-sdk-v1"]' ] || { echo "unexpected pi plugins: $pi_ids"; exit 1; }
+          [ "$pi_ids" = '["pi-sdk-v1"]' ] || { echo "::error::unexpected pi plugins: $pi_ids"; exit 1; }
           docker run --rm --network none \
             -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
             -v "$PWD/harness/pi/test:/opt/pi-test:ro" \
@@ -93,10 +104,16 @@ jobs:
                 -env "PI_OPENAI_MODELS=fake-a,fake-b" \
                 -- /opt/factory-harness/plugin run pi-sdk-v1
             '
-
+      - name: verify optional claude image plugins and protocol conformance
+        run: |
           claude_ids=$(docker run --rm --network none factory-harness-claude:test list --json | jq -c '[.[].id]')
-          [ "$claude_ids" = '["claude-cli-v1"]' ] || { echo "unexpected claude plugins: $claude_ids"; exit 1; }
-          docker run --rm --network none --entrypoint sh factory-harness-claude:test -c 'claude --version'
+          [ "$claude_ids" = '["claude-cli-v1"]' ] || { echo "::error::unexpected claude plugins: $claude_ids"; exit 1; }
+          if ! out=$(docker run --rm --network none --entrypoint sh factory-harness-claude:test -c 'claude --version' 2>&1); then
+            echo "$out"
+            echo "::error::claude --version failed: $(printf '%s' "$out" | tail -n 5 | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "claude --version -> $out"
           docker run --rm --network none \
             -v "$RUNNER_TEMP/factory:/opt/factory:ro" \
             -v "$PWD/harness/claude/test:/opt/claude-test:ro" \
