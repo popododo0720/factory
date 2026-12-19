@@ -6,11 +6,36 @@ import { join } from "node:path";
 const args = process.argv.slice(2);
 let model = "";
 let resumeId = "";
+let prompt;
+const extra = [];
 for (let i = 0; i < args.length; i += 1) {
-	if (args[i] === "--model") model = args[++i] ?? "";
-	else if (args[i] === "--conversation") resumeId = args[++i] ?? "";
+	const a = args[i];
+	if (a === "--model") model = args[++i] ?? "";
+	else if (a === "--conversation") resumeId = args[++i] ?? "";
+	else if (a === "--output-format") i += 1;
+	else if (a === "--dangerously-skip-permissions" || a === "--no-server") continue;
+	else if (a === "--print") {
+		if (i + 1 >= args.length) {
+			console.error("Error: --print requires a prompt argument");
+			process.exit(1);
+		}
+		prompt = args[++i];
+	} else if (a.startsWith("--print=")) {
+		prompt = a.slice("--print=".length);
+	} else {
+		extra.push(a);
+	}
 }
-const prompt = args[args.length - 1] ?? "";
+if (prompt === undefined) {
+	console.error("Error: --print is required");
+	process.exit(1);
+}
+if (extra.length > 0) {
+	console.error(
+		`Error: --print took ${JSON.stringify(prompt)} as its prompt, so the intended prompt was left as an argument and ignored.`,
+	);
+	process.exit(1);
+}
 
 if (prompt.includes("SCENARIO:429")) {
 	console.error("429 resource_exhausted retry-after: 18s");
