@@ -1,0 +1,9 @@
+*
+!harness/lib
+!harness/pi/package.json
+!harness/pi/package-lock.json
+!harness/pi/plugin.json
+!harness/pi/src
+!harness/pi/adapter
+harness/lib/*.test.mjs
+harness/pi/node_modules

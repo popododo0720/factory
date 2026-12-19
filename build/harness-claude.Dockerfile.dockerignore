@@ -1,0 +1,5 @@
+*
+!harness/lib
+!harness/claude/plugin.json
+!harness/claude/src
+harness/lib/*.test.mjs
