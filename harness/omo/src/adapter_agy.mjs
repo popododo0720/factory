@@ -3,8 +3,21 @@ import { join } from "node:path";
 import { createCliTurnRunner } from "../../lib/plugin.mjs";
 import { classifyFailure, readCredentialFile, runAdapter } from "../../lib/protocol.mjs";
 
-export function buildAgyArgs(cmd, resumeId) {
+function hasAgyOAuth(cred) {
+	return Boolean(
+		(typeof cred?.access_token === "string" && cred.access_token) ||
+			(typeof cred?.oauth_token === "string" && cred.oauth_token) ||
+			(typeof cred?.token === "string" && cred.token),
+	);
+}
+
+function isGeminiApiKeyOnly(cred) {
+	return typeof cred?.api_key === "string" && cred.api_key.length > 0 && !hasAgyOAuth(cred);
+}
+
+export function buildAgyArgs(cmd, resumeId, cred) {
 	const args = ["--output-format", "stream-json", "--dangerously-skip-permissions", "--no-server", "--model", cmd.model];
+	if (isGeminiApiKeyOnly(cred)) args.push("--settings", JSON.stringify({ modelProvider: "gemini" }));
 	if (resumeId) args.push("--conversation", resumeId);
 	const prompt = cmd.instructions ? `${cmd.instructions}\n\n${cmd.input ?? ""}` : cmd.input ?? "";
 	args.push("--print", prompt);
@@ -93,7 +106,7 @@ export const runAgyTurn = createCliTurnRunner({
 	binEnv: "AGY_BIN",
 	defaultBin: "agy",
 	stdinMode: "ignore",
-	buildArgs: (cmd, _ctx, resumeId) => buildAgyArgs(cmd, resumeId),
+	buildArgs: (cmd, ctx, resumeId) => buildAgyArgs(cmd, resumeId, readCredentialFile(ctx.env)),
 	prepareEnv: (baseEnv, sessionRoot) => ({ env: buildAgyEnv(baseEnv, sessionRoot) }),
 	createState: ({ cmd, sessions, resumeId }) => ({
 		sessionId: cmd.session_id,

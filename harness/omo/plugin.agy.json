@@ -9,7 +9,7 @@
   "runtime": "module",
   "kind": "cli",
   "entry": "./src/adapter_agy.mjs",
-  "keeper": "./src/keeper.mjs",
+  "keeper": "./src/keeper_agy.mjs",
   "auth": {
     "modes": ["oauth_keeper", "api_key"],
     "env_keys": ["ANTIGRAVITY_ACCESS_TOKEN", "GEMINI_API_KEY"],
